@@ -26,7 +26,7 @@ int wmain(int argc,wchar_t** argv) {
         rejects([] { rf::parse_config("[fixes]\ninvalid-id=true"); }, "Reject invalid setting key");
         rejects([] { rf::parse_config("[fixes]\nexample=true\nexample=false"); }, "Reject duplicate setting");
         rejects([] { rf::parse_config("[plugins]\nexample=true\nexample=false"); }, "Reject duplicate plugin");
-        for(auto arg:{L"",L"a b",L"x\"y",L"trailing\\",L"\\\\\"",L"GrÃ¼ÃŸe"}) {
+        for(auto arg:{L"",L"a b",L"x\"y",L"trailing\\",L"\\\\\"",L"Grüße"}) {
             int count{}; auto command=L"fixture "+rf::quote_argument(arg);
             auto parsed=CommandLineToArgvW(command.c_str(),&count);
             check(parsed!=nullptr,"Parse quoted argument"); bool correct=count==2 && std::wstring(parsed[1])==arg; LocalFree(parsed); check(correct,"Roundtrip argument");
