@@ -29,12 +29,14 @@ FetchContent_GetProperties(Zydis SOURCE_DIR ronmodbase_zydis_source)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
+  src/core/dialog_ui.cpp src/mods/game_language.cpp
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/fixes/additive_mods/rules.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
-  src/mods/mod_settings.cpp src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp)
+  src/mods/mod_settings.cpp src/mods/mod_settings_widget.cpp
+  src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp)
 target_include_directories(ronmodbase_sdk PUBLIC src include)
-target_link_libraries(ronmodbase_sdk PUBLIC safetyhook::safetyhook bcrypt ole32 oleaut32 comctl32)
+target_link_libraries(ronmodbase_sdk PUBLIC safetyhook::safetyhook bcrypt ole32 oleaut32 comctl32 dwmapi)
 target_compile_definitions(ronmodbase_sdk PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(ronmodbase_sdk PUBLIC /W4 /permissive- /utf-8 /EHsc)
 
@@ -62,7 +64,7 @@ add_library(ronmodbase_components STATIC
   src/fixes/multiplayer_mod_acquisition/module.cpp
   src/fixes/mod_observation/module.cpp src/fixes/mod_observation/context.cpp
   src/fixes/mod_observation/artifact.cpp src/mods/runtime_observation.cpp
-  src/mods/mod_settings_dialog.cpp)
+  src/mods/mod_settings_dialog.cpp src/mods/native_settings_ui.cpp)
 target_link_libraries(ronmodbase_components PUBLIC RONModBase::SDK)
 
 add_library(RONModBase SHARED src/core/runtime.cpp src/core/exports.def)
@@ -201,6 +203,7 @@ if(BUILD_TESTING)
   if(RONMODBASE_PYTHON)
     add_library(ModSettingsExample SHARED examples/mod-settings/native/settings_example.c)
     target_include_directories(ModSettingsExample PRIVATE include)
+    target_compile_options(ModSettingsExample PRIVATE /utf-8)
     set_target_properties(ModSettingsExample PROPERTIES OUTPUT_NAME settings_example)
     add_test(NAME mod_settings_plugin_startup COMMAND "${RONMODBASE_PYTHON}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/mod_settings_bootstrap_test.py"

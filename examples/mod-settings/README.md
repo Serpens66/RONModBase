@@ -17,10 +17,10 @@ The population example changes the final research step and the label and value o
 
 With the Win32 MSVC environment active, compile the example from the RONModBase repository root.
 
-    cl /nologo /W4 /LD /MT /Iinclude examples/mod-settings/native/settings_example.c /link /OUT:settings_example.dll
+    cl /nologo /W4 /utf-8 /LD /MT /Iinclude examples/mod-settings/native/settings_example.c /link /OUT:settings_example.dll
 
 Place the resulting DLL in the `plugins` directory beside the active INI. Put the supplied native manifest at `settings/plugins/settings_example/ronmodbase-settings.xml` beside the same INI, then enable `settings_example=true` under `[plugins]`. The example validates and copies its startup value, and it writes `SETTINGS_EXAMPLE startup_value=10` to the launch log on first use.
 
-Edit the native setting in **Mod Settings**. Restart the game and check the new value in the log. This example leaves game mechanics untouched.
+Open **Plugin Settings** to edit the setting in the example's own Win32 panel. Restart the game and check the new value in the log. This example leaves game mechanics untouched. It reads the active game language and numeric constraints from the provided session, uses the public validation and styling functions, and lets the host write the preset.
 
 [Authoring and activation](../../docs/Mod_Packages.md)

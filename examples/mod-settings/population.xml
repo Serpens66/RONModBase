@@ -1,7 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <SETTINGS format="1" id="example.population-settings">
-  <OPTION id="population" name="Population limit" type="integer"
-    default="200" min="200" max="300" step="1"/>
+  <OPTION id="population" name="Population limit" type="integer" widget="slider-number"
+    default="200" min="200" max="300" step="1">
+    <TEXT lang="de" name="Bevölkerungsgrenze"/>
+    <TEXT lang="fr" name="Limite de population"/>
+    <TEXT lang="it" name="Limite di popolazione"/>
+    <TEXT lang="es" name="Límite de población"/>
+  </OPTION>
   <BINDINGS>
     <XML option="population" file="Data/rules.xml" op="set"
       selector="/ROOT/CONSTANTS/POP_CAP/@entry7"/>

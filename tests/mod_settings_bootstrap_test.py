@@ -31,7 +31,7 @@ def main():
             result = subprocess.run(
                 [str(args.launcher), "--game", str(args.game), "--dll", str(args.probe),
                  "--config", str(profile), "--log", str(log), "--", "space argument",
-                 'quote"argument', "trailing\\", "--all-off"],
+                 'quote"argument', "trailing\\", "--native-settings"],
                 capture_output=True, text=True, timeout=30
             )
             trace = log.read_text(encoding="utf-8")

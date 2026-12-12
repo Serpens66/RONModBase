@@ -50,6 +50,8 @@ struct NativePlugins::State {
         std::uint32_t workshop_package{};
         HMODULE library{};
         const RoNFixesPluginV1* descriptor{};
+        const RONModBaseSettingsEditorV1* settings_editor{};
+        bool has_settings{};
         bool packaged{}, prepared{}, submitting{}, rejected{};
         Loaded(State& state, std::string name, bool builtin)
             : owner(state), id(std::move(name)), packaged(builtin) {}
@@ -298,6 +300,16 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             plugin.configuration.append("setting:" + id + "=" + value + "\n");
         if (apply(settings.data(), static_cast<std::uint32_t>(settings.size())) != 0)
             throw std::runtime_error(plugin.id + ": startup settings rejected");
+        plugin.has_settings = true;
+        const auto describe_editor = reinterpret_cast<RONModBaseGetSettingsEditorV1Fn>(
+            GetProcAddress(plugin.library, RONMODBASE_GET_SETTINGS_EDITOR_V1_EXPORT));
+        if (describe_editor) {
+            const auto* editor = describe_editor();
+            if (editor && editor->size == sizeof(*editor) && editor->mount && editor->collect)
+                plugin.settings_editor = editor;
+            else
+                log.write("Plugin custom settings editor unavailable: " + plugin.id);
+        }
         log.write("Plugin startup settings accepted: " + plugin.id);
     }
 
@@ -407,5 +419,14 @@ FARPROC NativePlugins::find_export(std::string_view id, const char* name) const 
     for (const auto& plugin : state_->plugins)
         if (plugin->packaged && plugin->id == id) return GetProcAddress(plugin->library, name);
     return nullptr;
+}
+
+bool NativePlugins::settings_editor(std::uint32_t index, RONModBaseLoadedPluginSettingsV1& entry) const noexcept {
+    for (const auto& plugin : state_->plugins) {
+        if (!plugin->has_settings || index-- != 0) continue;
+        entry = {sizeof(entry), plugin->id.c_str(), plugin->settings_editor};
+        return true;
+    }
+    return false;
 }
 }

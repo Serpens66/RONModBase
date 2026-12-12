@@ -62,6 +62,12 @@ The snapshot describes the local process after bootstrap. It describes installed
 
 The [optional observation feature](Mod_Observation.md) provides a versioned polling API for local game-context, mod-file and artifact events.
 
+## Shared UI services
+
+Resolve the exports from the running RONModBase module using the same approach as for feature status. [Game language](../include/RoNFixes/game_language.h) returns the active EE interface language once the game has initialized its localization. Use an English label when the export or language is unavailable. The value comes from the game and can differ from the Windows interface language.
+
+[Dialog style](../include/RoNFixes/dialog_ui.h) provides the colors, common control styling and message handlers used by RONModBase. Call it on the owning UI thread during construction and message dispatch of your own Win32 dialog. [Mod settings](Mod_Settings.md) covers the standard UI and the optional native custom editor.
+
 
 ---
 

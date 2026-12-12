@@ -4,8 +4,10 @@
 #include "platform.hpp"
 #include "plugins.hpp"
 #include "workshop_plan.hpp"
+#include "mods/game_language.hpp"
 #include <RoNFixes/camera_zoom.h>
 #include <RoNFixes/mod_events.h>
+#include <RoNFixes/settings_ui.h>
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -45,6 +47,12 @@ extern "C" std::uint32_t WINAPI RoNFixesReadModEventV1(std::uint64_t after, RoNF
         published_features.status("mod_observation") != RF_FEATURE_ACTIVE || !read_mod_event)
         return RF_MOD_EVENT_UNAVAILABLE;
     return read_mod_event(after, event, size);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseGetLoadedPluginSettingsV1(
+    std::uint32_t index, RONModBaseLoadedPluginSettingsV1* entry) noexcept {
+    if (!entry || entry->size != sizeof(*entry) || !initialized.load(std::memory_order_acquire)) return 0;
+    return active_plugins->settings_editor(index, *entry) ? 1u : 0u;
 }
 
 extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
@@ -104,6 +112,10 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             probe.feature_id = probe_feature;
             plugins->queue(host, std::move(probe));
         }
+#else
+        for (auto& hook : rf::game_language::hooks(config.enabled("additive_mods") ||
+                                                   config.enabled("mod_settings")))
+            plugins->queue(host, std::move(hook));
 #endif
         rf::Handle workshop_channel(with_workshop ? reinterpret_cast<HANDLE>(request.workshop_mapping) : nullptr);
         std::unique_ptr<const rf::WorkshopPlan, decltype(&UnmapViewOfFile)> workshop(

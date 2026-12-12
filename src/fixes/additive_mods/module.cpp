@@ -1,8 +1,10 @@
 #include "core/module.hpp"
+#include "core/dialog_ui.hpp"
 #include "core/platform.hpp"
 #include "mods/runtime_observation.hpp"
 #include "dialog.hpp"
 #include "mods/mod_settings_dialog.hpp"
+#include "mods/workshop_strings.hpp"
 #include "rules.hpp"
 
 #include <MsXml6.h>
@@ -38,8 +40,10 @@ constexpr std::size_t package_enabled = 0x150;
 constexpr std::size_t package_active = 0x151;
 constexpr std::uint32_t local_location = 7;
 constexpr std::uint32_t workshop_location = 0;
-constexpr auto combination_button = L"btn-ronfixes-combination";
-constexpr auto details_button = L"btn-ronfixes-details";
+using workshop_strings::combination_button;
+using workshop_strings::details_button;
+using workshop_strings::settings_button;
+using workshop_strings::plugins_button;
 constexpr auto metadata_filename = L"ronfixes-info.xml";
 constexpr auto patch_filename = L"rules.patch.xml";
 
@@ -51,6 +55,8 @@ void* original_load_mod{};
 void* original_unload_mod{};
 void* original_pane_init{};
 void* original_pane_click{};
+void* original_pane_select{};
+void* original_pane_list{};
 thread_local bool list_for_solo{};
 
 template<class T>
@@ -85,6 +91,7 @@ public:
     ~OwnedNativeString() { at<void(__thiscall*)(void*)>(0x61cf40)(&value_); }
     OwnedNativeString(const OwnedNativeString&) = delete;
     OwnedNativeString& operator=(const OwnedNativeString&) = delete;
+    const void* get() const noexcept { return &value_; }
     void assign_to(void* dst) const {
         at<void*(__thiscall*)(void*, const void*)>(0x61eeb0)(dst, &value_);
     }
@@ -175,12 +182,13 @@ HWND game_window() {
 
 void content_error(const std::exception& error) noexcept {
     runtime_event(error.what());
-    try {
-        const auto text = to_wide(error.what());
-        MessageBoxW(game_window(), text.c_str(), L"RoNFixes", MB_OK | MB_ICONERROR);
-    } catch (...) {
-        MessageBoxW(game_window(), L"RoNFixes could not read or prepare the mod.", L"RoNFixes", MB_OK | MB_ICONERROR);
-    }
+    dialog_ui::notice(game_window(), L"RONModBase",
+        dialog_ui::text(L"Die Mod konnte nicht gelesen oder vorbereitet werden. Details stehen im Protokoll.",
+                        L"The mod could not be read or prepared. See the log for details.",
+                        L"Impossible de lire ou de préparer le mod. Consultez le journal pour les détails.",
+                        L"Impossibile leggere o preparare il mod. Consulta il registro per i dettagli.",
+                        L"No se pudo leer o preparar el mod. Consulta el registro para más detalles."),
+        dialog_ui::text(L"Schließen", L"Close", L"Fermer", L"Chiudi", L"Cerrar"));
 }
 
 bool __fastcall classify(void* package, void*) {
@@ -375,14 +383,38 @@ bool set_attribute(IXMLDOMElement* element, const wchar_t* name, const wchar_t* 
     return SUCCEEDED(element->setAttribute(key.get(), attribute));
 }
 
+ComPtr<IXMLDOMNode> find_button_xml(IXMLDOMElement* pane, const wchar_t* name) {
+    const auto path = std::wstring(L"BUTTON[@name='") + name + L"']";
+    const OleString query(path.c_str());
+    IXMLDOMNode* raw{};
+    if (query.get()) pane->selectSingleNode(query.get(), &raw);
+    return ComPtr<IXMLDOMNode>(raw);
+}
+
+void fill_stock_captions(IXMLDOMElement* pane, std::string_view language) {
+    for (const auto& caption : workshop_strings::captions) {
+        const auto node = find_button_xml(pane, caption.id);
+        if (!node) continue;
+        IXMLDOMElement* raw{};
+        if (FAILED(node->QueryInterface(__uuidof(IXMLDOMElement), reinterpret_cast<void**>(&raw)))) continue;
+        const ComPtr<IXMLDOMElement> element(raw);
+        const OleString title(L"title");
+        VARIANT value{};
+        const auto result = element->getAttribute(title.get(), &value);
+        const auto current = value.vt == VT_BSTR && value.bstrVal
+            ? std::wstring_view(value.bstrVal, SysStringLen(value.bstrVal)) : std::wstring_view{};
+        // Vanilla supplies these captions as English XML literals. Custom
+        // captions and the game's own dynamically drawn buttons are retained.
+        if (SUCCEEDED(result) && (current.empty() || current.starts_with(L"Text needed for ") ||
+                                  (language != "en" && current == caption.label.en)))
+            set_attribute(element.get(), L"title", caption.label.for_language(language));
+        VariantClear(&value);
+    }
+}
+
 void insert_button(IXMLDOMElement* pane, const wchar_t* name, const wchar_t* label,
                    const wchar_t* left, const wchar_t* top, const wchar_t* width) {
-    const auto query_text = std::wstring(L"BUTTON[@name='") + name + L"']";
-    const OleString query(query_text.c_str());
-    IXMLDOMNode* old_raw{};
-    if (query.get()) pane->selectSingleNode(query.get(), &old_raw);
-    const ComPtr<IXMLDOMNode> old(old_raw);
-    if (old) return;
+    if (find_button_xml(pane, name)) return;
     IXMLDOMDocument* doc_raw{};
     const auto hr = pane->get_ownerDocument(&doc_raw);
     const ComPtr<IXMLDOMDocument> doc(doc_raw);
@@ -401,36 +433,47 @@ void insert_button(IXMLDOMElement* pane, const wchar_t* name, const wchar_t* lab
     const ComPtr<IXMLDOMNode> result(inserted);
 }
 
-constexpr wchar_t settings_button[] = L"btn-ronmodbase-settings";
 bool show_rules_buttons{};
+bool combination_available{};
 std::filesystem::path settings_profile;
+
+void refresh_buttons(void* pane, bool check_sources) noexcept;
 
 void __fastcall pane_init(void* self, void*, void* element, void* window) {
     // The audited XMLElement carries the real IXMLDOMElement at +0x20.
     if (const auto pane = field<IXMLDOMElement*>(element, 0x20)) {
         try {
-            const auto german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+            const auto language = game_language::active_or_english();
+            fill_stock_captions(pane, language);
             if (show_rules_buttons) {
-                insert_button(pane, combination_button, german ? L"Kombination erstellen" : L"Create combination", L"595", L"77", L"185");
-                insert_button(pane, details_button, german ? L"Mod-Details" : L"Mod details", L"420", L"226", L"120");
+                insert_button(pane, combination_button, workshop_strings::combination_label.for_language(language),
+                              L"588", L"77", L"192");
+                insert_button(pane, details_button, workshop_strings::details_label.for_language(language),
+                              L"414", L"226", L"140");
             }
-            if (!settings_profile.empty())
-                insert_button(pane, settings_button, german ? L"Mod-Einstellungen" : L"Mod settings", L"620", L"226", L"160");
+            if (!settings_profile.empty()) {
+                insert_button(pane, settings_button, workshop_strings::settings_label.for_language(language),
+                              L"610", L"226", L"170");
+                if (mod_settings::has_native_settings(settings_profile))
+                    insert_button(pane, plugins_button, workshop_strings::plugins_label.for_language(language),
+                                  L"590", L"1", L"190");
+            }
         } catch (const std::exception& error) {
             runtime_event(error.what());
         }
     }
     reinterpret_cast<void(__thiscall*)(void*, void*, void*)>(original_pane_init)(self, element, window);
+    refresh_buttons(self, true);
 }
 
-std::vector<ModSource> snapshot_sources(const fs::path& root) {
+std::vector<ModSource> snapshot_sources(const fs::path& root, std::size_t limit = SIZE_MAX) {
     const auto& list = *at<const PackageList*>(mod_manager);
     std::vector<ModSource> result;
     if (!list.sentinel) return result;
     std::uint32_t visited{};
     for (auto node = list.sentinel->next; node && node != list.sentinel && visited < list.count; node = node->next) {
         ++visited;
-        if (!is_partial(node->package)) continue;
+        if (!is_partial(node->package) || !field<const bool>(node->package, package_enabled)) continue;
         try {
             if (const auto directory = package_root(node->package, root)) {
                 const auto metadata = load_partial_metadata(*directory);
@@ -438,6 +481,7 @@ std::vector<ModSource> snapshot_sources(const fs::path& root) {
                 const std::array patches{load_rule_patch(*directory / L"Data" / patch_filename, metadata.name)};
                 static_cast<void>(merge_rules(root / L"Data" / L"rules.xml", patches));
                 result.push_back({*directory, metadata});
+                if (result.size() == limit) break;
             }
         } catch (const std::exception& error) {
             runtime_event(error.what());
@@ -446,29 +490,84 @@ std::vector<ModSource> snapshot_sources(const fs::path& root) {
     return result;
 }
 
+void* selected_package() {
+    return at<void*(__thiscall*)(void*, int)>(0x2ac380)(at<void*>(workshop_window), 0);
+}
+
+std::optional<ModMetadata> selected_details(void* package, const fs::path& directory) {
+    if (!package || directory.empty() || !has_file(package, 11, metadata_filename)) return {};
+    try {
+        auto metadata = load_mod_metadata(directory / metadata_filename);
+        if (metadata.summary.empty() && metadata.description.empty()) return {};
+        return metadata;
+    } catch (const std::exception& error) {
+        runtime_event(error.what());
+        return {};
+    }
+}
+
+void enable_button(void* pane, const wchar_t* name, bool enabled) {
+    const OwnedNativeString key(name);
+    if (const auto button = at<void*(__thiscall*)(void*, const void*, int*)>(0x1e110)(pane, key.get(), nullptr))
+        at<void(__thiscall*)(void*, int)>(0x654110)(button, enabled ? 1 : 0);
+}
+
+void refresh_buttons(void* pane, bool check_sources) noexcept {
+    try {
+        const auto root = game_root();
+        const auto package = selected_package();
+        const auto directory = package ? package_root(package, root).value_or(fs::path{}) : fs::path{};
+        if (show_rules_buttons) {
+            if (check_sources) combination_available = snapshot_sources(root, 2).size() == 2;
+            enable_button(pane, combination_button, combination_available);
+            enable_button(pane, details_button, selected_details(package, directory).has_value());
+        }
+        if (!settings_profile.empty())
+            enable_button(pane, settings_button, mod_settings::has_package_settings(directory));
+    } catch (const std::exception& error) {
+        runtime_event(error.what());
+    }
+}
+
+int __fastcall pane_select(void* self, void*, const void* id, int action, int index, void* row) {
+    const auto result = reinterpret_cast<int(__thiscall*)(void*, const void*, int, int, void*)>(
+        original_pane_select)(self, id, action, index, row);
+    if (equal_name(native_text(id), L"listbox-installedmods")) refresh_buttons(self, false);
+    return result;
+}
+
+void __fastcall pane_list(void* self, void*, bool keep_selection) {
+    reinterpret_cast<void(__thiscall*)(void*, bool)>(original_pane_list)(self, keep_selection);
+    refresh_buttons(self, true);
+}
+
 void __fastcall pane_click(void* self, void*, const void* id) {
     const auto name = native_text(id);
-    if (name != combination_button && name != details_button && name != settings_button) {
+    if (name != combination_button && name != details_button && name != settings_button && name != plugins_button) {
+        const bool changed_enabled_state = equal_name(name, L"btn-enabletoggle");
         reinterpret_cast<void(__thiscall*)(void*, const void*)>(original_pane_click)(self, id);
+        // Vanilla writes Enabled directly and can return before rebuilding the list.
+        if (changed_enabled_state) refresh_buttons(self, true);
         return;
     }
     try {
         const auto root = game_root();
         if (name == combination_button) {
             const auto sources = snapshot_sources(root);
-            static_cast<void>(show_combination_dialog(game_window(), root, sources));
+            if (sources.size() >= 2) static_cast<void>(show_combination_dialog(game_window(), root, sources));
+        } else if (name == plugins_button) {
+            mod_settings::edit_native_settings(game_window(), root, settings_profile);
         } else {
-            const auto package = at<void*(__thiscall*)(void*, int)>(0x2ac380)(at<void*>(workshop_window), 0);
+            const auto package = selected_package();
+            const auto directory = package ? package_root(package, root).value_or(fs::path{}) : fs::path{};
             if (name == settings_button) {
-                // Capture the path before entering the modal dialog.
-                const auto directory = package ? package_root(package, root) : std::nullopt;
-                mod_settings::edit_settings(game_window(), root, settings_profile, directory.value_or(fs::path{}));
-            } else if (!package || !has_file(package, 11, metadata_filename)) {
-                MessageBoxW(game_window(), L"Select a mod with a RoNFixes description.", L"RoNFixes", MB_OK | MB_ICONINFORMATION);
-            } else if (const auto directory = package_root(package, root)) {
-                show_details_dialog(game_window(), load_mod_metadata(*directory / metadata_filename));
+                if (mod_settings::has_package_settings(directory))
+                    mod_settings::edit_package_settings(game_window(), root, settings_profile, directory);
+            } else if (const auto details = selected_details(package, directory)) {
+                show_details_dialog(game_window(), *details);
             }
         }
+        refresh_buttons(self, false);
     } catch (const std::exception& error) {
         content_error(error);
     }
@@ -505,6 +604,10 @@ std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& pro
         reinterpret_cast<void*>(pane_init), &original_pane_init});
     plan.push_back({"additive_mod_manager_click", 0x2ac620, {0x55,0x8b,0xec,0x83,0xe4,0xf8}, HookKind::inline_hook,
         reinterpret_cast<void*>(pane_click), &original_pane_click});
+    plan.push_back({"additive_mod_manager_select", 0x2ad0e0, {0x55,0x8b,0xec,0x64,0xa1,0x00,0x00,0x00,0x00}, HookKind::inline_hook,
+        reinterpret_cast<void*>(pane_select), &original_pane_select});
+    plan.push_back({"additive_mod_manager_list", 0x2ad660, {0x55,0x8b,0xec,0x6a,0xff}, HookKind::inline_hook,
+        reinterpret_cast<void*>(pane_list), &original_pane_list});
     return plan;
 }
 }

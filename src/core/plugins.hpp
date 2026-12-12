@@ -2,6 +2,7 @@
 
 #include "features.hpp"
 #include <RoNFixes/plugins.h>
+#include <RoNFixes/settings_ui.h>
 #include <windows.h>
 #include <filesystem>
 #include <memory>
@@ -24,6 +25,7 @@ public:
     void start(Log& log);
     void retain() noexcept;
     std::uint32_t status(std::string_view feature, std::uint32_t published) const noexcept;
+    bool settings_editor(std::uint32_t index, RONModBaseLoadedPluginSettingsV1& entry) const noexcept;
     FARPROC find_export(std::string_view plugin, const char* name) const noexcept;
 };
 }

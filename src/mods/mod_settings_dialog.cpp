@@ -2,79 +2,260 @@
 #include "mod_settings.hpp"
 #include "mod_settings_paths.hpp"
 #include "mod_settings_deploy.hpp"
-#include "core/features.hpp"
+#include "mod_settings_widget.hpp"
+#include "native_settings_ui.hpp"
+#include "game_language.hpp"
+#include "core/dialog_ui.hpp"
 #include "core/platform.hpp"
 #include "fixes/additive_mods/rules.hpp"
+#include <commctrl.h>
 #include <algorithm>
-#include <array>
-#include <memory>
+#include <stdexcept>
 
 namespace rf::mod_settings {
 namespace {
 namespace fs = std::filesystem;
+using dialog_ui::text;
 
-constexpr int option_list = 100, number_edit = 101, toggle = 102, hint = 103, reset = 104;
+constexpr int viewport_id = 100, reset_id = 101, status_id = 102;
+constexpr int field_base = 1000;
+
+struct Item {
+    HWND window{};
+    RECT bounds{};
+};
 
 struct Editor {
     Manifest manifest;
     Values values;
     fs::path profile, game, source;
-    bool german{};
-    std::size_t active{};
-
-    const wchar_t* text(const wchar_t* de, const wchar_t* en) const noexcept {
-        return german ? de : en;
-    }
+    std::string_view language;
+    HWND viewport{};
+    int height{}, scroll{};
+    std::vector<Item> items;
+    std::vector<HWND> fields;
 };
 
-HWND add_control(HWND window, const wchar_t* kind, const wchar_t* text, DWORD style,
-                 int x, int y, int width, int height, int id) {
-    auto child = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, x, y, width, height,
-                                window, reinterpret_cast<HMENU>(id), nullptr, nullptr);
+HWND add_control(HWND window, const wchar_t* kind, const wchar_t* caption, DWORD style,
+                 int x, int y, int width, int height, int id, DWORD extended_style = 0) {
+    auto child = CreateWindowExW(extended_style, kind, caption, WS_CHILD | WS_VISIBLE | style, x, y, width, height,
+                                window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), nullptr, nullptr);
     if (!child) throw std::runtime_error("Cannot create mod settings controls");
     SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
+    dialog_ui::style_control(child);
     return child;
 }
 
-std::wstring display_number(const Option& option, std::int64_t value) {
-    if (option.kind != Kind::decimal) return std::to_wstring(value);
-    const auto magnitude = value < 0 ? -value : value;
-    auto fraction = std::to_wstring(decimal_scale + magnitude % decimal_scale).substr(1);
-    while (!fraction.empty() && fraction.back() == L'0') fraction.pop_back();
-    return (value < 0 ? L"-" : L"") + std::to_wstring(magnitude / decimal_scale) +
-        (fraction.empty() ? L"" : L"." + fraction);
+HWND add_item(Editor& editor, const wchar_t* kind, const wchar_t* caption, DWORD style,
+              int x, int y, int width, int height, int id = -1) {
+    const auto item = add_control(editor.viewport, kind, caption, style, x, y, width, height, id);
+    editor.items.push_back({item, {x, y, x + width, y + height}});
+    return item;
 }
 
-void show_option(HWND window, const Editor& editor) {
-    const auto& option = editor.manifest.options[editor.active];
-    const auto& value = editor.values.at(option.id);
-    const auto boolean = option.kind == Kind::boolean;
-    ShowWindow(GetDlgItem(window, number_edit), boolean ? SW_HIDE : SW_SHOW);
-    ShowWindow(GetDlgItem(window, toggle), boolean ? SW_SHOW : SW_HIDE);
-    if (boolean) {
-        CheckDlgButton(window, toggle, value == "true" ? BST_CHECKED : BST_UNCHECKED);
-    } else {
-        SetDlgItemTextW(window, number_edit, additive_mods::to_wide(value).c_str());
+std::wstring display_value(const Editor& editor, const Option& option, std::string_view value) {
+    if (option.kind == Kind::boolean) {
+        return value == "true"
+            ? text(L"An", L"On", L"Activé", L"Attivo", L"Activado")
+            : text(L"Aus", L"Off", L"Désactivé", L"Disattivo", L"Desactivado");
     }
-    const auto message = option.name + (option.unit.empty() ? L"" : L" (" + option.unit + L")") +
-        editor.text(L"    Standard ", L"    Default ") + additive_mods::to_wide(option.default_value);
-    SetDlgItemTextW(window, hint, message.c_str());
-    const auto range = boolean ? std::wstring{} : display_number(option, option.minimum) +
-        L" – " + display_number(option, option.maximum) + editor.text(L"    Schritt ", L"    Step ") +
-        display_number(option, option.step);
-    SetDlgItemTextW(window, hint + 10, range.c_str());
+    auto display = additive_mods::to_wide(value);
+    if (option.kind == Kind::decimal && editor.language != "en")
+        std::ranges::replace(display, L'.', L',');
+    return display;
 }
 
-void read_option(HWND window, Editor& editor) {
-    const auto& option = editor.manifest.options[editor.active];
-    std::array<wchar_t, 64> number{};
-    GetDlgItemTextW(window, number_edit, number.data(), static_cast<int>(number.size()));
-    auto text = option.kind == Kind::boolean
-        ? std::string(IsDlgButtonChecked(window, toggle) == BST_CHECKED ? "true" : "false")
-        : utf8(number.data());
-    if (option.kind == Kind::decimal && !text.contains('.'))
-        std::ranges::replace(text, ',', '.');
-    editor.values.at(option.id) = canonical_value(option, text);
+void clear_status(HWND window) {
+    SetDlgItemTextW(window, status_id, L"");
+    SetDlgItemTextW(window, IDCANCEL, text(L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"));
+}
+
+void scroll_to(Editor& editor, int desired) {
+    RECT area{};
+    GetClientRect(editor.viewport, &area);
+    editor.scroll = std::clamp(desired, 0, std::max<int>(0, editor.height - area.bottom));
+    SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS};
+    info.nMax = std::max(0, editor.height - 1);
+    info.nPage = static_cast<UINT>(area.bottom);
+    info.nPos = editor.scroll;
+    SetScrollInfo(editor.viewport, SB_VERT, &info, TRUE);
+    for (const auto& item : editor.items) {
+        SetWindowPos(item.window, nullptr, item.bounds.left, item.bounds.top - editor.scroll, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
+}
+
+LRESULT CALLBACK viewport_proc(HWND viewport, UINT message, WPARAM wparam, LPARAM lparam,
+                               UINT_PTR, DWORD_PTR context) noexcept {
+    auto& editor = *reinterpret_cast<Editor*>(context);
+    if (message == WM_COMMAND && HIWORD(wparam) == RMB_WIDGET_CHANGED) {
+        clear_status(GetParent(viewport));
+        return 0;
+    }
+    if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN)
+        return SendMessageW(GetParent(viewport), message, wparam, lparam);
+    if (message == WM_MOUSEWHEEL) {
+        scroll_to(editor, editor.scroll - GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA * 54);
+        return 0;
+    }
+    if (message == WM_VSCROLL && !lparam) {
+        SCROLLINFO info{sizeof(info), SIF_ALL};
+        GetScrollInfo(viewport, SB_VERT, &info);
+        int target = info.nPos;
+        switch (LOWORD(wparam)) {
+        case SB_LINEUP: target -= 24; break;
+        case SB_LINEDOWN: target += 24; break;
+        case SB_PAGEUP: target -= static_cast<int>(info.nPage); break;
+        case SB_PAGEDOWN: target += static_cast<int>(info.nPage); break;
+        case SB_THUMBTRACK: target = info.nTrackPos; break;
+        case SB_TOP: target = 0; break;
+        case SB_BOTTOM: target = editor.height; break;
+        }
+        scroll_to(editor, target);
+        return 0;
+    }
+    if (message == WM_COMMAND && HIWORD(wparam) == RMB_WIDGET_FOCUSED) {
+        const auto item = std::ranges::find(editor.items, reinterpret_cast<HWND>(lparam), &Item::window);
+        if (item != editor.items.end()) {
+            RECT rect{};
+            GetClientRect(viewport, &rect);
+            if (item->bounds.top < editor.scroll)
+                scroll_to(editor, item->bounds.top - 8);
+            else if (item->bounds.bottom > editor.scroll + rect.bottom)
+                scroll_to(editor, item->bounds.bottom - rect.bottom + 8);
+        }
+        return 0;
+    }
+    return DefSubclassProc(viewport, message, wparam, lparam);
+}
+
+std::wstring range_text(const Editor& editor, const Option& option) {
+    const auto value = [&](std::int64_t number) {
+        return display_value(editor, option, value_text(option.kind, number));
+    };
+    auto result = std::wstring(text(L"Standard", L"Default", L"Par défaut", L"Predefinito", L"Predeterminado")) +
+        L" " + display_value(editor, option, option.default_value);
+    if (option.kind != Kind::boolean) {
+        result += L"  ·  " + value(option.minimum) + L" – " + value(option.maximum) + L"  ·  " +
+            text(L"Schritt", L"Step", L"Pas", L"Passo", L"Paso") + L" " + value(option.step);
+    }
+    return result;
+}
+
+void add_rows(Editor& editor, int width) {
+    editor.fields.reserve(editor.manifest.options.size());
+    std::wstring group;
+    int y = 12;
+    for (std::size_t index = 0; index < editor.manifest.options.size(); ++index) {
+        const auto& option = editor.manifest.options[index];
+        const auto label = display_text(option, editor.language);
+        if (label.group != group) {
+            group = label.group;
+            if (!group.empty()) {
+                add_item(editor, L"STATIC", group.c_str(), SS_NOPREFIX, 12, y, width - 24, 22);
+                y += 26;
+            }
+        }
+        static_assert(static_cast<int>(Control::checkbox) == RMB_WIDGET_CHECKBOX &&
+                      static_cast<int>(Control::text) == RMB_WIDGET_TEXT &&
+                      static_cast<int>(Control::number) == RMB_WIDGET_NUMBER &&
+                      static_cast<int>(Control::slider) == RMB_WIDGET_SLIDER &&
+                      static_cast<int>(Control::slider_number) == RMB_WIDGET_SLIDER_NUMBER);
+        const auto title = label.name + (label.unit.empty() ? L"" : L" (" + label.unit + L")");
+        const auto kind = option.kind == Kind::boolean ? RMB_SETTING_BOOLEAN :
+                          option.kind == Kind::integer ? RMB_SETTING_INTEGER : RMB_SETTING_DECIMAL;
+        if (option.kind != Kind::boolean) {
+            add_item(editor, L"STATIC", title.c_str(), SS_LEFT | SS_NOPREFIX, 12, y, width - 24, 30);
+            y += 28;
+        }
+        const RONModBaseSettingWidgetConfigV1 field{
+            sizeof(field), static_cast<std::uint32_t>(option.control),
+            {sizeof(field.constraint), static_cast<std::uint32_t>(kind), option.minimum, option.maximum, option.step},
+            numeric_value(option, editor.values.at(option.id)), title.c_str(), editor.language == "en" ? L'.' : L','
+        };
+        const RECT bounds{12, y, width - 12, y + 26};
+        const auto widget = setting_widgets().create(editor.viewport, field_base + static_cast<std::uint32_t>(index),
+                                                      &bounds, &field);
+        if (!widget) throw std::runtime_error("Cannot create mod settings widget");
+        editor.fields.push_back(widget);
+        editor.items.push_back({widget, bounds});
+        y += 30;
+        add_item(editor, L"STATIC", range_text(editor, option).c_str(), 0, 12, y, width - 24, 20);
+        y += 22;
+        if (!label.help.empty()) {
+            RECT help_bounds{0, 0, width - 32, 0};
+            const auto dc = GetDC(editor.viewport);
+            if (!dc) throw std::runtime_error("Could not measure mod settings help");
+            const auto old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+            DrawTextW(dc, label.help.c_str(), -1, &help_bounds, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+            SelectObject(dc, old);
+            ReleaseDC(editor.viewport, dc);
+            add_item(editor, L"STATIC", label.help.c_str(), SS_LEFT | SS_NOPREFIX,
+                     12, y, width - 24, help_bounds.bottom + 5);
+            y += help_bounds.bottom + 8;
+        }
+        y += 12;
+    }
+    editor.height = y;
+    scroll_to(editor, 0);
+}
+
+void save_values(const Editor& editor, const Values& values) {
+    save_preset(editor.manifest, preset_directory(editor.profile, editor.manifest.plugin), values);
+}
+
+void save_editor(HWND window, Editor& editor) {
+    for (std::size_t index = 0; index < editor.fields.size(); ++index) {
+        const auto& option = editor.manifest.options[index];
+        std::int64_t value{};
+        if (!setting_widgets().get_value(editor.fields[index], &value))
+            throw std::runtime_error("Cannot read mod settings widget");
+        editor.values.at(option.id) = value_text(option.kind, value);
+    }
+    const auto values = resolve(editor.manifest, editor.values);
+    std::wstring name;
+    if (!editor.manifest.bindings.empty())
+        name = deploy_configured_package(editor.game, editor.source, editor.manifest, values).filename().wstring();
+    save_values(editor, values);
+    const auto note = name.empty()
+        ? std::wstring(text(L"Gespeichert. Die Einstellungen gelten nach dem nächsten Spielstart.",
+                            L"Saved. The settings take effect the next time the game starts.",
+                            L"Enregistré. Les réglages s'appliquent au prochain démarrage du jeu.",
+                            L"Salvato. Le impostazioni saranno attive al prossimo avvio del gioco.",
+                            L"Guardado. Los ajustes se aplicarán al volver a iniciar el juego."))
+        : text(L"Gespeichert. Lade die Assets neu und wähle das Paket oder sein Skript: ",
+               L"Saved. Reload Assets, then select the package or its script: ",
+               L"Enregistré. Rechargez les ressources, puis sélectionnez le module ou son script : ",
+               L"Salvato. Ricarica le risorse e seleziona il pacchetto o il suo script: ",
+               L"Guardado. Recarga los recursos y selecciona el paquete o su script: ") + name;
+    SetDlgItemTextW(window, status_id, note.c_str());
+    SetDlgItemTextW(window, IDCANCEL, text(L"Schließen", L"Close", L"Fermer", L"Chiudi", L"Cerrar"));
+}
+
+void size_editor(HWND window, int desired_height) noexcept {
+    RECT client{}, frame{};
+    GetClientRect(window, &client);
+    GetWindowRect(window, &frame);
+    const auto frame_width = frame.right - frame.left - client.right;
+    const auto frame_height = frame.bottom - frame.top - client.bottom;
+    const auto owner = GetWindow(window, GW_OWNER);
+    MONITORINFO info{sizeof(info)};
+    if (!GetMonitorInfoW(MonitorFromWindow(owner ? owner : window, MONITOR_DEFAULTTONEAREST), &info)) return;
+    RECT area = info.rcWork;
+    RECT owner_client{};
+    if (owner && GetClientRect(owner, &owner_client)) {
+        MapWindowPoints(owner, nullptr, reinterpret_cast<POINT*>(&owner_client), 2);
+        RECT overlap{};
+        if (IntersectRect(&overlap, &area, &owner_client) &&
+            overlap.right - overlap.left >= 350 && overlap.bottom - overlap.top >= 230)
+            area = overlap;
+    }
+    const auto width = std::min(frame.right - frame.left, area.right - area.left - 16);
+    const auto height = std::min(static_cast<LONG>(desired_height) + frame_height, area.bottom - area.top - 16);
+    if (width <= frame_width || height <= frame_height) return;
+    SetWindowPos(window, nullptr, area.left + (area.right - area.left - width) / 2,
+                 area.top + (area.bottom - area.top - height) / 2, width, height,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
@@ -83,126 +264,177 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
         if (message == WM_INITDIALOG) {
             editor = reinterpret_cast<Editor*>(lparam);
             SetWindowLongPtrW(window, DWLP_USER, reinterpret_cast<LONG_PTR>(editor));
-            SetWindowTextW(window, (std::wstring(editor->text(L"Mod-Einstellungen", L"Mod settings")) +
-                L" - " + additive_mods::to_wide(editor->manifest.id)).c_str());
-            const auto body = add_control(window, L"LISTBOX", L"", WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY,
-                                          12, 12, 424, 154, option_list);
-            add_control(window, L"STATIC", L"", 0, 12, 177, 424, 23, hint);
-            add_control(window, L"STATIC", L"", 0, 123, 209, 313, 22, hint + 10);
-            const auto number = add_control(window, L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-                                            12, 204, 100, 25, number_edit);
-            SendMessageW(number, EM_SETLIMITTEXT, 48, 0);
-            add_control(window, L"BUTTON", editor->text(L"Aktiviert", L"Enabled"),
-                        WS_TABSTOP | BS_AUTOCHECKBOX, 12, 204, 134, 25, toggle);
-            add_control(window, L"BUTTON", editor->text(L"Standardwerte", L"Defaults"),
-                        WS_TABSTOP, 12, 251, 125, 29, reset);
-            add_control(window, L"BUTTON", editor->text(L"Speichern", L"Save"),
-                        WS_TABSTOP | BS_DEFPUSHBUTTON, 233, 251, 92, 29, IDOK);
-            add_control(window, L"BUTTON", editor->text(L"Abbrechen", L"Cancel"),
-                        WS_TABSTOP, 344, 251, 92, 29, IDCANCEL);
-            for (const auto& option : editor->manifest.options)
-                SendMessageW(body, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(option.name.c_str()));
-            SendMessageW(body, LB_SETCURSEL, 0, 0);
-            show_option(window, *editor);
+            dialog_ui::initialize(window);
+            SetWindowTextW(window, (std::wstring(text(L"Mod-Einstellungen", L"Mod settings", L"Réglages du mod",
+                L"Impostazioni della mod", L"Ajustes del mod")) + L" - " + additive_mods::to_wide(editor->manifest.id)).c_str());
+            RECT area{};
+            GetClientRect(window, &area);
+            size_editor(window, area.bottom);
+            GetClientRect(window, &area);
+            const int width = area.right - 24;
+            editor->viewport = add_control(window, L"STATIC", L"", WS_VSCROLL | WS_CLIPCHILDREN | WS_BORDER,
+                                           12, 12, width, area.bottom - 132, viewport_id, WS_EX_CONTROLPARENT);
+            if (!SetWindowSubclass(editor->viewport, viewport_proc, 1, reinterpret_cast<DWORD_PTR>(editor)))
+                throw std::runtime_error("Could not initialize mod settings viewport");
+            add_rows(*editor, width - GetSystemMetrics(SM_CXVSCROLL));
+            size_editor(window, std::min<int>(area.bottom, std::max(120, editor->height + 4) + 132));
+            GetClientRect(window, &area);
+            SetWindowPos(editor->viewport, nullptr, 12, 12, width, area.bottom - 132,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            scroll_to(*editor, 0);
+            add_control(window, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 12, area.bottom - 116, width, 60, status_id);
+            const auto button_width = std::min<int>(155, (width - 16) / 3);
+            add_control(window, L"BUTTON", text(L"Standardwerte", L"Defaults", L"Valeurs par défaut",
+                                               L"Valori predefiniti", L"Valores iniciales"),
+                        WS_TABSTOP, 12, area.bottom - 42, button_width, 30, reset_id);
+            add_control(window, L"BUTTON", text(L"Speichern", L"Save", L"Enregistrer", L"Salva", L"Guardar"),
+                        WS_TABSTOP | BS_DEFPUSHBUTTON, area.right - 20 - 2 * button_width, area.bottom - 42, button_width, 30, IDOK);
+            add_control(window, L"BUTTON", text(L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"),
+                        WS_TABSTOP, area.right - 12 - button_width, area.bottom - 42, button_width, 30, IDCANCEL);
             return TRUE;
         }
+        if (const auto themed = dialog_ui::handle_message(window, message, wparam, lparam)) return *themed;
         if (!editor) return FALSE;
         if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
             EndDialog(window, IDCANCEL);
             return TRUE;
         }
+        if (message == WM_MOUSEWHEEL && editor->viewport)
+            return SendMessageW(editor->viewport, message, wparam, lparam);
         if (message != WM_COMMAND) return FALSE;
-        if (LOWORD(wparam) == option_list && HIWORD(wparam) == LBN_SELCHANGE) {
-            const auto next = SendDlgItemMessageW(window, option_list, LB_GETCURSEL, 0, 0);
-            if (next != LB_ERR) {
-                read_option(window, *editor);
-                editor->active = static_cast<std::size_t>(next);
-                show_option(window, *editor);
+        const int id = LOWORD(wparam);
+        if (id == reset_id) {
+            editor->values = resolve(editor->manifest);
+            clear_status(window);
+            for (std::size_t index = 0; index < editor->fields.size(); ++index) {
+                const auto& option = editor->manifest.options[index];
+                if (!setting_widgets().set_value(editor->fields[index], numeric_value(option, option.default_value)))
+                    throw std::runtime_error("Cannot reset mod settings widget");
             }
             return TRUE;
         }
-        if (LOWORD(wparam) == reset) {
-            editor->values = resolve(editor->manifest);
-            show_option(window, *editor);
-            return TRUE;
-        }
-        if (LOWORD(wparam) == IDOK) {
-            read_option(window, *editor);
-            const auto values = resolve(editor->manifest, editor->values);
-            std::wstring name;
-            if (!editor->manifest.bindings.empty())
-                name = deploy_configured_package(editor->game, editor->source, editor->manifest, values).filename().wstring();
-            save_preset(editor->manifest, preset_directory(editor->profile, editor->manifest.plugin), values);
-            const auto note = name.empty()
-                ? std::wstring(editor->text(L"Die Werte gelten nach dem nächsten Spielstart.",
-                                           L"The options take effect the next time the game starts."))
-                : std::wstring(editor->text(L"Lade die Assets neu. Wähle anschließend im Spiel oder bei den Skripten das Paket ",
-                                           L"Reload Assets, then select the configured package or its script. ")) + name;
-            MessageBoxW(window, note.c_str(), editor->text(L"Einstellungen gespeichert", L"Settings saved"),
-                        MB_OK | MB_ICONINFORMATION);
-            EndDialog(window, IDOK);
+        if (id == IDOK) {
+            save_editor(window, *editor);
             return TRUE;
         }
     } catch (const std::exception& error) {
         runtime_event(std::string("mod_settings: ") + error.what());
-        if (editor) SendDlgItemMessageW(window, option_list, LB_SETCURSEL, editor->active, 0);
-        try {
-            const auto text = additive_mods::to_wide(error.what());
-            MessageBoxW(window, text.c_str(), L"RONModBase", MB_OK | MB_ICONWARNING);
-        } catch (...) {
-            MessageBoxW(window, L"Mod settings could not be applied.", L"RONModBase", MB_OK | MB_ICONWARNING);
+        const auto failure = text(L"Die Einstellungen konnten nicht verarbeitet werden. Weitere Informationen stehen im Log.",
+                                  L"Could not process the settings. See the log for details.",
+                                  L"Impossible de traiter les réglages. Consultez le journal pour les détails.",
+                                  L"Impossibile elaborare le impostazioni. Consulta il registro per i dettagli.",
+                                  L"No se pudieron procesar los ajustes. Consulta el registro para más detalles.");
+        if (message == WM_INITDIALOG) {
+            dialog_ui::notice(window, L"RONModBase", failure, L"OK");
+            EndDialog(window, IDCANCEL);
+        } else {
+            SetDlgItemTextW(window, status_id, failure);
         }
-        if (message == WM_INITDIALOG) EndDialog(window, IDCANCEL);
         return TRUE;
     }
     return FALSE;
 }
 
-fs::path choose_manifest(HWND owner, const fs::path& profile, const fs::path& selection) {
-    const auto selected = selection / manifest_filename;
-    if (!selection.empty() && fs::is_regular_file(selected)) return selected;
+struct alignas(DWORD) DialogTemplate {
+    DLGTEMPLATE header;
+    WORD menu, window_class, title;
+};
 
-    std::vector<std::pair<std::string, fs::path>> native;
-    for (const auto& [id, enabled] : load_config(profile).plugins) {
-        if (!enabled) continue;
-        const auto manifest = native_manifest(profile, id);
-        if (fs::is_regular_file(manifest)) native.emplace_back(id, manifest);
+INT_PTR CALLBACK choose_plugin(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
+    constexpr int plugin_list = 100;
+    try {
+        if (message == WM_INITDIALOG) {
+            const auto& plugins = *reinterpret_cast<const std::vector<std::string>*>(lparam);
+            dialog_ui::initialize(window);
+            SetWindowTextW(window, text(L"Plugin-Einstellungen", L"Plugin settings", L"Réglages des extensions",
+                                        L"Impostazioni dei plugin", L"Ajustes de complementos"));
+            RECT area{};
+            GetClientRect(window, &area);
+            const auto list = add_control(window, L"LISTBOX", L"", WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY,
+                                          12, 12, area.right - 24, area.bottom - 66, plugin_list);
+            for (const auto& plugin : plugins) {
+                const auto display = additive_mods::to_wide(plugin);
+                SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(display.c_str()));
+            }
+            SendMessageW(list, LB_SETCURSEL, 0, 0);
+            add_control(window, L"BUTTON", text(L"Öffnen", L"Open", L"Ouvrir", L"Apri", L"Abrir"),
+                        WS_TABSTOP | BS_DEFPUSHBUTTON, area.right - 244, area.bottom - 42, 110, 30, IDOK);
+            add_control(window, L"BUTTON", text(L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"),
+                        WS_TABSTOP, area.right - 122, area.bottom - 42, 110, 30, IDCANCEL);
+            return TRUE;
+        }
+        if (const auto themed = dialog_ui::handle_message(window, message, wparam, lparam)) return *themed;
+        if (message == WM_CLOSE || (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL)) {
+            EndDialog(window, 0);
+            return TRUE;
+        }
+        if (message == WM_COMMAND && (LOWORD(wparam) == IDOK ||
+            (LOWORD(wparam) == plugin_list && HIWORD(wparam) == LBN_DBLCLK))) {
+            const auto selected = SendDlgItemMessageW(window, plugin_list, LB_GETCURSEL, 0, 0);
+            if (selected != LB_ERR) EndDialog(window, selected + 1);
+            return TRUE;
+        }
+    } catch (const std::exception& error) {
+        runtime_event(std::string("native settings selector: ") + error.what());
+        EndDialog(window, -1);
+        return TRUE;
     }
-    if (native.empty()) return {};
-    if (native.size() == 1) return native.front().second;
-    std::unique_ptr<std::remove_pointer_t<HMENU>, decltype(&DestroyMenu)> menu(CreatePopupMenu(), DestroyMenu);
-    if (!menu) throw std::runtime_error("Cannot open mod settings menu");
-    for (std::size_t i = 0; i < native.size(); ++i)
-        AppendMenuW(menu.get(), MF_STRING, i + 1, additive_mods::to_wide(native[i].first).c_str());
-    POINT position{};
-    GetCursorPos(&position);
-    const auto choice = TrackPopupMenu(menu.get(), TPM_RETURNCMD | TPM_NONOTIFY, position.x, position.y, 0, owner, nullptr);
-    return choice > 0 && static_cast<std::size_t>(choice) <= native.size() ? native[choice - 1].second : fs::path{};
-}
+    return FALSE;
 }
 
-void edit_settings(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& selection) {
-    const auto german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
-    const auto file = choose_manifest(owner, profile, selection);
-    if (file.empty()) {
-        MessageBoxW(owner, german ? L"Wähle eine Mod mit Einstellungen." : L"Select a mod with configurable settings.",
-                    L"RONModBase", MB_OK | MB_ICONINFORMATION);
-        return;
-    }
+fs::path choose_native_manifest(HWND owner, const fs::path& profile) {
+    const auto plugins = loaded_native_settings_plugins();
+    if (plugins.empty()) return {};
+    if (plugins.size() == 1) return native_manifest(profile, plugins.front());
+    const DialogTemplate layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME | DS_CENTER,
+                                0, 0, 0, 0, 265, 150}, 0, 0, 0};
+    const auto choice = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.header, owner, choose_plugin,
+                                               reinterpret_cast<LPARAM>(&plugins));
+    if (choice == -1) throw std::runtime_error("Could not open mod settings selector");
+    return choice > 0 && static_cast<std::size_t>(choice) <= plugins.size()
+        ? native_manifest(profile, plugins[choice - 1]) : fs::path{};
+}
+
+void edit_manifest(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& file,
+                   bool native) {
     auto manifest = load_manifest(file);
-    auto values = resolve(manifest, load_preset(manifest, preset_directory(profile, manifest.plugin)));
-    if (file == selection / manifest_filename ? !manifest.plugin.empty()
-                                               : manifest.plugin != file.parent_path().filename().string())
+    if (native ? manifest.plugin != file.parent_path().filename().string() : !manifest.plugin.empty())
         throw std::runtime_error("Settings manifest does not belong to this package");
-    Editor editor{std::move(manifest), std::move(values), profile, game, file.parent_path(), german};
-    struct alignas(DWORD) Template {
-        DLGTEMPLATE header;
-        WORD menu, window_class, title;
-    };
-    const Template layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER,
-                           0, 0, 0, 0, 320, 185}, 0, 0, 0};
+    auto values = load_preset(manifest, preset_directory(profile, manifest.plugin));
+    Editor editor{std::move(manifest), std::move(values), profile, game, file.parent_path(),
+                  game_language::active_or_english()};
+    if (native && edit_custom_native_settings(owner, editor.manifest, editor.values,
+        [&](const Values& accepted) { save_values(editor, accepted); })) return;
+    const DialogTemplate layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME | DS_CENTER,
+                           0, 0, 0, 0, 354, 270}, 0, 0, 0};
     if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.header, owner, dialog,
                                reinterpret_cast<LPARAM>(&editor)) == -1)
         throw std::runtime_error("Could not open mod settings dialog");
+}
+}
+
+bool has_package_settings(const fs::path& selection) noexcept {
+    try {
+        if (selection.empty()) return false;
+        const auto file = selection / manifest_filename;
+        return fs::is_regular_file(file) && load_manifest(file).plugin.empty();
+    } catch (...) {
+        return false;
+    }
+}
+
+bool has_native_settings(const fs::path&) noexcept {
+    try { return !loaded_native_settings_plugins().empty(); }
+    catch (...) { return false; }
+}
+
+void edit_package_settings(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& selection) {
+    if (has_package_settings(selection))
+        edit_manifest(owner, game, profile, selection / manifest_filename, false);
+}
+
+void edit_native_settings(HWND owner, const fs::path& game, const fs::path& profile) {
+    const auto file = choose_native_manifest(owner, profile);
+    if (!file.empty()) edit_manifest(owner, game, profile, file, true);
 }
 }

@@ -4,3 +4,8 @@ EXPORTS
     RoNFixesQueryFeatureV1=_RoNFixesQueryFeatureV1@8
     RoNFixesRequestCameraZoomV1=_RoNFixesRequestCameraZoomV1@4
     RoNFixesReadModEventV1=_RoNFixesReadModEventV1@16
+    RoNModBaseGetGameLanguageV1=_RoNModBaseGetGameLanguageV1@0
+    RoNModBaseGetDialogStyleV1=_RoNModBaseGetDialogStyleV1@0
+    RoNModBaseNormalizeSettingV1=_RoNModBaseNormalizeSettingV1@24
+    RoNModBaseGetSettingWidgetsV1=_RoNModBaseGetSettingWidgetsV1@0
+    RoNModBaseGetLoadedPluginSettingsV1=_RoNModBaseGetLoadedPluginSettingsV1@8

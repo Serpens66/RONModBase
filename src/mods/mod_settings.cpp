@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -195,20 +196,51 @@ std::string print_decimal(std::int64_t value) {
     return whole + '.' + fraction;
 }
 
+Control read_control(const std::wstring& widget, Kind kind) {
+    if (kind == Kind::boolean) {
+        require(widget.empty() || widget == L"checkbox", "Boolean settings use a checkbox");
+        return Control::checkbox;
+    }
+    if (widget.empty() || widget == L"number") return Control::number;
+    if (widget == L"text") return Control::text;
+    if (widget == L"slider") return Control::slider;
+    if (widget == L"slider-number") return Control::slider_number;
+    throw std::runtime_error("Unknown numeric setting widget");
+}
+
+void read_translation(IXMLDOMNode& node, Option& option) {
+    require(node_name(node) == L"TEXT", "Expected localized setting TEXT");
+    auto attrs = attributes(node);
+    auto locale = utf8(take(attrs, L"lang"));
+    constexpr std::array<std::string_view, 5> locales{"en", "de", "fr", "it", "es"};
+    require(std::ranges::find(locales, locale) != locales.end(), "Unknown setting language " + locale);
+    OptionText text{take(attrs, L"name", false), take(attrs, L"unit", false),
+                    take(attrs, L"help", false), take(attrs, L"group", false)};
+    require(attrs.empty() && text.name.size() <= 160 && text.unit.size() <= 32 &&
+            text.help.size() <= 300 && text.group.size() <= 96,
+            "Invalid translated setting text");
+    require(option.translations.emplace(std::move(locale), std::move(text)).second, "Duplicate setting translation");
+    for_elements(node, [&](IXMLDOMNode&) { throw std::runtime_error("TEXT must not contain child elements"); });
+}
+
 Option read_option(IXMLDOMNode& node, bool native) {
     auto attrs = attributes(node);
     Option result;
     result.id = utf8(take(attrs, L"id"));
     result.name = take(attrs, L"name");
     result.unit = take(attrs, L"unit", false);
+    result.help = take(attrs, L"help", false);
+    result.group = take(attrs, L"group", false);
     const auto type = take(attrs, L"type");
     require(valid_feature_id(result.id), "Invalid setting ID " + result.id);
-    require(!result.name.empty() && result.name.size() <= 160 && result.unit.size() <= 32,
+    require(!result.name.empty() && result.name.size() <= 160 && result.unit.size() <= 32 &&
+            result.help.size() <= 300 && result.group.size() <= 96,
             "Invalid display text for setting " + result.id);
     if (type == L"boolean") result.kind = Kind::boolean;
     else if (type == L"integer") result.kind = Kind::integer;
     else if (type == L"decimal") result.kind = Kind::decimal;
     else throw std::runtime_error("Unknown type for setting " + result.id);
+    result.control = read_control(take(attrs, L"widget", false), result.kind);
     const auto scope = take(attrs, L"scope", false);
     if (scope == L"startup" || (native && scope.empty())) result.scope = Scope::startup;
     else require(scope.empty() || scope == L"match", "Invalid scope for setting " + result.id);
@@ -222,7 +254,7 @@ Option read_option(IXMLDOMNode& node, bool native) {
     }
     result.default_value = canonical_value(result, utf8(take(attrs, L"default")));
     require(attrs.empty(), "Unexpected attribute on setting " + result.id);
-    for_elements(node, [&](IXMLDOMNode&) { throw std::runtime_error("Setting must not contain child elements"); });
+    for_elements(node, [&](IXMLDOMNode& child) { read_translation(child, result); });
     return result;
 }
 
@@ -287,6 +319,79 @@ std::string_view next_line(std::string_view& text) {
     text = end == std::string_view::npos ? std::string_view{} : text.substr(end + 1);
     return line;
 }
+
+// Keep a tenth of a tick through input parsing so snapping does not round twice.
+// The midpoint between any two allowed settings is representable at this scale.
+constexpr std::int64_t edit_scale = 10;
+
+struct EditableNumber {
+    std::int64_t ticks;
+    bool extra_fraction{};
+};
+
+std::optional<EditableNumber> parse_edit(std::string_view input, std::uint32_t kind) noexcept {
+    const auto first = input.find_first_not_of(" \t\r\n");
+    if (first == std::string_view::npos) return std::nullopt;
+    input = input.substr(first, input.find_last_not_of(" \t\r\n") - first + 1);
+    if (kind == RMB_SETTING_BOOLEAN) {
+        if (input == "true") return EditableNumber{edit_scale};
+        if (input == "false") return EditableNumber{0};
+        return std::nullopt;
+    }
+    const bool negative = input.front() == '-';
+    if (negative || input.front() == '+') input.remove_prefix(1);
+    constexpr auto ceiling = (maximum_ticks + 1) * edit_scale;
+    const auto precision = kind == RMB_SETTING_DECIMAL ? decimal_scale * edit_scale : edit_scale;
+    std::int64_t whole = 0, fraction = 0, place = precision;
+    bool after_separator = false, saw_digit = false, extra_fraction = false;
+    for (const auto ch : input) {
+        if (ch >= '0' && ch <= '9') {
+            const auto digit = ch - '0';
+            saw_digit = true;
+            if (!after_separator) whole = std::min(ceiling, whole * 10 + digit);
+            else {
+                place /= 10;
+                fraction += place * digit;
+                extra_fraction |= !place && digit != 0;
+            }
+        } else if (kind == RMB_SETTING_DECIMAL && (ch == '.' || ch == ',') && !after_separator) {
+            after_separator = true;
+        } else {
+            return std::nullopt;
+        }
+    }
+    if (!saw_digit) return std::nullopt;
+    const auto magnitude = std::min(ceiling, whole * precision + fraction);
+    return EditableNumber{negative ? -magnitude - extra_fraction : magnitude, extra_fraction};
+}
+
+std::uint32_t normalize_setting(const RONModBaseSettingConstraintV1* bounds, const char* text,
+                                std::uint32_t length, std::int64_t previous, std::int64_t* value) noexcept {
+    if (!bounds || bounds->size < sizeof(*bounds) || !value || (!text && length))
+        return RMB_NORMALIZE_INVALID;
+    const bool boolean = bounds->kind == RMB_SETTING_BOOLEAN;
+    if (!boolean && bounds->kind != RMB_SETTING_INTEGER && bounds->kind != RMB_SETTING_DECIMAL)
+        return RMB_NORMALIZE_INVALID;
+    const auto minimum = boolean ? 0 : bounds->minimum;
+    const auto maximum = boolean ? 1 : bounds->maximum;
+    const auto step = boolean ? 1 : bounds->step;
+    if (minimum < -maximum_ticks || maximum > maximum_ticks || minimum > maximum ||
+        step <= 0 || step > maximum_ticks || previous < minimum || previous > maximum ||
+        (previous - minimum) % step)
+        return RMB_NORMALIZE_INVALID;
+    const auto candidate = length && length <= 4096 ? parse_edit({text, length}, bounds->kind) : std::nullopt;
+    if (!candidate) {
+        *value = previous;
+        return RMB_NORMALIZE_RESTORED;
+    }
+    const auto last_step = (maximum - minimum) / step;
+    const auto offset = std::clamp(candidate->ticks - minimum * edit_scale,
+                                  std::int64_t{0}, last_step * step * edit_scale);
+    const auto index = (offset + step * edit_scale / 2) / (step * edit_scale);
+    *value = minimum + index * step;
+    return candidate->ticks == *value * edit_scale && !candidate->extra_fraction
+        ? RMB_NORMALIZE_OK : RMB_NORMALIZE_ADJUSTED;
+}
 }
 
 Manifest load_manifest(const fs::path& file) {
@@ -334,7 +439,8 @@ Manifest load_manifest(const fs::path& file) {
 std::int64_t numeric_value(const Option& option, std::string_view input) {
     const auto value = parse_number(option.kind, input);
     if (option.kind != Kind::boolean) {
-        require(option.step > 0 && option.minimum >= -maximum_ticks && option.maximum <= maximum_ticks &&
+        require(option.step > 0 && option.step <= maximum_ticks &&
+            option.minimum >= -maximum_ticks && option.maximum <= maximum_ticks &&
             value >= option.minimum && value <= option.maximum && (value - option.minimum) % option.step == 0,
             "Value outside bounds or off step for setting " + option.id);
     }
@@ -342,10 +448,48 @@ std::int64_t numeric_value(const Option& option, std::string_view input) {
 }
 
 std::string canonical_value(const Option& option, std::string_view input) {
-    const auto value = numeric_value(option, input);
-    if (option.kind == Kind::boolean) return value ? "true" : "false";
-    if (option.kind == Kind::decimal) return print_decimal(value);
+    return value_text(option.kind, numeric_value(option, input));
+}
+
+std::string value_text(Kind kind, std::int64_t value) {
+    if (kind == Kind::boolean) return value ? "true" : "false";
+    if (kind == Kind::decimal) return print_decimal(value);
     return std::to_string(value);
+}
+
+std::string canonical_ticks(const Option& option, std::int64_t value) {
+    require(value >= -maximum_ticks && value <= maximum_ticks &&
+            (option.kind != Kind::boolean || value == 0 || value == 1),
+            "Invalid typed value for setting " + option.id);
+    return canonical_value(option, value_text(option.kind, value));
+}
+
+bool valid_widget_constraint(const RONModBaseSettingConstraintV1& constraint, std::int64_t value) noexcept {
+    std::int64_t restored{};
+    return normalize_setting(&constraint, nullptr, 0, value, &restored) == RMB_NORMALIZE_RESTORED;
+}
+
+std::string normalize_edit(const Option& option, std::string_view input, std::string_view previous) {
+    const std::uint32_t kind = option.kind == Kind::boolean ? RMB_SETTING_BOOLEAN :
+                               option.kind == Kind::integer ? RMB_SETTING_INTEGER : RMB_SETTING_DECIMAL;
+    const RONModBaseSettingConstraintV1 bounds{sizeof(bounds), kind, option.minimum, option.maximum, option.step};
+    auto value = numeric_value(option, previous);
+    if (input.size() <= 4096)
+        normalize_setting(&bounds, input.data(), static_cast<std::uint32_t>(input.size()), value, &value);
+    return value_text(option.kind, value);
+}
+
+OptionText display_text(const Option& option, std::string_view language) {
+    OptionText result{option.name, option.unit, option.help, option.group};
+    const auto translation = option.translations.find(language);
+    if (translation != option.translations.end()) {
+        const auto& text = translation->second;
+        if (!text.name.empty()) result.name = text.name;
+        if (!text.unit.empty()) result.unit = text.unit;
+        if (!text.help.empty()) result.help = text.help;
+        if (!text.group.empty()) result.group = text.group;
+    }
+    return result;
 }
 
 Values resolve(const Manifest& manifest, const Values& overrides) {
@@ -357,6 +501,12 @@ Values resolve(const Manifest& manifest, const Values& overrides) {
         result.at(id) = canonical_value(*option, input);
     }
     return result;
+}
+
+extern "C" std::uint32_t __stdcall RoNModBaseNormalizeSettingV1(
+    const RONModBaseSettingConstraintV1* constraint, const char* text, std::uint32_t length,
+    std::int64_t previous, std::int64_t* value) noexcept {
+    return rf::mod_settings::normalize_setting(constraint, text, length, previous, value);
 }
 
 Values load_preset(const Manifest& manifest, const fs::path& directory) {

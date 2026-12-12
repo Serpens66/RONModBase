@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <RoNFixes/settings.h>
 
 namespace rf::mod_settings {
 
@@ -15,6 +16,14 @@ inline constexpr std::int64_t decimal_scale = 1000;
 
 enum class Kind { boolean, integer, decimal };
 enum class Scope { startup, match };
+enum class Control { checkbox, text, number, slider, slider_number };
+
+struct OptionText {
+    std::wstring name;
+    std::wstring unit;
+    std::wstring help;
+    std::wstring group;
+};
 
 struct Option {
     std::string id;
@@ -26,6 +35,10 @@ struct Option {
     std::int64_t maximum{};
     std::int64_t step{};
     Scope scope{Scope::match};
+    Control control{};
+    std::wstring help;
+    std::wstring group;
+    std::map<std::string, OptionText, std::less<>> translations;
 };
 
 enum class BindingKind { xml_set, xml_scale_integer, xml_scale_cost, bhs_integer };
@@ -52,6 +65,11 @@ Manifest load_manifest(const std::filesystem::path& file);
 std::string canonical_value(const Option& option, std::string_view input);
 // Decimal values use fixed-point ticks, with 1.000 represented as 1000.
 std::int64_t numeric_value(const Option& option, std::string_view input);
+std::string value_text(Kind kind, std::int64_t value);
+std::string canonical_ticks(const Option& option, std::int64_t value);
+bool valid_widget_constraint(const RONModBaseSettingConstraintV1& constraint, std::int64_t value) noexcept;
+std::string normalize_edit(const Option& option, std::string_view input, std::string_view previous);
+OptionText display_text(const Option& option, std::string_view language);
 Values resolve(const Manifest& manifest, const Values& overrides = {});
 Values load_preset(const Manifest& manifest, const std::filesystem::path& directory);
 void save_preset(const Manifest& manifest, const std::filesystem::path& directory, const Values& values);

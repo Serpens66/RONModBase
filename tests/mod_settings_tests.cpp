@@ -60,7 +60,10 @@ constexpr char manifest_xml[] =
       "<OPTION id=\"minutes\" type=\"integer\" name=\"Duration\" unit=\"min\" default=\"10\" "
         "scope=\"match\" min=\"1\" max=\"60\" step=\"1\"/>"
       "<OPTION id=\"cost\" type=\"decimal\" name=\"Cost\" default=\"40.0\" "
-        "scope=\"match\" min=\"-10.5\" max=\"100\" step=\"0.125\"/>"
+        "scope=\"match\" min=\"-10.5\" max=\"100\" step=\"0.125\" widget=\"slider-number\" "
+        "group=\"Economy\" help=\"Unit cost multiplier\">"
+        "<TEXT lang=\"de\" name=\"Kosten\" group=\"Wirtschaft\"/>"
+      "</OPTION>"
       "<BINDINGS>"
         "<BHS option=\"minutes\" file=\"scenario/Scripts/test.bhs\"/>"
         "<XML option=\"cost\" file=\"Data/unitrules.xml\" selector=\"/ROOT/UNIT/COST\" "
@@ -79,6 +82,12 @@ int main() {
         check(manifest.options.front().scope == Scope::startup && manifest.options.back().scope == Scope::match,
               "Wrong scope");
         check(manifest.bindings.back().count == 3 && manifest.bindings.back().reference == 40, "Wrong XML binding");
+        check(manifest.options.front().control == Control::checkbox &&
+              manifest.options[1].control == Control::number && manifest.options.back().control == Control::slider_number,
+              "Incorrect default or explicit widget type");
+        const auto german = display_text(manifest.options.back(), "de");
+        check(german.name == L"Kosten" && german.group == L"Wirtschaft" && german.help == L"Unit cost multiplier",
+              "Incorrect localized field or authored fallback");
 
         const auto defaults = load_preset(manifest, files.directory);
         check(defaults.at("toggle") == "true" && defaults.at("minutes") == "10" && defaults.at("cost") == "40",
@@ -91,6 +100,28 @@ int main() {
         rejects([&] { resolve(manifest, {{"minutes", "61"}}); }, "Out-of-range value accepted");
         rejects([&] { resolve(manifest, {{"toggle", "1"}}); }, "Non-Boolean value accepted");
         rejects([&] { resolve(manifest, {{"other", "1"}}); }, "Unknown option accepted");
+        const auto& cost = manifest.options.back();
+        const auto& duration = manifest.options[1];
+        check(normalize_edit(cost, " -0,065 ", "40") == "-0.125", "Wrong decimal snapping");
+        check(normalize_edit(cost, "1,0625", "40") == "1.125", "Ties did not choose the higher valid step");
+        check(normalize_edit(cost, "1.06249999", "40") == "1" &&
+              normalize_edit(cost, "-1.06250001", "40") == "-1.125", "Snapping rounded before deciding the step");
+        check(normalize_edit(cost, "-", "40") == "40", "Discarding an unfinished value changed the previous value");
+        check(normalize_edit(cost, "1.2,3", "40") == "40", "Invalid decimal changed the previous value");
+        check(normalize_edit(duration, "10000000000000000000000000000", "10") == "60" &&
+              normalize_edit(duration, "-29", "10") == "1", "Out-of-range input was not clamped");
+        check(canonical_ticks(cost, 40125) == "40.125", "Typed plugin value was not canonicalized");
+        rejects([&] { canonical_ticks(manifest.options.front(), 2); }, "Invalid typed Boolean accepted");
+        RONModBaseSettingConstraintV1 bounds{sizeof(bounds), RMB_SETTING_INTEGER, -100, 100, 2};
+        check(valid_widget_constraint(bounds, 0) && !valid_widget_constraint(bounds, 1),
+              "Incorrect widget validation for an off-step value");
+        bounds.minimum = INT64_MIN;
+        bounds.maximum = INT64_MAX;
+        check(!valid_widget_constraint(bounds, 0), "Widget accepted oversized public bounds");
+        bounds.minimum = -10;
+        bounds.maximum = 10;
+        bounds.step = INT64_MAX;
+        check(!valid_widget_constraint(bounds, -10), "Widget accepted an oversized public step");
 
         save_preset(manifest, files.directory, overridden);
         check(load_preset(manifest, files.directory) == overridden, "Preset did not round-trip");
@@ -104,6 +135,9 @@ int main() {
         files.write("<SETTINGS format=\"1\" id=\"serp.settings\"><OPTION id=\"x\" type=\"integer\" name=\"X\" "
             "default=\"3\" min=\"0\" max=\"10\" step=\"2\"/></SETTINGS>");
         rejects([&] { load_manifest(files.xml); }, "Invalid default accepted");
+        files.write("<SETTINGS format=\"1\" id=\"serp.settings\"><OPTION id=\"x\" type=\"boolean\" name=\"X\" "
+            "default=\"true\" widget=\"slider\"/></SETTINGS>");
+        rejects([&] { load_manifest(files.xml); }, "Numeric widget accepted for Boolean");
         files.write("<SETTINGS format=\"1\" id=\"serp.settings\"><OPTION id=\"x\" type=\"integer\" name=\"X\" "
             "default=\"2\" min=\"0\" max=\"10\" step=\"2\"/><BINDINGS>"
             "<BHS option=\"unknown\" file=\"scenario/Scripts/test.bhs\"/></BINDINGS></SETTINGS>");

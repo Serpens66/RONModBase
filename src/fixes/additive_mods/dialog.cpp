@@ -1,4 +1,6 @@
 #include "dialog.hpp"
+#include "core/dialog_ui.hpp"
+#include "core/platform.hpp"
 
 #include <commctrl.h>
 #include <richedit.h>
@@ -13,17 +15,11 @@
 namespace rf::additive_mods {
 namespace {
 
-bool german() {
-    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
-}
-
-const wchar_t* message(const wchar_t* de, const wchar_t* en) {
-    return german() ? de : en;
-}
+using dialog_ui::text;
 
 enum Control : int {
     available_title = 200, available, add, remove, order_title, order, up, down, details,
-    conflict_title, table, history, choice_title, choice, confirm_all, name_title, name_edit,
+    conflict_title, table, history_title, history, choice_title, choice, name_title, name_edit,
     status, detail_summary, detail_body
 };
 
@@ -59,6 +55,7 @@ HWND control(HWND dialog, int id, const wchar_t* class_name, const wchar_t* titl
                                 reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE)), nullptr);
     if (!child) throw std::runtime_error("Could not create a dialog control");
     SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), FALSE);
+    dialog_ui::style_control(child);
     return child;
 }
 
@@ -77,13 +74,14 @@ std::wstring with_crlf(std::wstring_view input) {
 }
 
 void report_error(HWND owner, const std::exception& error) noexcept {
-    const auto title = message(L"RoNFixes – Moddateien", L"RoNFixes – Mod files");
-    try {
-        const auto description = to_wide(error.what());
-        MessageBoxW(owner, description.c_str(), title, MB_OK | MB_ICONWARNING);
-    } catch (...) {
-        MessageBoxW(owner, message(L"Die Aktion konnte nicht abgeschlossen werden.",
-                                   L"The action could not be completed."), title, MB_OK | MB_ICONWARNING);
+    runtime_event(error.what());
+    const auto caption = text(L"Die Aktion konnte nicht abgeschlossen werden.",
+        L"The action could not be completed.", L"Impossible de terminer l’action.",
+        L"Impossibile completare l’operazione.", L"No se pudo completar la acción.");
+    if (GetDlgItem(owner, status)) {
+        SetDlgItemTextW(owner, status, caption);
+    } else {
+        dialog_ui::notice(owner, L"RONModBase", caption, L"OK");
     }
 }
 
@@ -136,22 +134,22 @@ void initialize_details(HWND window, const DetailsState& details_state) {
     auto body = control(window, detail_body, details_state.use_rich_edit ? MSFTEDIT_CLASS : L"EDIT", L"",
                         WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL,
                         WS_EX_CLIENTEDGE);
-    std::wstring facts = message(L"Paket-ID: ", L"Package ID: ");
+    std::wstring facts = text(L"Paket-ID: ", L"Package ID: ", L"Identifiant du paquet : ", L"ID del pacchetto: ", L"ID del paquete: ");
     facts += to_wide(mod.id);
     facts += L"\n";
     facts += mod.network_mode == NetworkMode::clientside
-        ? message(L"Netzwerkmodus: Nur lokal", L"Network mode: Client-side")
-        : message(L"Netzwerkmodus: Alle Teilnehmer", L"Network mode: All participants");
+        ? text(L"Netzwerkmodus: Nur lokal", L"Network mode: Client-side", L"Mode réseau : local", L"Modalità di rete: locale", L"Modo de red: local")
+        : text(L"Netzwerkmodus: Alle Teilnehmer", L"Network mode: All participants", L"Mode réseau : tous les participants", L"Modalità di rete: tutti i partecipanti", L"Modo de red: todos los participantes");
     if (!mod.author.empty()) {
-        facts += message(L"\nAutor: ", L"\nAuthor: ");
+        facts += text(L"\nAutor: ", L"\nAuthor: ", L"\nAuteur : ", L"\nAutore: ", L"\nAutor: ");
         facts += mod.author;
     }
     if (!mod.affects.empty()) {
-        facts += message(L"\nBetrifft:", L"\nAffects:");
+        facts += text(L"\nBetrifft:", L"\nAffects:", L"\nConcerne :", L"\nRiguarda:", L"\nAfecta a:");
         for (const auto& context : mod.affects) facts += L" " + to_wide(context);
     }
     if (!mod.dependencies.empty()) {
-        facts += message(L"\nBenötigt:", L"\nRequires:");
+        facts += text(L"\nBenötigt:", L"\nRequires:", L"\nNécessite :", L"\nRichiede:", L"\nRequiere:");
         for (const auto& requirement : mod.dependencies) {
             facts += L" " + to_wide(requirement.id);
             if (requirement.minimum) facts += L" >= " + to_wide(requirement.minimum->text());
@@ -172,7 +170,7 @@ void initialize_details(HWND window, const DetailsState& details_state) {
     SendMessageW(body, EM_SETSEL, 0, 0);
     SendMessageW(body, EM_SCROLLCARET, 0, 0);
     SendMessageW(body, EM_SETREADONLY, TRUE, 0);
-    control(window, IDOK, L"BUTTON", message(L"Schließen", L"Close"), WS_TABSTOP | BS_DEFPUSHBUTTON);
+    control(window, IDOK, L"BUTTON", text(L"Schließen", L"Close", L"Fermer", L"Chiudi", L"Cerrar"), WS_TABSTOP | BS_DEFPUSHBUTTON);
 }
 
 void layout_details(HWND window) {
@@ -189,8 +187,10 @@ void layout_details(HWND window) {
 
 INT_PTR CALLBACK details_proc(HWND dialog, UINT code, WPARAM wparam, LPARAM lparam) {
     try {
+        if (const auto themed = dialog_ui::handle_message(dialog, code, wparam, lparam)) return *themed;
         switch (code) {
         case WM_INITDIALOG:
+            dialog_ui::initialize(dialog);
             initialize_details(dialog, *reinterpret_cast<const DetailsState*>(lparam));
             layout_details(dialog);
             SetFocus(GetDlgItem(dialog, IDOK));
@@ -235,9 +235,14 @@ struct CombinationState {
 
 std::wstring field_label(const RuleField& field) {
     if (field.element == L"FARMS_PER_CITY_BASE" && field.attribute == L"value")
-        return message(L"Farmen pro Stadt", L"Farms per city");
+        return text(L"Farmen pro Stadt", L"Farms per city", L"Fermes par ville", L"Fattorie per città", L"Granjas por ciudad");
     if (field.element == L"COMMERCE_CAP" && field.attribute == L"entry0")
-        return message(L"Handelsgrenze im Altertum", L"Ancient Age commerce cap");
+        return text(L"Handelsgrenze im Altertum", L"Ancient Age commerce cap", L"Limite commerciale à l’Antiquité", L"Limite commerciale nell’età antica", L"Límite comercial en la Antigüedad");
+    if (field.element == L"COMMERCE_CAP" && field.attribute.starts_with(L"entry") &&
+        field.attribute.size() == 6 && field.attribute.back() >= L'1' && field.attribute.back() <= L'7')
+        return std::wstring(text(L"Handelsgrenze – Eintrag ", L"Commerce cap – entry ",
+            L"Limite commerciale – entrée ", L"Limite commerciale – voce ", L"Límite comercial – entrada ")) +
+            std::to_wstring(field.attribute.back() - L'0' + 1);
     return field.element + L" / " + field.attribute;
 }
 
@@ -257,6 +262,17 @@ void list_item(HWND list, std::wstring_view label, std::size_t index) {
     const auto item = SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text.c_str()));
     if (item == LB_ERR || item == LB_ERRSPACE) throw std::runtime_error("Could not populate the mod list");
     SendMessageW(list, LB_SETITEMDATA, item, static_cast<LPARAM>(index));
+    if (const auto dc = GetDC(list)) {
+        const auto font = SendMessageW(list, WM_GETFONT, 0, 0);
+        const auto previous = font ? SelectObject(dc, reinterpret_cast<HGDIOBJ>(font)) : nullptr;
+        SIZE size{};
+        if (GetTextExtentPoint32W(dc, text.data(), static_cast<int>(text.size()), &size)) {
+            const auto maximum = SendMessageW(list, LB_GETHORIZONTALEXTENT, 0, 0);
+            if (size.cx + 12 > maximum) SendMessageW(list, LB_SETHORIZONTALEXTENT, size.cx + 12, 0);
+        }
+        if (previous) SelectObject(dc, previous);
+        ReleaseDC(list, dc);
+    }
 }
 
 int current_list_item(HWND window, int id) {
@@ -289,6 +305,8 @@ void refresh_sources(HWND window, const CombinationState& state,
     const auto right = GetDlgItem(window, order);
     SendMessageW(left, LB_RESETCONTENT, 0, 0);
     SendMessageW(right, LB_RESETCONTENT, 0, 0);
+    SendMessageW(left, LB_SETHORIZONTALEXTENT, 0, 0);
+    SendMessageW(right, LB_SETHORIZONTALEXTENT, 0, 0);
     for (std::size_t index = 0; index < state.mods.size(); ++index) {
         if (std::ranges::find(state.order, index) == state.order.end())
             list_item(left, source_label(state, index), index);
@@ -331,7 +349,7 @@ void recompute(CombinationState& state) {
 }
 
 std::wstring contribution_text(const CombinationState& state, const RuleContribution& contribution) {
-    return source_label(state, state.order.at(contribution.patch_index)) + L"  \u2192  " + contribution.value;
+    return contribution.value + L"  \u2190  " + source_label(state, state.order.at(contribution.patch_index));
 }
 
 const RuleRow* selected_conflict(HWND dialog, const CombinationState& state) {
@@ -359,22 +377,24 @@ void refresh_buttons(HWND window, const CombinationState& state) {
     EnableWindow(GetDlgItem(window, up), order_row > 0);
     EnableWindow(GetDlgItem(window, down),
                  order_row >= 0 && static_cast<std::size_t>(order_row + 1) < state.order.size());
-    EnableWindow(GetDlgItem(window, details), !state.mods.empty());
+    EnableWindow(GetDlgItem(window, details), order_row != LB_ERR ||
+                 current_list_item(window, available) != LB_ERR);
     const auto unresolved = state.conflicts.size() > state.decisions.size()
         ? state.conflicts.size() - state.decisions.size() : 0;
-    EnableWindow(GetDlgItem(window, confirm_all), unresolved > 0);
-    EnableWindow(GetDlgItem(window, IDOK), state.order.size() >= 2 && unresolved == 0 &&
+    EnableWindow(GetDlgItem(window, IDOK), state.order.size() >= 2 &&
                  !window_text(GetDlgItem(window, name_edit)).empty());
     std::wstring summary;
     if (state.order.size() < 2) {
-        summary = message(L"Wähle mindestens zwei Teilmods.", L"Choose at least two rule patches.");
+        summary = text(L"Wähle mindestens zwei Teilmods.", L"Choose at least two rule patches.", L"Choisissez au moins deux mods de règles.", L"Scegli almeno due mod di regole.", L"Elige al menos dos mods de reglas.");
     } else if (unresolved) {
-        summary = std::to_wstring(unresolved) +
-                  message(L" offene Konflikte", L" unresolved conflicts");
+        summary = text(L"Speichern übernimmt offene Vorschläge.", L"Saving applies pending suggestions.",
+                       L"L’enregistrement applique les suggestions en attente.",
+                       L"Il salvataggio applica i suggerimenti in sospeso.",
+                       L"Al guardar se aplican las sugerencias pendientes.");
     } else if (state.conflicts.empty()) {
-        summary = message(L"Keine Konflikte", L"No conflicts");
+        summary = text(L"Keine Konflikte", L"No conflicts", L"Aucun conflit", L"Nessun conflitto", L"Sin conflictos");
     } else {
-        summary = message(L"Alle Konflikte entschieden", L"All conflicts resolved");
+        summary = text(L"Alle Konflikte entschieden", L"All conflicts resolved", L"Tous les conflits sont résolus", L"Tutti i conflitti sono risolti", L"Todos los conflictos están resueltos");
     }
     SetDlgItemTextW(window, status, summary.c_str());
 }
@@ -388,10 +408,9 @@ void refresh_history(HWND window, const CombinationState& state) {
         SetDlgItemTextW(window, history, L"");
         return;
     }
-    std::wstring breakdown = row->field.element + L" / " + row->field.attribute + L"\r\n" +
-                             L"Vanilla  \u2192  " + row->base;
+    std::wstring breakdown;
     for (const auto& entry : row->contributions) {
-        breakdown += L"\r\n";
+        if (!breakdown.empty()) breakdown += L"\r\n";
         breakdown += contribution_text(state, entry);
     }
     SetDlgItemTextW(window, history, breakdown.c_str());
@@ -399,14 +418,13 @@ void refresh_history(HWND window, const CombinationState& state) {
     const auto confirmed = state.decisions.contains(row->field);
     for (std::size_t index = 0; index < values.size(); ++index) {
         auto label = values[index];
-        if (!index) label += L"  (Vanilla)";
+        if (!index) label += text(L"  (Original)", L"  (Original)", L"  (Origine)", L"  (Originale)", L"  (Original)");
         if (values[index] == row->result && !confirmed)
-            label += message(L"  (Vorschlag)", L"  (Suggested)");
+            label += text(L"  (Vorschlag)", L"  (Suggested)", L"  (Suggestion)", L"  (Suggerito)", L"  (Sugerencia)");
         const auto item = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
         if (item != CB_ERR && item != CB_ERRSPACE) {
             SendMessageW(combo, CB_SETITEMDATA, item, static_cast<LPARAM>(index));
-            // Leaving a suggested value unselected lets the user explicitly pick it.
-            if (confirmed && values[index] == row->result) SendMessageW(combo, CB_SETCURSEL, item, 0);
+            if (values[index] == row->result) SendMessageW(combo, CB_SETCURSEL, item, 0);
         }
     }
 }
@@ -440,18 +458,9 @@ void refresh_table(HWND window, CombinationState& state, const std::optional<Rul
         const auto view_index = static_cast<int>(state.conflicts.size());
         state.conflicts.push_back(index);
         if (preserve && row.field == *preserve) new_selection = view_index;
-        std::wstring values;
-        for (const auto& entry : row.contributions) {
-            if (!values.empty()) values += L"  \u00b7  ";
-            values += contribution_text(state, entry);
-            if (values.size() > 350) {
-                values += L" \u2026";
-                break;
-            }
-        }
         auto result = row.result;
-        if (!state.decisions.contains(row.field)) result += message(L"  (Vorschlag)", L"  (Suggested)");
-        std::array cells{field_label(row.field), row.base, std::move(values), std::move(result)};
+        if (!state.decisions.contains(row.field)) result += text(L"  (Vorschlag)", L"  (Suggested)", L"  (Suggestion)", L"  (Suggerito)", L"  (Sugerencia)");
+        std::array cells{field_label(row.field), row.base, std::move(result)};
         for (int column = 0; column < static_cast<int>(cells.size()); ++column)
             table_cell(list, column, view_index, cells[column]);
     }
@@ -474,39 +483,42 @@ void update_preview(HWND window, CombinationState& state, std::optional<std::siz
 void initialize_combination(HWND window, CombinationState& state) {
     INITCOMMONCONTROLSEX init{sizeof(init), ICC_LISTVIEW_CLASSES};
     if (!InitCommonControlsEx(&init)) throw std::runtime_error("Could not initialize the conflict table");
-    SetWindowTextW(window, message(L"Kombination erstellen", L"Create combination"));
-    control(window, available_title, L"STATIC", message(L"Verfügbare Teilmods", L"Available rule patches"), 0);
-    const auto list_style = WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT;
+    SetWindowTextW(window, text(L"Kombination erstellen", L"Create combination", L"Créer une combinaison", L"Crea combinazione", L"Crear combinación"));
+    control(window, available_title, L"STATIC", text(L"Verfügbare Teilmods", L"Available rule patches", L"Mods de règles disponibles", L"Mod di regole disponibili", L"Mods de reglas disponibles"), 0);
+    const auto list_style = WS_TABSTOP | WS_VSCROLL | WS_HSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT;
     control(window, available, L"LISTBOX", L"", list_style, WS_EX_CLIENTEDGE);
-    control(window, add, L"BUTTON", message(L"Hinzufügen", L"Add"), WS_TABSTOP);
-    control(window, remove, L"BUTTON", message(L"Entfernen", L"Remove"), WS_TABSTOP);
+    control(window, add, L"BUTTON", text(L"Hinzufügen", L"Add", L"Ajouter", L"Aggiungi", L"Añadir"), WS_TABSTOP);
+    control(window, remove, L"BUTTON", text(L"Entfernen", L"Remove", L"Retirer", L"Rimuovi", L"Quitar"), WS_TABSTOP);
     control(window, order_title, L"STATIC",
-            message(L"Ladereihenfolge von oben nach unten", L"Load order from top to bottom"), 0);
+            text(L"Ladereihenfolge von oben nach unten", L"Load order from top to bottom", L"Ordre de chargement de haut en bas", L"Ordine di caricamento dall’alto in basso", L"Orden de carga de arriba abajo"), 0);
     control(window, order, L"LISTBOX", L"", list_style, WS_EX_CLIENTEDGE);
-    control(window, up, L"BUTTON", message(L"Hoch", L"Up"), WS_TABSTOP);
-    control(window, down, L"BUTTON", message(L"Runter", L"Down"), WS_TABSTOP);
-    control(window, details, L"BUTTON", message(L"Mod-Details", L"Mod details"), WS_TABSTOP);
+    control(window, up, L"BUTTON", text(L"Hoch", L"Up", L"Monter", L"Sposta su", L"Subir"), WS_TABSTOP);
+    control(window, down, L"BUTTON", text(L"Runter", L"Down", L"Descendre", L"Sposta giù", L"Bajar"), WS_TABSTOP);
+    control(window, details, L"BUTTON", text(L"Mod-Details", L"Mod details", L"Détails du mod", L"Dettagli mod", L"Detalles del mod"), WS_TABSTOP);
 
-    control(window, conflict_title, L"STATIC", message(L"Konflikte", L"Conflicts"), 0);
+    control(window, conflict_title, L"STATIC", text(L"Konflikte", L"Conflicts", L"Conflits", L"Conflitti", L"Conflictos"), 0);
     const auto conflicts = control(window, table, WC_LISTVIEWW, L"",
                                    WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
                                    WS_EX_CLIENTEDGE);
-    ListView_SetExtendedListViewStyle(conflicts, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-    table_column(conflicts, 0, message(L"Einstellung", L"Setting"));
-    table_column(conflicts, 1, L"Vanilla");
-    table_column(conflicts, 2, message(L"Mod-Werte in Ladereihenfolge", L"Mod values in load order"));
-    table_column(conflicts, 3, message(L"Ergebnis", L"Result"));
+    ListView_SetExtendedListViewStyle(conflicts, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    table_column(conflicts, 0, text(L"Einstellung", L"Setting", L"Paramètre", L"Impostazione", L"Ajuste"));
+    table_column(conflicts, 1, text(L"Originalwert", L"Original value", L"Valeur d’origine",
+                                    L"Valore originale", L"Valor original"));
+    table_column(conflicts, 2, text(L"Ergebnis", L"Result", L"Résultat", L"Risultato", L"Resultado"));
+    control(window, history_title, L"STATIC",
+            text(L"Beiträge für die gewählte Einstellung", L"Contributions for the selected setting",
+                 L"Contributions pour le paramètre sélectionné", L"Contributi per l’impostazione selezionata",
+                 L"Contribuciones al ajuste seleccionado"), 0);
     control(window, history, L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
             WS_EX_CLIENTEDGE);
-    control(window, choice_title, L"STATIC", message(L"Wert auswählen", L"Choose a value"), 0);
+    control(window, choice_title, L"STATIC", text(L"Wert auswählen", L"Choose a value", L"Valeur à appliquer", L"Valore da applicare", L"Valor que se aplicará"), 0);
     control(window, choice, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST);
-    control(window, confirm_all, L"BUTTON", message(L"Vorschläge übernehmen", L"Accept suggestions"), WS_TABSTOP);
-    control(window, name_title, L"STATIC", message(L"Name der Kombination", L"Combination name"), 0);
+    control(window, name_title, L"STATIC", text(L"Name der Kombination", L"Combination name", L"Nom de la combinaison", L"Nome combinazione", L"Nombre de la combinación"), 0);
     auto input = control(window, name_edit, L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE);
     SendMessageW(input, EM_SETLIMITTEXT, 80, 0);
     control(window, status, L"STATIC", L"", SS_NOPREFIX);
-    control(window, IDOK, L"BUTTON", message(L"Speichern", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON);
-    control(window, IDCANCEL, L"BUTTON", message(L"Abbrechen", L"Cancel"), WS_TABSTOP);
+    control(window, IDOK, L"BUTTON", text(L"Speichern", L"Save", L"Enregistrer", L"Salva", L"Guardar"), WS_TABSTOP | BS_DEFPUSHBUTTON);
+    control(window, IDCANCEL, L"BUTTON", text(L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"), WS_TABSTOP);
     refresh_sources(window, state);
     refresh_table(window, state, std::nullopt);
 }
@@ -535,23 +547,21 @@ void layout_combination(HWND window) {
 
     const auto form = r.bottom - s(70);
     const auto action = form - s(40);
-    const auto history_top = action - s(80);
+    const auto history_top = action - s(112);
     place(window, table, edge, s(207), full, history_top - s(207) - gap);
     const auto list = GetDlgItem(window, table);
     RECT client{};
     GetClientRect(list, &client);
     const auto result_width = s(155);
-    const auto field_width = s(175);
-    const auto base_width = s(75);
+    const auto base_width = s(122);
+    const auto field_width = (std::max)(s(165), static_cast<int>(client.right) - base_width - result_width);
     ListView_SetColumnWidth(list, 0, field_width);
     ListView_SetColumnWidth(list, 1, base_width);
-    const auto values_width = static_cast<int>(client.right) - field_width - base_width - result_width;
-    ListView_SetColumnWidth(list, 2, (std::max)(s(90), values_width));
-    ListView_SetColumnWidth(list, 3, result_width);
-    place(window, history, edge, history_top, full, s(73));
+    ListView_SetColumnWidth(list, 2, result_width);
+    place(window, history_title, edge, history_top, full, s(20));
+    place(window, history, edge, history_top + s(20), full, s(85));
     place(window, choice_title, edge, action + s(5), s(122), s(20));
-    place(window, choice, edge + s(130), action, full - s(322), s(180));
-    place(window, confirm_all, r.right - edge - s(180), action, s(180), s(26));
+    place(window, choice, edge + s(130), action, full - s(130), s(180));
 
     place(window, name_title, edge, form + s(4), s(150), s(20));
     place(window, name_edit, edge + s(155), form, full - s(155), s(25));
@@ -612,17 +622,10 @@ void choose_value(HWND window, CombinationState& state) {
     const auto selected = static_cast<std::size_t>(SendMessageW(combo, CB_GETITEMDATA, index, 0));
     const auto values = values_for(*row);
     if (selected >= values.size()) return;
+    if (const auto current = state.decisions.find(row->field);
+        current != state.decisions.end() && current->second == values[selected]) return;
     auto choices = state.decisions;
     choices[row->field] = values[selected];
-    set_decisions(window, state, std::move(choices));
-}
-
-void confirm_suggestions(HWND window, CombinationState& state) {
-    auto choices = state.decisions;
-    for (const auto index : state.conflicts) {
-        const auto& row = state.preview.rows[index];
-        choices.try_emplace(row.field, row.result);
-    }
     set_decisions(window, state, std::move(choices));
 }
 
@@ -637,24 +640,25 @@ void save(HWND window, CombinationState& state) {
         EndDialog(window, IDOK);
         return;
     }
-    if (state.order.size() < 2 || state.conflicts.size() != state.decisions.size()) return;
+    if (state.order.size() < 2) return;
     const auto name = window_text(GetDlgItem(window, name_edit));
     if (name.empty()) return;
     save_combination(state.game_root / L"mods", name, state.preview.xml);
     state.saved = true;
-    for (const int id : {add, remove, up, down, choice, confirm_all, name_edit})
+    for (const int id : {add, remove, up, down, choice, name_edit})
         EnableWindow(GetDlgItem(window, id), FALSE);
     ShowWindow(GetDlgItem(window, IDCANCEL), SW_HIDE);
-    SetDlgItemTextW(window, IDOK, message(L"Schließen", L"Close"));
+    SetDlgItemTextW(window, IDOK, text(L"Schließen", L"Close", L"Fermer", L"Chiudi", L"Cerrar"));
     SetDlgItemTextW(window, status,
-                    message(L"Gespeichert. Im Modmanager „Assets neu laden“ wählen.",
-                            L"Saved. Choose Reload Assets in the mod manager."));
+                    text(L"Gespeichert. Im Modmanager „Assets neu laden“ wählen.", L"Saved. Choose Reload Assets in the mod manager.", L"Enregistré. Rechargez les ressources dans le gestionnaire de mods.", L"Salvato. Ricarica le risorse nel gestore delle mod.", L"Guardado. Vuelve a cargar los recursos en el gestor de mods."));
     SetFocus(GetDlgItem(window, IDOK));
 }
 
 INT_PTR CALLBACK combination_proc(HWND window, UINT code, WPARAM wparam, LPARAM lparam) {
     try {
+        if (const auto themed = dialog_ui::handle_message(window, code, wparam, lparam)) return *themed;
         if (code == WM_INITDIALOG) {
+            dialog_ui::initialize(window);
             auto state = reinterpret_cast<CombinationState*>(lparam);
             SetWindowLongPtrW(window, DWLP_USER, reinterpret_cast<LONG_PTR>(state));
             initialize_combination(window, *state);
@@ -700,12 +704,8 @@ INT_PTR CALLBACK combination_proc(HWND window, UINT code, WPARAM wparam, LPARAM 
                 modify_order(window, *state, command == available ? add : remove);
                 return TRUE;
             }
-            if (command == choice && notification == CBN_SELCHANGE) {
+            if (command == choice && (notification == CBN_SELCHANGE || notification == CBN_SELENDOK)) {
                 choose_value(window, *state);
-                return TRUE;
-            }
-            if (command == confirm_all && notification == BN_CLICKED) {
-                confirm_suggestions(window, *state);
                 return TRUE;
             }
             if (command == details && notification == BN_CLICKED) {

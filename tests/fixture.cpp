@@ -1,7 +1,11 @@
 #include <windows.h>
 #include "RoNFixes/camera_zoom.h"
 #include "RoNFixes/feature_status.h"
+#include "RoNFixes/dialog_ui.h"
+#include "RoNFixes/game_language.h"
 #include "RoNFixes/mod_events.h"
+#include "RoNFixes/setting_widgets.h"
+#include "RoNFixes/settings_ui.h"
 #include <iostream>
 #include <string_view>
 
@@ -22,6 +26,22 @@ static bool expect_status(RoNFixesQueryFeatureV1Fn query, std::string_view id, u
     return false;
 }
 
+static bool widget_round_trip(const RONModBaseSettingWidgetsV1& widgets) {
+    const auto host = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_CONTROLPARENT, L"STATIC", L"",
+        WS_POPUP, 0, 0, 240, 100, nullptr, nullptr, nullptr, nullptr);
+    if (!host) return false;
+    const RECT bounds{10, 10, 230, 36};
+    RONModBaseSettingWidgetConfigV1 field{sizeof(field), RMB_WIDGET_SLIDER_NUMBER,
+        {sizeof(RONModBaseSettingConstraintV1), RMB_SETTING_INTEGER, 0, 10, 2}, 6, nullptr, L'.'};
+    const auto input = widgets.create(host, 100, &bounds, &field);
+    int64_t value{};
+    const auto ok = input && widgets.get_value(input, &value) && value == 6 &&
+        widgets.set_value(input, 8) && !widgets.set_value(input, 11) &&
+        widgets.get_value(input, &value) && value == 8;
+    DestroyWindow(host);
+    return ok;
+}
+
 static int before_bootstrap(const wchar_t* probe_path) {
     if (RoNFixesExample_HasFartherZoom(nullptr)
         || RoNFixesExample_HasFartherZoom(GetModuleHandleW(L"kernel32.dll"))) return 22;
@@ -33,8 +53,26 @@ static int before_bootstrap(const wchar_t* probe_path) {
         GetProcAddress(probe, RONFIXES_READ_MOD_EVENT_V1_EXPORT));
     const auto camera = reinterpret_cast<RoNFixesRequestCameraZoomV1Fn>(
         GetProcAddress(probe, RONFIXES_REQUEST_CAMERA_ZOOM_V1_EXPORT));
+    const auto game_language = reinterpret_cast<RoNModBaseGetGameLanguageV1Fn>(
+        GetProcAddress(probe, RONMODBASE_GET_GAME_LANGUAGE_V1_EXPORT));
+    const auto theme = reinterpret_cast<RONModBaseGetDialogStyleV1Fn>(
+        GetProcAddress(probe, RONMODBASE_GET_DIALOG_STYLE_V1_EXPORT));
+    RONModBaseLoadedPluginSettingsV1 plugin{};
+    plugin.size = sizeof(plugin);
+    const auto plugin_settings = reinterpret_cast<RONModBaseGetLoadedPluginSettingsV1Fn>(
+        GetProcAddress(probe, RONMODBASE_GET_LOADED_PLUGIN_SETTINGS_V1_EXPORT));
+    const auto* style = theme ? theme() : nullptr;
+    const auto get_widgets = reinterpret_cast<RONModBaseGetSettingWidgetsV1Fn>(
+        GetProcAddress(probe, RONMODBASE_GET_SETTING_WIDGETS_V1_EXPORT));
+    const auto* widgets = get_widgets ? get_widgets() : nullptr;
     RoNFixesModEventV1 event{};
     const bool ready_contract = observe && observe(0, &event, sizeof(event)) == RF_MOD_EVENT_UNAVAILABLE
+        && game_language && game_language() == nullptr
+        && style && style->size == sizeof(*style) && style->initialize && style->style_control &&
+            style->handle_message && style->notice
+        && widgets && widgets->size == sizeof(*widgets) && widgets->create && widgets->get_value &&
+            widgets->set_value && widget_round_trip(*widgets)
+        && plugin_settings && plugin_settings(0, &plugin) == 0
         && expect_status(query, "farther_zoom", RF_FEATURE_NOT_READY)
         && camera && camera(1) == RF_FEATURE_NOT_READY && camera(0) == RF_FEATURE_INVALID_ARGUMENT
         && !RoNFixesExample_HasFartherZoom(probe)
@@ -58,7 +96,8 @@ int wmain(int argc, wchar_t** argv) {
         return query && expect_status(query, "fixture_plugin", RF_FEATURE_ACTIVE)
             && expect_status(query, "fixture_option", RF_FEATURE_ACTIVE) ? 0 : 28;
     }
-    const bool all_off = scenario == L"--all-off";
+    const bool native_settings = scenario == L"--native-settings";
+    const bool all_off = scenario == L"--all-off" || native_settings;
     const bool search_bundle = scenario == L"--search-bundle";
     if ((!all_off && !search_bundle && argc != 4) || std::wstring_view(argv[1]) != L"space argument"
         || std::wstring_view(argv[2]) != L"quote\"argument" || std::wstring_view(argv[3]) != L"trailing\\") return 20;
@@ -70,6 +109,15 @@ int wmain(int argc, wchar_t** argv) {
     const auto probe = GetModuleHandleW(L"RoNFixesProbe.dll");
     const auto query = resolve_query(probe);
     if (!query) return 23;
+    if (native_settings) {
+        const auto list = reinterpret_cast<RONModBaseGetLoadedPluginSettingsV1Fn>(
+            GetProcAddress(probe, RONMODBASE_GET_LOADED_PLUGIN_SETTINGS_V1_EXPORT));
+        RONModBaseLoadedPluginSettingsV1 entry{sizeof(entry), nullptr, nullptr};
+        if (!list || list(0, &entry) != 1 || !entry.plugin_id ||
+            std::string_view(entry.plugin_id) != "settings_example" || !entry.editor ||
+            entry.editor->size != sizeof(*entry.editor) || !entry.editor->mount ||
+            !entry.editor->collect || list(1, &entry) != 0) return 29;
+    }
     const auto zoom = all_off || search_bundle ? RF_FEATURE_OFF : RF_FEATURE_ACTIVE;
     const auto camera = reinterpret_cast<RoNFixesRequestCameraZoomV1Fn>(
         GetProcAddress(probe, RONFIXES_REQUEST_CAMERA_ZOOM_V1_EXPORT));
