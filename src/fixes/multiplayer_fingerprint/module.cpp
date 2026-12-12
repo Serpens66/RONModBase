@@ -2,6 +2,7 @@
 #include "native_lobby.hpp"
 #include "core/platform.hpp"
 #include "game/ee2024/native_strings.hpp"
+#include "mods/game_language.hpp"
 #include "mods/lobby_fingerprint.hpp"
 #include "mods/lobby_mod_diagnostics.hpp"
 #include "mods/lobby_start_agreement.hpp"
@@ -51,6 +52,7 @@ struct Sdk {
     HRESULT (__stdcall *members)(Lobby, std::uint32_t*, const Entity**);
     HRESULT (__stdcall *member_status)(Lobby, const Entity*, std::uint32_t*);
     HRESULT (__stdcall *property)(Lobby, const Entity*, const char*, const char**);
+    HRESULT (__stdcall *property_keys)(Lobby, const Entity*, std::uint32_t*, const char* const**);
     HRESULT (__stdcall *post)(Lobby, const Entity*, const void*, const MemberUpdate*, void*);
 };
 
@@ -92,7 +94,7 @@ std::string_view status_name(exchange::Status status) {
 enum class Notice { none, waiting, missing, incompatible, install_mismatch, session_mismatch, local_error, timeout, matched };
 
 bool german_messages() noexcept {
-    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+    return game_language::active_or_english() == "de";
 }
 
 std::wstring_view notice_text(Notice notice) {
@@ -303,8 +305,7 @@ NativeRoster network_roster(std::uint32_t rise, std::uint32_t net, bool require_
     return roster;
 }
 
-std::vector<std::string> native_humans(std::uint32_t rise, std::uint32_t net) {
-    auto roster = network_roster(rise, net);
+std::vector<std::string> native_humans(std::uint32_t rise, NativeRoster roster) {
     if (roster.players.empty() || roster.local != roster.owner) return {};
     const auto connection = read<std::uint32_t>(rise + 0x80622c);
     if (!connection) return {};
@@ -362,9 +363,9 @@ struct State {
     std::optional<exchange::Status> last_agreement;
     Notice notice{}, displayed{};
     std::uint32_t notice_window{};
-    std::uint64_t next_details_post{};
+    std::uint64_t next_details_post{}, next_details_cleanup{};
     std::uint64_t timeout_notice_until{};
-    std::string visible_details_binding;
+    std::string visible_details_binding, conflict_scope;
     std::vector<std::wstring> detail_lines, displayed_lines;
     bool named_conflicts{};
     std::vector<std::string> logged_conflicts;
@@ -382,8 +383,9 @@ struct State {
         last_post.clear();
         notice = displayed = Notice::none;
         notice_window = 0;
-        next_details_post = timeout_notice_until = 0;
+        next_details_post = next_details_cleanup = timeout_notice_until = 0;
         visible_details_binding.clear();
+        conflict_scope.clear();
         detail_lines.clear();
         displayed_lines.clear();
         named_conflicts = false;
@@ -454,13 +456,13 @@ struct State {
         return std::string(value, size);
     }
 
-    using Writes = std::vector<std::pair<const char*, std::string>>;
+    using Writes = std::vector<std::pair<const char*, std::optional<std::string>>>;
 
     HRESULT send_properties(Lobby lobby, const EntityName& local, const Writes& writes) const {
         std::vector<const char*> keys, values;
         for (const auto& [key, value] : writes) {
             keys.push_back(key);
-            values.push_back(value.c_str());
+            values.push_back(value ? value->c_str() : nullptr);
         }
         const MemberUpdate update{static_cast<std::uint32_t>(keys.size()), keys.data(), values.data()};
         const auto entity = local.native();
@@ -472,7 +474,8 @@ struct State {
         std::string signature;
         for (const auto& [key, value] : writes) {
             append_field(signature, key);
-            append_field(signature, value);
+            signature += value ? 's' : '-';
+            if (value) append_field(signature, *value);
         }
         if (now < next_post && signature == last_post) return;
         last_post = std::move(signature);
@@ -518,6 +521,47 @@ struct State {
         return diagnostics::decode(binding, chunks);
     }
 
+    void remove_detail_properties(Lobby lobby, const EntityName& local, Writes& writes,
+                                  std::size_t first = 0) const {
+        const auto entity = local.native();
+        for (std::size_t i = first; i < detail_keys.size(); ++i)
+            if (property(lobby, entity, detail_keys[i], diagnostics::max_chunk_bytes))
+                writes.emplace_back(detail_keys[i], std::nullopt);
+    }
+
+    bool detail_properties_fit(Lobby lobby, const EntityName& local, const Writes& writes) const {
+        const auto entity = local.native();
+        std::uint32_t count{};
+        const char* const* borrowed{};
+        if (FAILED(sdk.property_keys(lobby, &entity, &count, &borrowed)) ||
+            count > 30 || (count && !borrowed)) return false;
+
+        // Copy SDK-owned keys before asking the SDK for their values.
+        std::vector<std::string> keys;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (!borrowed[i]) return false;
+            const auto length = strnlen_s(borrowed[i], 31);
+            if (!length || length > 30) return false;
+            const std::string_view key(borrowed[i], length);
+            if (!std::ranges::contains(detail_keys, key)) keys.emplace_back(key);
+        }
+
+        // PlayFab shares the 30-key/4096-byte member quota with the game.
+        // Leave room for handshake records and native updates during a conflict.
+        std::size_t used_keys = keys.size(), used_bytes = 0;
+        for (const auto& key : keys) {
+            const auto value = property(lobby, entity, key.c_str(), 1000);
+            if (!value) return false;
+            used_bytes += value->size();
+        }
+        for (const auto& [key, value] : writes) {
+            if (!value) continue;
+            ++used_keys;
+            used_bytes += value->size();
+        }
+        return used_keys <= 26 && used_bytes <= 3584;
+    }
+
     void publish_details(Lobby lobby, const EntityName& local, std::string_view session,
                          const diagnostics::Inventory& inventory, std::uint64_t now) {
         const auto binding = details_binding(content->installed, session);
@@ -533,6 +577,8 @@ struct State {
         Writes writes;
         for (std::size_t i = 0; i < chunks.size(); ++i) writes.emplace_back(detail_keys[i], chunks[i]);
         if (writes.empty()) return;
+        remove_detail_properties(lobby, local, writes, chunks.size());
+        if (!detail_properties_fit(lobby, local, writes)) return;
         const auto status = send_properties(lobby, local, writes);
         if (FAILED(status))
             runtime_event("MPFINGERPRINT diagnostics submit_rejected hr=" + std::to_string(static_cast<std::uint32_t>(status)));
@@ -572,8 +618,9 @@ struct State {
         return label;
     }
 
-    void report_conflicts(Lobby lobby, const exchange::View& view, const diagnostics::Inventory& inventory,
-                          const std::vector<EntityName>& peers, const std::map<std::string, std::string>& installations,
+    void report_conflicts(Lobby lobby, const exchange::View& view, const exchange::ExchangeResult& result,
+                          const diagnostics::Inventory& inventory, const std::vector<EntityName>& peers,
+                          const std::map<std::string, std::string>& installations,
                           const std::vector<std::string>& conflicting) {
         std::set<std::wstring> lines;
         std::vector<std::string> log;
@@ -584,7 +631,7 @@ struct State {
             const auto peer = std::ranges::find_if(peers, [&](const EntityName& name) { return name.key() == id; });
             std::optional<diagnostics::Packet> packet;
             if (installation != installations.end() && member != view.members.end() && member->property &&
-                peer != peers.end())
+                peer != peers.end() && exchange::has_current_record(result, id))
                 packet = read_details(lobby, *peer, details_binding(installation->second, *member->property));
 
             if (!packet || !packet->complete) {
@@ -602,22 +649,23 @@ struct State {
                 log.push_back("no package-level difference in peer inventory; compare session selection and additional inputs");
         }
 
-        detail_lines.clear();
-        named_conflicts = !lines.empty();
+        std::vector<std::wstring> next_lines;
         constexpr std::size_t chat_limit = 4;
         for (const auto& line : lines) {
-            if (detail_lines.size() == chat_limit) break;
-            detail_lines.push_back(line);
+            if (next_lines.size() == chat_limit) break;
+            next_lines.push_back(line);
         }
         if (lines.size() > chat_limit)
-            detail_lines.emplace_back(german_messages() ? L"Weitere Abweichungen stehen im Launcher-Protokoll."
-                                                       : L"More differences are listed in the launcher log.");
+            next_lines.emplace_back(german_messages() ? L"Weitere Abweichungen stehen im Launcher-Protokoll."
+                                                      : L"More differences are listed in the launcher log.");
         if (incomplete)
-            detail_lines.emplace_back(german_messages() ? L"Modliste vom Mitspieler unvollständig. Details im Launcher-Protokoll."
-                                                       : L"Peer mod list incomplete. See the launcher log for details.");
-        if (detail_lines.empty())
-            detail_lines.emplace_back(german_messages() ? L"Details zu Auswahl und Zusatzdaten stehen im Launcher-Protokoll."
-                                                       : L"See the launcher log for selection and additional data.");
+            next_lines.emplace_back(german_messages() ? L"Modliste vom Mitspieler unvollständig. Details im Launcher-Protokoll."
+                                                      : L"Peer mod list incomplete. See the launcher log for details.");
+        if (next_lines.empty())
+            next_lines.emplace_back(german_messages() ? L"Details zu Auswahl und Zusatzdaten stehen im Launcher-Protokoll."
+                                                      : L"See the launcher log for selection and additional data.");
+        detail_lines = std::move(next_lines);
+        named_conflicts = !lines.empty();
         if (log != logged_conflicts) {
             logged_conflicts = std::move(log);
             for (const auto& entry : logged_conflicts) runtime_event("MPFINGERPRINT conflict " + entry);
@@ -668,13 +716,13 @@ struct State {
         return lines;
     }
 
-    std::uint64_t show_quickmatch_rejection(exchange::Status status) const {
+    void show_quickmatch_rejection(exchange::Status status) const noexcept try {
         const bool german = german_messages();
         std::wstring message;
         switch (status) {
         case exchange::Status::mismatch:
             message = german ? L"Pflichtmods weichen ab" : L"Required mods differ";
-            if (named_conflicts) message += L" – " + chat_text(detail_lines.front(), 32);
+            if (named_conflicts && !detail_lines.empty()) message += L" – " + chat_text(detail_lines.front(), 32);
             break;
         case exchange::Status::incompatible:
             message = german ? L"RONModBase-Version stimmt nicht überein" : L"RONModBase versions differ";
@@ -689,7 +737,9 @@ struct State {
             message = german ? L"Lobby-Modprüfung nicht abgeschlossen" : L"Lobby mod check did not complete";
             break;
         }
-        return set_quickmatch_notice(std::move(message), log_path);
+        set_quickmatch_notice(std::move(message), log_path);
+    } catch (const std::exception& error) {
+        runtime_event(error.what());
     }
 
     std::vector<std::string> native_selection(const NativeRoster& roster) const {
@@ -715,8 +765,12 @@ struct State {
         if (lobby != last_lobby) reset(lobby);
         if (!lobby) return exchange::Status::unknown;
         const auto now = GetTickCount64();
-        if (!required && now < next_read) return exchange::Status::unknown;
-        next_read = now + 250;
+        // Required checks read fresh evidence without postponing the SDK
+        // dispatch poll. Only dispatch can publish the agreement.
+        if (!required) {
+            if (now < next_read) return exchange::Status::unknown;
+            next_read = now + 250;
+        }
 
         const auto local = *reinterpret_cast<const Entity*>(self + 0x478);
         if (!local.id || !local.type) return exchange::Status::unknown;
@@ -727,7 +781,7 @@ struct State {
         const std::string lobby_id(lobby_id_ptr);
         if (!last_id.empty() && last_id != lobby_id) {
             reset(lobby);
-            next_read = now + 250;
+            if (!required) next_read = now + 250;
         }
         last_id = lobby_id;
 
@@ -860,6 +914,37 @@ struct State {
         else if (decision == exchange::Status::matched) notice = Notice::matched;
         else notice = Notice::waiting;
 
+        std::vector<std::string> conflicting;
+        if (installation_difference || session_difference) {
+            for (const auto& id : canonical) {
+                const auto installation = installations.find(id);
+                if (id != view.local && installation != installations.end() &&
+                    (installation->second != content->installed || confirmed_mismatch(id)))
+                    conflicting.push_back(id);
+            }
+        }
+        std::ranges::sort(conflicting);
+        std::string current_scope;
+        if (!conflicting.empty()) {
+            append_field(current_scope, view.fingerprint);
+            append_field(current_scope, view.scope);
+            append_field(current_scope, view.owner);
+            for (const auto& id : conflicting) {
+                append_field(current_scope, id);
+                append_field(current_scope, installations.at(id));
+                const auto member = std::ranges::find(view.members, id, &exchange::Member::id);
+                if (member != view.members.end() && member->property && exchange::has_current_record(result, id))
+                    append_field(current_scope, *member->property);
+                else append_field(current_scope, {});
+            }
+        }
+        if (current_scope != conflict_scope) {
+            conflict_scope = std::move(current_scope);
+            named_conflicts = false;
+            detail_lines.clear();
+            logged_conflicts.clear();
+        }
+
         if (!required && connected.contains(view.local)) {
             Writes writes;
             if (!local_confirmed)
@@ -867,29 +952,23 @@ struct State {
             if (result.desired_property) writes.emplace_back(exchange::property_key, *result.desired_property);
             if (agreed.propose) writes.emplace_back(agreement::proposal_key, *agreed.propose);
             if (agreed.vote) writes.emplace_back(agreement::vote_key, *agreed.vote);
+            if (conflicting.empty() && (!writes.empty() || now >= next_details_cleanup)) {
+                // Optional properties share the member's quota. Release them
+                // together with the authoritative update when possible.
+                next_details_cleanup = now + 5000;
+                visible_details_binding.clear();
+                try { remove_detail_properties(lobby, local_name, writes); }
+                catch (...) { runtime_event("MPFINGERPRINT diagnostic cleanup unavailable"); }
+            }
             post(lobby, local_name, now, writes);
             try {
                 const auto local_member = std::ranges::find(view.members, view.local, &exchange::Member::id);
+                if (conflicting.empty()) return decision;
                 const bool can_publish = writes.empty() && local_confirmed && local_member != view.members.end() &&
-                    local_member->property && visible_details_binding != details_binding(content->installed, *local_member->property);
-                const bool conflict = installation_difference || session_difference;
-                if (!conflict) {
-                    named_conflicts = false;
-                    detail_lines.clear();
-                    logged_conflicts.clear();
-                }
-                if (!conflict && !can_publish) return decision;
+                    local_member->property && exchange::has_current_record(result, view.local) &&
+                    visible_details_binding != details_binding(content->installed, *local_member->property);
                 const auto inventory = diagnostic_inventory();
-                if (conflict) {
-                    std::vector<std::string> conflicting;
-                    for (const auto& id : canonical) {
-                        const auto installation = installations.find(id);
-                        if (id != view.local && installation != installations.end() &&
-                            (installation->second != content->installed || confirmed_mismatch(id)))
-                            conflicting.push_back(id);
-                    }
-                    report_conflicts(lobby, view, inventory, names, installations, conflicting);
-                }
+                report_conflicts(lobby, view, result, inventory, names, installations, conflicting);
                 // Do not queue optional diagnostic updates ahead of a handshake update.
                 if (can_publish) publish_details(lobby, local_name, *local_member->property, inventory, now);
             } catch (const std::exception& error) {
@@ -990,12 +1069,13 @@ void before_manual_start(safetyhook::Context& context) noexcept {
         if (state.thread.load(std::memory_order_relaxed) == GetCurrentThreadId() && !state.busy && state.net) {
             const auto service = state.proxy + 0xc3a88;
             if (read<std::uint32_t>(service) == state.proxy + 0x9adc4) {
-                const auto humans = native_humans(state.rise, state.net);
+                const auto roster = network_roster(state.rise, state.net);
+                const auto humans = native_humans(state.rise, roster);
                 if (!humans.empty()) {
                     // This call reads one fresh SDK view. Any publication remains on the
                     // dispatch hook so retries cannot queue requests from the Start handler.
                     const Polling polling(state.busy);
-                    status = state.poll(reinterpret_cast<const std::uint8_t*>(service + 0x2c8), &humans);
+                    status = state.poll(reinterpret_cast<const std::uint8_t*>(service + 0x2c8), &humans, &roster);
                 }
             }
         }
@@ -1120,9 +1200,10 @@ void legacy_quickmatch_dispatch(safetyhook::Context& context) noexcept {
         if (decision == exchange::StartDecision::reject) {
             const auto now = GetTickCount64();
             if (!attempt.notice_until || (!attempt.notice_named && active->named_conflicts)) {
-                // Native stop hides this search window. Give its status a
-                // complete pass before stopping, while still gating the start.
-                attempt.notice_until = now + active->show_quickmatch_rejection(attempt.status);
+                // Native stop hides the search window. Keep a fixed grace
+                // period that a long path or late diagnostics cannot extend.
+                if (!attempt.notice_until) attempt.notice_until = now + 5000;
+                active->show_quickmatch_rejection(attempt.status);
                 attempt.notice_named = active->named_conflicts;
             }
             if (now < attempt.notice_until) return;
@@ -1229,6 +1310,7 @@ std::vector<HookRequest> Binding::prepare(HMODULE proxy, HMODULE sdk, const RoNF
     state->sdk.members = procedure<decltype(Sdk::members)>(sdk, "PFLobbyGetMembers", 0x14b50);
     state->sdk.member_status = procedure<decltype(Sdk::member_status)>(sdk, "PFLobbyGetMemberConnectionStatus", 0x14540);
     state->sdk.property = procedure<decltype(Sdk::property)>(sdk, "PFLobbyGetMemberProperty", 0x14740);
+    state->sdk.property_keys = procedure<decltype(Sdk::property_keys)>(sdk, "PFLobbyGetMemberPropertyKeys", 0x14940);
     state->sdk.post = procedure<decltype(Sdk::post)>(sdk, "PFLobbyPostUpdate", 0x15870);
     state_ = std::move(state);
     active = state_.get();

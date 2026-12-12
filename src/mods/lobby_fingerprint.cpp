@@ -39,6 +39,10 @@ std::string encode(std::string_view challenge, std::string_view fingerprint) {
 }
 }
 
+bool has_current_record(const ExchangeResult& result, std::string_view member) noexcept {
+    return result.status != Status::unknown && !std::ranges::contains(result.awaiting, member);
+}
+
 Status start_status(const View& view, const ExchangeResult& result,
                     std::span<const std::string> required, StartRole role) noexcept {
     if (result.status == Status::unknown || view.local.empty() ||

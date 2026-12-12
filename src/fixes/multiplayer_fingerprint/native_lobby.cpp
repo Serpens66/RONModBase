@@ -55,7 +55,7 @@ struct QuickmatchNotice {
 };
 
 QuickmatchNotice quickmatch_notice;
-constexpr std::uint64_t quickmatch_line_ms = 3500;
+constexpr std::uint64_t quickmatch_line_ms = 2500;
 constexpr std::size_t quickmatch_path_width = 28;
 
 struct ReleaseString {
@@ -74,6 +74,12 @@ void draw_quickmatch_notice(safetyhook::Context& context) noexcept {
         {
             std::scoped_lock lock(notice.lock);
             const auto now = GetTickCount64();
+            // Vanilla draws the cancelling state once before closing the search.
+            if (context.edi == notice.rise + 0xa8c590 &&
+                read_native<std::uint32_t>(context.edi, 0x4e0) == 10) {
+                notice.lines.clear();
+                notice.expires = 0;
+            }
             if (now < notice.expires && !notice.lines.empty()) {
                 const auto line = ((now - notice.started) / quickmatch_line_ms) % notice.lines.size();
                 text = notice.lines[static_cast<std::size_t>(line)];
@@ -224,7 +230,7 @@ HookRequest quickmatch_notice_hook(std::uint32_t rise) {
             HookKind::mid_hook, reinterpret_cast<void*>(draw_quickmatch_notice)};
 }
 
-std::uint64_t set_quickmatch_notice(std::wstring text, std::wstring_view log_path) {
+void set_quickmatch_notice(std::wstring text, std::wstring_view log_path) {
     // The search has one common text rectangle. Use short numbered parts for
     // long paths without stripping their directory or breaking a UTF-16 pair.
     std::vector<std::wstring> lines;
@@ -235,6 +241,10 @@ std::uint64_t set_quickmatch_notice(std::wstring text, std::wstring_view log_pat
             text += L"...";
         }
         lines.push_back(std::move(text));
+        // The legacy search may close before it can show every path segment.
+        // Show the exact launcher log filename immediately after the reason.
+        if (const auto filename = fs::path(log_path).filename().wstring(); !filename.empty() && filename.size() <= 50)
+            lines.push_back(L"Log: " + filename);
         std::vector<std::wstring_view> path_parts;
         while (!log_path.empty()) {
             auto count = (std::min)(quickmatch_path_width, log_path.size());
@@ -256,11 +266,10 @@ std::uint64_t set_quickmatch_notice(std::wstring text, std::wstring_view log_pat
     const auto now = GetTickCount64();
     std::scoped_lock lock(notice.lock);
     const auto cycle = quickmatch_line_ms * static_cast<std::uint64_t>(lines.size());
-    if (now < notice.expires && lines == notice.lines) return cycle;
+    if (now < notice.expires && lines == notice.lines) return;
     notice.started = now;
     notice.expires = lines.empty() ? 0 : now + (std::max)(std::uint64_t{12000}, cycle * 2);
     notice.lines = std::move(lines);
-    return cycle;
 }
 
 PackageProjection project_packages(std::uint32_t rise, const fs::path& game,

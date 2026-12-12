@@ -6,6 +6,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rf::mods::lobby_fingerprint {
@@ -46,6 +47,9 @@ struct ExchangeResult {
     std::vector<std::string> awaiting;
     std::vector<std::string> mismatching;
 };
+
+// Only use with a member of the View passed to Exchange::poll.
+bool has_current_record(const ExchangeResult& result, std::string_view member) noexcept;
 
 // Project a result from the same view onto the authoritative native participants.
 // SDK members outside the actual match do not contribute to the start decision.

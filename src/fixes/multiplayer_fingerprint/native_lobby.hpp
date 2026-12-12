@@ -28,7 +28,7 @@ void lobby_notice(std::uint32_t rise, std::wstring_view text);
 
 // Replace the short status line while the native Quickmatch search is visible.
 HookRequest quickmatch_notice_hook(std::uint32_t rise);
-std::uint64_t set_quickmatch_notice(std::wstring text, std::wstring_view log_path = {});
+void set_quickmatch_notice(std::wstring text, std::wstring_view log_path = {});
 
 // Copy the native resolver's admitted package roots in precedence order and
 // the native registration state of explicitly declared required packages.

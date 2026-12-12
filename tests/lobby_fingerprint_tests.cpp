@@ -54,8 +54,15 @@ void roundtrip() {
     result = guest.poll(view, generate);
     check(result.status == Status::pending && result.desired_property == value('1') &&
           result.awaiting == std::vector<std::string>{"guest"}, "Guest echoes owner and awaits local readback");
+    check(has_current_record(result, "owner") && !has_current_record(result, "guest"),
+          "Diagnostics must wait for the local record to reach the SDK cache");
     view.members[1].property = result.desired_property;
     check(guest.poll(view, generate).status == Status::matched, "Guest sees matching SDK readbacks");
+    view.members[0].property.reset();
+    result = guest.poll(view, generate);
+    check(!result.desired_property && !has_current_record(result, "guest"),
+          "An old echo cannot bind new diagnostics when the owner challenge is absent");
+    view.members[0].property = value('1');
     view.local = "owner";
     result = host.poll(view, generate);
     check(result.status == Status::matched && !result.desired_property && challenges.calls == 1,
@@ -63,8 +70,8 @@ void roundtrip() {
 
     view.members[1].property = value('1', changed_fingerprint);
     result = host.poll(view, generate);
-    check(result.status == Status::mismatch && result.mismatching == std::vector<std::string>{"guest"},
-          "Host attributes a fresh conflicting fingerprint");
+    check(result.status == Status::mismatch && result.mismatching == std::vector<std::string>{"guest"} &&
+          has_current_record(result, "guest"), "Host can diagnose a fresh conflicting fingerprint");
     view.local = "guest";
     view.fingerprint = changed_fingerprint;
     result = guest.poll(view, generate);
