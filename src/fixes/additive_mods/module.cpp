@@ -6,6 +6,7 @@
 #include "mods/mod_settings_dialog.hpp"
 #include "mods/workshop_strings.hpp"
 #include "rules.hpp"
+#include "xml_combination.hpp"
 
 #include <MsXml6.h>
 #include <array>
@@ -473,16 +474,29 @@ std::vector<ModSource> snapshot_sources(const fs::path& root, std::size_t limit 
     std::uint32_t visited{};
     for (auto node = list.sentinel->next; node && node != list.sentinel && visited < list.count; node = node->next) {
         ++visited;
-        if (!is_partial(node->package) || !field<const bool>(node->package, package_enabled)) continue;
+        if (!node->package || !field<const bool>(node->package, package_enabled)) continue;
         try {
-            if (const auto directory = package_root(node->package, root)) {
-                const auto metadata = load_partial_metadata(*directory);
+            const auto directory = package_root(node->package, root);
+            if (!directory || !has_xml_combination_inputs(root, *directory)) continue;
+            ModMetadata metadata{};
+            metadata.name = directory->filename().wstring();
+            if (is_partial(node->package)) {
+                metadata = load_partial_metadata(*directory);
                 ensure_native_metadata_fits(metadata);
-                const std::array patches{load_rule_patch(*directory / L"Data" / patch_filename, metadata.name)};
-                static_cast<void>(merge_rules(root / L"Data" / L"rules.xml", patches));
-                result.push_back({*directory, metadata});
-                if (result.size() == limit) break;
+            } else {
+                if (const auto vanilla = load_vanilla_mod_metadata(*directory / L"info.xml"))
+                    metadata = *vanilla;
+                if (has_file(node->package, 11, metadata_filename)) {
+                    try {
+                        metadata = load_mod_metadata(*directory / metadata_filename);
+                    } catch (const std::exception& error) {
+                        runtime_event(error.what());
+                    }
+                }
             }
+            if (metadata.name.empty()) metadata.name = directory->filename().wstring();
+            result.push_back({*directory, std::move(metadata)});
+            if (result.size() == limit) break;
         } catch (const std::exception& error) {
             runtime_event(error.what());
         }

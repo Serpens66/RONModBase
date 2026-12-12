@@ -31,6 +31,7 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
   src/core/dialog_ui.cpp src/mods/game_language.cpp
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/fixes/additive_mods/rules.cpp
+  src/fixes/additive_mods/xml_combination.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
   src/mods/mod_settings.cpp src/mods/mod_settings_widget.cpp
@@ -127,6 +128,9 @@ if(BUILD_TESTING)
   add_executable(RoNFixesAdditiveModsTests tests/additive_mods_tests.cpp)
   target_link_libraries(RoNFixesAdditiveModsTests PRIVATE RONModBase::SDK)
   add_test(NAME additive_mods COMMAND RoNFixesAdditiveModsTests)
+  add_executable(XmlCombinationTests tests/xml_combination_tests.cpp)
+  target_link_libraries(XmlCombinationTests PRIVATE RONModBase::SDK)
+  add_test(NAME xml_combination COMMAND XmlCombinationTests)
   add_executable(RoNFixesModPackagesTests tests/mod_packages_tests.cpp)
   target_link_libraries(RoNFixesModPackagesTests PRIVATE RONModBase::SDK)
   add_test(NAME mod_packages COMMAND RoNFixesModPackagesTests)

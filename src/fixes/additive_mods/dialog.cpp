@@ -1,4 +1,5 @@
 #include "dialog.hpp"
+#include "xml_combination.hpp"
 #include "core/dialog_ui.hpp"
 #include "core/platform.hpp"
 
@@ -20,7 +21,7 @@ using dialog_ui::text;
 enum Control : int {
     available_title = 200, available, add, remove, order_title, order, up, down, details,
     conflict_title, table, history_title, history, choice_title, choice, name_title, name_edit,
-    status, detail_summary, detail_body
+    status, detail_summary, detail_body, file_title, file_filter, search_title, search_edit, open_only
 };
 
 #pragma pack(push, 2)
@@ -128,18 +129,19 @@ void add_rich_run(HWND edit, const DescriptionRun& run) {
 void initialize_details(HWND window, const DetailsState& details_state) {
     const auto& mod = details_state.mod;
     SetWindowTextW(window, mod.name.c_str());
-    const auto summary = mod.description.empty() ? mod.version
-                        : mod.version.empty() ? mod.summary : mod.summary + L"  (" + mod.version + L")";
-    control(window, detail_summary, L"STATIC", summary.c_str(), SS_LEFT | SS_NOPREFIX);
+    control(window, detail_summary, L"STATIC", mod.version.c_str(), SS_LEFT | SS_NOPREFIX);
     auto body = control(window, detail_body, details_state.use_rich_edit ? MSFTEDIT_CLASS : L"EDIT", L"",
                         WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_NOHIDESEL,
                         WS_EX_CLIENTEDGE);
-    std::wstring facts = text(L"Paket-ID: ", L"Package ID: ", L"Identifiant du paquet : ", L"ID del pacchetto: ", L"ID del paquete: ");
-    facts += to_wide(mod.id);
-    facts += L"\n";
-    facts += mod.network_mode == NetworkMode::clientside
-        ? text(L"Netzwerkmodus: Nur lokal", L"Network mode: Client-side", L"Mode réseau : local", L"Modalità di rete: locale", L"Modo de red: local")
-        : text(L"Netzwerkmodus: Alle Teilnehmer", L"Network mode: All participants", L"Mode réseau : tous les participants", L"Modalità di rete: tutti i partecipanti", L"Modo de red: todos los participantes");
+    std::wstring facts;
+    if (!mod.id.empty()) {
+        facts = text(L"Paket-ID: ", L"Package ID: ", L"Identifiant du paquet : ", L"ID del pacchetto: ", L"ID del paquete: ");
+        facts += to_wide(mod.id);
+        facts += L"\n";
+        facts += mod.network_mode == NetworkMode::clientside
+            ? text(L"Netzwerkmodus: Nur lokal", L"Network mode: Client-side", L"Mode réseau : local", L"Modalità di rete: locale", L"Modo de red: local")
+            : text(L"Netzwerkmodus: Alle Teilnehmer", L"Network mode: All participants", L"Mode réseau : tous les participants", L"Modalità di rete: tutti i partecipanti", L"Modo de red: todos los participantes");
+    }
     if (!mod.author.empty()) {
         facts += text(L"\nAutor: ", L"\nAuthor: ", L"\nAuteur : ", L"\nAutore: ", L"\nAutor: ");
         facts += mod.author;
@@ -156,7 +158,11 @@ void initialize_details(HWND window, const DetailsState& details_state) {
             if (requirement.maximum) facts += L" <= " + to_wide(requirement.maximum->text());
         }
     }
-    facts += L"\n\n";
+    if (!facts.empty()) facts += L"\n\n";
+    if (!mod.summary.empty()) {
+        facts += mod.summary;
+        if (!mod.description.empty()) facts += L"\n\n";
+    }
 
     if (details_state.use_rich_edit) {
         SendMessageW(body, EM_EXLIMITTEXT, 0, 1024 * 1024);
@@ -178,9 +184,11 @@ void layout_details(HWND window) {
     RECT rect{};
     GetClientRect(window, &rect);
     const auto edge = px(window, 14);
-    place(window, detail_summary, edge, edge, rect.right - 2 * edge, px(window, 38));
-    place(window, detail_body, edge, px(window, 58), rect.right - 2 * edge,
-          rect.bottom - px(window, 109));
+    const auto header = GetWindowTextLengthW(GetDlgItem(window, detail_summary)) > 0;
+    const auto body_top = px(window, header ? 41 : 14);
+    place(window, detail_summary, edge, edge, rect.right - 2 * edge, px(window, 20));
+    place(window, detail_body, edge, body_top, rect.right - 2 * edge,
+          rect.bottom - body_top - px(window, 51));
     place(window, IDOK, rect.right - px(window, 114), rect.bottom - px(window, 38),
           px(window, 100), px(window, 25));
 }
@@ -221,16 +229,18 @@ struct CombinationState {
     const std::filesystem::path& game_root;
     const std::span<const ModSource> mods;
     std::vector<std::size_t> order;
-    std::vector<std::optional<RulePatch>> loaded;
-    RuleChoices decisions;
-    RuleMerge preview;
-    // The list view only shows conflicts. This maps its rows back to the full merge.
+    XmlCombinationChoices decisions;
+    XmlCombination preview;
+    // The list view maps filtered rows back to the full merge.
     std::vector<std::size_t> conflicts;
+    std::vector<std::wstring> files;
+    std::wstring file;
+    bool refreshing_table{};
     int last_source_list = available;
     bool saved = false;
 
     CombinationState(const std::filesystem::path& root, std::span<const ModSource> sources)
-        : game_root(root), mods(sources), loaded(sources.size()) {}
+        : game_root(root), mods(sources) {}
 };
 
 std::wstring field_label(const RuleField& field) {
@@ -316,57 +326,67 @@ void refresh_sources(HWND window, const CombinationState& state,
     restore_source(right, select_order ? select_order : previous_order);
 }
 
-bool possible_choice(const RuleRow& row, std::wstring_view value) {
-    return row.base == value || std::ranges::any_of(row.contributions, [&](const auto& contribution) {
-        return contribution.value == value;
-    });
+std::wstring field_label(const XmlConflict& conflict) {
+    if (conflict.whole_file || conflict.field.empty())
+        return text(L"Ganze Datei", L"Whole file", L"Fichier entier", L"Intero file", L"Archivo completo");
+    const auto property = conflict.field.find(L"/@");
+    if (conflict.file.filename() == L"rules.xml" && property != std::wstring::npos) {
+        const auto node = conflict.field.rfind(L'/', property - 1);
+        const auto start = node == std::wstring::npos ? 0 : node + 1;
+        const auto element = conflict.field.substr(start, property - start);
+        if (element == L"COMMERCE_CAP" || element == L"FARMS_PER_CITY_BASE")
+            return field_label(RuleField{element, conflict.field.substr(property + 2)});
+    }
+    return conflict.field;
+}
+
+std::vector<std::filesystem::path> ordered_paths(const CombinationState& state) {
+    std::vector<std::filesystem::path> paths;
+    paths.reserve(state.order.size());
+    for (const auto index : state.order) paths.push_back(state.mods[index].directory);
+    return paths;
 }
 
 void recompute(CombinationState& state) {
-    std::vector<RulePatch> patches;
-    patches.reserve(state.order.size());
-    for (const auto index : state.order) patches.push_back(*state.loaded[index]);
-
-    if (patches.empty()) {
+    if (state.order.empty()) {
         state.preview = {};
         state.decisions.clear();
         return;
     }
-    const auto base = state.game_root / L"Data" / L"rules.xml";
-    auto preview = merge_rules(base, patches);
+    auto preview = merge_xml_combination(state.game_root, ordered_paths(state));
     auto decisions = state.decisions;
     std::erase_if(decisions, [&](const auto& entry) {
-        const auto row = std::ranges::find(preview.rows, entry.first, &RuleRow::field);
-        return row == preview.rows.end() || !row->conflict || !possible_choice(*row, entry.second);
+        const auto conflict = std::ranges::find(preview.conflicts, entry.first, &XmlConflict::key);
+        return conflict == preview.conflicts.end() ||
+            std::ranges::find(conflict->alternatives, entry.second, &XmlAlternative::key) == conflict->alternatives.end();
     });
-    if (!decisions.empty()) {
-        // Core only accepts decisions for conflicts. Validate before applying choices
-        // so an order change can safely invalidate a stale choice.
-        preview = merge_rules(base, patches, decisions);
-    }
     state.preview = std::move(preview);
     state.decisions = std::move(decisions);
 }
 
-std::wstring contribution_text(const CombinationState& state, const RuleContribution& contribution) {
-    return contribution.value + L"  \u2190  " + source_label(state, state.order.at(contribution.patch_index));
-}
-
-const RuleRow* selected_conflict(HWND dialog, const CombinationState& state) {
+const XmlConflict* selected_conflict(HWND dialog, const CombinationState& state) {
     const auto list = GetDlgItem(dialog, table);
     const auto selected = ListView_GetNextItem(list, -1, LVNI_SELECTED);
     if (selected < 0 || static_cast<std::size_t>(selected) >= state.conflicts.size()) return nullptr;
     const auto index = state.conflicts[selected];
-    return index < state.preview.rows.size() ? &state.preview.rows[index] : nullptr;
+    return index < state.preview.conflicts.size() ? &state.preview.conflicts[index] : nullptr;
 }
 
-std::vector<std::wstring> values_for(const RuleRow& row) {
-    std::vector values{row.base};
-    for (const auto& contribution : row.contributions) {
-        if (std::ranges::find(values, contribution.value) == values.end())
-            values.push_back(contribution.value);
+std::size_t result_index(const CombinationState& state, const XmlConflict& row) {
+    if (const auto selected = state.decisions.find(row.key); selected != state.decisions.end()) {
+        const auto value = std::ranges::find(row.alternatives, selected->second, &XmlAlternative::key);
+        if (value != row.alternatives.end())
+            return static_cast<std::size_t>(value - row.alternatives.begin());
     }
-    return values;
+    return row.proposed;
+}
+
+const ModMetadata* selected_description(HWND window, const CombinationState& state) {
+    auto selection = current_source(window, state.last_source_list);
+    if (!selection) selection = current_source(window, state.last_source_list == order ? available : order);
+    if (!selection || *selection >= state.mods.size()) return nullptr;
+    const auto& mod = state.mods[*selection].metadata;
+    return !mod.description.empty() || !mod.summary.empty() ? &mod : nullptr;
 }
 
 void refresh_buttons(HWND window, const CombinationState& state) {
@@ -377,26 +397,53 @@ void refresh_buttons(HWND window, const CombinationState& state) {
     EnableWindow(GetDlgItem(window, up), order_row > 0);
     EnableWindow(GetDlgItem(window, down),
                  order_row >= 0 && static_cast<std::size_t>(order_row + 1) < state.order.size());
-    EnableWindow(GetDlgItem(window, details), order_row != LB_ERR ||
-                 current_list_item(window, available) != LB_ERR);
-    const auto unresolved = state.conflicts.size() > state.decisions.size()
-        ? state.conflicts.size() - state.decisions.size() : 0;
-    EnableWindow(GetDlgItem(window, IDOK), state.order.size() >= 2 &&
+    EnableWindow(GetDlgItem(window, details), selected_description(window, state) != nullptr);
+    const auto total = state.preview.conflicts.size();
+    const auto unresolved = total - state.decisions.size();
+    EnableWindow(GetDlgItem(window, IDOK), state.order.size() >= 2 && !state.preview.files.empty() &&
                  !window_text(GetDlgItem(window, name_edit)).empty());
     std::wstring summary;
     if (state.order.size() < 2) {
-        summary = text(L"Wähle mindestens zwei Teilmods.", L"Choose at least two rule patches.", L"Choisissez au moins deux mods de règles.", L"Scegli almeno due mod di regole.", L"Elige al menos dos mods de reglas.");
+        summary = text(L"Wähle mindestens zwei Mods.", L"Choose at least two mods.", L"Choisissez au moins deux mods.", L"Scegli almeno due mod.", L"Elige al menos dos mods.");
+    } else if (state.preview.files.empty()) {
+        summary = text(L"Keine Änderungen gegenüber der Basis.", L"No changes from the base.",
+                       L"Aucun changement par rapport à la base.", L"Nessuna modifica rispetto alla base.",
+                       L"Sin cambios respecto a la base.");
     } else if (unresolved) {
-        summary = text(L"Speichern übernimmt offene Vorschläge.", L"Saving applies pending suggestions.",
-                       L"L’enregistrement applique les suggestions en attente.",
-                       L"Il salvataggio applica i suggerimenti in sospeso.",
-                       L"Al guardar se aplican las sugerencias pendientes.");
-    } else if (state.conflicts.empty()) {
+        summary = std::to_wstring(unresolved) +
+            text(L" automatisch beim Speichern.", L" to apply automatically on save.",
+                 L" à appliquer automatiquement à l’enregistrement.",
+                 L" da applicare automaticamente al salvataggio.",
+                 L" se aplicarán automáticamente al guardar.");
+    } else if (total == 0) {
         summary = text(L"Keine Konflikte", L"No conflicts", L"Aucun conflit", L"Nessun conflitto", L"Sin conflictos");
     } else {
         summary = text(L"Alle Konflikte entschieden", L"All conflicts resolved", L"Tous les conflits sont résolus", L"Tutti i conflitti sono risolti", L"Todos los conflictos están resueltos");
     }
     SetDlgItemTextW(window, status, summary.c_str());
+}
+
+void combo_item(HWND combo, const std::wstring& label) {
+    const auto item = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+    if (item == CB_ERR || item == CB_ERRSPACE) throw std::runtime_error("Could not populate the selection");
+}
+
+std::wstring cell_label(std::wstring_view value) {
+    std::wstring output(value.substr(0, 384));
+    for (auto& ch : output) if (ch == L'\n' || ch == L'\r' || ch == L'\t') ch = L' ';
+    if (value.size() > output.size()) output += L'…';
+    return output;
+}
+
+std::wstring alternative_label(const XmlConflict& row, std::size_t index) {
+    if (!row.whole_file) return row.alternatives.at(index).label;
+    if (!index) {
+        return row.has_original
+            ? text(L"Basisdatei", L"Base file", L"Fichier de base", L"File base", L"Archivo base")
+            : text(L"Keine Datei", L"No file", L"Aucun fichier", L"Nessun file", L"Sin archivo");
+    }
+    return std::wstring(text(L"Dateistand ", L"File version ", L"Version de fichier ",
+        L"Versione del file ", L"Versión de archivo ")) + std::to_wstring(index);
 }
 
 void refresh_history(HWND window, const CombinationState& state) {
@@ -408,25 +455,27 @@ void refresh_history(HWND window, const CombinationState& state) {
         SetDlgItemTextW(window, history, L"");
         return;
     }
+    const auto original = text(L"Basiswert", L"Base value", L"Valeur de base", L"Valore base", L"Valor base");
+    const auto automatic = text(L"Automatisch", L"Automatic", L"Automatique", L"Automatico", L"Automático");
+    combo_item(combo, std::wstring(automatic) + L" — " + cell_label(alternative_label(*row, row->proposed)));
     std::wstring breakdown;
-    for (const auto& entry : row->contributions) {
+    for (std::size_t index = 0; index < row->alternatives.size(); ++index) {
+        const auto& alternative = row->alternatives[index];
+        const auto description = alternative_label(*row, index);
+        auto label = cell_label(description);
+        if (!index && !row->whole_file) label = std::wstring(original) + L" — " + label;
+        combo_item(combo, label);
         if (!breakdown.empty()) breakdown += L"\r\n";
-        breakdown += contribution_text(state, entry);
+        if (!index && !row->whole_file) breakdown += std::wstring(original) + L" — ";
+        breakdown += with_crlf(description);
+        for (const auto source : alternative.sources)
+            breakdown += L"\r\n    • " + source_label(state, state.order.at(source));
     }
+    const auto selected = state.decisions.contains(row->key) ? result_index(state, *row) + 1 : 0;
+    SendMessageW(combo, CB_SETCURSEL, selected, 0);
     SetDlgItemTextW(window, history, breakdown.c_str());
-    const auto values = values_for(*row);
-    const auto confirmed = state.decisions.contains(row->field);
-    for (std::size_t index = 0; index < values.size(); ++index) {
-        auto label = values[index];
-        if (!index) label += text(L"  (Original)", L"  (Original)", L"  (Origine)", L"  (Originale)", L"  (Original)");
-        if (values[index] == row->result && !confirmed)
-            label += text(L"  (Vorschlag)", L"  (Suggested)", L"  (Suggestion)", L"  (Suggerito)", L"  (Sugerencia)");
-        const auto item = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
-        if (item != CB_ERR && item != CB_ERRSPACE) {
-            SendMessageW(combo, CB_SETITEMDATA, item, static_cast<LPARAM>(index));
-            if (values[index] == row->result) SendMessageW(combo, CB_SETCURSEL, item, 0);
-        }
-    }
+    SendDlgItemMessageW(window, history, EM_SETSEL, 0, 0);
+    SendDlgItemMessageW(window, history, EM_SCROLLCARET, 0, 0);
 }
 
 void table_column(HWND table_window, int column, const wchar_t* title) {
@@ -447,23 +496,79 @@ void table_cell(HWND table_window, int column, int row, std::wstring& text) {
     SendMessageW(table_window, command, column == 0 ? 0 : row, reinterpret_cast<LPARAM>(&data));
 }
 
-void refresh_table(HWND window, CombinationState& state, const std::optional<RuleField>& preserve) {
+bool contains_text(std::wstring_view value, std::wstring_view query) {
+    return query.empty() || (!value.empty() && FindNLSStringEx(LOCALE_NAME_INVARIANT,
+        FIND_FROMSTART | NORM_IGNORECASE, value.data(), static_cast<int>(value.size()), query.data(),
+        static_cast<int>(query.size()), nullptr, nullptr, nullptr, 0) >= 0);
+}
+
+std::vector<std::wstring> conflict_files(const XmlCombination& preview) {
+    std::vector<std::wstring> files;
+    for (const auto& row : preview.conflicts) files.push_back(row.file.generic_wstring());
+    std::ranges::sort(files);
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    return files;
+}
+
+void refresh_files(HWND window, CombinationState& state) {
+    const auto combo = GetDlgItem(window, file_filter);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    combo_item(combo, text(L"Alle Dateien", L"All files", L"Tous les fichiers", L"Tutti i file", L"Todos los archivos"));
+    state.files = conflict_files(state.preview);
+    std::size_t selected = 0;
+    for (std::size_t index = 0; index < state.files.size(); ++index) {
+        combo_item(combo, state.files[index]);
+        if (state.files[index] == state.file) selected = index + 1;
+    }
+    if (!selected) state.file.clear();
+    SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    EnableWindow(combo, !state.files.empty());
+}
+
+std::wstring selected_key(HWND window, const CombinationState& state) {
+    if (const auto* row = selected_conflict(window, state)) return row->key;
+    return {};
+}
+
+void refresh_table(HWND window, CombinationState& state, std::wstring_view preserve) {
     auto list = GetDlgItem(window, table);
+    state.refreshing_table = true;
+    SendMessageW(list, WM_SETREDRAW, FALSE, 0);
+    struct Finish {
+        HWND list;
+        bool& refreshing;
+        ~Finish() {
+            refreshing = false;
+            SendMessageW(list, WM_SETREDRAW, TRUE, 0);
+            InvalidateRect(list, nullptr, TRUE);
+        }
+    } finish{list, state.refreshing_table};
     state.conflicts.clear();
     ListView_DeleteAllItems(list);
     int new_selection = 0;
-    for (std::size_t index = 0; index < state.preview.rows.size(); ++index) {
-        const auto& row = state.preview.rows[index];
-        if (!row.conflict) continue;
+    const auto query = window_text(GetDlgItem(window, search_edit));
+    const bool only_open = IsDlgButtonChecked(window, open_only) == BST_CHECKED;
+    for (std::size_t index = 0; index < state.preview.conflicts.size(); ++index) {
+        const auto& row = state.preview.conflicts[index];
+        auto file = row.file.generic_wstring();
+        if (!state.file.empty() && file != state.file) continue;
+        const auto preset = state.decisions.contains(row.key);
+        if (only_open && preset) continue;
+        auto field = field_label(row);
+        if (!contains_text(field, query) && !contains_text(file, query) && !contains_text(row.field, query))
+            continue;
         const auto view_index = static_cast<int>(state.conflicts.size());
         state.conflicts.push_back(index);
-        if (preserve && row.field == *preserve) new_selection = view_index;
-        auto result = row.result;
-        if (!state.decisions.contains(row.field)) result += text(L"  (Vorschlag)", L"  (Suggested)", L"  (Suggestion)", L"  (Suggerito)", L"  (Sugerencia)");
-        std::array cells{field_label(row.field), row.base, std::move(result)};
+        if (row.key == preserve) new_selection = view_index;
+        auto result = cell_label(alternative_label(row, result_index(state, row)));
+        if (!preset) result += L"  (Auto)";
+        std::array cells{std::move(file), std::move(field), cell_label(alternative_label(row, 0)), std::move(result)};
         for (int column = 0; column < static_cast<int>(cells.size()); ++column)
             table_cell(list, column, view_index, cells[column]);
     }
+    const auto heading = std::wstring(text(L"Konflikte", L"Conflicts", L"Conflits", L"Conflitti", L"Conflictos")) +
+        L"  " + std::to_wstring(state.conflicts.size()) + L" / " + std::to_wstring(state.preview.conflicts.size());
+    SetDlgItemTextW(window, conflict_title, heading.c_str());
     if (!state.conflicts.empty()) {
         ListView_SetItemState(list, new_selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_EnsureVisible(list, new_selection, FALSE);
@@ -473,10 +578,10 @@ void refresh_table(HWND window, CombinationState& state, const std::optional<Rul
 }
 
 void update_preview(HWND window, CombinationState& state, std::optional<std::size_t> selection) {
-    const auto old_row = selected_conflict(window, state);
-    const auto old_field = old_row ? std::optional{old_row->field} : std::nullopt;
+    const auto old_field = selected_key(window, state);
     recompute(state);
     refresh_sources(window, state, selection);
+    refresh_files(window, state);
     refresh_table(window, state, old_field);
 }
 
@@ -630,9 +735,7 @@ void choose_value(HWND window, CombinationState& state) {
 }
 
 void show_selected_details(HWND window, const CombinationState& state) {
-    auto selected = current_source(window, state.last_source_list);
-    if (!selected) selected = current_source(window, state.last_source_list == order ? available : order);
-    if (selected && *selected < state.mods.size()) show_details_dialog(window, state.mods[*selected].metadata);
+    if (const auto* mod = selected_description(window, state)) show_details_dialog(window, *mod);
 }
 
 void save(HWND window, CombinationState& state) {

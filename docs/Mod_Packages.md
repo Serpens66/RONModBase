@@ -51,7 +51,7 @@ For a useful comparison, supply the additional gameplay inputs present in the se
 
 The comparison detects missing or extra networked packages, versions, mode disagreements, selected order, dependency contracts, changed package files and the declared session inputs. It reports differences in both directions. Result codes are `0` for a match, `2` for a difference and `1` for invalid input or an I/O failure. Unsynchronized UI preferences and client-side package versions do not change the networked package fingerprint. Put gameplay changes and optional cosmetic changes in separate packages if you want to vary the cosmetics independently. Review entries that overlap across client-side and networked packages.
 
-In-game Mod Details shows metadata for packages discovered by the additive feature. The package tool compares explicit selections and final artifacts independently of game mode. [Engine observation](Mod_Observation.md) also records confirmed file use and can associate those observations with a native save or replay.
+The Workshop Mod Details button shows the extended description and falls back to the description in a normal `info.xml`. The package tool compares explicit selections and final artifacts independently of game mode. [Engine observation](Mod_Observation.md) also records confirmed file use and can associate those observations with a native save or replay.
 
 ### Exchange fingerprints in a multiplayer lobby
 
