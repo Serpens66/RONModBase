@@ -1,0 +1,89 @@
+#include "fixes/plugin_support.hpp"
+#include "mods/artifact_sidecar.hpp"
+#include "mods/runtime_observation.hpp"
+#include <RoNFixes/feature_status.h>
+
+#pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
+#pragma comment(linker, "/EXPORT:RoNFixesPluginReadModEventV1=_RoNFixesPluginReadModEventV1@16")
+
+namespace rf::mod_observation {
+ModuleCheck check(const BuildIdentity& identity);
+std::vector<HookRequest> hooks(const BuildIdentity& identity);
+}
+
+namespace rf::additive_mods {
+ModuleCheck check(const BuildIdentity& identity);
+std::vector<HookRequest> hooks(const BuildIdentity& identity);
+}
+
+namespace {
+constexpr char plugin_id[] = "mod_content";
+bool observation{};
+bool additive_rules{};
+
+std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
+    return rf::plugin_support::prepare(host, [](const auto& api) {
+        if (!api.feature_enabled) return static_cast<std::uint32_t>(rf::Status::invalid_request);
+        if (api.feature_enabled(api.context, "mod_observation")) {
+            const auto result = rf::plugin_support::prepare_fix(api, "mod_observation",
+                rf::mod_observation::check, rf::mod_observation::hooks);
+            if (result != rf::plugin_support::success) return result;
+            observation = true;
+        }
+        if (api.feature_enabled(api.context, "additive_mods")) {
+            const auto result = rf::plugin_support::prepare_fix(api, "additive_mods",
+                rf::additive_mods::check, rf::additive_mods::hooks);
+            if (result != rf::plugin_support::success) return result;
+            additive_rules = true;
+        }
+        return rf::plugin_support::success;
+    });
+}
+
+std::uint32_t __stdcall start(const RoNFixesPluginHostV1* host) noexcept {
+    if (!observation) return rf::plugin_support::success;
+    try {
+        rf::mods::initialize_mod_observation(std::filesystem::path(host->game_exe).parent_path());
+        if (host->artifact_mapping) {
+            try {
+                if (!rf::mods::bind_artifact_outbox(rf::plugin_support::duplicate_mapping(host->artifact_mapping)))
+                    rf::runtime_event("MODARTIFACT outbox unavailable");
+            } catch (const std::exception&) {
+                rf::runtime_event("MODARTIFACT outbox unavailable");
+            }
+        }
+        return rf::plugin_support::success;
+    } catch (const std::exception& error) {
+        rf::runtime_event(error.what());
+        return static_cast<std::uint32_t>(rf::Status::internal_error);
+    } catch (...) {
+        return static_cast<std::uint32_t>(rf::Status::internal_error);
+    }
+}
+
+std::uint32_t __stdcall status(const char* id) noexcept {
+    const std::string_view name(id);
+    if (name == "mod_observation") return observation ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
+    if (name == "additive_mods") return additive_rules ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
+    return RF_FEATURE_UNKNOWN;
+}
+
+void __stdcall abort_preparation() noexcept {
+    rf::mods::unbind_artifact_outbox();
+    rf::mods::abort_mod_observation();
+    observation = false;
+    additive_rules = false;
+}
+
+constexpr RoNFixesPluginV1 plugin{
+    sizeof(RoNFixesPluginV1), plugin_id, "1.0.0", 0, nullptr, nullptr, prepare, start, status, abort_preparation
+};
+}
+
+extern "C" const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) { return &plugin; }
+
+extern "C" std::uint32_t __stdcall RoNFixesPluginReadModEventV1(std::uint64_t after, RoNFixesModEventV1* event,
+                                                            std::uint32_t size) noexcept {
+    if (!observation) return RF_MOD_EVENT_UNAVAILABLE;
+    return rf::mods::read_mod_event(after, event, size);
+}

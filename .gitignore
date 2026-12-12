@@ -1,0 +1,13 @@
+/build/
+/out/
+/logs/
+/third_party/.cache/
+__pycache__/
+*.user
+/.vs/
+/CMakeUserPresets.json
+*.exe
+*.dll
+*.pdb
+*.dmp
+*.log

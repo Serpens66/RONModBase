@@ -1,0 +1,132 @@
+#include "api.hpp"
+#include "features.hpp"
+#include "module.hpp"
+#include "platform.hpp"
+#include "plugins.hpp"
+#include <RoNFixes/camera_zoom.h>
+#include <RoNFixes/mod_events.h>
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <cstring>
+namespace {
+std::mutex initialization_mutex;
+std::atomic<bool> initialized{false};
+rf::FeatureSnapshot published_features;
+rf::NativePlugins* active_plugins{};
+RoNFixesReadModEventV1Fn read_mod_event{};
+#ifdef RONFIXES_TEST_HOST
+DWORD WINAPI probe_destination() { return 77; }
+bool is_fixture(HMODULE host) {
+    auto marker=GetProcAddress(host,"RoNFixesFixtureMarker");
+    return marker && reinterpret_cast<DWORD (WINAPI*)()>(marker)()==0x46585231;
+}
+#endif
+}
+extern "C" std::uint32_t WINAPI RoNFixesQueryFeatureV1(const char* id, std::uint32_t length) noexcept {
+    if (!id || length == 0 || length > RONFIXES_FEATURE_ID_MAX_BYTES) return RF_FEATURE_INVALID_ARGUMENT;
+    const std::string_view name(id, length);
+    if (!rf::valid_feature_id(name)) return RF_FEATURE_INVALID_ARGUMENT;
+    if (!initialized.load(std::memory_order_acquire)) return RF_FEATURE_NOT_READY;
+    return active_plugins->status(name, published_features.status(name));
+}
+
+extern "C" std::uint32_t WINAPI RoNFixesRequestCameraZoomV1(std::uint32_t extra_steps) noexcept {
+    if (extra_steps != 1) return RF_FEATURE_INVALID_ARGUMENT;
+    constexpr std::string_view camera_feature = "farther_zoom";
+    return RoNFixesQueryFeatureV1(camera_feature.data(), static_cast<std::uint32_t>(camera_feature.size()));
+}
+
+extern "C" std::uint32_t WINAPI RoNFixesReadModEventV1(std::uint64_t after, RoNFixesModEventV1* event,
+                                                        std::uint32_t size) noexcept {
+    if (!initialized.load(std::memory_order_acquire) ||
+        published_features.status("mod_observation") != RF_FEATURE_ACTIVE || !read_mod_event)
+        return RF_MOD_EVENT_UNAVAILABLE;
+    return read_mod_event(after, event, size);
+}
+
+extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
+    try {
+        if(!opaque) return static_cast<DWORD>(rf::Status::invalid_request);
+        const auto& request=*static_cast<const rf::BootstrapRequest*>(opaque);
+        const bool with_outbox = request.version == rf::abi_version && request.size == sizeof(request);
+        const bool without_outbox = request.version == rf::abi_without_artifact_outbox
+            && request.size == offsetof(rf::BootstrapRequest, artifact_mapping);
+        if(request.magic!=rf::bootstrap_magic || (!with_outbox && !without_outbox)
+            || request.config_path[0]==0 || request.log_path[0]==0
+            || !std::ranges::any_of(request.config_path,[](wchar_t c){return c==0;})
+            || !std::ranges::any_of(request.log_path,[](wchar_t c){return c==0;})) return static_cast<DWORD>(rf::Status::invalid_request);
+        std::scoped_lock lock(initialization_mutex);
+        if(initialized.load(std::memory_order_relaxed)) return static_cast<DWORD>(rf::Status::ok);
+        rf::Log log(request.log_path);
+        rf::configure_runtime_log(request.log_path);
+        log.write("RONModBase 0.1.0; "+rf::environment_description());
+        const std::filesystem::path path = rf::module_path();
+        auto identity=rf::inspect_binary(path);
+        log.write("Host="+rf::utf8(path.wstring())+" SHA256="+identity.sha256+" GUID="+identity.guid+" age="+std::to_string(identity.age));
+        auto host=GetModuleHandleW(nullptr);
+        HMODULE self{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&RoNFixesInitialize), &self)) return static_cast<DWORD>(rf::Status::internal_error);
+#ifdef RONFIXES_TEST_HOST
+        constexpr bool fixture = true;
+        if(!is_fixture(host)) { log.write("Refused: probe DLL accepts only its compiled fixture marker"); return static_cast<DWORD>(rf::Status::unsupported_build); }
+#else
+        constexpr bool fixture = false;
+        if(!rf::is_ee2024(identity)) { log.write("Refused: unsupported executable identity"); return static_cast<DWORD>(rf::Status::unsupported_build); }
+#endif
+        rf::Config config;
+        try { config=rf::load_config(request.config_path); }
+        catch(const std::exception& ex) { log.write(std::string("Configuration rejected: ")+ex.what()); return static_cast<DWORD>(rf::Status::configuration_error); }
+        rf::FeatureSnapshot features(config);
+        rf::Handle restart_channel(reinterpret_cast<HANDLE>(request.restart_mapping));
+        rf::Handle artifact_channel(with_outbox ? reinterpret_cast<HANDLE>(request.artifact_mapping) : nullptr);
+        const auto shipped_plugins = std::filesystem::path(rf::module_path(self)).parent_path() / L"plugins";
+        auto plugins = std::make_unique<rf::NativePlugins>(path, request.config_path, shipped_plugins,
+            request.log_path, reinterpret_cast<std::uintptr_t>(restart_channel.get()),
+            reinterpret_cast<std::uintptr_t>(artifact_channel.get()));
+#ifdef RONFIXES_TEST_HOST
+        auto target=GetProcAddress(host,"RoNFixesFixtureTarget");
+        if(!target) return static_cast<DWORD>(rf::Status::unsupported_build);
+        const auto pointer=reinterpret_cast<std::uint8_t*>(target);
+        const std::vector<std::uint8_t> expected{0xb8,0x07,0,0,0,0xc3};
+        const std::string_view probe_feature = config.enabled("multiplayer_search_recovery")
+            ? "multiplayer_search_recovery" : config.enabled("farther_zoom") ? "farther_zoom" : "";
+        features.set("farther_zoom", config.enabled("farther_zoom") ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF);
+        features.set("multiplayer_search_recovery", config.enabled("multiplayer_search_recovery") ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF);
+        features.set("multiplayer_search_failure", config.enabled("multiplayer_search_recovery") ? RF_FEATURE_ACTIVE_VIA_BUNDLE : RF_FEATURE_OFF);
+        if (!probe_feature.empty()) {
+            rf::HookRequest probe{"fixture_target",static_cast<std::uint32_t>(pointer-reinterpret_cast<std::uint8_t*>(host)),expected,rf::HookKind::inline_hook,reinterpret_cast<void*>(probe_destination)};
+            probe.feature_id = probe_feature;
+            plugins->queue(host, std::move(probe));
+        }
+#endif
+        try { plugins->prepare(config, features, log, fixture); }
+        catch (const std::exception& ex) {
+            log.write(std::string("Plugin preflight rejected: ") + ex.what());
+            return static_cast<DWORD>(rf::Status::plugin_error);
+        }
+        try { plugins->start(log); }
+        catch (const std::exception& ex) {
+            log.write(std::string("Plugin startup rejected: ") + ex.what());
+            return static_cast<DWORD>(rf::Status::plugin_error);
+        }
+        HMODULE pinned{};
+        if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&RoNFixesInitialize),&pinned)) return static_cast<DWORD>(rf::Status::internal_error);
+        read_mod_event = reinterpret_cast<RoNFixesReadModEventV1Fn>(
+            plugins->find_export("mod_content", "RoNFixesPluginReadModEventV1"));
+        plugins->retain();
+        active_plugins = plugins.release();
+        published_features = std::move(features);
+        initialized.store(true, std::memory_order_release);
+        return static_cast<DWORD>(rf::Status::ok);
+    } catch(const std::exception& ex) {
+        OutputDebugStringA(ex.what()); return static_cast<DWORD>(rf::Status::internal_error);
+    } catch(...) { return static_cast<DWORD>(rf::Status::internal_error); }
+}
+BOOL WINAPI DllMain(HINSTANCE module,DWORD reason,LPVOID) {
+    if(reason==DLL_PROCESS_ATTACH) DisableThreadLibraryCalls(module);
+    return TRUE;
+}

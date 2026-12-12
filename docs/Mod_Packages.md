@@ -1,0 +1,128 @@
+[English](#english) · [Deutsch](#deutsch)
+
+<a name="english"></a>
+
+# RONModBase mod packages
+
+Keep the native package structure and native `info.xml` wherever the game expects it. Put `ronfixes-info.xml` at the package root for RONModBase metadata. This file carries the same conventions for Workshop and local copies. It does not choose which files the engine will load. See the [package examples](../examples/mod-packages/) and [additive rules](Additive_Mods.md).
+
+### Manifest
+
+~~~xml
+<ROOT format="2">
+  <INFO id="example.more_farms" name="More farms" version="1.0.0"
+        description="Seven farms per city." networkMode="1"/>
+  <AFFECTS>
+    <CONTEXT id="quick-battle"/>
+    <CONTEXT id="campaign.ctw"/>
+  </AFFECTS>
+  <DEPENDENCIES>
+    <MOD id="example.base_rules" minimumVersion="1.0.0" maximumVersion="2.0.0"/>
+  </DEPENDENCIES>
+</ROOT>
+~~~
+
+- `id` is a stable lowercase ASCII identifier. Start with a letter. Digits, dots, underscores and hyphens are allowed. Use a creator or organisation prefix. `version` is SemVer. The workshop item and a local copy may carry the same ID. Select one copy at a time.
+- `networkMode="0"` declares a local presentation mod. It may be absent or have a different version on another peer. `networkMode="1"` declares content that all participants need. The mode is required. A disagreement about the same ID's mode is reported even when the version matches.
+- `AFFECTS` describes the areas a mod is intended to change. Examples include `quick-battle`, `multiplayer`, `scenario`, `editor`, `campaign`, `campaign.ctw`, `save` and `replay`. Authors can add their own IDs. The tags never permit or block a mode, assign load order or promise compatibility.
+- `DEPENDENCIES` is optional. Each `MOD` identifies a package and can give inclusive version bounds. A client-side dependency can vary within those bounds. A dependency does not move a package up or down the selected order.
+- `INFO` also accepts `author`, `workshopId` (a positive decimal item ID) and `website`. An optional formatted `DESCRIPTION` supports the tags documented for additive mods.
+
+### Inspect, compare and archive
+
+Run `RONModBaseMods.exe` next to the installed RONModBase launcher. Give it only the packages selected for the configuration you want to inspect, in the intended order. It reads files on disk, validates dependencies and reports overlapping relative paths. Its ordered package snapshot represents those explicit inputs. The program does not infer a live game's active package list or asset winner.
+
+~~~powershell
+.\RONModBaseMods.exe inspect .\mods\MoreFarms --context quick-battle
+.\RONModBaseMods.exe capture .\match.ronmods .\mods\MoreFarms --context multiplayer
+.\RONModBaseMods.exe compare .\match.ronmods .\peer.ronmods
+~~~
+
+`RONModBaseMods.exe fingerprint .\match.ronmods` prints a versioned digest of the declared gameplay inputs. This is the transport-independent value for a peer exchange. Local-only packages and the separate save/replay attachment are excluded.
+
+Pass several peer snapshots to `compare` for one report. Each report section identifies its peer, and any gameplay difference makes the command return 2.
+
+For a useful comparison, supply the additional gameplay inputs present in the session:
+
+- `--file LOGICAL_NAME FILE` records the SHA-256 of a selected scenario, BHS script or resolved rule file. Use the same slash-separated logical name on each machine.
+- `--setting ID VALUE` records a synchronized gameplay option using the same stable ID and canonical value on each peer. Keep local preferences outside the snapshot.
+- `--feature ID CONTRACT` records a relevant active RONModBase or external feature and the version of its behavior contract. The status API can tell a native mod what RONModBase installed locally.
+- `--artifact FILE` binds the snapshot to the final save or replay file. `verify-artifact SNAPSHOT FILE` checks that association. Capture after the game finishes writing the artifact. The tool holds the file open against concurrent writes and renames while hashing it, leaves its contents intact and creates an immutable sidecar at the path you supply to `capture`.
+
+The comparison detects missing or extra networked packages, versions, mode disagreements, selected order, dependency contracts, changed package files and the declared session inputs. It reports differences in both directions. Result codes are `0` for a match, `2` for a difference and `1` for invalid input or an I/O failure. Unsynchronized UI preferences and client-side package versions do not change the networked package fingerprint. Put gameplay changes and optional cosmetic changes in separate packages if you want to vary the cosmetics independently. Review entries that overlap across client-side and networked packages.
+
+In-game Mod Details shows metadata for packages discovered by the additive feature. The package tool compares explicit selections and final artifacts independently of game mode. [Engine observation](Mod_Observation.md) also records confirmed file use and can associate those observations with a native save or replay.
+
+### Exchange fingerprints in a multiplayer lobby
+
+The standard profile enables `multiplayer_fingerprint=true` for PlayFab lobbies on EE Steam build `14787288`. Other profiles can set it under `[fixes]`. RONModBase inventories declared `NetworkMode=1` packages from the local game mod folder and detected Workshop libraries at process startup. It includes the selected third-party DLLs that declare `NetworkMode=1`. Their IDs, versions, and content contribute to the installation fingerprint. Local presentation packages are outside this comparison.
+
+The lobby chat shows a local system message as soon as the SDK reports a different installation fingerprint. Match the required mod versions, restart RoN and rejoin. The launcher log lists the local package IDs and content digests for comparison. Missing confirmations have a separate message. A player may be using vanilla, an older RONModBase build, or a profile with this feature disabled. Rooms with such players can still start. A confirmed mismatch involving an actual game participant can hold the start.
+
+The session fingerprint also binds the game registry's activation and order of the declared gameplay packages. Vanilla scenario, script, save and Workshop transfer paths still run normally. The automatic fingerprint is scoped to the declared gameplay mods and their native registry state. Mods with extra synchronized files, settings or APIs can supply an optional `Match.ronmods` next to `Match.ini`. Use `--file LOGICAL_NAME FILE`, `--setting ID VALUE` or `--feature ID CONTRACT` when generating it, then use equivalent declarations on each participating client.
+
+For a fully participating roster the host publishes a proposal for the current challenge, roster and session fingerprint. Each client votes only after verifying its view. The host commits after all votes are visible and waits for every required participant to acknowledge the commit. The PlayFab properties carry the digests, nonces and votes. The engine's own Start, countdown and Quickmatch transitions remain in charge of the actual match. The start adapter checks the current agreement before those transitions and again before `Game::run`. The launcher distinguishes `network_entry=matched`, `network_entry=unconfirmed_peers` and `network_entry=rejected`. Direct LAN sessions and recovery of an already running game follow the original engine paths.
+
+### Start a native plugin
+
+A trusted, installed Win32 DLL can opt into the launcher's startup and managed reload. For a profile named `RONModBase.ini`, place `example.dll` in the `plugins` directory next to that INI and add the following section to the profile.
+
+~~~ini
+[plugins]
+example=true
+~~~
+
+Use the supplied `AllesAus.ini` as a starting point for an isolated plugin test. The `[plugins]` section selects the installed DLLs and `[fixes]` configures compatibility services and plugin options. Enable `game_restart=true` under `[fixes]` to reapply the same profile after Reload Assets. Keep the provider DLL and its configured ID together in the profile's `plugins` directory.
+
+Use the [V1 C header](../include/RoNFixes/plugins.h) and export the undecorated `RoNFixesGetPluginV1`. Its identifier must match the configured DLL name. Use lowercase ASCII letters, digits and underscores. Supply the plugin version and the same NetworkMode semantics as a data package. RONModBase records these declarations at startup.
+
+Keep the DLL entry point and the descriptor function free of game changes. During `prepare`, check the target build and submit each startup hook through `submit_hook`, supplying the loaded target image, RVA, complete expected bytes and callback. RONModBase copies the hook description and checks the combined plans for byte mismatches and overlaps. It installs the hooks centrally, then calls `start` while the game entry point is still suspended. Plugin callbacks and storage for the original trampoline must remain valid while the hook is active. The plugin stays loaded through process exit.
+
+Both stages return zero for success. When bootstrap fails, the host rolls back its hooks before calling the optional `abort` callback for plugin cleanup. The process is released only after all selected plugins start successfully.
+
+Use `feature_enabled` during a stage to read the resolved setting for a known fix ID. The [status API](Architecture.md#feature-status-api-v1) reports installed features after bootstrap. A plugin group's NetworkMode declares the impact its components can have. Peer compatibility can be checked offline by comparing snapshots.
+
+Set `required_feature` if the plugin needs an active RONModBase feature. An optional `exclusive_capability` reserves a service such as `extra_nation` for one provider. RONModBase rejects competing claims. A shared hook site needs one adapter that owns the site and defines the order of its callbacks. Use `submit_hook` so RONModBase can include your hook in overlap checks.
+
+### Prepare a native rules file
+
+Build a complete rules file from explicit fragments and a chosen base. Supply the packages in merge order. For an overlapping attribute the later fragment wins, and the tool prints the winning package ID and final value. The output path is explicit and existing different content is protected.
+
+~~~powershell
+.\RONModBaseMods.exe build-rules .\Vanilla\rules.xml .\MyPackage\Data\rules.xml .\mods\MoreFarms
+~~~
+
+Use the resulting `Data/rules.xml` as a normal RoN asset. The native package layout and how the game selects that package determine its use in each mode. The command can prepare the same data for a regular override package without relying on the existing additive Solo hook.
+
+<a name="deutsch"></a>
+
+# RONModBase-Modpakete
+
+Die native Paketstruktur und `info.xml` bleiben dort, wo das Spiel sie erwartet. RONModBase liest seine Metadaten aus `ronfixes-info.xml` im Paketstamm. Das Format gilt für lokale Ordner und Workshop-Kopien. Die Datei weist dem Spiel keine zusätzlichen Dateipfade zu. [Paketbeispiele](../examples/mod-packages/) · [Additive Regeln](Additive_Mods.md)
+
+- `id` ist eine dauerhafte ASCII-Kennung in Kleinbuchstaben, etwa `example.more_farms`. Nach dem ersten Buchstaben sind Ziffern, Punkte, Unterstriche und Bindestriche erlaubt. Lokale und abonnierte Kopien dürfen dieselbe ID tragen. Pro Auswahl ist eine Kopie zulässig. `version` verwendet SemVer.
+- `networkMode` ist Pflicht. `0` bedeutet rein lokal und erlaubt unterschiedliche Versionen je Teilnehmer. `1` bedeutet, dass alle Teilnehmer den wirksamen Inhalt brauchen. Unterschiedliche Modi derselben ID werden auch bei gleicher Version gemeldet.
+- `AFFECTS` beschreibt betroffene Bereiche wie Kampagne, CtW, Szenario, Editor, Multiplayer, Save oder Replay. Eigene Kennungen sind möglich. Diese Angaben verändern die Modauswahl des Spiels nicht und sperren keine Spielmodi.
+- `DEPENDENCIES` erlaubt optionale, inklusive Versionsgrenzen. Fehlende Pakete, Zyklen und ungültige Kombinationen meldet der Validator. Die angegebene Reihenfolge bleibt sichtbar und wird nicht automatisch umsortiert.
+
+## Prüfung und Austausch
+
+Mit `RONModBaseMods.exe inspect` prüfst du eine ausdrücklich ausgewählte Liste von Paketordnern und siehst überlappende Pfade. `capture` schreibt die Auswahl in eine lokale Snapshot-Datei. `compare` vergleicht zwei solcher Dateien und nennt Abweichungen. Die Beispielbefehle und Optionen stehen im [englischen Abschnitt](#inspect-compare-and-archive). Ein separat ausgewähltes BHS-Skript, wirksame Regeln, synchronisierte Host-Einstellungen und aktive Gameplay-Funktionen können als zusätzliche Eingaben erfasst werden.
+
+Mit `build-rules` lassen sich Regelfragmente vor dem Spielstart in eine vollständige native `Data/rules.xml` schreiben. So kann dieselbe Datei über die normale RoN-Paketauflösung genutzt werden. Der Befehl meldet Konflikte und schützt vorhandene Dateien mit anderem Inhalt.
+
+Mit `--artifact` lässt sich die Momentaufnahme an den fertig geschriebenen Spielstand oder Replay binden. `verify-artifact` prüft die Dateizuordnung. Die Snapshot-Datei liegt getrennt vom Spielstand. Der Vergleich wirkt auf die expliziten Eingaben. Die [Engine-Beobachtung](Mod_Observation.md) kann tatsächlich beobachtete Dateizugriffe automatisch einem Save oder Replay zuordnen.
+
+### Automatischer Lobby-Abgleich
+
+Das Standardprofil vergleicht in PlayFab-Lobbys deklarierte `NetworkMode=1`-Pakete und aktivierte native Drittanbieter-Plugins mit `NetworkMode=1`. Der Lobbychat meldet abweichende Versionen oder Inhalte. In diesem Fall gleiche die Pflichtmods ab und starte RoN neu. Eine fehlende RONModBase-Bestätigung erzeugt einen Hinweis. Gemischte Lobbys können weiterhin starten.
+
+Bei vollständig teilnehmenden Clients stimmt die Lobby vor dem Start über den aktuellen Fingerabdruck ab. Der berücksichtigt auch Aktivierung und Reihenfolge der deklarierten Pakete im Spiel. Eine gleichnamige `.ronmods`-Datei neben der Profil-INI ist für zusätzliche synchronisierte Inhalte optional. [Genauer Ablauf](#exchange-fingerprints-in-a-multiplayer-lobby)
+
+## Native Plugins
+
+Eine vertrauenswürdige Win32-DLL kann über `[plugins]` im Profil für den Spielstart und „Assets neu laden“ aktiviert werden. Bei `example=true` lädt RONModBase die Datei `plugins/example.dll` relativ zur verwendeten INI. Ein Plugin kann über `exclusive_capability` einen Dienst wie `extra_nation` für einen einzigen Anbieter reservieren. [V1-Header](../include/RoNFixes/plugins.h) · [Ablauf und Profilbeispiel](#start-a-native-plugin)
+
+Beim Vorbereiten prüft das Plugin seinen Zielbuild und reicht seine Start-Hooks über `submit_hook` ein. Der Host prüft alle Pläne gemeinsam auf Byteabweichungen und Überschneidungen. Dann installiert er die Hooks und ruft `start` auf. Bei einem Fehler nimmt der Host die Hooks vor dem optionalen Aufräumaufruf `abort` zurück. Erst nach erfolgreichem Bootstrap gibt der Launcher das Spiel frei.
+
+Verwende `AllesAus.ini` als Ausgangspunkt für einen isolierten Plugin-Test. Unter `[plugins]` wählst du installierte DLLs. `[fixes]` enthält die Einstellungen für Kompatibilitätsdienste und Plugins. Mit `game_restart=true` unter `[fixes]` behält „Assets neu laden“ das aktive Profil bei.

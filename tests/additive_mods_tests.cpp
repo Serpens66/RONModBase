@@ -1,0 +1,167 @@
+#include "fixes/additive_mods/rules.hpp"
+#include <windows.h>
+#include <array>
+#include <exception>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <thread>
+
+namespace fs = std::filesystem;
+using namespace rf::additive_mods;
+
+namespace {
+void verify(bool passed, const char* message) {
+    if (!passed) throw std::runtime_error(message);
+}
+
+template<class Work>
+void rejects(Work work, std::string_view message) {
+    try {
+        work();
+    } catch (const ContentError& error) {
+        verify(std::string_view(error.what()).find(message) != std::string_view::npos, error.what());
+        return;
+    }
+    throw std::runtime_error("Expected a validation failure");
+}
+
+std::string read(const fs::path& file) {
+    std::ifstream input(file, std::ios::binary);
+    verify(static_cast<bool>(input), "Could not read fixture");
+    return {std::istreambuf_iterator<char>(input), {}};
+}
+
+void fixture(const fs::path& file, std::string_view xml) {
+    std::ofstream output(file, std::ios::binary);
+    output.write(xml.data(), static_cast<std::streamsize>(xml.size()));
+    output.close();
+    verify(static_cast<bool>(output), "Could not create fixture");
+}
+
+class Fixtures {
+    fs::path root_;
+public:
+    Fixtures() {
+        const auto candidate = fs::temp_directory_path() /
+            (L"RoNFixes-additive-tests-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        verify(fs::create_directory(candidate), "Could not create fixture directory");
+        root_ = candidate;
+    }
+    ~Fixtures() {
+        std::error_code error;
+        fs::remove_all(root_, error);
+    }
+    fs::path operator/(const wchar_t* name) const { return root_ / name; }
+};
+}
+
+int main() try {
+    const Fixtures files;
+    const auto base = files / L"Vanilla Regeln.xml";
+    fixture(base, "<?xml version=\"1.0\"?><ROOT>\n<!--keep--><CONSTANTS>"
+                  "<COMMERCE_CAP entry0=\"70\" entry1=\"100\" entry2=\"150\"/>"
+                  "<FARMS_PER_CITY_BASE value=\"5\"/><DUP value=\"1\"/><DUP value=\"2\"/>"
+                  "</CONSTANTS><TECHBONUSES/><CATEGORIES id=\"a\"/><CATEGORIES id=\"b\"/></ROOT>");
+    constexpr std::array patches_xml = {
+        "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"80\"/></CONSTANTS></ROOT>",
+        "<ROOT><CONSTANTS><FARMS_PER_CITY_BASE value=\"7\"/></CONSTANTS></ROOT>",
+        "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"95\" entry1=\"115\"/></CONSTANTS></ROOT>",
+        "<ROOT><CONSTANTS><FARMS_PER_CITY_BASE value=\"7\"/></CONSTANTS></ROOT>",
+        "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"70\"/></CONSTANTS></ROOT>"};
+    std::vector<RulePatch> patches;
+    const auto patch_file = files / L"rules.patch.xml";
+    for (std::size_t n = 0; n < patches_xml.size(); ++n) {
+        fixture(patch_file, patches_xml[n]);
+        patches.push_back(load_rule_patch(patch_file, L"Mod " + std::to_wstring(n + 1)));
+    }
+    const auto single = merge_rules(base, std::span<const RulePatch>(patches).first(1));
+    verify(single.xml.find("entry0=\"80\" entry1=\"100\" entry2=\"150\"") != std::string::npos,
+           "A partial array lost unchanged values");
+    verify(single.xml.find("<!--keep-->") != std::string::npos && single.xml.find("<TECHBONUSES") != std::string::npos &&
+           single.xml.find("id=\"a\"") < single.xml.find("id=\"b\""), "Unexpected changes to base structure");
+    verify(single.xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n"), "Incorrect encoding");
+
+    const auto merged = merge_rules(base, patches);
+    verify(merged.rows.size() == 3 && merged.rows[0].conflict && merged.rows[0].result == L"70" &&
+           merged.rows[0].contributions.size() == 3 && merged.rows[0].contributions[2].patch_index == 4,
+           "Explicit vanilla reset and contributor ordering");
+    verify(!merged.rows[1].conflict && merged.rows[1].result == L"115", "Independent array entries collided");
+    verify(!merged.rows[2].conflict && merged.rows[2].contributions.size() == 2, "Equal assignments collided");
+    const RuleChoices choices{{{L"COMMERCE_CAP", L"entry0"}, L"80"}};
+    verify(merge_rules(base, patches, choices).rows[0].result == L"80", "Explicit resolution was ignored");
+    std::swap(patches.front(), patches.back());
+    verify(merge_rules(base, patches).rows[0].result == L"80" &&
+           merge_rules(base, patches, {{{L"COMMERCE_CAP", L"entry0"}, L"70"}}).rows[0].result == L"70",
+           "Reordered result or explicit vanilla choice was ignored");
+    verify(merged.xml == merge_rules(base, std::array{patches[4], patches[1], patches[2], patches[3], patches[0]}).xml,
+           "Identical inputs did not produce identical XML");
+
+    fixture(patch_file, "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"80\"/><COMMERCE_CAP entry1=\"120\"/></CONSTANTS></ROOT>");
+    verify(load_rule_patch(patch_file, L"Split attributes").changes.size() == 2,
+           "Distinct assignments to the same constant were rejected");
+    fixture(patch_file, "<ROOT><CONSTANTS><DUP value=\"3\"/></CONSTANTS></ROOT>");
+    rejects([&] { merge_rules(base, std::array{load_rule_patch(patch_file, L"Conflict")}); }, "ambiguous");
+    fixture(patch_file, "<ROOT><CONSTANTS><COMMERCE_CAP bogus=\"1\"/></CONSTANTS></ROOT>");
+    rejects([&] { merge_rules(base, std::array{load_rule_patch(patch_file, L"Unknown")}); }, "@bogus");
+    fixture(patch_file, "<ROOT><CONSTANTS><FARMS_PER_CITY_BASE value=\"6\"/><FARMS_PER_CITY_BASE value=\"7\"/></CONSTANTS></ROOT>");
+    rejects([&] { load_rule_patch(patch_file, L"Duplicate"); }, "duplicate");
+    fixture(patch_file, "<ROOT><CONSTANTS><FARMS_PER_CITY_BASE value=\"6\"></CONSTANTS></ROOT>");
+    rejects([&] { load_rule_patch(patch_file, L"Malformed"); }, "rules.patch.xml");
+    fixture(patch_file, "<!DOCTYPE ROOT [<!ENTITY x 'text'>]><ROOT><CONSTANTS/></ROOT>");
+    rejects([&] { load_rule_patch(patch_file, L"DTD"); }, "rules.patch.xml");
+
+    const auto info = files / L"ronfixes-info.xml";
+    fixture(info, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<ROOT format=\"2\"><INFO id=\"tester.rules\" networkMode=\"1\" name=\"Änderungen\" version=\"1.2.0\" description=\"Übersicht\"/>"
+        "<DESCRIPTION><H>Regeln</H><P>A<BR/><B>Fett</B></P><UL><LI><I>Öl</I></LI></UL><P>" +
+        std::string(4096, 'z') + "</P></DESCRIPTION></ROOT>");
+    const auto metadata = load_mod_metadata(info);
+    verify(metadata.name == L"Änderungen" && metadata.version == L"1.2.0" && metadata.summary == L"Übersicht",
+           "Unicode metadata failed");
+    bool heading = false, italic = false, bold = false, long_text = false;
+    std::wstring plain;
+    for (const auto& run : metadata.description) {
+        heading |= run.heading && run.text.find(L"Regeln") != std::wstring::npos;
+        italic |= run.italic && run.text.find(L"Öl") != std::wstring::npos;
+        bold |= run.bold && run.text.find(L"Fett") != std::wstring::npos;
+        long_text |= run.text.size() >= 4096;
+        plain += run.text;
+    }
+    verify(heading && italic && bold && long_text && plain.find(L"A\nFett") != std::wstring::npos &&
+           plain.find(L"\u2022 Öl") != std::wstring::npos, "Description formatting did not survive parsing");
+    fixture(info, "<ROOT format=\"2\"><INFO id=\"tester.rules\" networkMode=\"1\" name=\"Demo\" description=\"Fallback\" version=\"1.0.0\"/>"
+                  "<DESCRIPTION><INVALID/></DESCRIPTION></ROOT>");
+    const auto fallback = load_mod_metadata(info);
+    verify(fallback.description.size() == 1 && fallback.description[0].text == L"Fallback", "Missing summary fallback");
+
+    const auto cache = files / L"cache/rules.xml";
+    std::exception_ptr background_error;
+    std::jthread writer([&] {
+        try { write_immutable_content(cache, merged.xml); }
+        catch (...) { background_error = std::current_exception(); }
+    });
+    write_immutable_content(cache, merged.xml);
+    writer.join();
+    if (background_error) std::rethrow_exception(background_error);
+    rejects([&] { write_immutable_content(cache, single.xml); }, "immutable");
+    verify(read(cache) == merged.xml, "Cache content changed");
+
+    const auto mods = files / L"mods";
+    rejects([&] { save_combination(mods, L"Broken", "bad xml"); }, "rules.xml");
+    verify(!fs::exists(combination_path(mods, L"Broken")), "Incomplete combination was registered");
+    rejects([&] { save_combination(mods, L"../bad", single.xml); }, "valid combination name");
+    rejects([&] { combination_path(mods, std::wstring(60, L'€')); }, "179 UTF-8 bytes");
+    const auto result = save_combination(mods, L"Farmen & Handel", single.xml);
+    verify(read(result / L"Data/rules.xml") == single.xml, "Saved rules differ from the preview");
+    const auto manifest = read(result / L"info.xml");
+    verify(manifest.find("Farmen &amp; Handel") != std::string::npos &&
+           manifest.find("size=\"" + std::to_string(single.xml.size()) + "\"") != std::string::npos,
+           "Vanilla manifest is incomplete");
+    rejects([&] { save_combination(mods, L"Farmen & Handel", merged.xml); }, "already exists");
+    verify(read(result / L"Data/rules.xml") == single.xml, "Existing package was overwritten");
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

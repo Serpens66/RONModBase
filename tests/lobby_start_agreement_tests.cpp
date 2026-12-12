@@ -1,0 +1,154 @@
+#include "mods/lobby_start_agreement.hpp"
+#include <array>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+namespace fp = rf::mods::lobby_fingerprint;
+namespace start = rf::mods::lobby_start_agreement;
+using fp::Status;
+
+const std::string digest(64, 'b');
+const std::string fingerprint_property = "1:" + std::string(32, 'a') + ':' + digest;
+const std::array required{std::string("owner"), std::string("guest")};
+
+void check(bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+struct TestLobby {
+    fp::View view{"lobby", "owner", "owner", "", digest, {
+        {"owner", fingerprint_property}, {"guest", fingerprint_property}, {"observer", {}}}};
+    fp::Exchange host_fingerprints, guest_fingerprints;
+    start::Agreement host, guest;
+    std::optional<std::string> proposal;
+    std::array<start::Vote, 2> votes{{{"owner", {}}, {"guest", {}}}};
+    char next_nonce = '1';
+
+    start::Result owner(bool request = true) {
+        view.local = view.owner;
+        const auto fingerprints = host_fingerprints.poll(view, [] { return std::string(32, 'a'); });
+        return host.poll(view, fingerprints, required, proposal, votes, request,
+            [&] { return std::string(32, next_nonce++); });
+    }
+
+    start::Result participant(std::span<const std::string> participants = required) {
+        view.local = view.owner == "owner" ? "guest" : "owner";
+        const auto fingerprints = guest_fingerprints.poll(view, {});
+        return guest.poll(view, fingerprints, participants, proposal, votes, false, {});
+    }
+
+    void open() {
+        const auto result = owner();
+        check(result.status == Status::pending && result.propose && result.propose->starts_with("1:p:"),
+              "Only a current host request can open a proposal");
+        check(!participant().vote, "A local submission is not a guest-visible proposal");
+        proposal = result.propose;
+    }
+
+    void commit() {
+        votes[0].value = owner().vote;
+        votes[1].value = participant().vote;
+        const auto result = owner();
+        check(result.status == Status::pending && result.propose && result.propose->starts_with("1:c:"),
+              "Host commits only after unanimous readback");
+        check(participant().status == Status::pending, "Guest awaits the committed property");
+        proposal = result.propose;
+    }
+
+    void acknowledge() {
+        const auto host_ack = owner();
+        const auto guest_ack = participant();
+        check(host_ack.status == Status::pending && guest_ack.status == Status::pending &&
+              host_ack.vote && host_ack.vote == guest_ack.vote && host_ack.vote->starts_with("c:"),
+              "Every participant acknowledges its observed commit");
+        votes[0].value = host_ack.vote;
+        check(owner().status == Status::pending, "Host cannot launch before every guest reads the commit");
+        votes[1].value = guest_ack.vote;
+    }
+};
+
+void unanimous_readback() {
+    TestLobby lobby;
+    check(!lobby.owner(false).propose, "Lobby readiness by itself does not open a start");
+    lobby.open();
+    const auto host = lobby.owner();
+    const auto guest = lobby.participant();
+    check(host.status == Status::pending && guest.status == Status::pending &&
+              host.vote && host.vote == guest.vote,
+          "Host and guest vote for the identical bound proposal");
+    lobby.votes[0].value = host.vote;
+    check(!lobby.owner().propose, "No commit before the guest vote is visible");
+    lobby.votes[1].value = guest.vote;
+    const auto commit = lobby.owner();
+    check(commit.status == Status::pending && commit.propose && commit.propose->starts_with("1:c:"),
+          "Host needs committed readback before admission");
+    check(lobby.participant().status == Status::pending, "Guest cannot substitute its own start decision");
+    lobby.proposal = commit.propose;
+    lobby.acknowledge();
+    check(lobby.owner().status == Status::matched && lobby.participant().status == Status::matched,
+          "Independent start observations agree on unanimous current readback");
+    const std::array reverse_order{required[1], required[0]};
+    check(lobby.participant(reverse_order).status == Status::matched, "Participant order is canonical");
+    lobby.votes[1].value.reset();
+    check(lobby.owner().status == Status::pending && lobby.participant().status == Status::pending,
+          "A commit cannot substitute for a missing vote");
+}
+
+void cancelled_attempt() {
+    TestLobby lobby;
+    lobby.open();
+    lobby.commit();
+    lobby.acknowledge();
+    check(lobby.participant().status == Status::matched, "Guest observed the original commit");
+    const auto old_proposal = lobby.proposal;
+    const auto withdrawal = lobby.owner(false);
+    check(withdrawal.propose == "0" && withdrawal.status == Status::pending, "Host withdraws the old start");
+    lobby.proposal = withdrawal.propose;
+    check(lobby.participant().status == Status::pending, "Withdrawal retires the guest's observation");
+    lobby.proposal = old_proposal;
+    check(lobby.participant().status == Status::pending, "Delayed old commit cannot undo a withdrawal");
+    const auto newer = lobby.owner();
+    check(newer.propose && newer.propose != old_proposal && newer.propose->starts_with("1:p:"),
+          "Retry uses a fresh proposal");
+    lobby.proposal = newer.propose;
+    check(lobby.participant().vote != lobby.votes[1].value && lobby.owner().status == Status::pending,
+          "Previous votes cannot authorize a retry");
+}
+
+void invalidation() {
+    TestLobby lobby;
+    lobby.open();
+    lobby.commit();
+    lobby.acknowledge();
+    check(lobby.participant().status == Status::matched, "Guest has the original ready generation");
+    const std::array different_roster{required[0]};
+    check(lobby.guest.poll(lobby.view, {}, different_roster, lobby.proposal, lobby.votes, false, {}).status ==
+              Status::unknown,
+          "A roster change is observed even if SDK fingerprints are unavailable");
+    check(lobby.participant().status == Status::pending,
+          "A departed and rejoined participant cannot revive its previous approval");
+    const auto previous = lobby.proposal;
+    lobby.view.lobby = "new-lobby";
+    check(lobby.participant().status == Status::pending, "Prior lobby approvals cannot be replayed");
+    lobby.view.lobby = "lobby";
+    lobby.view.members[1].property = "1:" + std::string(32, 'a') + ':' + std::string(64, 'c');
+    const auto mismatch = lobby.owner();
+    check(mismatch.status == Status::mismatch && mismatch.propose == "0",
+          "Content mismatch revokes the host proposal");
+    lobby.view.members[1].property = fingerprint_property;
+    check(lobby.owner().propose != previous, "Restored content requires a new proposal");
+    lobby.view.owner = "guest";
+    check(lobby.participant().status == Status::pending, "Promoted guest cannot inherit prior owner's commit");
+}
+}
+
+int main() try {
+    unanimous_readback();
+    cancelled_attempt();
+    invalidation();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << "Lobby start agreement: " << error.what() << '\n';
+    return 1;
+}

@@ -1,0 +1,110 @@
+#include "mods/installed_packages.hpp"
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <windows.h>
+
+namespace {
+namespace fs = std::filesystem;
+using namespace rf::mods;
+
+void check(bool result, std::string_view message) {
+    if (!result) throw std::runtime_error(std::string(message));
+}
+
+template<class Action>
+void rejects(Action action, std::string_view expected) {
+    try { action(); }
+    catch (const std::exception& error) {
+        check(std::string_view(error.what()).contains(expected), error.what());
+        return;
+    }
+    throw std::runtime_error("Expected rejection: " + std::string(expected));
+}
+
+void write(const fs::path& file, std::string_view contents) {
+    fs::create_directories(file.parent_path());
+    std::ofstream out(file, std::ios::binary);
+    out << contents;
+    out.close();
+    check(bool(out), "Could not write fixture");
+}
+
+void manifest(const fs::path& package, std::string_view id, char mode, std::string_view dependency = {}) {
+    write(package / L"ronfixes-info.xml", "<ROOT format=\"2\"><INFO id=\"" + std::string(id) +
+        "\" name=\"Test\" description=\"Testing\" version=\"1.0.0\" networkMode=\"" + mode +
+        "\"/>" + std::string(dependency) + "</ROOT>");
+}
+
+struct Workspace {
+    const fs::path base = fs::temp_directory_path();
+    const fs::path directory = base / (L"ronfixes-installed-packages-" +
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    Workspace() { check(fs::create_directory(directory), "Could not create fixture directory"); }
+    ~Workspace() {
+        std::error_code error;
+        const auto absolute = fs::weakly_canonical(directory, error);
+        if (error || absolute.filename() != directory.filename()) return;
+        const auto expected = fs::weakly_canonical(base, error);
+        if (!error && absolute.parent_path() == expected) fs::remove_all(absolute, error);
+    }
+};
+}
+
+int main() try {
+    const Workspace workspace;
+    const auto mods = workspace.directory / L"one" / L"mods";
+    const auto workshop = workspace.directory / L"one" / L"workshop" / L"content" / L"287450";
+    const auto second_mods = workspace.directory / L"two" / L"mods";
+    const auto second_workshop = workspace.directory / L"two" / L"workshop" / L"content" / L"287450";
+    const auto empty = inspect_installed_packages(std::array{mods}, std::array{workshop});
+    check(empty.packages.empty() && empty.network_sha256.size() == 64,
+          "A discovered empty install has a legitimate fingerprint");
+
+    manifest(mods / L"a-zeta", "demo.zeta", '1');
+    write(mods / L"a-zeta" / L"Data" / L"rules.xml", "rules fixture");
+    manifest(workshop / L"80123" / L"Package", "demo.alpha", '1',
+             "<DEPENDENCIES><MOD id=\"demo.helper\"/></DEPENDENCIES>");
+    manifest(workshop / L"90123", "demo.helper", '0');
+    manifest(mods / L"local-presentation", "demo.skin", '0');
+    write(mods / L"vanilla-package" / L"info.xml", "Vanilla only");
+    manifest(workshop / L"old-download" / L"Package", "demo.uninstalled", '1');
+
+    const auto actual = inspect_installed_packages(std::array{mods, mods / L"."}, std::array{workshop});
+    check(actual.packages.size() == 3 && actual.packages[0].metadata.id == "demo.alpha" &&
+          actual.packages[1].metadata.id == "demo.helper" && actual.packages[2].metadata.id == "demo.zeta",
+          "Declared package IDs must be stable and ordered independent of disk");
+
+    manifest(second_mods / L"z-zeta", "demo.zeta", '1');
+    write(second_mods / L"z-zeta" / L"Data" / L"rules.xml", "rules fixture");
+    manifest(second_mods / L"a-alpha", "demo.alpha", '1',
+             "<DEPENDENCIES><MOD id=\"demo.helper\"/></DEPENDENCIES>");
+    manifest(second_workshop / L"7", "demo.helper", '0');
+    write(second_workshop / L"7" / L"art.tga", "another local-only payload");
+    const auto equivalent = inspect_installed_packages(std::array{second_mods}, std::array{second_workshop});
+    check(actual.network_sha256 == equivalent.network_sha256 && compare_package_sets(actual, equivalent).empty(),
+          "Installation location and mode-0 package differences do not affect the network digest");
+
+    write(second_mods / L"z-zeta" / L"Data" / L"rules.xml", "changed rules");
+    const auto changed = inspect_installed_packages(std::array{second_mods}, std::array{second_workshop});
+    check(actual.network_sha256 != changed.network_sha256,
+          "Changed bytes must change the network digest even under the same version");
+    rejects([&] { inspect_installed_packages(std::array{mods, second_mods}, std::array{workshop}); },
+            "Duplicate package ID");
+    rejects([&] { inspect_installed_packages(std::array{second_mods}, std::span<const fs::path>{}); },
+            "requires missing package demo.helper");
+
+    write(mods / L"invalid" / L"ronfixes-info.xml", "<ROOT/>");
+    rejects([&] { inspect_installed_packages(std::array{mods}, std::array{workshop}); }, "Invalid manifest");
+
+    const auto steamapps = workspace.directory / L"alternate" / L"steamapps";
+    const auto discovered = steam_workshop_roots(steamapps / L"common" / L"Rise of Nations");
+    check(!discovered.empty() && discovered.front() == (steamapps / L"workshop" / L"content" / L"287450"),
+          "Discover Workshop next to the library holding the selected game");
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << "Installed packages: " << error.what() << '\n';
+    return 1;
+}

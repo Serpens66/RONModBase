@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ROOT format="2">
+  <INFO id="ronfixes.example.presentation-overlay" name="Example Menu Overlay" version="1.0.0"
+        description="A generated tint for the main-menu overlay texture." author="RoNFixes" networkMode="0"/>
+  <AFFECTS>
+    <CONTEXT id="main_menu"/>
+  </AFFECTS>
+</ROOT>

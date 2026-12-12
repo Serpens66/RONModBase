@@ -1,0 +1,204 @@
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func fixture(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func appFixture(t *testing.T, library, id, name, directory string) string {
+	t.Helper()
+	steamapps := filepath.Join(library, "steamapps")
+	fixture(t, filepath.Join(steamapps, "appmanifest_"+id+".acf"), fmt.Sprintf(`"AppState" {
+		"appid" %q "name" %q "installdir" %q "buildid" "98765"
+	}`, id, name, directory))
+	return filepath.Join(steamapps, "common", directory)
+}
+
+func toolFixture(t *testing.T, directory, file, dependency string) {
+	t.Helper()
+	fixture(t, filepath.Join(directory, "proton"), "Steam Proton test stub")
+	fixture(t, filepath.Join(directory, file), fmt.Sprintf(`"manifest" {
+		"version" "2" "commandline" "/proton %%verb%%" "require_tool_appid" %q
+	}`, dependency))
+}
+
+func TestToolsAcrossLibraries(t *testing.T) {
+	steam, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture(t, filepath.Join(steam, "steamapps", "libraryfolders.vdf"), fmt.Sprintf(`"libraryfolders" {
+		// The second location can contain a runtime while Proton is installed elsewhere.
+		"1" { "path" %q "apps" { "1628350" "32768" } }
+	}`, other))
+	p10 := appFixture(t, steam, "3658110", "Proton 10.0", "Proton 10.0")
+	p11 := appFixture(t, steam, "4628710", "Proton 11.0", "Proton 11.0")
+	tool := appFixture(t, other, "1628350", "Steam Linux Runtime 3.0 (sniper)", "SteamLinuxRuntime_sniper")
+	toolFixture(t, p10, "toolmanifest.vdf", "1628350")
+	toolFixture(t, p11, "toolmanifest_x86_64.vdf", "4183110")
+	fixture(t, filepath.Join(tool, "_v2-entry-point"), "runtime test stub")
+	libraries, err := librariesFor(steam)
+	if err != nil || len(libraries) != 2 {
+		t.Fatalf("libraries: %v, %v", libraries, err)
+	}
+	pair, missing := resolveTools(installedApps(libraries), "")
+	if pair.proton != p10 || pair.runtime != tool || missing != "4183110" {
+		t.Fatalf("pair: %#v; missing: %q", pair, missing)
+	}
+	newRuntime := appFixture(t, other, "4183110", "Steam Linux Runtime 4.0", "SteamLinuxRuntime_4")
+	fixture(t, filepath.Join(newRuntime, "_v2-entry-point"), "new runtime test stub")
+	pair, missing = resolveTools(installedApps(libraries), "")
+	if pair.proton != p11 || pair.runtime != newRuntime || missing != "" {
+		t.Fatalf("newest installed pair: %#v; missing: %q", pair, missing)
+	}
+	fixture(t, filepath.Join(steam, "config", "config.vdf"), `"InstallConfigStore" {
+		"Software" { "Valve" { "Steam" { "CompatToolMapping" {
+			"287450" { "name" "proton_10" "config" "" }
+		}}}}
+	}`)
+	pair, _ = resolveTools(installedApps(libraries), configuredTool(steam))
+	if pair.proton != p10 || pair.runtime != tool {
+		t.Fatalf("configured pair: %#v", pair)
+	}
+}
+
+func TestToolManifestArchitectures(t *testing.T) {
+	path := t.TempDir()
+	toolFixture(t, path, "toolmanifest_runtime.vdf", "1628350")
+	if id := requiredRuntime(path); id != "1628350" {
+		t.Fatalf("Proton runtime manifest: %q", id)
+	}
+	toolFixture(t, path, "toolmanifest_x86_64.vdf", "4183110")
+	toolFixture(t, path, "toolmanifest_arm64.vdf", "4185400")
+	if id := requiredRuntime(path); id != "4183110" {
+		t.Fatalf("Proton x86-64 runtime manifest: %q", id)
+	}
+}
+
+func TestMissingTools(t *testing.T) {
+	steam := t.TempDir()
+	p := appFixture(t, steam, "3658110", "Proton 10.0", "Proton 10.0")
+	toolFixture(t, p, "toolmanifest.vdf", "1628350")
+	if pair, missing := resolveTools(installedApps([]string{steam}), ""); pair.proton != "" || missing != "1628350" {
+		t.Fatalf("pair: %#v; missing: %q", pair, missing)
+	}
+}
+
+func TestReleaseManifest(t *testing.T) {
+	root := t.TempDir()
+	manifest := filepath.Join(root, "manifest.json")
+	var fileEntries []string
+	for _, name := range []string{launcher, dll} {
+		fixture(t, filepath.Join(root, name), name)
+		fileEntries = append(fileEntries, fmt.Sprintf(`{"name":%q,"sha256":"%x"}`, name, sha256.Sum256([]byte(name))))
+	}
+	body := fmt.Sprintf(`{"game_sha256":%q,"files":[%s]}`, gameSHA256, strings.Join(fileEntries, ","))
+	fixture(t, manifest, body)
+	if err := verifyPackage(root); err != nil {
+		t.Fatal(err)
+	}
+	fixture(t, manifest, strings.Replace(body, launcher, "../"+launcher, 1))
+	if err := verifyPackage(root); err == nil {
+		t.Fatal("accepted package traversal")
+	}
+	fixture(t, manifest, body)
+	fixture(t, filepath.Join(root, dll), "damaged")
+	if err := verifyPackage(root); err == nil {
+		t.Fatal("accepted invalid DLL hash")
+	}
+}
+
+func TestGameHashMustMatchEvenWithCorrectBuild(t *testing.T) {
+	steam := t.TempDir()
+	game := appFixture(t, steam, appID, "Rise of Nations", "Rise of Nations")
+	manifest := filepath.Join(steam, "steamapps", "appmanifest_"+appID+".acf")
+	body, err := os.ReadFile(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture(t, manifest, strings.Replace(string(body), "98765", buildID, 1))
+	fixture(t, filepath.Join(game, gameEXE), "wrong game executable")
+	if _, err := verifiedGame(installedApps([]string{steam})); err == nil {
+		t.Fatal("accepted wrong game hash")
+	}
+}
+
+func TestCloneRetriesAndKeepsOriginal(t *testing.T) {
+	game, state := t.TempDir(), t.TempDir()
+	fixture(t, filepath.Join(game, gameEXE), "game executable")
+	fixture(t, filepath.Join(game, "steam_appid.txt"), "original install hint")
+	plan := launchPlan{game: game, state: state}
+	if _, err := gameCopy(plan, func(string) bool { return false }); err == nil {
+		t.Fatal("accepted a failed clone verification")
+	}
+	if _, err := os.Stat(filepath.Join(state, "game")); !os.IsNotExist(err) {
+		t.Fatalf("failed clone was published: %v", err)
+	}
+	verify := func(path string) bool {
+		return matchesHash(filepath.Join(path, gameEXE), fmt.Sprintf("%x", sha256.Sum256([]byte("game executable"))))
+	}
+	clone, err := gameCopy(plan, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{game: "original install hint", clone: appID + "\n"} {
+		got, err := os.ReadFile(filepath.Join(path, "steam_appid.txt"))
+		if err != nil || string(got) != want {
+			t.Fatalf("app id in %s: %q, %v", path, got, err)
+		}
+	}
+	if reused, err := gameCopy(plan, verify); err != nil || reused != clone {
+		t.Fatalf("reuse: %q, %v", reused, err)
+	}
+}
+
+func TestProtonArgumentsAndEnvironment(t *testing.T) {
+	plan := launchPlan{packageDir: "Pkg with spaces", profile: "selected.ini", steam: "steam", state: "state", tools: toolPair{proton: "Proton custom dir name", runtime: "Runtime"}}
+	args := launchArguments(plan, "game", "log", []string{"-example"})
+	if args[0] != filepath.Join("Runtime", "_v2-entry-point") || args[5] != filepath.Join(plan.packageDir, launcher) || args[11] != plan.profile || args[len(args)-1] != "-example" {
+		t.Fatalf("launch args: %#v", args)
+	}
+	env := launchEnv(plan, "game", []string{"WINEPREFIX=legacy", "STEAM_COMPAT_DATA_PATH=vanilla", "DISPLAY=:0"})
+	for _, value := range []string{"SteamAppId=" + appID, "STEAM_COMPAT_DATA_PATH=" + filepath.Join("state", "compatdata"), "DISPLAY=:0"} {
+		if !slices.Contains(env, value) {
+			t.Fatalf("environment missing %q in %#v", value, env)
+		}
+	}
+	if slices.Contains(env, "WINEPREFIX=legacy") || slices.Contains(env, "STEAM_COMPAT_DATA_PATH=vanilla") {
+		t.Fatalf("shared prefix inherited: %#v", env)
+	}
+}
+
+func TestNormalExitRequiresLauncherEvidence(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "launcher.log")
+	if reportedSuccess(72, log) || reportedSuccess(0, log) {
+		t.Fatal("accepted normal exit without evidence")
+	}
+	fixture(t, log, "APPLICATION_RELEASED\r\nAPPLICATION_EXIT=8008\r\n")
+	if !reportedSuccess(72, log) || !reportedSuccess(0, log) {
+		t.Fatal("rejected a confirmed normal exit")
+	}
+	fixture(t, log, "APPLICATION_RELEASED\r\nAPPLICATION_EXIT=125\r\n")
+	if reportedSuccess(0, log) {
+		t.Fatal("accepted a game failure masked by Proton's exit status")
+	}
+}

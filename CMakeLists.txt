@@ -1,0 +1,201 @@
+cmake_minimum_required(VERSION 3.28)
+project(RONModBase VERSION 0.1.0 LANGUAGES C CXX)
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
+  message(FATAL_ERROR "RONModBase requires MSVC targeting Win32; Linux runs the resulting PE32 package through Proton.")
+endif()
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_link_options(/INCREMENTAL:NO /PDBALTPATH:%_PDB%)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+set(CMAKE_PDB_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+include(FetchContent)
+# Full revisions also pin the instruction decoder; Zydis pins its Zycore submodule.
+FetchContent_Declare(Zydis GIT_REPOSITORY https://github.com/zyantific/zydis.git
+  GIT_TAG 569320ad3c4856da13b9dbf1f0d9e20bda63870e EXCLUDE_FROM_ALL)
+FetchContent_Declare(safetyhook GIT_REPOSITORY https://github.com/cursey/safetyhook.git
+  GIT_TAG 302d409419bf6c64b142093f44a32bc274865609 EXCLUDE_FROM_ALL)
+set(SAFETYHOOK_BUILD_TEST OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SAFETYHOOK_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_DOXYGEN OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(safetyhook)
+FetchContent_GetProperties(Zydis SOURCE_DIR ronmodbase_zydis_source)
+
+# The project uses headers, not named C++ modules. MSBuild's scanner writes
+# competing dependency files for source files with the same base name.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
+  src/game/ee2024/build.cpp src/hooks/manager.cpp src/fixes/additive_mods/rules.cpp
+  src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
+  src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp)
+target_include_directories(ronmodbase_sdk PUBLIC src include)
+target_link_libraries(ronmodbase_sdk PUBLIC safetyhook::safetyhook bcrypt ole32 oleaut32 comctl32)
+target_compile_definitions(ronmodbase_sdk PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_options(ronmodbase_sdk PUBLIC /W4 /permissive- /utf-8 /EHsc)
+
+add_library(RONModBase::SDK ALIAS ronmodbase_sdk)
+target_compile_features(ronmodbase_sdk PUBLIC cxx_std_23)
+set_target_properties(ronmodbase_sdk PROPERTIES
+  RONMODBASE_SAFETYHOOK_SOURCE "${safetyhook_SOURCE_DIR}"
+  RONMODBASE_ZYDIS_SOURCE "${ronmodbase_zydis_source}")
+function(ronmodbase_install_dependency_licenses)
+  get_target_property(safetyhook_source ronmodbase_sdk RONMODBASE_SAFETYHOOK_SOURCE)
+  get_target_property(zydis_source ronmodbase_sdk RONMODBASE_ZYDIS_SOURCE)
+  install(FILES "${safetyhook_source}/LICENSE" DESTINATION licenses RENAME SafetyHook-LICENSE)
+  install(FILES "${zydis_source}/LICENSE" DESTINATION licenses RENAME Zydis-LICENSE)
+  install(FILES "${zydis_source}/dependencies/zycore/LICENSE" DESTINATION licenses RENAME Zycore-LICENSE)
+endfunction()
+
+if(NOT PROJECT_IS_TOP_LEVEL)
+  return()
+endif()
+
+add_library(ronmodbase_components STATIC
+  src/fixes/additive_mods/module.cpp src/fixes/additive_mods/dialog.cpp
+  src/fixes/local_mod_scripts/module.cpp src/fixes/local_mod_startup/module.cpp
+  src/fixes/game_restart/module.cpp
+  src/fixes/multiplayer_mod_acquisition/module.cpp
+  src/fixes/mod_observation/module.cpp src/fixes/mod_observation/context.cpp
+  src/fixes/mod_observation/artifact.cpp src/mods/runtime_observation.cpp)
+target_link_libraries(ronmodbase_components PUBLIC RONModBase::SDK)
+
+add_library(RONModBase SHARED src/core/runtime.cpp src/core/exports.def)
+target_link_libraries(RONModBase PRIVATE RONModBase::SDK)
+
+function(ronmodbase_plugin id source)
+  set(target "ronmodbase_plugin_${id}")
+  add_library("${target}" SHARED "${source}")
+  target_link_libraries("${target}" PRIVATE ronmodbase_components)
+  set_target_properties("${target}" PROPERTIES
+    OUTPUT_NAME "${id}" RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>/plugins")
+  set_property(GLOBAL APPEND PROPERTY RONMODBASE_PLUGIN_TARGETS "${target}")
+endfunction()
+
+function(ronmodbase_standalone_fix id implementation hooks)
+  ronmodbase_plugin("${id}" src/fixes/standalone_plugin.cpp)
+  target_compile_definitions("ronmodbase_plugin_${id}" PRIVATE
+    RF_FIX_PLUGIN_ID="${id}" RF_FIX_NAMESPACE=${implementation} RF_FIX_HOOK_NAME=${hooks})
+endfunction()
+
+ronmodbase_standalone_fix(local_mod_startup local_mod_startup hooks)
+ronmodbase_standalone_fix(local_mod_scripts local_mod_scripts hooks)
+ronmodbase_standalone_fix(multiplayer_mod_acquisition multiplayer_mod_acquisition hooks)
+ronmodbase_plugin(game_restart src/fixes/game_restart/plugin.cpp)
+ronmodbase_plugin(mod_content src/fixes/mod_content/plugin.cpp)
+ronmodbase_plugin(multiplayer_fingerprint src/fixes/multiplayer_fingerprint/plugin.cpp)
+target_sources(ronmodbase_plugin_multiplayer_fingerprint PRIVATE
+  src/fixes/multiplayer_fingerprint/module.cpp src/fixes/multiplayer_fingerprint/native_lobby.cpp)
+
+get_property(ronmodbase_plugin_targets GLOBAL PROPERTY RONMODBASE_PLUGIN_TARGETS)
+add_dependencies(RONModBase ${ronmodbase_plugin_targets})
+add_executable(RONModBaseLauncher src/launcher/main.cpp)
+target_link_libraries(RONModBaseLauncher PRIVATE RONModBase::SDK)
+add_executable(RONModBaseMods src/mods/main.cpp)
+target_link_libraries(RONModBaseMods PRIVATE RONModBase::SDK)
+add_custom_command(TARGET RONModBase POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+  "${CMAKE_CURRENT_SOURCE_DIR}/config/RONModBase.ini" "$<TARGET_FILE_DIR:RONModBase>")
+
+include(CTest)
+set(RONMODBASE_GAME_DIR "" CACHE PATH "Optional matching EE installation for game-binary tests")
+set(RONMODBASE_PYTHON "" CACHE FILEPATH "Optional Python interpreter for launcher integration tests")
+option(RONMODBASE_INSTALL_SYMBOLS "Install debugging PDBs" OFF)
+
+if(BUILD_TESTING)
+  add_executable(RoNFixesAdditiveModsTests tests/additive_mods_tests.cpp)
+  target_link_libraries(RoNFixesAdditiveModsTests PRIVATE RONModBase::SDK)
+  add_test(NAME additive_mods COMMAND RoNFixesAdditiveModsTests)
+  add_executable(RoNFixesModPackagesTests tests/mod_packages_tests.cpp)
+  target_link_libraries(RoNFixesModPackagesTests PRIVATE RONModBase::SDK)
+  add_test(NAME mod_packages COMMAND RoNFixesModPackagesTests)
+  add_executable(RoNFixesLobbyFingerprintTests tests/lobby_fingerprint_tests.cpp)
+  target_link_libraries(RoNFixesLobbyFingerprintTests PRIVATE RONModBase::SDK)
+  add_test(NAME multiplayer_lobby_fingerprint COMMAND RoNFixesLobbyFingerprintTests)
+  add_executable(RoNFixesLobbyAgreementTests tests/lobby_start_agreement_tests.cpp)
+  target_link_libraries(RoNFixesLobbyAgreementTests PRIVATE RONModBase::SDK)
+  add_test(NAME multiplayer_lobby_agreement COMMAND RoNFixesLobbyAgreementTests)
+  add_executable(RoNFixesPackageInventoryTests tests/installed_packages_tests.cpp)
+  target_link_libraries(RoNFixesPackageInventoryTests PRIVATE RONModBase::SDK)
+  add_test(NAME multiplayer_package_inventory COMMAND RoNFixesPackageInventoryTests)
+  add_executable(RoNFixesModObservationTests tests/mod_observation_tests.cpp)
+  target_link_libraries(RoNFixesModObservationTests PRIVATE ronmodbase_components)
+  add_test(NAME mod_observation COMMAND RoNFixesModObservationTests)
+  add_executable(RoNFixesModArtifactObservationTests
+    tests/mod_artifact_observation_tests.cpp src/fixes/mod_observation/artifact.cpp)
+  target_link_libraries(RoNFixesModArtifactObservationTests PRIVATE RONModBase::SDK)
+  add_test(NAME mod_artifact_observation COMMAND RoNFixesModArtifactObservationTests)
+  add_executable(RoNFixesModArtifactSidecarTests tests/mod_artifact_sidecar_tests.cpp)
+  target_link_libraries(RoNFixesModArtifactSidecarTests PRIVATE RONModBase::SDK)
+  add_test(NAME mod_artifact_sidecar COMMAND RoNFixesModArtifactSidecarTests)
+
+  if(RONMODBASE_GAME_DIR)
+    file(SHA256 "${RONMODBASE_GAME_DIR}/riseofnations.exe" game_hash)
+    if(NOT game_hash STREQUAL "30478a44b577cb11ebcbbbf53d3e93ba02fd2aacf3bdefa6552c9b6449625079")
+      message(FATAL_ERROR "RONMODBASE_GAME_DIR must contain EE Steam build 14787288")
+    endif()
+    add_executable(RoNFixesModAcquisitionTests tests/mod_acquisition_tests.cpp)
+    target_link_libraries(RoNFixesModAcquisitionTests PRIVATE ronmodbase_components)
+    add_test(NAME multiplayer_mod_acquisition COMMAND RoNFixesModAcquisitionTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(multiplayer_mod_acquisition PROPERTIES LABELS "game")
+  endif()
+  add_executable(RoNFixesTests tests/core_tests.cpp src/hooks/manager.cpp)
+  target_compile_definitions(RoNFixesTests PRIVATE RONFIXES_TESTING=1)
+  target_link_libraries(RoNFixesTests PRIVATE RONModBase::SDK shell32)
+  add_executable(RoNFixesFeatureStatusTests tests/feature_status_tests.cpp)
+  target_link_libraries(RoNFixesFeatureStatusTests PRIVATE RONModBase::SDK)
+  add_test(NAME feature_status_profiles COMMAND RoNFixesFeatureStatusTests "${CMAKE_CURRENT_SOURCE_DIR}/config")
+  add_executable(RoNFixesFixture tests/fixture.cpp tests/fixture.def examples/query_feature.c)
+  target_link_options(RoNFixesFixture PRIVATE "/DEF:${CMAKE_CURRENT_SOURCE_DIR}/tests/fixture.def")
+  target_include_directories(RoNFixesFixture PRIVATE include)
+  add_library(RoNFixesFixturePlugin SHARED tests/fixture_plugin.c)
+  target_include_directories(RoNFixesFixturePlugin PRIVATE include)
+  set_target_properties(RoNFixesFixturePlugin PROPERTIES OUTPUT_NAME fixture_plugin)
+  add_library(RoNFixesFixtureHookPlugin SHARED tests/fixture_plugin.c)
+  target_include_directories(RoNFixesFixtureHookPlugin PRIVATE include)
+  target_compile_definitions(RoNFixesFixtureHookPlugin PRIVATE RF_FIXTURE_HOOK_PLUGIN=1)
+  set_target_properties(RoNFixesFixtureHookPlugin PROPERTIES OUTPUT_NAME fixture_hook)
+  add_library(RoNFixesProbe SHARED src/core/runtime.cpp src/core/exports.def)
+  target_compile_definitions(RoNFixesProbe PRIVATE RONFIXES_TEST_HOST=1)
+  target_link_libraries(RoNFixesProbe PRIVATE RONModBase::SDK)
+  add_test(NAME core COMMAND RoNFixesTests)
+  add_test(NAME launcher_bootstrap COMMAND RONModBaseLauncher
+    --game "$<TARGET_FILE:RoNFixesFixture>" --dll "$<TARGET_FILE:RoNFixesProbe>"
+    --config "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixture.ini" --log "${CMAKE_BINARY_DIR}/launcher-test.log"
+    -- "space argument" "quote\"argument" "trailing\\")
+  add_test(NAME feature_status_before_bootstrap
+    COMMAND RoNFixesFixture --api-before-bootstrap "$<TARGET_FILE:RoNFixesProbe>")
+  add_test(NAME launcher_all_features_off COMMAND RONModBaseLauncher
+    --game "$<TARGET_FILE:RoNFixesFixture>" --dll "$<TARGET_FILE:RoNFixesProbe>"
+    --config "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixture_off.ini" --log "${CMAKE_BINARY_DIR}/launcher-all-off.log"
+    -- "space argument" "quote\"argument" "trailing\\" "--all-off")
+  add_test(NAME feature_status_via_bundle COMMAND RONModBaseLauncher
+    --game "$<TARGET_FILE:RoNFixesFixture>" --dll "$<TARGET_FILE:RoNFixesProbe>"
+    --config "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixture_bundle.ini" --log "${CMAKE_BINARY_DIR}/launcher-bundle.log"
+    -- "space argument" "quote\"argument" "trailing\\" "--search-bundle")
+  set_tests_properties(core launcher_bootstrap feature_status_profiles feature_status_before_bootstrap
+    launcher_all_features_off feature_status_via_bundle PROPERTIES TIMEOUT 40)
+  if(RONMODBASE_PYTHON)
+    add_test(NAME bootstrap_contracts COMMAND "${RONMODBASE_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bootstrap_test.py"
+      --bin "$<TARGET_FILE_DIR:RoNFixesFixture>" --plugin "$<TARGET_FILE:RoNFixesFixturePlugin>"
+      --hook-plugin "$<TARGET_FILE:RoNFixesFixtureHookPlugin>")
+    set_tests_properties(bootstrap_contracts PROPERTIES TIMEOUT 180)
+  endif()
+endif()
+
+install(TARGETS RONModBase RONModBaseLauncher RONModBaseMods RUNTIME DESTINATION .)
+install(TARGETS ${ronmodbase_plugin_targets} RUNTIME DESTINATION plugins)
+install(FILES config/RONModBase.ini config/AllesAus.ini README.md LICENSE DESTINATION .)
+install(DIRECTORY include/ DESTINATION include)
+install(DIRECTORY examples/ DESTINATION examples)
+install(DIRECTORY docs/ DESTINATION docs)
+install(FILES third_party/Versions.md DESTINATION third_party)
+install(FILES scripts/windows/Start-RONModBase.cmd scripts/windows/Start-RONModBase.ps1 DESTINATION .)
+ronmodbase_install_dependency_licenses()
+if(RONMODBASE_INSTALL_SYMBOLS)
+  foreach(target RONModBase RONModBaseLauncher IN LISTS ronmodbase_plugin_targets)
+    install(FILES "$<TARGET_PDB_FILE:${target}>" DESTINATION symbols)
+  endforeach()
+endif()

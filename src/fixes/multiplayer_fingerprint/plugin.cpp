@@ -1,0 +1,46 @@
+#include "module.hpp"
+#include "fixes/plugin_support.hpp"
+#include <RoNFixes/feature_status.h>
+
+#pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
+
+namespace {
+namespace support = rf::plugin_support;
+constexpr char feature_id[] = "multiplayer_fingerprint";
+constexpr const char* features[] = {feature_id, nullptr};
+std::unique_ptr<rf::multiplayer_fingerprint::Binding> binding;
+
+std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
+    return support::prepare(host, [](const auto& api) {
+        const auto proxy = GetModuleHandleW(L"CrossplayProxy.dll");
+        if (!proxy || !rf::is_ee2024_proxy(rf::inspect_binary(rf::module_path(proxy))) ||
+            !rf::is_ee2024(rf::inspect_binary(api.game_exe)))
+            return static_cast<std::uint32_t>(rf::Status::unsupported_build);
+
+        auto next = std::make_unique<rf::multiplayer_fingerprint::Binding>();
+        const auto proxy_hooks = next->prepare(proxy, GetModuleHandleW(L"PlayFabMultiplayerWin.dll"), api);
+        if (const auto status = support::submit(api, proxy, feature_id, proxy_hooks); status != support::success)
+            return status;
+        const auto game = GetModuleHandleW(nullptr);
+        const auto game_hooks = next->start_hooks();
+        if (const auto status = support::submit(api, game, feature_id, game_hooks); status != support::success)
+            return status;
+        binding = std::move(next);
+        return support::success;
+    });
+}
+
+std::uint32_t __stdcall status(const char* id) noexcept {
+    if (!id || std::string_view(id) != feature_id) return RF_FEATURE_UNKNOWN;
+    return binding ? RF_FEATURE_ACTIVE : RF_FEATURE_UNAVAILABLE;
+}
+
+void __stdcall abort_preparation() noexcept { binding.reset(); }
+
+constexpr RoNFixesPluginV1 plugin{
+    sizeof(RoNFixesPluginV1), feature_id, "1.0.0", 0, nullptr, nullptr,
+    prepare, support::start, status, abort_preparation, features
+};
+}
+
+extern "C" const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) { return &plugin; }

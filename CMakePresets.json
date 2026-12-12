@@ -1,0 +1,10 @@
+{
+  "version": 6,
+  "configurePresets": [{
+    "name": "windows-x86", "generator": "Visual Studio 17 2022", "architecture": "Win32",
+    "binaryDir": "${sourceDir}/build/windows-x86",
+    "cacheVariables": {"BUILD_TESTING": "ON"}
+  }],
+  "buildPresets": [{"name": "windows-x86", "configurePreset": "windows-x86", "configuration": "RelWithDebInfo"}],
+  "testPresets": [{"name": "windows-x86", "configurePreset": "windows-x86", "configuration": "RelWithDebInfo", "output": {"outputOnFailure": true}}]
+}

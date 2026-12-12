@@ -1,0 +1,23 @@
+[English](#english) · [Deutsch](#deutsch)
+
+<a name="english"></a>
+
+# Run RONModBase
+
+Extract the entire archive into one writable folder. Open Steam and sign in. Use `Start-RONModBase.cmd` on Windows or `Start-RONModBase` on Linux with native Steam and Proton. RONModBase finds and verifies the June 2024 game build (Steam build 14787288). In the Windows starter, pass `-Game` with the full path to a separate matching executable if necessary.
+
+`RONModBase.ini` holds the default profile. Select another INI filename from the installation folder with `-Profile` on Windows or `-profile` on Linux. The Windows starter writes logs in `logs` beside the profile. The Linux log location is in the [Proton guide](Linux_Steam_Proton.md).
+
+For RoNFixes, extract the add-on archive into this folder. Use the add-on's **Start-RoNFixes** shortcut to select its profile. To disable the add-on, use the standard RONModBase starter. [RONModBase source and support](https://github.com/Serpens66/RONModBase).
+
+---
+
+<a name="deutsch"></a>
+
+# RONModBase verwenden
+
+Entpacke das gesamte Archiv in einen beschreibbaren Ordner. Öffne Steam und melde dich an. Verwende unter Windows `Start-RONModBase.cmd`, unter Linux mit nativem Steam und Proton `Start-RONModBase`. RONModBase sucht und prüft den Spielbuild von Juni 2024 (Steam-Build 14787288). Unter Windows kannst du über `-Game` den vollständigen Pfad einer anderen passenden Spiel-EXE übergeben.
+
+`RONModBase.ini` ist das Standardprofil. Eine andere INI aus dem Installationsordner wählst du mit `-Profile` unter Windows oder `-profile` unter Linux. Der Windows-Starter speichert Logs im Ordner `logs` neben dem Profil. Den Linux-Logpfad beschreibt die [Proton-Anleitung](Linux_Steam_Proton.md#deutsch).
+
+Für RoNFixes entpacke das Zusatzpaket in diesen Ordner. Sein Starter **Start-RoNFixes** wählt das Profil für die Spielfixes. Mit dem Standardstarter der Basis startest du ohne das Zusatzpaket. [RONModBase-Quellcode und Support](https://github.com/Serpens66/RONModBase).

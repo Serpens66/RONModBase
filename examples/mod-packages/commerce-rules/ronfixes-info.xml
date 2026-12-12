@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ROOT format="2">
+  <INFO id="ronfixes.example.commerce-rules" name="Example Commerce Rules" version="1.0.0"
+        description="Set the first Commerce Limit value to 80." author="RoNFixes" networkMode="1"/>
+  <AFFECTS>
+    <CONTEXT id="quick_battle"/>
+    <CONTEXT id="scenario"/>
+    <CONTEXT id="campaign"/>
+    <CONTEXT id="conquest"/>
+    <CONTEXT id="multiplayer"/>
+  </AFFECTS>
+  <DESCRIPTION>
+    <P>Provides one additive assignment to an existing <B>COMMERCE_CAP</B> attribute.</P>
+  </DESCRIPTION>
+</ROOT>
