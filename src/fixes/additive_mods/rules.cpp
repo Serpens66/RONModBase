@@ -426,7 +426,11 @@ path combination_path(const path& mods_root, std::wstring_view name) {
     return mods_root / (L"RoNFixes - " + std::wstring(name));
 }
 
-path save_combination(const path& mods_root, std::wstring_view name, std::string_view xml) {
+namespace {
+
+path save_xml_files(const path& mods_root, std::wstring_view name,
+                    const std::map<path, std::string_view>& files, bool legacy) {
+    require(!files.empty(), "The combination has no XML changes to save");
     const auto destination = combination_path(mods_root, name);
     require(!std::filesystem::exists(destination), "A combination named " + rf::utf8(name) + " already exists");
     std::filesystem::create_directories(mods_root);
@@ -436,34 +440,56 @@ path save_combination(const path& mods_root, std::wstring_view name, std::string
     struct Cleanup {
         const path& stage;
         ~Cleanup() {
-            DeleteFileW((stage / L"Data" / L"rules.xml").c_str());
-            RemoveDirectoryW((stage / L"Data").c_str());
-            DeleteFileW((stage / L"info.xml").c_str());
-            RemoveDirectoryW(stage.c_str());
+            std::error_code error;
+            std::filesystem::remove_all(stage, error);
         }
     } cleanup{stage};
     std::filesystem::create_directory(stage / L"Data");
-    const auto rules = stage / L"Data" / L"rules.xml";
-    write_new_file(rules, xml);
     const Apartment apartment;
-    auto check_doc = read_xml(rules);
-    auto check_root = root_of(*check_doc);
-    require(node_name(*check_root) == L"ROOT", "Invalid root in generated rules");
-    named_child(*check_root, L"CONSTANTS", true);
-    constexpr std::string_view summary = "RoNFixes rules combination";
+    std::string listed;
+    std::uint64_t total_size = 0;
+    for (const auto& [relative, bytes] : files) {
+        require(relative.parent_path() == L"Data" && relative.extension() == L".xml" &&
+            relative.filename().wstring().find_first_of(L"<>:\"/\\|?*") == std::wstring::npos,
+            "Invalid XML combination output path");
+        const auto generated = stage / relative;
+        write_new_file(generated, bytes);
+        auto check_doc = read_xml(generated);
+        auto check_root = root_of(*check_doc);
+        if (legacy) {
+            require(node_name(*check_root) == L"ROOT", "Invalid root in generated rules");
+            named_child(*check_root, L"CONSTANTS", true);
+        }
+        total_size += bytes.size();
+        listed += "    <FILE path=\"Data\\" + xml_escape(relative.filename().wstring()) +
+            "\" size=\"" + std::to_string(bytes.size()) + "\" directory=\"0\"/>\r\n";
+    }
+    const auto summary = legacy ? "RoNFixes rules combination" : "RONModBase XML combination";
     // Keep the summary short: vanilla composes it with the name, localized
     // local marker and size before writing it to a 512-byte field.
-    const auto size = std::to_string(xml.size());
+    const auto size = std::to_string(total_size);
     const std::string manifest = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ROOT>\r\n"
         "  <INFO name=\"" + xml_escape(name) + "\" description=\"" + std::string(summary) + "\" version=\"1\"/>\r\n"
         "  <FILES size=\"" + size + "\" complete=\"1\">\r\n"
         "    <FILE path=\"Data\" size=\"0\" directory=\"1\"/>\r\n"
-        "    <FILE path=\"Data\\rules.xml\" size=\"" + size + "\" directory=\"0\"/>\r\n"
+        + listed +
         "  </FILES>\r\n</ROOT>\r\n";
     write_new_file(stage / L"info.xml", manifest);
     require(MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH),
             "Could not save combination " + rf::utf8(name) + ". Check for an existing package with that name.");
     return destination;
+}
+
+}
+
+path save_combination(const path& mods_root, std::wstring_view name, std::string_view xml) {
+    return save_xml_files(mods_root, name, {{path(L"Data") / L"rules.xml", xml}}, true);
+}
+
+path save_xml_combination(const path& mods_root, std::wstring_view name, const XmlCombination& combination) {
+    std::map<path, std::string_view> files;
+    for (const auto& [relative, bytes] : combination.files) files.emplace(relative, bytes);
+    return save_xml_files(mods_root, name, files, false);
 }
 
 }

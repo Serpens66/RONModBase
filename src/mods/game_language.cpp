@@ -3,16 +3,24 @@
 #include "core/platform.hpp"
 
 #include <MsXml6.h>
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 
 namespace rf::game_language {
 namespace {
 constexpr std::uintptr_t global_help_xml = 0xab19e0;
+constexpr std::uintptr_t global_help_box = 0xacfcc0;
+constexpr std::uintptr_t graph_sys_pointer = 0xa335a0;
 constexpr std::uintptr_t get_game_language = 0x642940;
 constexpr std::size_t msxml_element = 0x20;
+constexpr std::size_t native_window_id = 0x10;
+constexpr std::size_t help_base_key = 0x270;
+constexpr std::size_t scaled_screen_width = 0x360;
 constexpr std::array language_codes{"de", "en", "es", "fr", "it"};
 
 std::atomic<const char*> published{};
@@ -20,6 +28,18 @@ std::atomic_bool logged_workshop_fallback{};
 std::uintptr_t executable{};
 void* original_help_init{};
 void* original_help_lookup{};
+void* original_button_move{};
+void* original_help_set{};
+void* original_adjust_rect{};
+thread_local const workshop_strings::Help* disabled_button{};
+thread_local bool mirror_workshop_list{};
+
+template<class T>
+struct RestoreValue {
+    T& value;
+    T original;
+    ~RestoreValue() { value = original; }
+};
 
 struct ComRelease {
     template<class T> void operator()(T* object) const noexcept {
@@ -56,13 +76,18 @@ bool same_name(std::wstring_view a, std::wstring_view b) noexcept {
         b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
 }
 
+std::wstring_view native_key(const void* value) noexcept {
+    if (!value) return {};
+    const auto size = *reinterpret_cast<const std::uint16_t*>(static_cast<const std::byte*>(value) + 8);
+    if (!size || size > 100) return {};
+    const auto text = reinterpret_cast<const wchar_t*(__thiscall*)(const void*)>(executable + 0x61f0a0)(value);
+    return text ? std::wstring_view(text, size) : std::wstring_view{};
+}
+
 const workshop_strings::Help* lookup_key(const void* path) {
     constexpr std::wstring_view prefix = L"WORKSHOPWIN/";
-    const auto size = *reinterpret_cast<const std::uint16_t*>(static_cast<const std::byte*>(path) + 8);
-    if (size <= prefix.size() || size > 100) return nullptr;
-    const auto text = reinterpret_cast<const wchar_t*(__thiscall*)(const void*)>(executable + 0x61f0a0)(path);
-    if (!text) return nullptr;
-    auto key = std::wstring_view(text, size);
+    auto key = native_key(path);
+    if (key.size() <= prefix.size()) return nullptr;
     if (!same_name(key.substr(0, prefix.size()), prefix)) return nullptr;
     key.remove_prefix(prefix.size());
     const auto slash = key.find(L'/');
@@ -73,7 +98,25 @@ const workshop_strings::Help* lookup_key(const void* path) {
     return nullptr;
 }
 
-ComPtr<IXMLDOMElement> make_fallback_entry(const workshop_strings::Help& help, std::string_view language) {
+ComPtr<IXMLDOMElement> clone_with_reason(IXMLDOMNode& entry, const wchar_t* reason) {
+    IXMLDOMNode* raw_copy{};
+    if (FAILED(entry.cloneNode(VARIANT_TRUE, &raw_copy))) return {};
+    const ComPtr<IXMLDOMNode> copy(raw_copy);
+    if (!copy) return {};
+    const auto last_string = find(copy.get(), L"STRING[last()]");
+    BSTR raw_text{};
+    if (!last_string || FAILED(last_string->get_text(&raw_text))) return {};
+    const Bstr old_text(raw_text);
+    const auto joined = std::wstring(old_text ? old_text.get() : L"") + L" (" + reason + L")";
+    const Bstr new_text(SysAllocString(joined.c_str()));
+    if (!new_text || FAILED(last_string->put_text(new_text.get()))) return {};
+    IXMLDOMElement* result{};
+    copy->QueryInterface(__uuidof(IXMLDOMElement), reinterpret_cast<void**>(&result));
+    return ComPtr<IXMLDOMElement>(result);
+}
+
+ComPtr<IXMLDOMElement> make_fallback_entry(const workshop_strings::Help& help, std::string_view language,
+                                           const wchar_t* reason) {
     // Vanilla can save the active help DOM when generating unrelated missing
     // help entries. Give its tooltip reader a separate entry that cannot be
     // written back to the original document.
@@ -83,8 +126,9 @@ ComPtr<IXMLDOMElement> make_fallback_entry(const workshop_strings::Help& help, s
     const ComPtr<IXMLDOMDocument2> doc(document);
     if (FAILED(co) || !doc) return {};
     doc->put_resolveExternals(VARIANT_FALSE);
-    const auto xml = std::wstring(L"<ENTRY name='") + help.id + L"'><STRING>" +
-        help.text.for_language(language) + L"</STRING></ENTRY>";
+    auto xml = std::wstring(L"<ENTRY name='") + help.id + L"'><STRING>" + help.text.for_language(language);
+    if (reason) xml += std::wstring(L" (") + reason + L")";
+    xml += L"</STRING></ENTRY>";
     const Bstr serialized(SysAllocString(xml.c_str()));
     VARIANT_BOOL loaded{};
     if (!serialized || FAILED(doc->loadXML(serialized.get(), &loaded)) || loaded != VARIANT_TRUE) return {};
@@ -99,19 +143,22 @@ void* __fastcall help_lookup(void* self, void*, void* result, const void* path, 
             if (const auto key = lookup_key(path)) {
                 const auto root = *reinterpret_cast<IXMLDOMElement**>(static_cast<std::byte*>(self) + msxml_element);
                 const auto query = std::wstring(L"WORKSHOPWIN/") + key->category + L"/ENTRY[@name='" +
-                    key->id + L"']/STRING";
+                    key->id + L"']";
                 const auto native = root ? find(root, query.c_str()) : ComPtr<IXMLDOMNode>{};
-                if (!native || needs_help(native.get())) {
-                    const auto code = published.load(std::memory_order_acquire);
-                    if (auto entry = make_fallback_entry(*key, code ? code : "en")) {
-                        if (!logged_workshop_fallback.exchange(true, std::memory_order_relaxed))
-                            runtime_event(std::string("workshop_help: localized fallback active (") +
-                                          (code ? code : "en") + ")");
-                        // This constructor consumes one COM reference and
-                        // acquires a second for its XMLNode base.
-                        return reinterpret_cast<void*(__thiscall*)(void*, IXMLDOMElement*)>(
-                            executable + 0x6248c0)(result, entry.release());
-                    }
+                const auto existing = native ? find(native.get(), L"STRING") : ComPtr<IXMLDOMNode>{};
+                const auto code = published.load(std::memory_order_acquire);
+                const auto language = code ? code : "en";
+                const auto reason = disabled_button == key ? key->disabled.for_language(language) : nullptr;
+                const bool missing = !existing || needs_help(existing.get());
+                auto entry = missing ? make_fallback_entry(*key, language, reason)
+                                     : reason ? clone_with_reason(*native, reason) : ComPtr<IXMLDOMElement>{};
+                if (entry) {
+                    if (missing && !logged_workshop_fallback.exchange(true, std::memory_order_relaxed))
+                        runtime_event(std::string("workshop_help: localized fallback active (") + language + ")");
+                    // This constructor consumes one COM reference and
+                    // acquires a second for its XMLNode base.
+                    return reinterpret_cast<void*(__thiscall*)(void*, IXMLDOMElement*)>(
+                        executable + 0x6248c0)(result, entry.release());
                 }
             }
         } catch (const std::exception& error) {
@@ -120,6 +167,48 @@ void* __fastcall help_lookup(void* self, void*, void* result, const void* path, 
     }
     return reinterpret_cast<void*(__thiscall*)(void*, void*, const void*, int, int)>(
         original_help_lookup)(self, result, path, create, flag);
+}
+
+void __fastcall button_move(void* self, void*, const void* button) {
+    const auto original = reinterpret_cast<void(__thiscall*)(void*, const void*)>(original_button_move);
+    const workshop_strings::Help* reason{};
+    if (button) {
+        const auto id = native_key(static_cast<const std::byte*>(button) + native_window_id);
+        for (const auto& help : workshop_strings::help) {
+            if (!help.disabled.en || !same_name(id, help.id)) continue;
+            if (!reinterpret_cast<int(__thiscall*)(const void*)>(executable + 0x2a390)(button)) reason = &help;
+            break;
+        }
+    }
+    // The full Workshop key is checked again inside help_lookup.
+    const RestoreValue restore{disabled_button, std::exchange(disabled_button, reason)};
+    original(self, button);
+}
+
+int __fastcall help_set(void* self, void*, const void* key, const void* rect,
+                        const void* second_key, int parse, int timing) {
+    const auto targeted = reinterpret_cast<std::uintptr_t>(self) == executable + global_help_box &&
+        same_name(native_key(static_cast<const std::byte*>(self) + help_base_key), L"WORKSHOPWIN") &&
+        same_name(native_key(key), L"LISTBOX/LISTBOX-INSTALLEDMODS");
+    const RestoreValue restore{mirror_workshop_list, std::exchange(mirror_workshop_list, targeted)};
+    return reinterpret_cast<int(__thiscall*)(void*, const void*, const void*, const void*, int, int)>(
+        original_help_set)(self, key, rect, second_key, parse, timing);
+}
+
+void __fastcall adjust_rect(std::int16_t* rect) {
+    reinterpret_cast<void(__fastcall*)(std::int16_t*)>(original_adjust_rect)(rect);
+    if (!mirror_workshop_list) return;
+    const auto graph = *reinterpret_cast<const std::byte**>(executable + graph_sys_pointer);
+    if (!graph) return;
+    const auto screen_width = *reinterpret_cast<const int*>(graph + scaled_screen_width);
+    const int width = rect[1] - rect[0];
+    if (screen_width <= 10 || screen_width > std::numeric_limits<std::int16_t>::max() || width <= 0 ||
+        screen_width - 10 < width || rect[0] + rect[1] <= screen_width) return;
+    // Reflect the native horizontal bounds, keeping the native vertical
+    // placement and leaving an already-left tooltip where the game put it.
+    const auto left = std::clamp(screen_width - rect[1], 5, screen_width - width - 5);
+    rect[0] = static_cast<std::int16_t>(left);
+    rect[1] = static_cast<std::int16_t>(left + width);
 }
 
 void __fastcall help_init(void* self, void*, const void* explicit_name) {
@@ -141,9 +230,16 @@ std::vector<HookRequest> hooks(bool patch_workshop_help) {
         {"game_language_help_init", 0x52d250, {0x55,0x8b,0xec,0x64,0xa1,0x00,0x00,0x00,0x00},
             HookKind::inline_hook, reinterpret_cast<void*>(help_init), &original_help_init}
     };
-    if (patch_workshop_help)
+    if (patch_workshop_help) {
         plan.push_back({"workshop_help_lookup", 0x52d340, {0x55,0x8b,0xec,0x6a,0xff},
             HookKind::inline_hook, reinterpret_cast<void*>(help_lookup), &original_help_lookup});
+        plan.push_back({"workshop_help_disabled_button", 0x43f1b0, {0x55,0x8b,0xec,0x6a,0xff},
+            HookKind::inline_hook, reinterpret_cast<void*>(button_move), &original_button_move});
+        plan.push_back({"workshop_help_set", 0x3b9840, {0x55,0x8b,0xec,0x6a,0xff},
+            HookKind::inline_hook, reinterpret_cast<void*>(help_set), &original_help_set});
+        plan.push_back({"workshop_help_adjust_rect", 0x3b9250, {0x55,0x8b,0xec,0x83,0xec,0x0c},
+            HookKind::inline_hook, reinterpret_cast<void*>(adjust_rect), &original_adjust_rect});
+    }
     return plan;
 }
 

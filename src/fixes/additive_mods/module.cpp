@@ -484,11 +484,20 @@ std::vector<ModSource> snapshot_sources(const fs::path& root, std::size_t limit 
                 metadata = load_partial_metadata(*directory);
                 ensure_native_metadata_fits(metadata);
             } else {
-                if (const auto vanilla = load_vanilla_mod_metadata(*directory / L"info.xml"))
-                    metadata = *vanilla;
+                try {
+                    if (auto vanilla = load_vanilla_mod_metadata(*directory / L"info.xml"))
+                        metadata = std::move(*vanilla);
+                } catch (const std::exception& error) {
+                    runtime_event(error.what());
+                }
                 if (has_file(node->package, 11, metadata_filename)) {
                     try {
-                        metadata = load_mod_metadata(*directory / metadata_filename);
+                        auto extended = load_mod_metadata(*directory / metadata_filename);
+                        if (extended.summary.empty() && extended.description.empty()) {
+                            extended.summary = std::move(metadata.summary);
+                            extended.description = std::move(metadata.description);
+                        }
+                        metadata = std::move(extended);
                     } catch (const std::exception& error) {
                         runtime_event(error.what());
                     }

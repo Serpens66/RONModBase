@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -21,8 +22,12 @@ using dialog_ui::text;
 enum Control : int {
     available_title = 200, available, add, remove, order_title, order, up, down, details,
     conflict_title, table, history_title, history, choice_title, choice, name_title, name_edit,
-    status, detail_summary, detail_body, file_title, file_filter, search_title, search_edit, open_only
+    status, detail_summary, detail_body, file_title, file_filter, search_title, search_edit, open_only,
+    mod_page, mod_previous, mod_next
 };
+constexpr int first_mod_column = 3;
+constexpr int max_mod_columns = 5;
+constexpr int result_column = first_mod_column + max_mod_columns;
 
 #pragma pack(push, 2)
 struct EmptyTemplate {
@@ -159,7 +164,8 @@ void initialize_details(HWND window, const DetailsState& details_state) {
         }
     }
     if (!facts.empty()) facts += L"\n\n";
-    if (!mod.summary.empty()) {
+    const bool summary_is_body = mod.description.size() == 1 && mod.description.front().text == mod.summary;
+    if (!mod.summary.empty() && !summary_is_body) {
         facts += mod.summary;
         if (!mod.description.empty()) facts += L"\n\n";
     }
@@ -229,18 +235,32 @@ struct CombinationState {
     const std::filesystem::path& game_root;
     const std::span<const ModSource> mods;
     std::vector<std::size_t> order;
+    std::vector<std::wstring> source_labels;
     XmlCombinationChoices decisions;
     XmlCombination preview;
     // The list view maps filtered rows back to the full merge.
     std::vector<std::size_t> conflicts;
     std::vector<std::wstring> files;
     std::wstring file;
+    std::size_t mod_column_start{};
+    std::size_t mod_columns_per_page{3};
     bool refreshing_table{};
     int last_source_list = available;
     bool saved = false;
 
     CombinationState(const std::filesystem::path& root, std::span<const ModSource> sources)
-        : game_root(root), mods(sources) {}
+        : game_root(root), mods(sources) {
+        std::map<std::wstring_view, std::size_t> counts;
+        for (const auto& source : mods) ++counts[source.metadata.name];
+        source_labels.reserve(mods.size());
+        for (const auto& source : mods) {
+            auto label = source.metadata.name;
+            if (!source.metadata.version.empty()) label += L"  (" + source.metadata.version + L")";
+            if (counts.at(source.metadata.name) > 1)
+                label += L"  [" + source.directory.filename().wstring() + L"]";
+            source_labels.push_back(std::move(label));
+        }
+    }
 };
 
 std::wstring field_label(const RuleField& field) {
@@ -254,17 +274,6 @@ std::wstring field_label(const RuleField& field) {
             L"Limite commerciale – entrée ", L"Limite commerciale – voce ", L"Límite comercial – entrada ")) +
             std::to_wstring(field.attribute.back() - L'0' + 1);
     return field.element + L" / " + field.attribute;
-}
-
-std::wstring source_label(const CombinationState& state, std::size_t index) {
-    const auto& source = state.mods[index];
-    auto label = source.metadata.name;
-    if (!source.metadata.version.empty()) label += L"  (" + source.metadata.version + L")";
-    const auto duplicates = std::ranges::count_if(state.mods, [&](const ModSource& item) {
-        return source.metadata.name == item.metadata.name;
-    });
-    if (duplicates > 1) label += L"  [" + source.directory.filename().wstring() + L"]";
-    return label;
 }
 
 void list_item(HWND list, std::wstring_view label, std::size_t index) {
@@ -319,9 +328,9 @@ void refresh_sources(HWND window, const CombinationState& state,
     SendMessageW(right, LB_SETHORIZONTALEXTENT, 0, 0);
     for (std::size_t index = 0; index < state.mods.size(); ++index) {
         if (std::ranges::find(state.order, index) == state.order.end())
-            list_item(left, source_label(state, index), index);
+            list_item(left, state.source_labels[index], index);
     }
-    for (auto index : state.order) list_item(right, source_label(state, index), index);
+    for (auto index : state.order) list_item(right, state.source_labels[index], index);
     restore_source(left, previous_available);
     restore_source(right, select_order ? select_order : previous_order);
 }
@@ -329,6 +338,8 @@ void refresh_sources(HWND window, const CombinationState& state,
 std::wstring field_label(const XmlConflict& conflict) {
     if (conflict.whole_file || conflict.field.empty())
         return text(L"Ganze Datei", L"Whole file", L"Fichier entier", L"Intero file", L"Archivo completo");
+    if (conflict.whole_section)
+        return std::wstring(text(L"Abschnitt ", L"Section ", L"Section ", L"Sezione ", L"Sección ")) + conflict.field;
     const auto property = conflict.field.find(L"/@");
     if (conflict.file.filename() == L"rules.xml" && property != std::wstring::npos) {
         const auto node = conflict.field.rfind(L'/', property - 1);
@@ -400,12 +411,13 @@ void refresh_buttons(HWND window, const CombinationState& state) {
     EnableWindow(GetDlgItem(window, details), selected_description(window, state) != nullptr);
     const auto total = state.preview.conflicts.size();
     const auto unresolved = total - state.decisions.size();
-    EnableWindow(GetDlgItem(window, IDOK), state.order.size() >= 2 && !state.preview.files.empty() &&
+    const bool may_have_changes = !state.preview.files.empty() || !state.decisions.empty();
+    EnableWindow(GetDlgItem(window, IDOK), state.order.size() >= 2 && may_have_changes &&
                  !window_text(GetDlgItem(window, name_edit)).empty());
     std::wstring summary;
     if (state.order.size() < 2) {
         summary = text(L"Wähle mindestens zwei Mods.", L"Choose at least two mods.", L"Choisissez au moins deux mods.", L"Scegli almeno due mod.", L"Elige al menos dos mods.");
-    } else if (state.preview.files.empty()) {
+    } else if (!may_have_changes) {
         summary = text(L"Keine Änderungen gegenüber der Basis.", L"No changes from the base.",
                        L"Aucun changement par rapport à la base.", L"Nessuna modifica rispetto alla base.",
                        L"Sin cambios respecto a la base.");
@@ -436,7 +448,22 @@ std::wstring cell_label(std::wstring_view value) {
 }
 
 std::wstring alternative_label(const XmlConflict& row, std::size_t index) {
-    if (!row.whole_file) return row.alternatives.at(index).label;
+    if (!row.whole_file && !row.whole_section) {
+        const auto& alternative = row.alternatives.at(index);
+        if (!alternative.present)
+            return text(L"Nicht vorhanden", L"Absent", L"Absent", L"Assente", L"Ausente");
+        if (alternative.label.empty())
+            return text(L"(leer)", L"(empty)", L"(vide)", L"(vuoto)", L"(vacío)");
+        return alternative.label;
+    }
+    if (row.whole_section) {
+        if (!row.alternatives.at(index).present)
+            return text(L"Kein Abschnitt", L"No section", L"Aucune section", L"Nessuna sezione", L"Sin sección");
+        if (!index)
+            return text(L"Basisabschnitt", L"Base section", L"Section de base", L"Sezione base", L"Sección base");
+        return std::wstring(text(L"Abschnittsstand ", L"Section version ", L"Version de section ",
+            L"Versione della sezione ", L"Versión de sección ")) + std::to_wstring(index);
+    }
     if (!index) {
         return row.has_original
             ? text(L"Basisdatei", L"Base file", L"Fichier de base", L"File base", L"Archivo base")
@@ -463,15 +490,15 @@ void refresh_history(HWND window, const CombinationState& state) {
         const auto& alternative = row->alternatives[index];
         const auto description = alternative_label(*row, index);
         auto label = cell_label(description);
-        if (!index && !row->whole_file) label = std::wstring(original) + L" — " + label;
+        if (!index && !row->whole_file && !row->whole_section) label = std::wstring(original) + L" — " + label;
         combo_item(combo, label);
         if (!breakdown.empty()) breakdown += L"\r\n";
-        if (!index && !row->whole_file) breakdown += std::wstring(original) + L" — ";
+        if (!index && !row->whole_file && !row->whole_section) breakdown += std::wstring(original) + L" — ";
         breakdown += with_crlf(description);
         bool first = true;
         for (const auto source : alternative.sources) {
             breakdown += first ? L"  ←  " : L"\r\n      ";
-            breakdown += source_label(state, state.order.at(source));
+            breakdown += state.source_labels.at(state.order.at(source));
             first = false;
         }
     }
@@ -488,6 +515,53 @@ void table_column(HWND table_window, int column, const wchar_t* title) {
     data.pszText = const_cast<wchar_t*>(title);
     if (SendMessageW(table_window, LVM_INSERTCOLUMNW, column, reinterpret_cast<LPARAM>(&data)) == -1)
         throw std::runtime_error("Could not populate the conflict table");
+}
+
+void rename_column(HWND view, int column, std::wstring& caption) {
+    LVCOLUMNW data{};
+    data.mask = LVCF_TEXT;
+    data.pszText = caption.data();
+    SendMessageW(view, LVM_SETCOLUMNW, column, reinterpret_cast<LPARAM>(&data));
+}
+
+void layout_columns(HWND view, std::size_t mod_columns) {
+    RECT client{};
+    GetClientRect(view, &client);
+    const auto file_width = px(view, 112);
+    const auto base_width = px(view, 86);
+    const auto result_width = px(view, 111);
+    const auto remaining = (std::max)(px(view, 150), static_cast<int>(client.right) - file_width - base_width - result_width);
+    const auto target_field = (std::max)(px(view, 135), remaining * 2 / static_cast<int>(mod_columns + 2));
+    const auto mod_width = mod_columns ? (remaining - target_field) / static_cast<int>(mod_columns) : 0;
+    const auto field_width = remaining - static_cast<int>(mod_columns) * mod_width;
+    ListView_SetColumnWidth(view, 0, file_width);
+    ListView_SetColumnWidth(view, 1, field_width);
+    ListView_SetColumnWidth(view, 2, base_width);
+    for (int offset = 0; offset < max_mod_columns; ++offset)
+        ListView_SetColumnWidth(view, first_mod_column + offset,
+            static_cast<std::size_t>(offset) < mod_columns ? mod_width : 0);
+    ListView_SetColumnWidth(view, result_column, result_width);
+}
+
+std::size_t refresh_mod_columns(HWND window, CombinationState& state) {
+    const auto view = GetDlgItem(window, table);
+    const auto n = state.order.size();
+    const auto per_page = state.mod_columns_per_page;
+    state.mod_column_start = n ? (std::min)(state.mod_column_start / per_page, (n - 1) / per_page) * per_page : 0;
+    const auto end = (std::min)(n, state.mod_column_start + per_page);
+    for (auto index = state.mod_column_start; index < end; ++index) {
+        std::wstring header = std::to_wstring(index + 1) + L" · " + state.mods[state.order[index]].metadata.name;
+        rename_column(view, first_mod_column + static_cast<int>(index - state.mod_column_start), header);
+    }
+    const auto page_info = n > per_page ?
+        std::wstring(text(L"Mods", L"Mods", L"Mods", L"Mod", L"Mods")) + L"  " +
+            std::to_wstring(state.mod_column_start + 1) + L"–" + std::to_wstring(end) + L" / " + std::to_wstring(n)
+        : std::wstring{};
+    SetDlgItemTextW(window, mod_page, page_info.c_str());
+    for (const int id : {mod_previous, mod_next}) ShowWindow(GetDlgItem(window, id), n > per_page ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(window, mod_previous), state.mod_column_start > 0);
+    EnableWindow(GetDlgItem(window, mod_next), end < n);
+    return end - state.mod_column_start;
 }
 
 void table_cell(HWND table_window, int column, int row, std::wstring& text) {
@@ -549,6 +623,7 @@ void refresh_table(HWND window, CombinationState& state, std::wstring_view prese
     } finish{list, state.refreshing_table};
     state.conflicts.clear();
     ListView_DeleteAllItems(list);
+    const auto mod_columns = refresh_mod_columns(window, state);
     int new_selection = 0;
     const auto query = window_text(GetDlgItem(window, search_edit));
     const bool only_open = IsDlgButtonChecked(window, open_only) == BST_CHECKED;
@@ -566,9 +641,19 @@ void refresh_table(HWND window, CombinationState& state, std::wstring_view prese
         if (row.key == preserve) new_selection = view_index;
         auto result = cell_label(alternative_label(row, result_index(state, row)));
         if (!preset) result += L"  (Auto)";
-        std::array cells{std::move(file), std::move(field), cell_label(alternative_label(row, 0)), std::move(result)};
-        for (int column = 0; column < static_cast<int>(cells.size()); ++column)
-            table_cell(list, column, view_index, cells[column]);
+        auto base = cell_label(alternative_label(row, 0));
+        table_cell(list, 0, view_index, file);
+        table_cell(list, 1, view_index, field);
+        table_cell(list, 2, view_index, base);
+        std::array<std::wstring, max_mod_columns> values;
+        for (std::size_t offset = 0; offset < mod_columns; ++offset) values[offset] = L"—";
+        for (std::size_t alternative = 0; alternative < row.alternatives.size(); ++alternative)
+            for (const auto source : row.alternatives[alternative].sources)
+                if (source >= state.mod_column_start && source - state.mod_column_start < mod_columns)
+                    values[source - state.mod_column_start] = cell_label(alternative_label(row, alternative));
+        for (std::size_t offset = 0; offset < mod_columns; ++offset)
+            table_cell(list, first_mod_column + static_cast<int>(offset), view_index, values[offset]);
+        table_cell(list, result_column, view_index, result);
     }
     const auto heading = std::wstring(text(L"Konflikte", L"Conflicts", L"Conflits", L"Conflitti", L"Conflictos")) +
         L"  " + std::to_wstring(state.conflicts.size()) + L" / " + std::to_wstring(state.preview.conflicts.size());
@@ -577,6 +662,7 @@ void refresh_table(HWND window, CombinationState& state, std::wstring_view prese
         ListView_SetItemState(list, new_selection, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
         ListView_EnsureVisible(list, new_selection, FALSE);
     }
+    layout_columns(list, mod_columns);
     refresh_history(window, state);
     refresh_buttons(window, state);
 }
@@ -606,6 +692,9 @@ void initialize_combination(HWND window, CombinationState& state) {
     control(window, details, L"BUTTON", text(L"Mod-Details", L"Mod details", L"Détails du mod", L"Dettagli mod", L"Detalles del mod"), WS_TABSTOP);
 
     control(window, conflict_title, L"STATIC", text(L"Konflikte", L"Conflicts", L"Conflits", L"Conflitti", L"Conflictos"), 0);
+    control(window, mod_page, L"STATIC", L"", SS_RIGHT | SS_NOPREFIX);
+    control(window, mod_previous, L"BUTTON", text(L"Zurück", L"Previous", L"Précédent", L"Indietro", L"Anterior"), WS_TABSTOP);
+    control(window, mod_next, L"BUTTON", text(L"Weiter", L"Next", L"Suivant", L"Avanti", L"Siguiente"), WS_TABSTOP);
     control(window, file_title, L"STATIC", text(L"Datei", L"File", L"Fichier", L"File", L"Archivo"), 0);
     control(window, file_filter, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST);
     control(window, search_title, L"STATIC", text(L"Suche", L"Search", L"Recherche", L"Cerca", L"Buscar"), 0);
@@ -620,7 +709,9 @@ void initialize_combination(HWND window, CombinationState& state) {
     table_column(conflicts, 0, text(L"Datei", L"File", L"Fichier", L"File", L"Archivo"));
     table_column(conflicts, 1, text(L"Einstellung", L"Setting", L"Paramètre", L"Impostazione", L"Ajuste"));
     table_column(conflicts, 2, text(L"Basiswert", L"Base value", L"Valeur de base", L"Valore base", L"Valor base"));
-    table_column(conflicts, 3, text(L"Ergebnis", L"Result", L"Résultat", L"Risultato", L"Resultado"));
+    for (int column = first_mod_column; column < result_column; ++column)
+        table_column(conflicts, column, L"");
+    table_column(conflicts, result_column, text(L"Ergebnis", L"Result", L"Résultat", L"Risultato", L"Resultado"));
     control(window, history_title, L"STATIC",
             text(L"Werte und beitragende Mods", L"Values and contributing mods", L"Valeurs et mods contributeurs",
                  L"Valori e mod che contribuiscono", L"Valores y mods que contribuyen"), 0);
@@ -659,7 +750,10 @@ void layout_combination(HWND window) {
     place(window, details, edge, s(145), s(105), s(25));
     place(window, up, right, s(145), s(78), s(25));
     place(window, down, right + s(87), s(145), s(78), s(25));
-    place(window, conflict_title, edge, s(184), full, s(20));
+    place(window, conflict_title, edge, s(184), full - s(306), s(20));
+    place(window, mod_page, r.right - edge - s(305), s(184), s(117), s(20));
+    place(window, mod_previous, r.right - edge - s(180), s(178), s(85), s(24));
+    place(window, mod_next, r.right - edge - s(85), s(178), s(85), s(24));
 
     const auto filter_width = (full - s(300)) / 2;
     place(window, file_title, edge, s(210), s(60), s(20));
@@ -674,17 +768,16 @@ void layout_combination(HWND window) {
     const auto history_top = action - s(112);
     place(window, table, edge, s(239), full, history_top - s(239) - gap);
     const auto list = GetDlgItem(window, table);
-    RECT client{};
-    GetClientRect(list, &client);
-    const auto result_width = s(150);
-    const auto base_width = s(106);
-    const auto file_width = s(138);
-    const auto field_width = (std::max)(s(165),
-        static_cast<int>(client.right) - file_width - base_width - result_width);
-    ListView_SetColumnWidth(list, 0, file_width);
-    ListView_SetColumnWidth(list, 1, field_width);
-    ListView_SetColumnWidth(list, 2, base_width);
-    ListView_SetColumnWidth(list, 3, result_width);
+    if (auto* state = dialog_state<CombinationState>(window)) {
+        const std::size_t per_page = full >= s(1190) ? 5 : full >= s(1000) ? 4 : 3;
+        if (state->mod_columns_per_page != per_page) {
+            state->mod_columns_per_page = per_page;
+            refresh_table(window, *state, selected_key(window, *state));
+        } else {
+            const auto mod_columns = (std::min)(per_page, state->order.size() - state->mod_column_start);
+            layout_columns(list, mod_columns);
+        }
+    }
     place(window, history_title, edge, history_top, full, s(20));
     place(window, history, edge, history_top + s(20), full, s(85));
     place(window, choice_title, edge, action + s(5), s(150), s(20));
@@ -728,20 +821,39 @@ void modify_order(HWND window, CombinationState& state, int command) {
     }
 }
 
+void apply_choice(HWND window, CombinationState& state, const XmlConflict& row,
+                  std::optional<std::size_t> alternative) {
+    if (!alternative) {
+        if (!state.decisions.erase(row.key)) return;
+    } else {
+        const auto& value = row.alternatives.at(*alternative).key;
+        const auto existing = state.decisions.find(row.key);
+        if (existing != state.decisions.end() && existing->second == value) return;
+        state.decisions[row.key] = value;
+    }
+    refresh_table(window, state, row.key);
+}
+
 void choose_value(HWND window, CombinationState& state) {
     const auto row = selected_conflict(window, state);
-    auto combo = GetDlgItem(window, choice);
-    const auto index = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    const auto index = SendDlgItemMessageW(window, choice, CB_GETCURSEL, 0, 0);
     if (!row || index < 0 || static_cast<std::size_t>(index) > row->alternatives.size()) return;
-    if (index == 0) {
-        if (!state.decisions.erase(row->key)) return;
-    } else {
-        const auto& value = row->alternatives[static_cast<std::size_t>(index) - 1].key;
-        const auto existing = state.decisions.find(row->key);
-        if (existing != state.decisions.end() && existing->second == value) return;
-        state.decisions[row->key] = value;
+    apply_choice(window, state, *row, index > 0 ? std::optional{static_cast<std::size_t>(index - 1)} : std::nullopt);
+}
+
+void choose_table_cell(HWND window, CombinationState& state, const NMITEMACTIVATE& hit) {
+    if (state.saved || hit.iItem < 0 || static_cast<std::size_t>(hit.iItem) >= state.conflicts.size()) return;
+    const auto& row = state.preview.conflicts[state.conflicts[hit.iItem]];
+    if (hit.iSubItem == 2) {
+        apply_choice(window, state, row, 0);
+    } else if (hit.iSubItem >= first_mod_column && hit.iSubItem < result_column) {
+        const auto source = state.mod_column_start + static_cast<std::size_t>(hit.iSubItem - first_mod_column);
+        const auto alternative = std::ranges::find_if(row.alternatives, [source](const XmlAlternative& item) {
+            return std::ranges::find(item.sources, source) != item.sources.end();
+        });
+        if (alternative != row.alternatives.end())
+            apply_choice(window, state, row, static_cast<std::size_t>(alternative - row.alternatives.begin()));
     }
-    refresh_table(window, state, row->key);
 }
 
 void show_selected_details(HWND window, const CombinationState& state) {
@@ -753,11 +865,24 @@ void save(HWND window, CombinationState& state) {
         EndDialog(window, IDOK);
         return;
     }
-    if (state.order.size() < 2 || state.preview.files.empty()) return;
+    if (state.order.size() < 2 || (state.preview.files.empty() && state.decisions.empty())) return;
     const auto name = window_text(GetDlgItem(window, name_edit));
     if (name.empty()) return;
-    auto combined = state.decisions.empty() ? state.preview :
-        merge_xml_combination(state.game_root, ordered_paths(state), state.decisions);
+    std::optional<XmlCombination> resolved;
+    if (!state.decisions.empty())
+        resolved = merge_xml_combination(state.game_root, ordered_paths(state), state.decisions);
+    const auto& combined = resolved ? *resolved : state.preview;
+    for (const auto& [key, value] : state.decisions) {
+        const auto row = std::ranges::find(combined.conflicts, key, &XmlConflict::key);
+        if (row != combined.conflicts.end() && row->selected < row->alternatives.size() &&
+            row->alternatives[row->selected].key == value) continue;
+        update_preview(window, state, current_source(window, order));
+        SetDlgItemTextW(window, status, text(L"Quelldateien geändert. Bitte Konflikte erneut prüfen.",
+            L"Source files changed. Review the conflicts again.", L"Les sources ont changé. Vérifiez les conflits.",
+            L"I file sorgente sono cambiati. Ricontrolla i conflitti.",
+            L"Los archivos de origen cambiaron. Revisa los conflictos."));
+        return;
+    }
     if (combined.files.empty()) {
         SetDlgItemTextW(window, status, text(L"Die Auswahl ändert gegenüber der Basis nichts.",
             L"The selected values leave the base unchanged.", L"Les valeurs sélectionnées ne modifient pas la base.",
@@ -806,6 +931,8 @@ INT_PTR CALLBACK combination_proc(HWND window, UINT code, WPARAM wparam, LPARAM 
                 if ((changed.uChanged & LVIF_STATE) &&
                     ((changed.uNewState ^ changed.uOldState) & LVIS_SELECTED))
                     refresh_history(window, *state);
+            } else if (header->idFrom == table && header->code == NM_DBLCLK) {
+                choose_table_cell(window, *state, *reinterpret_cast<const NMITEMACTIVATE*>(lparam));
             } else if (header->idFrom == table && header->code == LVN_GETINFOTIPW) {
                 auto& tip = *reinterpret_cast<NMLVGETINFOTIPW*>(lparam);
                 if (tip.iItem >= 0 && static_cast<std::size_t>(tip.iItem) < state->conflicts.size() &&
@@ -833,6 +960,16 @@ INT_PTR CALLBACK combination_proc(HWND window, UINT code, WPARAM wparam, LPARAM 
             }
             if ((command == search_edit && notification == EN_CHANGE) ||
                 (command == open_only && notification == BN_CLICKED)) {
+                refresh_table(window, *state, selected_key(window, *state));
+                return TRUE;
+            }
+            if ((command == mod_previous || command == mod_next) && notification == BN_CLICKED) {
+                if (command == mod_previous) {
+                    if (state->mod_column_start >= state->mod_columns_per_page)
+                        state->mod_column_start -= state->mod_columns_per_page;
+                } else if (state->mod_column_start + state->mod_columns_per_page < state->order.size()) {
+                    state->mod_column_start += state->mod_columns_per_page;
+                }
                 refresh_table(window, *state, selected_key(window, *state));
                 return TRUE;
             }

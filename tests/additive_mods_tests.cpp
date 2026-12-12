@@ -58,6 +58,21 @@ public:
 
 int main() try {
     const Fixtures files;
+    const auto legacy_info = files / L"legacy-info.xml";
+    verify(!load_vanilla_mod_metadata(legacy_info), "Missing legacy manifest");
+    fixture(legacy_info,
+        "<ROOT><INFO name=\"Ältere Mod\" description=\"Handel &amp; Farmen\" version=\"1.0\"/><FILES/></ROOT>");
+    const auto legacy_metadata = load_vanilla_mod_metadata(legacy_info);
+    verify(legacy_metadata && legacy_metadata->id.empty() && legacy_metadata->name == L"Ältere Mod" &&
+        legacy_metadata->version == L"1.0" && legacy_metadata->summary == L"Handel & Farmen" &&
+        legacy_metadata->description.size() == 1 && legacy_metadata->description[0].text == L"Handel & Farmen",
+        "Legacy description and metadata");
+    fixture(legacy_info, "<ROOT><INFO name=\"Classic XML\" description=\" \"/></ROOT>");
+    const auto legacy_without_description = load_vanilla_mod_metadata(legacy_info);
+    verify(legacy_without_description && legacy_without_description->name == L"Classic XML" &&
+        legacy_without_description->description.empty() && legacy_without_description->summary.empty(),
+        "Legacy mod without description");
+
     const auto base = files / L"Vanilla Regeln.xml";
     fixture(base, "<?xml version=\"1.0\"?><ROOT>\n<!--keep--><CONSTANTS>"
                   "<COMMERCE_CAP entry0=\"70\" entry1=\"100\" entry2=\"150\"/>"

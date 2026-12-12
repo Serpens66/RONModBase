@@ -25,6 +25,7 @@ struct XmlConflict {
     std::size_t selected{};
     bool whole_file{};
     bool has_original{true};
+    bool whole_section{};
 };
 
 using XmlCombinationChoices = std::map<std::wstring, std::wstring>;
