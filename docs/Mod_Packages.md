@@ -98,6 +98,12 @@ Build a complete rules file from explicit fragments and a chosen base. Supply th
 
 Use the resulting `Data/rules.xml` as a normal RoN asset. The native package layout and how the game selects that package determine its use in each mode. The command can prepare the same data for a regular override package without relying on the existing additive Solo hook.
 
+Use `combine-xml` to prepare a complete local XML combination from two or more directories in load order. The first path is the game directory containing the base `Data` files. The second is the destination mod directory, such as a staging folder outside the game. The command writes a new package and applies the same default conflict suggestions as the Workshop dialog.
+
+~~~powershell
+.\RONModBaseMods.exe combine-xml .\Game .\Staging "My combination" .\ModA .\ModB
+~~~
+
 <a name="deutsch"></a>
 
 # RONModBase-Modpakete

@@ -50,6 +50,7 @@ struct Help {
     const wchar_t* category;
     const wchar_t* id;
     Text text;
+    Text disabled{};
 };
 
 inline constexpr Help help[] = {
@@ -106,25 +107,45 @@ inline constexpr Help help[] = {
         L"Gérer les mods installés et leur priorité.", L"Gestisci i mod installati e le loro priorità.",
         L"Gestiona los mods instalados y su prioridad."}},
     {L"BUTTON", L"BTN-RONFIXES-COMBINATION", {
-        L"Combine rule changes from two or more enabled partial mods.",
-        L"Kombiniere Regeländerungen aus mindestens zwei aktivierten Teilmods.",
-        L"Combiner les règles d’au moins deux mods partiels activés.",
-        L"Combina le regole di almeno due mod parziali attivi.",
-        L"Combina las reglas de dos o más mods parciales activados."}},
+        L"Combine XML changes from two or more enabled mods.",
+        L"Kombiniere XML-Änderungen aus mindestens zwei aktivierten Mods.",
+        L"Combiner les modifications XML d’au moins deux mods activés.",
+        L"Combina le modifiche XML di almeno due mod attivi.",
+        L"Combina los cambios XML de dos o más mods activados."}, {
+        L"Fewer than two compatible mods are enabled.",
+        L"Weniger als zwei geeignete Mods sind aktiviert.",
+        L"Moins de deux mods compatibles sont activés.",
+        L"Sono attivi meno di due mod compatibili.",
+        L"Hay menos de dos mods compatibles activados."}},
     {L"BUTTON", L"BTN-RONFIXES-DETAILS", {
         L"Read the description supplied by the selected mod.",
         L"Lies die Beschreibung der ausgewählten Mod.",
         L"Lire la description fournie par le mod sélectionné.",
         L"Leggi la descrizione fornita dal mod selezionato.",
-        L"Lee la descripción del mod seleccionado."}},
+        L"Lee la descripción del mod seleccionado."}, {
+        L"No description is available for this selection.",
+        L"Für diese Auswahl gibt es keine Beschreibung.",
+        L"Aucune description n’est disponible pour cette sélection.",
+        L"Nessuna descrizione disponibile per questa selezione.",
+        L"No hay una descripción disponible para esta selección."}},
     {L"BUTTON", L"BTN-RONMODBASE-SETTINGS", {
         L"Edit the options offered by the selected mod.", L"Ändere die Einstellungen der ausgewählten Mod.",
         L"Modifier les réglages du mod sélectionné.", L"Modifica le impostazioni del mod selezionato.",
-        L"Cambia los ajustes del mod seleccionado."}},
+        L"Cambia los ajustes del mod seleccionado."}, {
+        L"No mod settings are available for this selection.",
+        L"Für diese Auswahl gibt es keine Mod-Einstellungen.",
+        L"Aucun réglage de mod pour cette sélection.",
+        L"Nessuna impostazione del mod per questa selezione.",
+        L"No hay ajustes de mod disponibles para esta selección."}},
     {L"BUTTON", L"BTN-RONMODBASE-PLUGIN-SETTINGS", {
         L"Edit the options offered by loaded plugins.", L"Ändere die Einstellungen geladener Plugins.",
         L"Modifier les réglages des extensions chargées.", L"Modifica le impostazioni dei plugin caricati.",
-        L"Cambia los ajustes de los plugins cargados."}},
+        L"Cambia los ajustes de los plugins cargados."}, {
+        L"No loaded plugin provides settings.",
+        L"Keines der geladenen Plugins bietet Einstellungen.",
+        L"Aucune extension chargée ne propose de réglages.",
+        L"Nessun plugin caricato offre impostazioni.",
+        L"Ningún plugin cargado ofrece ajustes."}},
 };
 
 }

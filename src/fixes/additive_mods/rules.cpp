@@ -305,6 +305,27 @@ ModMetadata load_mod_metadata(const path& file) {
     return result;
 }
 
+std::optional<ModMetadata> load_vanilla_mod_metadata(const std::filesystem::path& file) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(file, error)) return {};
+
+    const Apartment apartment;
+    auto doc = read_xml(file);
+    auto root = root_of(*doc);
+    if (node_name(*root) != L"ROOT") return {};
+    const auto info = named_child(*root, L"INFO", false);
+    if (!info) return {};
+
+    ModMetadata result;
+    result.name = attribute(*info, L"name");
+    result.version = attribute(*info, L"version");
+    result.summary = attribute(*info, L"description");
+    if (!has_text(result.name)) result.name = file.parent_path().filename().wstring();
+    if (has_text(result.summary)) result.description.push_back({result.summary});
+    else result.summary.clear();
+    return result;
+}
+
 RulePatch load_rule_patch(const path& file, std::wstring name) {
     const Apartment apartment;
     auto doc = read_xml(file);

@@ -97,6 +97,8 @@ bool valid_mod_id(std::string_view id) noexcept;
 ModVersion parse_mod_version(std::string_view text);
 std::wstring to_wide(std::string_view utf8);
 ModMetadata load_mod_metadata(const std::filesystem::path& path);
+// Legacy packages have no ModBase ID or network declaration.
+std::optional<ModMetadata> load_vanilla_mod_metadata(const std::filesystem::path& info_xml);
 RulePatch load_rule_patch(const std::filesystem::path& path, std::wstring name);
 RuleMerge merge_rules(const std::filesystem::path& base_path, std::span<const RulePatch> patches,
                       const RuleChoices& choices = {});

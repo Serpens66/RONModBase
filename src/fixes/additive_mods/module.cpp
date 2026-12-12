@@ -446,12 +446,12 @@ void __fastcall pane_init(void* self, void*, void* element, void* window) {
         try {
             const auto language = game_language::active_or_english();
             fill_stock_captions(pane, language);
-            if (show_rules_buttons) {
+            if (show_rules_buttons)
                 insert_button(pane, combination_button, workshop_strings::combination_label.for_language(language),
                               L"588", L"77", L"192");
+            if (show_rules_buttons || !settings_profile.empty())
                 insert_button(pane, details_button, workshop_strings::details_label.for_language(language),
                               L"414", L"226", L"140");
-            }
             if (!settings_profile.empty()) {
                 insert_button(pane, settings_button, workshop_strings::settings_label.for_language(language),
                               L"610", L"226", L"170");
@@ -509,15 +509,22 @@ void* selected_package() {
 }
 
 std::optional<ModMetadata> selected_details(void* package, const fs::path& directory) {
-    if (!package || directory.empty() || !has_file(package, 11, metadata_filename)) return {};
+    if (!package || directory.empty()) return {};
     try {
-        auto metadata = load_mod_metadata(directory / metadata_filename);
-        if (metadata.summary.empty() && metadata.description.empty()) return {};
-        return metadata;
+        if (has_file(package, 11, metadata_filename)) {
+            auto metadata = load_mod_metadata(directory / metadata_filename);
+            if (!metadata.description.empty()) return metadata;
+        }
     } catch (const std::exception& error) {
         runtime_event(error.what());
-        return {};
     }
+    try {
+        auto legacy = load_vanilla_mod_metadata(directory / L"info.xml");
+        if (legacy && !legacy->description.empty()) return legacy;
+    } catch (const std::exception& error) {
+        runtime_event(error.what());
+    }
+    return {};
 }
 
 void enable_button(void* pane, const wchar_t* name, bool enabled) {
@@ -534,8 +541,9 @@ void refresh_buttons(void* pane, bool check_sources) noexcept {
         if (show_rules_buttons) {
             if (check_sources) combination_available = snapshot_sources(root, 2).size() == 2;
             enable_button(pane, combination_button, combination_available);
-            enable_button(pane, details_button, selected_details(package, directory).has_value());
         }
+        if (show_rules_buttons || !settings_profile.empty())
+            enable_button(pane, details_button, selected_details(package, directory).has_value());
         if (!settings_profile.empty())
             enable_button(pane, settings_button, mod_settings::has_package_settings(directory));
     } catch (const std::exception& error) {

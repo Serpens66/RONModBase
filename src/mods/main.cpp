@@ -1,6 +1,7 @@
 #include "session_snapshot.hpp"
 
 #include "core/platform.hpp"
+#include "fixes/additive_mods/xml_combination.hpp"
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -16,6 +17,7 @@ using rf::mods::SessionSnapshot;
         "  RoNFixesMods capture OUTPUT [PACKAGE ...] [--context ID] [--artifact FILE]\n"
         "  Both support --file LOGICAL_NAME FILE, --setting ID VALUE, --feature ID CONTRACT\n"
         "  RoNFixesMods build-rules BASE_RULES OUTPUT_RULES PACKAGE ...\n"
+        "  RONModBaseMods combine-xml GAME_ROOT OUTPUT_MODS NAME PACKAGE PACKAGE [PACKAGE ...]\n"
         "  RoNFixesMods compare LOCAL_SNAPSHOT PEER_SNAPSHOT [PEER_SNAPSHOT ...]\n"
         "  RoNFixesMods fingerprint SNAPSHOT\n"
         "  RoNFixesMods verify-artifact SNAPSHOT FILE");
@@ -97,6 +99,18 @@ void build_rules(std::span<wchar_t*> arguments) {
     }
 }
 
+void combine_xml(std::span<wchar_t*> arguments) {
+    namespace additive = rf::additive_mods;
+    std::vector<fs::path> packages;
+    for (const auto* argument : arguments.subspan(3)) packages.push_back(rf::host_path(argument));
+    const auto combined = additive::merge_xml_combination(rf::host_path(arguments[0]), packages);
+    if (combined.files.empty()) throw std::runtime_error("No XML changes relative to the selected game directory");
+    const auto output = additive::save_xml_combination(rf::host_path(arguments[1]), arguments[2], combined);
+    std::cout << rf::utf8(output.wstring()) << '\n'
+              << combined.files.size() << " XML files written, " << combined.conflicts.size()
+              << " conflicts resolved in load order.\n";
+}
+
 }
 
 int wmain(int argc, wchar_t** argv) try {
@@ -114,6 +128,10 @@ int wmain(int argc, wchar_t** argv) try {
     }
     if (command == L"build-rules" && argc >= 5) {
         build_rules(std::span(argv + 2, static_cast<std::size_t>(argc - 2)));
+        return 0;
+    }
+    if (command == L"combine-xml" && argc >= 7) {
+        combine_xml(std::span(argv + 2, static_cast<std::size_t>(argc - 2)));
         return 0;
     }
     if (command == L"compare" && argc >= 4) {
