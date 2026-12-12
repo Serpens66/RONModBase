@@ -99,6 +99,25 @@ int main() try {
     write(mods / L"invalid" / L"ronfixes-info.xml", "<ROOT/>");
     rejects([&] { inspect_installed_packages(std::array{mods}, std::array{workshop}); }, "Invalid manifest");
 
+    const auto legacy_local = mods / L"Vanilla";
+    const auto legacy_workshop = workshop / L"345" / L"original";
+    const auto relocated_workshop = second_workshop / L"345" / L"translated-title";
+    for (const auto& root : {legacy_local, legacy_workshop, relocated_workshop})
+        write(root / L"Data" / L"rules.xml", "legacy rules");
+    write(mods / L"local-presentation" / L"texture.tga", "any local variant");
+    const auto selected = std::array{ActivePackage{legacy_local}, ActivePackage{legacy_workshop, 345}};
+    const auto fingerprint = active_packages_fingerprint(selected);
+    check(fingerprint == active_packages_fingerprint(std::array{
+              selected[0], ActivePackage{mods / L"local-presentation"}, ActivePackage{relocated_workshop, 345}}),
+          "Workshop identity is independent of its install root and local packages do not participate");
+    check(fingerprint != active_packages_fingerprint(std::array{selected[1], selected[0]}) &&
+          fingerprint != active_packages_fingerprint(std::array{selected[0]}),
+          "Missing legacy mods and changed active precedence must differ");
+    write(legacy_workshop / L"Data" / L"rules.xml", "changed rules");
+    check(fingerprint != active_packages_fingerprint(selected), "Changed legacy payload must differ");
+    rejects([&] { active_packages_fingerprint(std::array{selected[1], selected[1]}); }, "duplicate active package");
+    rejects([&] { active_packages_fingerprint(std::array{ActivePackage{mods / L"unknown"}}); }, "Cannot inspect");
+
     const auto steamapps = workspace.directory / L"alternate" / L"steamapps";
     const auto discovered = steam_workshop_roots(steamapps / L"common" / L"Rise of Nations");
     check(!discovered.empty() && discovered.front() == (steamapps / L"workshop" / L"content" / L"287450"),

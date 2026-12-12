@@ -4,10 +4,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 #include <RoNFixes/settings.h>
+
+namespace rf::additive_mods { enum class NetworkMode; }
 
 namespace rf::mod_settings {
 
@@ -36,6 +39,7 @@ struct Option {
     std::int64_t step{};
     Scope scope{Scope::match};
     Control control{};
+    std::optional<additive_mods::NetworkMode> network_mode;
     std::wstring help;
     std::wstring group;
     std::map<std::string, OptionText, std::less<>> translations;

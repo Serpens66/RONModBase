@@ -245,6 +245,12 @@ Option read_option(IXMLDOMNode& node, bool native) {
     if (scope == L"startup" || (native && scope.empty())) result.scope = Scope::startup;
     else require(scope.empty() || scope == L"match", "Invalid scope for setting " + result.id);
     require(native || result.scope == Scope::match, "Only native settings can have startup scope");
+    if (attrs.contains(L"networkMode")) {
+        const auto mode = take(attrs, L"networkMode");
+        require(mode == L"0" || mode == L"1", "Invalid networkMode for setting " + result.id);
+        result.network_mode = mode == L"1" ? additive_mods::NetworkMode::networked
+                                            : additive_mods::NetworkMode::clientside;
+    }
     if (result.kind != Kind::boolean) {
         result.minimum = parse_number(result.kind, utf8(take(attrs, L"min")));
         result.maximum = parse_number(result.kind, utf8(take(attrs, L"max")));

@@ -30,7 +30,7 @@ struct Challenges {
 };
 
 std::string value(char nonce, const std::string& fingerprint = original_fingerprint) {
-    return "1:" + std::string(32, nonce) + ":" + fingerprint;
+    return "2:" + std::string(32, nonce) + ":" + fingerprint;
 }
 
 View two_members() {
@@ -146,7 +146,7 @@ void invalid_input() {
           "Invalid random challenge cannot be published");
     check(host.poll(view, generate).desired_property == value('1'), "Challenge creation can be retried");
     view.members[0].property = value('1');
-    for (const auto& malformed : {"", "0:abc", "2:abc", "1:123"}) {
+    for (const auto& malformed : {"", "0:abc", "1:abc", "2:123"}) {
         view.members[1].property = malformed;
         const auto result = host.poll(view, generate);
         check(result.status == Status::pending && has(result.awaiting, "guest"),
@@ -228,12 +228,16 @@ void automatic_start() {
     check(waiting.check(Status::unknown, 20000, 15000) == StartDecision::wait &&
           waiting.check(Status::unknown, 35000, 15000) == StartDecision::reject,
           "Unverified participants in an active managed lobby get a bounded wait");
-    check(waiting.check(compatibility_status(Status::pending, false, true), 35001, 15000) ==
-          StartDecision::proceed, "Missing RoNFixes confirmation is advice only");
-    check(compatibility_status(Status::unknown, true, true) == Status::mismatch,
-          "A confirmed mod difference still prevents entry in a mixed lobby");
-    check(compatibility_status(Status::pending, false, false) == Status::pending,
-          "A fully participating lobby waits for the protocol agreement");
+    waiting.reset();
+    check(waiting.check(Status::unconfirmed, 40000, 15000) == StartDecision::wait &&
+          waiting.check(Status::unconfirmed, 55000, 15000) == StartDecision::reject,
+          "Missing RONModBase confirmation never permits entry");
+    check(waiting.check(Status::incompatible, 40000, 15000) == StartDecision::reject,
+          "An incompatible protocol rejects the match immediately");
+    check(waiting.check(Status::local_error, 40000, 15000) == StartDecision::reject,
+          "A local verification failure rejects the match immediately");
+    check(waiting.check(Status::matched, 55001, 15000) == StartDecision::proceed,
+          "A later valid agreement permits a new start attempt");
 }
 }
 

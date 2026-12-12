@@ -9,7 +9,7 @@ namespace start = rf::mods::lobby_start_agreement;
 using fp::Status;
 
 const std::string digest(64, 'b');
-const std::string fingerprint_property = "1:" + std::string(32, 'a') + ':' + digest;
+const std::string fingerprint_property = "2:" + std::string(32, 'a') + ':' + digest;
 const std::array required{std::string("owner"), std::string("guest")};
 
 void check(bool condition, const char* message) {
@@ -40,7 +40,7 @@ struct TestLobby {
 
     void open() {
         const auto result = owner();
-        check(result.status == Status::pending && result.propose && result.propose->starts_with("1:p:"),
+        check(result.status == Status::pending && result.propose && result.propose->starts_with("2:p:"),
               "Only a current host request can open a proposal");
         check(!participant().vote, "A local submission is not a guest-visible proposal");
         proposal = result.propose;
@@ -50,7 +50,7 @@ struct TestLobby {
         votes[0].value = owner().vote;
         votes[1].value = participant().vote;
         const auto result = owner();
-        check(result.status == Status::pending && result.propose && result.propose->starts_with("1:c:"),
+        check(result.status == Status::pending && result.propose && result.propose->starts_with("2:c:"),
               "Host commits only after unanimous readback");
         check(participant().status == Status::pending, "Guest awaits the committed property");
         proposal = result.propose;
@@ -81,7 +81,7 @@ void unanimous_readback() {
     check(!lobby.owner().propose, "No commit before the guest vote is visible");
     lobby.votes[1].value = guest.vote;
     const auto commit = lobby.owner();
-    check(commit.status == Status::pending && commit.propose && commit.propose->starts_with("1:c:"),
+    check(commit.status == Status::pending && commit.propose && commit.propose->starts_with("2:c:"),
           "Host needs committed readback before admission");
     check(lobby.participant().status == Status::pending, "Guest cannot substitute its own start decision");
     lobby.proposal = commit.propose;
@@ -109,11 +109,33 @@ void cancelled_attempt() {
     lobby.proposal = old_proposal;
     check(lobby.participant().status == Status::pending, "Delayed old commit cannot undo a withdrawal");
     const auto newer = lobby.owner();
-    check(newer.propose && newer.propose != old_proposal && newer.propose->starts_with("1:p:"),
+    check(newer.propose && newer.propose != old_proposal && newer.propose->starts_with("2:p:"),
           "Retry uses a fresh proposal");
     lobby.proposal = newer.propose;
     check(lobby.participant().vote != lobby.votes[1].value && lobby.owner().status == Status::pending,
           "Previous votes cannot authorize a retry");
+}
+
+void temporary_loss_of_evidence() {
+    TestLobby lobby;
+    lobby.open();
+    lobby.commit();
+    lobby.acknowledge();
+    check(lobby.owner().status == Status::matched, "Original commit authorizes the current roster");
+
+    const auto old_proposal = lobby.proposal;
+    const auto installed = lobby.view.members[1].property;
+    lobby.view.members[1].property = "1:" + std::string(32, 'a') + ':' + digest;
+    const auto pending = lobby.owner();
+    check(pending.status == Status::pending && pending.propose == "0",
+          "A protocol-v1 value cannot confirm a protocol-v2 start");
+    check(lobby.participant().status == Status::pending,
+          "The guest also revokes its previously confirmed agreement");
+    lobby.view.members[1].property = installed;
+    check(lobby.participant().status == Status::pending,
+          "Restored evidence cannot resurrect a retired commit");
+    const auto next = lobby.owner();
+    check(next.propose && next.propose != old_proposal, "The host needs a new attempt");
 }
 
 void invalidation() {
@@ -132,7 +154,7 @@ void invalidation() {
     lobby.view.lobby = "new-lobby";
     check(lobby.participant().status == Status::pending, "Prior lobby approvals cannot be replayed");
     lobby.view.lobby = "lobby";
-    lobby.view.members[1].property = "1:" + std::string(32, 'a') + ':' + std::string(64, 'c');
+    lobby.view.members[1].property = "2:" + std::string(32, 'a') + ':' + std::string(64, 'c');
     const auto mismatch = lobby.owner();
     check(mismatch.status == Status::mismatch && mismatch.propose == "0",
           "Content mismatch revokes the host proposal");
@@ -146,6 +168,7 @@ void invalidation() {
 int main() try {
     unanimous_readback();
     cancelled_attempt();
+    temporary_loss_of_evidence();
     invalidation();
     return 0;
 } catch (const std::exception& error) {

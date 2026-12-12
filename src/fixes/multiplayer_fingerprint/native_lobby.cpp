@@ -1,10 +1,13 @@
 #include "native_lobby.hpp"
+#include "core/module.hpp"
 
 #include <windows.h>
+#include <intrin.h>
 #include <algorithm>
 #include <array>
 #include <climits>
 #include <cstddef>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -34,6 +37,67 @@ T native_procedure(std::uint32_t rise, std::uint32_t rva, const std::array<std::
     const auto at = read_native<std::array<std::uint8_t, N>>(rise, rva);
     if (at != guard) throw std::runtime_error("Unexpected native lobby helper bytes");
     return reinterpret_cast<T>(rise + rva);
+}
+
+using CreateString = void* (__thiscall*)(void*, const wchar_t*, int);
+using CloseString = void (__thiscall*)(void*);
+using AssignString = void* (__thiscall*)(void*, const void*);
+
+struct QuickmatchNotice {
+    std::mutex lock;
+    std::vector<std::wstring> lines;
+    std::uint64_t started{};
+    std::uint64_t expires{};
+    std::uint32_t rise{};
+    CreateString create{};
+    CloseString close{};
+    AssignString assign{};
+};
+
+QuickmatchNotice quickmatch_notice;
+constexpr std::uint64_t quickmatch_line_ms = 3500;
+constexpr std::size_t quickmatch_path_width = 28;
+
+struct ReleaseString {
+    CloseString close;
+    void* string;
+    ~ReleaseString() { close(string); }
+};
+
+void draw_quickmatch_notice(safetyhook::Context& context) noexcept {
+    const auto error = GetLastError();
+    alignas(16) std::array<unsigned char, 512> floating;
+    _fxsave(floating.data());
+    try {
+        auto& notice = quickmatch_notice;
+        std::wstring text;
+        {
+            std::scoped_lock lock(notice.lock);
+            const auto now = GetTickCount64();
+            if (now < notice.expires && !notice.lines.empty()) {
+                const auto line = ((now - notice.started) / quickmatch_line_ms) % notice.lines.size();
+                text = notice.lines[static_cast<std::size_t>(line)];
+            }
+        }
+        // Draw owns both the initialized local String and its arguments. The
+        // engine closes its String through its usual success and unwind paths.
+        if (!text.empty() && context.edi == notice.rise + 0xa8c590 && context.ebp >= 0x20 &&
+            context.esp && context.esp <= UINT32_MAX - 8) {
+            const auto target = context.ebp - 0x20;
+            if (read_native<std::uint32_t>(context.esp) == target) {
+                alignas(4) std::array<std::uint8_t, 20> string{};
+                notice.create(string.data(), text.c_str(), 0);
+                const ReleaseString release{notice.close, string.data()};
+                notice.assign(reinterpret_cast<void*>(target), string.data());
+                // Buffer::write_cent_l takes the current String length by value.
+                *reinterpret_cast<std::uint32_t*>(context.esp + 8) = read_native<std::uint16_t>(target, 8);
+            }
+        }
+    } catch (...) {
+        // Leave the native draw path usable if the optional status is unavailable.
+    }
+    _fxrstor(floating.data());
+    SetLastError(error);
 }
 
 struct PackageList {
@@ -102,8 +166,7 @@ bool is_dropdown(std::uint32_t package, bool additive_mods) {
         has_asset(package, data, L"rules.patch.xml");
 }
 
-std::wstring package_root(std::uint32_t package, const fs::path& game) {
-    const auto storage = read_native<std::uint32_t>(package, 0x140);
+std::wstring package_root(std::uint32_t package, std::uint32_t storage, const fs::path& game) {
     if (storage != 0 && storage != 7) return {};
     const auto directory = read_native<SkyString>(package, 0x124);
     if (!directory.length) return {};
@@ -129,8 +192,6 @@ struct Registration {
 
 void lobby_notice(std::uint32_t rise, std::wstring_view text) {
     if (text.empty()) return;
-    using CreateString = void* (__thiscall*)(void*, const wchar_t*, int);
-    using CloseString = void (__thiscall*)(void*);
     using AddString = int (__thiscall*)(void*, const void*, const void*, int, int, int);
     const auto create = native_procedure<CreateString>(rise, 0x61f0d0,
         std::array<std::uint8_t, 4>{0x55, 0x8b, 0xec, 0xa0});
@@ -141,11 +202,7 @@ void lobby_notice(std::uint32_t rise, std::wstring_view text) {
     const std::wstring terminated(text);
     alignas(4) std::array<std::uint8_t, 20> string{};
     create(string.data(), terminated.c_str(), 0);
-    struct Release {
-        CloseString close;
-        void* string;
-        ~Release() { close(string); }
-    } release{close, string.data()};
+    const ReleaseString release{close, string.data()};
     // SetupWin's StringBox uses the GameSpy staging list. The arguments
     // reproduce the native local MESSAGE_SYSTEM insertion into that list.
     constexpr std::uint32_t staging_chat = 0xab6c80 + 0x3fd0 + 0x7c4;
@@ -153,9 +210,62 @@ void lobby_notice(std::uint32_t rise, std::wstring_view text) {
                           reinterpret_cast<const void*>(rise + 0xab437c), 1, 1, 0));
 }
 
-std::string effective_package_order(std::uint32_t rise, const fs::path& game,
-                                    std::span<const DeclaredPackage> packages, bool additive_mods) {
-    if (packages.empty()) return {};
+HookRequest quickmatch_notice_hook(std::uint32_t rise) {
+    auto& notice = quickmatch_notice;
+    notice.rise = rise;
+    notice.create = native_procedure<CreateString>(rise, 0x61f0d0,
+        std::array<std::uint8_t, 4>{0x55, 0x8b, 0xec, 0xa0});
+    notice.close = native_procedure<CloseString>(rise, 0x61cf40,
+        std::array<std::uint8_t, 6>{0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf8});
+    notice.assign = native_procedure<AssignString>(rise, 0x61eeb0,
+        std::array<std::uint8_t, 8>{0x55, 0x8b, 0xec, 0x56, 0x57, 0x8b, 0x7d, 0x08});
+    set_quickmatch_notice({});
+    return {"fingerprint_quickmatch_notice", 0x57a0e4, {0xe8, 0x67, 0x57, 0xb9, 0xff},
+            HookKind::mid_hook, reinterpret_cast<void*>(draw_quickmatch_notice)};
+}
+
+std::uint64_t set_quickmatch_notice(std::wstring text, std::wstring_view log_path) {
+    // The search has one common text rectangle. Use short numbered parts for
+    // long paths without stripping their directory or breaking a UTF-16 pair.
+    std::vector<std::wstring> lines;
+    if (!text.empty()) {
+        if (text.size() > 55) {
+            const auto last = text[51];
+            text.resize(last >= 0xd800 && last <= 0xdbff ? 51 : 52);
+            text += L"...";
+        }
+        lines.push_back(std::move(text));
+        std::vector<std::wstring_view> path_parts;
+        while (!log_path.empty()) {
+            auto count = (std::min)(quickmatch_path_width, log_path.size());
+            const auto last = log_path[count - 1];
+            if (count < log_path.size() && last >= 0xd800 && last <= 0xdbff) --count;
+            path_parts.push_back(log_path.substr(0, count));
+            log_path.remove_prefix(count);
+        }
+        for (std::size_t i = 0; i < path_parts.size(); ++i) {
+            auto line = std::wstring(L"Log ");
+            if (path_parts.size() > 1)
+                line += std::to_wstring(i + 1) + L"/" + std::to_wstring(path_parts.size()) + L" ";
+            line.append(path_parts[i]);
+            lines.push_back(std::move(line));
+        }
+    }
+
+    auto& notice = quickmatch_notice;
+    const auto now = GetTickCount64();
+    std::scoped_lock lock(notice.lock);
+    const auto cycle = quickmatch_line_ms * static_cast<std::uint64_t>(lines.size());
+    if (now < notice.expires && lines == notice.lines) return cycle;
+    notice.started = now;
+    notice.expires = lines.empty() ? 0 : now + (std::max)(std::uint64_t{12000}, cycle * 2);
+    notice.lines = std::move(lines);
+    return cycle;
+}
+
+PackageProjection project_packages(std::uint32_t rise, const fs::path& game,
+                                   std::span<const DeclaredPackage> packages, std::uint64_t game_mod,
+                                   std::uint64_t scenario_mod, bool additive_mods) {
     const auto game_root = same_path(game.extension().wstring(), L".exe") ? game.parent_path() : game;
     std::vector<Registration> registrations;
     registrations.reserve(packages.size());
@@ -176,7 +286,8 @@ std::string effective_package_order(std::uint32_t rise, const fs::path& game,
     const auto head = read_native<PackageNode>(list.head);
     auto previous = list.head;
     auto node = head.next;
-    std::string order;
+    PackageProjection result;
+    unsigned game_matches{}, scenario_matches{};
     for (std::uint32_t i = 0; i < list.count; ++i) {
         if (!node || node == list.head) throw std::runtime_error("Incomplete native mod registry");
         const auto entry = read_native<PackageNode>(node);
@@ -184,36 +295,54 @@ std::string effective_package_order(std::uint32_t rise, const fs::path& game,
         previous = node;
         node = entry.next;
 
-        const auto folder = package_root(entry.package, game_root);
+        const auto enabled = read_native<std::uint8_t>(entry.package, 0x150);
+        const auto active = read_native<std::uint8_t>(entry.package, 0x151);
+        if (enabled > 1 || active > 1) throw std::runtime_error("Invalid native mod eligibility");
+        const auto storage = read_native<std::uint32_t>(entry.package, 0x140);
+        // SubscribeModNow excludes MYMODS when selecting by Workshop ID.
+        const auto workshop = storage == 7 ? 0 : read_native<std::uint64_t>(entry.package, 8);
+        const bool requested_game = workshop && workshop == game_mod;
+        const bool requested_scenario = workshop && workshop == scenario_mod;
+        const bool dropdown = is_dropdown(entry.package, additive_mods);
+        const bool selected = requested_game || requested_scenario;
+        const bool eligible = enabled && (!dropdown || active || selected);
+        const auto folder = package_root(entry.package, storage, game_root);
+        if (selected && (!eligible || (requested_game && !dropdown)))
+            throw std::runtime_error("Selected Workshop package is disabled or has the wrong type: " + std::to_string(workshop));
+        if (eligible) {
+            if (folder.empty() || std::ranges::any_of(result.active, [&](const auto& package) {
+                    return same_path(package.root.native(), folder);
+                })) throw std::runtime_error("Unresolved or duplicate active native mod package");
+            result.active.push_back({folder, workshop});
+            result.active_registrations.push_back(entry.package);
+        }
+        game_matches += requested_game;
+        scenario_matches += requested_scenario;
+
         if (folder.empty()) continue;
         const auto found = std::ranges::find_if(registrations, [&](const auto& item) {
             return same_path(item.path, folder);
         });
         if (found == registrations.end()) continue;
         if (found->state != "unregistered") throw std::runtime_error("Duplicate native mod package");
-        const auto enabled = read_native<std::uint8_t>(entry.package, 0x150);
-        const auto active = read_native<std::uint8_t>(entry.package, 0x151);
-        if (enabled > 1 || active > 1) throw std::runtime_error("Invalid native mod eligibility");
-        const bool selected_from_dropdown = is_dropdown(entry.package, additive_mods);
-        if (!enabled) found->state = selected_from_dropdown ? "dropdown-disabled" : "overlay-disabled";
-        else if (!selected_from_dropdown) found->state = "overlay-eligible";
-        else found->state = active ? "dropdown-active" : "dropdown-available";
-        if (enabled && (!selected_from_dropdown || active)) {
-            order.append(found->id);
-            order.push_back('\n');
-        }
+        if (!enabled) found->state = dropdown ? "dropdown-disabled" : "overlay-disabled";
+        else if (!dropdown) found->state = "overlay-eligible";
+        else found->state = eligible ? "dropdown-active" : "dropdown-available";
     }
     const auto current = read_native<PackageList>(rise, registry);
     if (node != list.head || previous != head.prev || current.head != list.head || current.count != list.count)
         throw std::runtime_error("Native mod registry changed during inspection");
+    if ((game_mod && game_matches != 1) || (scenario_mod && scenario_matches != 1))
+        throw std::runtime_error("Selected Workshop package is missing or ambiguous: " +
+                                 std::to_string(game_matches != 1 && game_mod ? game_mod : scenario_mod));
 
     std::ranges::sort(registrations, {}, &Registration::id);
-    std::string result = "resolver-v1\neligible-order\n" + order + "registration\n";
+    result.registration = "resolver-v2\nregistration\n";
     for (const auto& package : registrations) {
-        result.append(package.id);
-        result.push_back('\t');
-        result.append(package.state);
-        result.push_back('\n');
+        result.registration.append(package.id);
+        result.registration.push_back('\t');
+        result.registration.append(package.state);
+        result.registration.push_back('\n');
     }
     return result;
 }

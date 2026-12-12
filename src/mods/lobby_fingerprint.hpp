@@ -10,8 +10,8 @@
 
 namespace rf::mods::lobby_fingerprint {
 
-inline constexpr char property_key[] = "ronfixes_fp_v1";
-inline constexpr char installation_key[] = "ronfixes_install_v1";
+inline constexpr char property_key[] = "ronfixes_fp_v2";
+inline constexpr char installation_key[] = "ronfixes_install_v2";
 
 struct Member {
     std::string id;
@@ -27,10 +27,9 @@ struct View {
     std::vector<Member> members;
 };
 
-enum class Status { unknown, pending, mismatch, matched, advisory };
+enum class Status { unknown, pending, mismatch, matched, unconfirmed, incompatible, local_error };
 enum class StartRole { host, participant };
 enum class StartDecision { proceed, wait, reject };
-Status compatibility_status(Status agreement, bool confirmed_difference, bool unconfirmed_peer) noexcept;
 
 // Automatic paths retry on a native tick. A stable session gets one bounded
 // wait window even when no peer ever publishes a property.

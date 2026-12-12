@@ -240,6 +240,75 @@ std::string dependency_contract(const Package& package) {
 
 }
 
+std::vector<PackageFingerprintItem> installed_package_fingerprints(const PackageSet& packages) {
+    std::vector<PackageFingerprintItem> items;
+    for (const auto& package : packages.packages) {
+        if (!networked(package)) continue;
+        std::string contract;
+        append_field(contract, rf::utf8(package.metadata.version));
+        append_field(contract, dependency_contract(package));
+        append_field(contract, package.payload_sha256);
+        items.push_back({package.metadata.id, digest(contract)});
+    }
+    return items;
+}
+
+std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
+                                        std::vector<PackageFingerprintItem>* items) {
+    std::set<std::string, std::less<>> identities;
+    std::string fingerprint = "RONModBase active packages v1\n";
+    for (const auto& active : packages) {
+        const auto root = fs::absolute(active.root).lexically_normal();
+        if (!(checked_attributes(root) & FILE_ATTRIBUTE_DIRECTORY))
+            throw std::runtime_error("Active package path is not a directory: " + location(root));
+        const auto manifest = root / L"ronfixes-info.xml";
+        const auto attributes = GetFileAttributesW(manifest.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES && GetLastError() != ERROR_FILE_NOT_FOUND)
+            throw std::runtime_error("Cannot inspect active package manifest: " + location(manifest));
+
+        std::string identity;
+        std::string version;
+        std::string dependencies;
+        std::vector<PackageFile> payload;
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+                throw std::runtime_error("Invalid active package manifest: " + location(manifest));
+            if (additive_mods::load_mod_metadata(manifest).network_mode == NetworkMode::clientside) continue;
+            auto package = inspect_package(root);
+            if (!networked(package))
+                throw std::runtime_error("Active package mode changed during inspection: " + location(root));
+            identity = "declared:" + package.metadata.id;
+            version = rf::utf8(package.metadata.version);
+            dependencies = dependency_contract(package);
+            payload = std::move(package.files);
+        } else {
+            identity = active.workshop_id ? "workshop:" + std::to_string(active.workshop_id)
+                                          : "local:" + location(root.filename());
+            payload = inventory(root);
+            if (std::ranges::any_of(payload, [](const auto& file) { return is_manifest(file.relative_path); }))
+                throw std::runtime_error("Active package mode changed during inspection: " + location(root));
+        }
+        if (payload.empty() || !identities.insert(identity).second)
+            throw std::runtime_error("Empty or duplicate active package: " + identity);
+        std::string files;
+        for (const auto& file : payload) {
+            if (is_manifest(file.relative_path)) continue;
+            append_field(files, file.relative_path);
+            append_field(files, std::to_string(file.size));
+            append_field(files, file.sha256);
+        }
+        if (files.empty()) throw std::runtime_error("Active package has no payload: " + identity);
+        append_field(fingerprint, identity);
+        std::string contract;
+        append_field(contract, version);
+        append_field(contract, dependencies);
+        append_field(contract, digest(files));
+        fingerprint += contract;
+        if (items) items->push_back({std::move(identity), digest(contract)});
+    }
+    return digest(fingerprint);
+}
+
 PackageSet inspect_package_set(std::span<const std::filesystem::path> roots) {
     PackageSet set;
     set.packages.reserve(roots.size());

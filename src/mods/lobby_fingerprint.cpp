@@ -22,7 +22,7 @@ struct Property {
 std::optional<Property> parse(const std::optional<std::string>& value) {
     if (!value) return {};
     const std::string_view text(*value);
-    if (text.size() != 3 + challenge_size + fingerprint_size || !text.starts_with("1:") ||
+    if (text.size() != 3 + challenge_size + fingerprint_size || !text.starts_with("2:") ||
         text[2 + challenge_size] != ':') return {};
     const Property property{text.substr(2, challenge_size), text.substr(3 + challenge_size)};
     if (!valid_hex(property.challenge, challenge_size) || !valid_hex(property.fingerprint, fingerprint_size))
@@ -31,7 +31,7 @@ std::optional<Property> parse(const std::optional<std::string>& value) {
 }
 
 std::string encode(std::string_view challenge, std::string_view fingerprint) {
-    std::string value("1:");
+    std::string value("2:");
     value.append(challenge);
     value.push_back(':');
     value.append(fingerprint);
@@ -59,18 +59,13 @@ Status start_status(const View& view, const ExchangeResult& result,
     return Status::matched;
 }
 
-Status compatibility_status(Status agreement, bool confirmed_difference, bool unconfirmed_peer) noexcept {
-    if (confirmed_difference) return Status::mismatch;
-    if (unconfirmed_peer) return Status::advisory;
-    return agreement;
-}
-
 StartDecision StartWindow::check(Status status, std::uint64_t now, std::uint64_t budget) noexcept {
-    if (status == Status::matched || status == Status::advisory) {
+    if (status == Status::matched) {
         reset();
         return StartDecision::proceed;
     }
-    if (status == Status::mismatch) return StartDecision::reject;
+    if (status == Status::mismatch || status == Status::incompatible || status == Status::local_error)
+        return StartDecision::reject;
     if (!first_check_) first_check_ = now;
     return now - *first_check_ < budget ? StartDecision::wait : StartDecision::reject;
 }

@@ -47,6 +47,9 @@ struct NativePlugins::State {
         std::string id;
         std::wstring path;
         std::string configuration;
+        std::string settings_configuration;
+        std::set<std::string_view, std::less<>> required_features;
+        bool networked{};
         std::uint32_t workshop_package{};
         HMODULE library{};
         const RoNFixesPluginV1* descriptor{};
@@ -146,11 +149,49 @@ struct NativePlugins::State {
         return config && id && config->enabled(id) ? 1u : 0u;
     }
 
+    void read_network_modes(Loaded& plugin) {
+        const auto describe = reinterpret_cast<RoNFixesGetPluginNetworkModeV1Fn>(
+            GetProcAddress(plugin.library, RONFIXES_PLUGIN_NETWORK_MODE_V1_EXPORT));
+        const auto register_mode = [&](std::string_view id) {
+            if (id == plugin.id) return;
+            const auto mode = describe ? describe(id.data()) : plugin.descriptor->network_mode;
+            if (mode == RF_NETWORK_REQUIRED) plugin.required_features.emplace(id);
+            else if (mode != RF_NETWORK_LOCAL)
+                throw std::runtime_error(plugin.id + ": invalid network mode for " + std::string(id));
+        };
+        if (plugin.packaged) {
+            for (const auto id : features)
+                if (fix_plugin(id) == plugin.id) register_mode(id);
+        } else if (const auto ids = plugin.descriptor->features) {
+            for (auto next = ids; *next; ++next) register_mode(*next);
+        }
+    }
+
+    void update_network_inventory(const FeatureSnapshot* installed = nullptr) {
+        for (auto& entry : plugins) {
+            auto& plugin = *entry;
+            plugin.configuration.clear();
+            for (const auto id : plugin.required_features) {
+                if (installed) {
+                    const auto status = installed->status(id);
+                    if (status != RF_FEATURE_ACTIVE && status != RF_FEATURE_ACTIVE_VIA_BUNDLE) continue;
+                } else if (!config->enabled(id)) {
+                    continue;
+                }
+                plugin.configuration.append(id);
+                plugin.configuration.push_back('\n');
+            }
+            plugin.configuration.append(plugin.settings_configuration);
+            plugin.networked = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED ||
+                !plugin.configuration.empty();
+        }
+    }
+
     static std::uint32_t __stdcall networked_plugin(void* context, std::uint32_t index,
                                                     RoNFixesNetworkedPluginV1* entry) noexcept {
         if (!entry) return 0;
         for (const auto& plugin : static_cast<Loaded*>(context)->owner.plugins) {
-            if (plugin->packaged || plugin->descriptor->network_mode != 1) continue;
+            if (!plugin->networked) continue;
             if (index-- != 0) continue;
             *entry = {plugin->descriptor->id, plugin->descriptor->version, plugin->path.c_str(), plugin->configuration.c_str()};
             return 1;
@@ -263,15 +304,9 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             config.fixes.try_emplace(option.id, option.enabled != 0);
         }
     }
-    // Compute the same identity for local and Workshop copies with equivalent settings.
-    for (const auto& [id, plugin] : state_->feature_owners) {
-        if (id == plugin->id || !config.enabled(id)) continue;
-        plugin->configuration.append(id);
-        plugin->configuration.push_back('\n');
-    }
-
-    // Resolve every settings snapshot before the first plugin prepares. A
-    // fingerprint provider can then observe the complete active configuration.
+    // Prepare may inspect the configured inventory. Start can inspect the effective
+    // inventory once all plugins have reported which behaviors they installed.
+    for (auto& plugin : state_->plugins) state_->read_network_modes(*plugin);
     for (auto& entry : state_->plugins) {
         auto& plugin = *entry;
         if (plugin.packaged) continue;
@@ -285,6 +320,9 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             throw std::runtime_error(plugin.id + ": startup settings manifest has the wrong owner or data bindings");
         const auto values = mod_settings::resolve(manifest,
             mod_settings::load_preset(manifest, mod_settings::preset_directory(state_->profile, plugin.id)));
+        const auto fallback_mode = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED
+            ? additive_mods::NetworkMode::networked : additive_mods::NetworkMode::clientside;
+        mod_settings::Values network_values;
         std::vector<RONModBaseSettingV1> settings;
         for (const auto& option : manifest.options) {
             if (option.scope != mod_settings::Scope::startup)
@@ -294,10 +332,11 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
                 option.kind == mod_settings::Kind::integer ? RMB_SETTING_INTEGER : RMB_SETTING_DECIMAL;
             settings.push_back({option.id.c_str(), static_cast<std::uint32_t>(kind),
                 mod_settings::numeric_value(option, value)});
+            if (option.network_mode.value_or(fallback_mode) == additive_mods::NetworkMode::networked)
+                network_values.emplace(option.id, value);
         }
-        // Separate the numeric snapshot from the legacy enabled-feature lines.
-        for (const auto& [id, value] : values)
-            plugin.configuration.append("setting:" + id + "=" + value + "\n");
+        for (const auto& [id, value] : network_values)
+            plugin.settings_configuration.append("setting:" + id + "=" + value + "\n");
         if (apply(settings.data(), static_cast<std::uint32_t>(settings.size())) != 0)
             throw std::runtime_error(plugin.id + ": startup settings rejected");
         plugin.has_settings = true;
@@ -313,6 +352,7 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         log.write("Plugin startup settings accepted: " + plugin.id);
     }
 
+    state_->update_network_inventory();
     std::set<std::string_view> claims;
     for (auto& entry : state_->plugins) {
         auto& plugin = *entry;
@@ -353,6 +393,8 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         }
         log.write("Plugin prepared: " + plugin.id);
     }
+
+    state_->update_network_inventory(&snapshot);
 
     // Validate every image and every plugin before modifying any game bytes.
     std::set<void**> slots;

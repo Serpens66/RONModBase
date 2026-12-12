@@ -1,6 +1,7 @@
 #include "mods/mod_settings_render.hpp"
 #include "mods/mod_settings_deploy.hpp"
 #include "core/platform.hpp"
+#include "fixes/additive_mods/rules.hpp"
 
 #include <objbase.h>
 #include <array>
@@ -42,7 +43,8 @@ public:
     ~Fixtures() {
         std::error_code error;
         for (const auto* name : {"Data/example.xml", "scenario/test.bhs", "ronmodbase-settings.xml",
-                                 "Data/unchanged.xml", "Data", "scenario", "mods"}) fs::remove(directory / name, error);
+                                 "ronfixes-info.xml", "Data/unchanged.xml", "Data", "scenario", "mods"})
+            fs::remove(directory / name, error);
         fs::remove(directory, error);
     }
 
@@ -113,7 +115,8 @@ int main() try {
             std::error_code error;
             for (const auto& entry : fs::directory_iterator(script_directory, error))
                 fs::remove(entry.path(), error);
-            for (const auto* name : {"Data/example.xml", "Data/unchanged.xml", "info.xml", "Data", "scenario"})
+            for (const auto* name : {"Data/example.xml", "Data/unchanged.xml", "info.xml",
+                                     "ronmodbase-match-settings.txt", "ronfixes-info.xml", "Data", "scenario"})
                 fs::remove(directory / name, error);
             fs::remove(directory, error);
         }
@@ -133,6 +136,20 @@ int main() try {
           contents(script_files->path()) == modified[1].bytes, "Configured BHS did not have unique verified output");
     check(contents(output / "info.xml").contains(script_files->path().filename().string()),
           "Configured native package manifest did not list the generated script");
+    check(contents(output / "ronmodbase-match-settings.txt") ==
+          "RONMODBASE-MATCH-SETTINGS-1\r\nserp.renderer\r\ncost=60\r\nlimit=130\r\nminutes=12\r\n",
+          "Configured package must retain normalized bound values");
+
+    auto mixed = manifest;
+    mixed.options.front().network_mode = rf::additive_mods::NetworkMode::clientside;
+    rejects([&] { deploy_configured_package(game.directory, fixtures.directory, mixed, settings); },
+            "separate NetworkMode=0 overlay");
+    fixtures.put("ronfixes-info.xml", "<ROOT format=\"2\"><INFO id=\"demo.local\" name=\"Local\" "
+                 "description=\"Fixture\" version=\"1.0.0\" networkMode=\"0\"/></ROOT>");
+    const auto local_output = deploy_configured_package(game.directory, fixtures.directory, mixed, settings);
+    const OutputCleanup local_cleanup{local_output, local_output / "scenario"};
+    check(rf::additive_mods::load_mod_metadata(local_output / "ronfixes-info.xml").network_mode ==
+          rf::additive_mods::NetworkMode::clientside, "Configured local package lost its network mode");
 
     auto bad = manifest;
     bad.bindings.back().count = 1;

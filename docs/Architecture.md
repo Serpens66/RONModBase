@@ -58,6 +58,14 @@ A Win32 mod running in the game process can resolve the named export `RoNFixesQu
 
 The snapshot describes the local process after bootstrap. It describes installed behavior that may apply only to specific game modes and gives no information about peer compatibility. Use the existing mod behavior if the DLL, export, or feature is unavailable. The v1 interface provides this query without adding game hooks.
 
+## Native multiplayer compatibility
+
+Set `network_mode` in the V1 DLL descriptor to `RF_NETWORK_LOCAL` or `RF_NETWORK_REQUIRED`. For a DLL with multiple features, optionally export the undecorated `RoNFixesGetPluginNetworkModeV1` from [plugins.h](../include/RoNFixes/plugins.h). It returns one of those modes for each additional declared feature. With no export, features inherit the DLL mode. A required DLL is compared whenever loaded. A local DLL is also compared while it supplies a required feature or has a required setting. The comparison includes the DLL version and file digest.
+
+The host uses reported feature status after preparation. Both an active feature and one supplied by a bundle count as active. A native settings manifest may specify `networkMode="0"` or `networkMode="1"` on each `OPTION`. Omitted options inherit the DLL mode. Required options contribute their canonical values as accepted by the startup callback.
+
+In RONModBase, `local_mod_startup`, `multiplayer_mod_acquisition` and `additive_mods` are required when active. The Solo script path, game restart, Workshop settings editor and observation are local. `multiplayer_fingerprint` implements the compatibility protocol and participates through its versioned lobby agreement.
+
 ## Engine mod events
 
 The [optional observation feature](Mod_Observation.md) provides a versioned polling API for local game-context, mod-file and artifact events.
@@ -128,3 +136,11 @@ Ein Win32-Mod im Spielprozess kann den Export `RoNFixesQueryFeatureV1` per `GetP
 | `RF_FEATURE_INVALID_ARGUMENT` | Der Zeiger ist null, die Länge liegt außerhalb des gültigen Bereichs oder die Bytes bilden keine gültige Kennung. |
 
 Der Status gilt für den lokalen Prozess nach dem Bootstrap. Er zeigt installierte Funktionen an, deren Verhalten auf einzelne Spielmodi begrenzt sein kann. Bei fehlender DLL, fehlendem Export oder fehlender Funktion verwendet der Mod sein bisheriges Verhalten. Die Abfrage in v1 benötigt keine zusätzlichen Spiel-Hooks.
+
+## Multiplayer-Kompatibilität nativer Plugins
+
+Setze im V1-Deskriptor der DLL `network_mode` auf `RF_NETWORK_LOCAL` oder `RF_NETWORK_REQUIRED`. DLLs mit mehreren Features können zusätzlich `RoNFixesGetPluginNetworkModeV1` aus [plugins.h](../include/RoNFixes/plugins.h) ohne Namensdekoration exportieren. Der Export liefert für jedes zusätzlich deklarierte Feature einen der beiden Modi. Ohne Export erben Features den DLL-Modus. Eine Pflicht-DLL wird verglichen, sobald sie geladen ist. Eine lokale DLL wird ebenfalls verglichen, wenn sie ein Pflichtfeature bereitstellt oder eine Pflichtoption verwendet. Der Vergleich umfasst Version und Dateiprüfsumme der DLL.
+
+Der Host verwendet den gemeldeten Feature-Zustand nach der Vorbereitung. Direkt aktive und von einem Gesamtmodul gelieferte Features zählen gleichermaßen als aktiv. Im nativen Einstellungsmanifest kann jede `OPTION` mit `networkMode="0"` oder `networkMode="1"` gekennzeichnet werden. Ohne Kennzeichnung gilt der DLL-Modus. Pflichtoptionen fließen mit den kanonischen Werten ein, die der Startcallback angenommen hat.
+
+In RONModBase gelten `local_mod_startup`, `multiplayer_mod_acquisition` und `additive_mods` bei Aktivierung als Pflicht. Solo-Skriptpfad, Spielneustart, Workshop-Einstellungseditor und Beobachtung sind lokal. `multiplayer_fingerprint` stellt das Prüfprotokoll bereit und nimmt über die versionierte Lobby-Vereinbarung teil.

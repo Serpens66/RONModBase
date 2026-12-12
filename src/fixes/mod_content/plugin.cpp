@@ -4,6 +4,7 @@
 #include <RoNFixes/feature_status.h>
 
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
+#pragma comment(linker, "/EXPORT:RoNFixesGetPluginNetworkModeV1=_RoNFixesGetPluginNetworkModeV1@4")
 #pragma comment(linker, "/EXPORT:RoNFixesPluginReadModEventV1=_RoNFixesPluginReadModEventV1@16")
 
 namespace rf::mod_observation {
@@ -86,11 +87,18 @@ void __stdcall abort_preparation() noexcept {
 }
 
 constexpr RoNFixesPluginV1 plugin{
-    sizeof(RoNFixesPluginV1), plugin_id, "1.0.0", 0, nullptr, nullptr, prepare, start, status, abort_preparation
+    sizeof(RoNFixesPluginV1), plugin_id, "1.0.0", RF_NETWORK_LOCAL, nullptr, nullptr,
+    prepare, start, status, abort_preparation
 };
 }
 
 extern "C" const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) { return &plugin; }
+
+extern "C" std::uint32_t __stdcall RoNFixesGetPluginNetworkModeV1(const char* id) {
+    // Additive rules also change how partial packages are classified and
+    // suppressed outside Solo. The Workshop editor and observation are local.
+    return std::string_view(id) == "additive_mods" ? RF_NETWORK_REQUIRED : RF_NETWORK_LOCAL;
+}
 
 extern "C" std::uint32_t __stdcall RoNFixesPluginReadModEventV1(std::uint64_t after, RoNFixesModEventV1* event,
                                                             std::uint32_t size) noexcept {

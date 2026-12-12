@@ -15,5 +15,6 @@ public:
     ~Binding();
     std::vector<HookRequest> prepare(HMODULE proxy, HMODULE sdk, const RoNFixesPluginHostV1& host);
     std::vector<HookRequest> start_hooks() const;
+    void start(const RoNFixesPluginHostV1& host);
 };
 }

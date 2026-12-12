@@ -2,10 +2,6 @@
 
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
 
-#ifndef RF_FIX_NETWORK_MODE
-#define RF_FIX_NETWORK_MODE 0
-#endif
-
 namespace rf::RF_FIX_NAMESPACE {
 ModuleCheck check(const BuildIdentity& identity);
 std::vector<HookRequest> RF_FIX_HOOK_NAME(const BuildIdentity& identity);

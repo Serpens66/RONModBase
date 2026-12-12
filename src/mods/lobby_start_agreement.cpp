@@ -11,8 +11,8 @@ constexpr std::size_t nonce_size = 32;
 constexpr std::size_t digest_size = 64;
 constexpr std::size_t fingerprint_record_size = 3 + nonce_size + digest_size;
 constexpr std::size_t token_size = nonce_size + 1 + digest_size;
-constexpr std::string_view open_prefix = "1:p:";
-constexpr std::string_view commit_prefix = "1:c:";
+constexpr std::string_view open_prefix = "2:p:";
+constexpr std::string_view commit_prefix = "2:c:";
 constexpr std::string_view ack_prefix = "c:";
 constexpr std::string_view withdrawal = "0";
 
@@ -26,7 +26,7 @@ std::string_view challenge(const lobby_fingerprint::Member& member, std::string_
     if (!member.property || member.property->size() != fingerprint_record_size) return {};
     const std::string_view value(*member.property);
     const auto nonce = value.substr(2, nonce_size);
-    if (!value.starts_with("1:") || value[2 + nonce_size] != ':' ||
+    if (!value.starts_with("2:") || value[2 + nonce_size] != ':' ||
         !valid_hex(nonce, nonce_size) || value.substr(3 + nonce_size) != fingerprint) return {};
     return nonce;
 }
@@ -50,7 +50,7 @@ Proposal read_proposal(const std::optional<std::string>& value, std::string_view
 
 std::string roster_binding(const lobby_fingerprint::View& view, std::string_view nonce,
                            std::span<const std::string> required) {
-    std::string text("RoNFixes start agreement v1");
+    std::string text("RoNFixes start agreement v2");
     const auto append = [&](std::string_view field) {
         text += std::to_string(field.size());
         text += ':';
@@ -114,7 +114,7 @@ Result Agreement::poll(const lobby_fingerprint::View& view,
 
     Result result;
     result.status = lobby_fingerprint::start_status(view, fingerprints, required, StartRole::participant);
-    if (result.status == Status::mismatch || (hosting && !request_start)) {
+    if (result.status != Status::matched || (hosting && !request_start)) {
         retire();
         if (hosting && owner_proposal && *owner_proposal != withdrawal)
             result.propose = withdrawal;

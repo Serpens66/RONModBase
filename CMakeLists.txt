@@ -34,6 +34,7 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/fixes/additive_mods/xml_combination.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
+  src/mods/lobby_mod_diagnostics.cpp
   src/mods/mod_settings.cpp src/mods/mod_settings_widget.cpp
   src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp)
 target_include_directories(ronmodbase_sdk PUBLIC src include)
@@ -80,15 +81,16 @@ function(ronmodbase_plugin id source)
   set_property(GLOBAL APPEND PROPERTY RONMODBASE_PLUGIN_TARGETS "${target}")
 endfunction()
 
-function(ronmodbase_standalone_fix id implementation hooks)
+function(ronmodbase_standalone_fix id implementation hooks network_mode)
   ronmodbase_plugin("${id}" src/fixes/standalone_plugin.cpp)
   target_compile_definitions("ronmodbase_plugin_${id}" PRIVATE
-    RF_FIX_PLUGIN_ID="${id}" RF_FIX_NAMESPACE=${implementation} RF_FIX_HOOK_NAME=${hooks})
+    RF_FIX_PLUGIN_ID="${id}" RF_FIX_NAMESPACE=${implementation} RF_FIX_HOOK_NAME=${hooks}
+    RF_FIX_NETWORK_MODE=${network_mode})
 endfunction()
 
-ronmodbase_standalone_fix(local_mod_startup local_mod_startup hooks)
-ronmodbase_standalone_fix(local_mod_scripts local_mod_scripts hooks)
-ronmodbase_standalone_fix(multiplayer_mod_acquisition multiplayer_mod_acquisition hooks)
+ronmodbase_standalone_fix(local_mod_startup local_mod_startup hooks RF_NETWORK_REQUIRED)
+ronmodbase_standalone_fix(local_mod_scripts local_mod_scripts hooks RF_NETWORK_LOCAL)
+ronmodbase_standalone_fix(multiplayer_mod_acquisition multiplayer_mod_acquisition hooks RF_NETWORK_REQUIRED)
 ronmodbase_plugin(game_restart src/fixes/game_restart/plugin.cpp)
 ronmodbase_plugin(mod_content src/fixes/mod_content/plugin.cpp)
 ronmodbase_plugin(multiplayer_fingerprint src/fixes/multiplayer_fingerprint/plugin.cpp)
@@ -137,6 +139,9 @@ if(BUILD_TESTING)
   add_executable(RoNFixesLobbyFingerprintTests tests/lobby_fingerprint_tests.cpp)
   target_link_libraries(RoNFixesLobbyFingerprintTests PRIVATE RONModBase::SDK)
   add_test(NAME multiplayer_lobby_fingerprint COMMAND RoNFixesLobbyFingerprintTests)
+  add_executable(RoNFixesLobbyDiagnosticsTests tests/lobby_mod_diagnostics_tests.cpp)
+  target_link_libraries(RoNFixesLobbyDiagnosticsTests PRIVATE RONModBase::SDK)
+  add_test(NAME multiplayer_lobby_diagnostics COMMAND RoNFixesLobbyDiagnosticsTests)
   add_executable(RoNFixesLobbyAgreementTests tests/lobby_start_agreement_tests.cpp)
   target_link_libraries(RoNFixesLobbyAgreementTests PRIVATE RONModBase::SDK)
   add_test(NAME multiplayer_lobby_agreement COMMAND RoNFixesLobbyAgreementTests)

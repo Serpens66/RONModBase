@@ -3,6 +3,7 @@
 #include "core/platform.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <objbase.h>
+#include <algorithm>
 #include <set>
 #include <stdexcept>
 
@@ -105,10 +106,30 @@ fs::path deploy_configured_package(const fs::path& game, const fs::path& source,
     if (manifest.bindings.empty() || !manifest.plugin.empty())
         throw std::runtime_error("Expected a configurable XML or BHS package");
     static_cast<void>(attributes(source));
+    using additive_mods::NetworkMode;
+    const auto source_contract = source / L"ronfixes-info.xml";
+    auto source_mode = NetworkMode::networked;
+    if (fs::exists(source_contract)) {
+        static_cast<void>(attributes(source_contract));
+        source_mode = additive_mods::load_mod_metadata(source_contract).network_mode;
+    }
+    const auto effective = resolve(manifest, values);
+    Values bound_values;
+    for (const auto& binding : manifest.bindings) {
+        const auto option = std::ranges::find(manifest.options, binding.option, &Option::id);
+        if (option == manifest.options.end()) throw std::runtime_error("Unknown bound setting " + binding.option);
+        if (option->network_mode.value_or(source_mode) != source_mode)
+            throw std::runtime_error("Data setting and package network modes differ. Place local data settings "
+                                     "in a separate NetworkMode=0 overlay: " + option->id);
+        bound_values.emplace(option->id, effective.at(option->id));
+    }
+    std::string settings = "RONMODBASE-MATCH-SETTINGS-1\r\n" + manifest.id + "\r\n";
+    for (const auto& [id, value] : bound_values) settings += id + '=' + value + "\r\n";
+
     auto files = source_files(source);
-    auto rendered = render_artifacts(source, manifest, values);
+    auto rendered = render_artifacts(source, manifest, effective);
     if (rendered.empty()) throw std::runtime_error("Settings did not produce any files");
-    std::string identity;
+    std::string identity = hash(settings) + (source_mode == NetworkMode::clientside ? '0' : '1');
     for (const auto& artifact : rendered) files.insert_or_assign(artifact.relative_path, artifact.bytes);
     for (const auto& [relative, bytes] : files)
         identity += hash(utf8(relative.generic_wstring())) + hash(bytes);
@@ -154,6 +175,13 @@ fs::path deploy_configured_package(const fs::path& game, const fs::path& source,
         "  <INFO name=\"" + xml_escape(name) + "\" description=\"RONModBase configured package\" version=\"1\"/>\r\n"
         "  <FILES size=\"" + std::to_string(total) + "\" complete=\"1\">\r\n" +
         directory_entries + entries + "  </FILES>\r\n</ROOT>\r\n");
+    // Keep normalized option values even if two inputs render identical bytes.
+    files.emplace(L"ronmodbase-match-settings.txt", std::move(settings));
+    if (source_mode == NetworkMode::clientside) {
+        files.emplace(L"ronfixes-info.xml", "<ROOT format=\"2\">\r\n  <INFO id=\"configured." + digest +
+            "\" name=\"" + xml_escape(name) + "\" description=\"Configured local package\" version=\"1.0.0\" "
+            "networkMode=\"0\"/>\r\n</ROOT>\r\n");
+    }
 
     const auto mods = game / L"mods";
     fs::create_directories(mods);

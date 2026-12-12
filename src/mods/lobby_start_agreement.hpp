@@ -4,8 +4,8 @@
 
 namespace rf::mods::lobby_start_agreement {
 
-inline constexpr char proposal_key[] = "ronfixes_proposal_v1";
-inline constexpr char vote_key[] = "ronfixes_ready_v1";
+inline constexpr char proposal_key[] = "ronfixes_proposal_v2";
+inline constexpr char vote_key[] = "ronfixes_ready_v2";
 
 struct Vote {
     std::string id;

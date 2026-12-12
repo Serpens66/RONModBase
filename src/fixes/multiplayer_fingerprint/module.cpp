@@ -3,6 +3,7 @@
 #include "core/platform.hpp"
 #include "game/ee2024/native_strings.hpp"
 #include "mods/lobby_fingerprint.hpp"
+#include "mods/lobby_mod_diagnostics.hpp"
 #include "mods/lobby_start_agreement.hpp"
 #include "mods/installed_packages.hpp"
 #include "mods/session_snapshot.hpp"
@@ -23,6 +24,7 @@ namespace rf::multiplayer_fingerprint {
 namespace {
 namespace exchange = mods::lobby_fingerprint;
 namespace agreement = mods::lobby_start_agreement;
+namespace diagnostics = mods::lobby_mod_diagnostics;
 namespace fs = std::filesystem;
 using Lobby = void*;
 
@@ -80,28 +82,40 @@ std::string_view status_name(exchange::Status status) {
         case exchange::Status::pending: return "pending";
         case exchange::Status::mismatch: return "mismatch";
         case exchange::Status::matched: return "matched";
-        case exchange::Status::advisory: return "unconfirmed";
+        case exchange::Status::unconfirmed: return "unconfirmed";
+        case exchange::Status::incompatible: return "incompatible";
+        case exchange::Status::local_error: return "local_error";
         default: return "unknown";
     }
 }
 
-enum class Notice { none, waiting, missing, install_mismatch, session_mismatch, local_error, matched };
+enum class Notice { none, waiting, missing, incompatible, install_mismatch, session_mismatch, local_error, timeout, matched };
+
+bool german_messages() noexcept {
+    return PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+}
 
 std::wstring_view notice_text(Notice notice) {
-    const bool german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+    const bool german = german_messages();
     switch (notice) {
     case Notice::install_mismatch:
-        return german ? L"RONModBase: Multiplayer-Mods unterscheiden sich. Gleiche die Versionen ab und starte RoN neu."
-                      : L"RONModBase: Required multiplayer mods differ. Match the installed mod versions, restart the game and rejoin.";
+        return german ? L"RONModBase: Start gesperrt. Installierte Pflichtmods oder Einstellungen weichen ab."
+                      : L"RONModBase: Start blocked. Installed required mods or settings differ.";
     case Notice::session_mismatch:
-        return german ? L"RONModBase: Die aktiven Multiplayer-Mods oder Zusatzdaten stimmen nicht überein. Vergleicht Auswahl und Ladereihenfolge."
-                      : L"RONModBase: Active multiplayer mods or additional data differ. Compare the selection and load order.";
+        return german ? L"RONModBase: Start gesperrt. Aktive Mods, Ladereihenfolge oder Zusatzdaten weichen ab."
+                      : L"RONModBase: Start blocked. Active mods, load order or additional data differ.";
     case Notice::missing:
-        return german ? L"RONModBase: Ein Spieler meldet keine RONModBase-Bestätigung. Start bleibt möglich."
-                      : L"RONModBase: A player has not sent a RONModBase confirmation. You can still start.";
+        return german ? L"RONModBase: Start gesperrt. Ein Spieler hat seine Mods noch nicht bestätigt."
+                      : L"RONModBase: Start blocked. A player has not confirmed their mods.";
+    case Notice::incompatible:
+        return german ? L"RONModBase: Start gesperrt. Alle Spieler benötigen eine kompatible RONModBase-Version."
+                      : L"RONModBase: Start blocked. All participants need a compatible RONModBase version.";
     case Notice::local_error:
-        return german ? L"RONModBase: Die lokalen Multiplayer-Mods konnten nicht geprüft werden. Prüfe das Launcher-Protokoll."
-                      : L"RONModBase: The local multiplayer mods could not be checked. See the launcher log.";
+        return german ? L"RONModBase: Start gesperrt. Lokale Mods konnten nicht geprüft werden."
+                      : L"RONModBase: Start blocked. Local mods could not be checked.";
+    case Notice::timeout:
+        return german ? L"RONModBase: Start gesperrt. Die Lobby-Prüfung hat keine vollständige Bestätigung erhalten."
+                      : L"RONModBase: Start blocked. The lobby check did not receive a complete confirmation.";
     case Notice::waiting:
         return german ? L"RONModBase prüft die Multiplayer-Mods." : L"RONModBase is checking multiplayer mods.";
     case Notice::matched:
@@ -120,6 +134,13 @@ struct LocalContent {
     std::string installed;
     std::string supplement;
     std::vector<DeclaredPackage> packages;
+    std::vector<diagnostics::Entry> details;
+    std::map<std::string, std::wstring, std::less<>> names;
+};
+
+struct ActiveContent {
+    std::string digest;
+    std::vector<mods::PackageFingerprintItem> details;
 };
 
 std::string hash_text(std::string_view text) {
@@ -144,17 +165,58 @@ LocalContent load_content(const fs::path& game, const fs::path& snapshot, std::v
         const auto digest = stable_file_sha256(plugin.path);
         declaration += digest;
         append_field(declaration, plugin.configuration);
+        std::string contract;
+        append_field(contract, plugin.version);
+        append_field(contract, digest);
+        append_field(contract, plugin.configuration);
+        content.details.push_back({"plugin:" + plugin.id, hash_text(contract)});
         runtime_event("MPFINGERPRINT local DLL " + plugin.id + " " + plugin.version + " SHA256=" + digest);
     }
     content.installed = hash_text(declaration);
+    for (auto& item : mods::installed_package_fingerprints(inventory))
+        content.details.push_back({"declared:" + item.id, std::move(item.digest)});
     for (const auto& package : inventory.packages) {
         if (package.metadata.network_mode == additive_mods::NetworkMode::networked) {
             content.packages.push_back({package.metadata.id, package.root.lexically_normal()});
+            content.names.emplace(package.metadata.id, package.metadata.name);
             runtime_event("MPFINGERPRINT local package " + package.metadata.id + " SHA256=" + package.payload_sha256);
         }
     }
     if (fs::exists(snapshot)) content.supplement = mods::gameplay_fingerprint(mods::load_snapshot(snapshot));
     return content;
+}
+
+// Separate advisory properties from the start agreement. They retain their
+// own bounded state and can fail without delaying any admission message.
+constexpr std::array detail_keys{"ronfixes_detail_0", "ronfixes_detail_1", "ronfixes_detail_2", "ronfixes_detail_3"};
+static_assert(detail_keys.size() == diagnostics::max_chunks);
+
+std::string details_binding(std::string_view installation, std::string_view session_record) {
+    std::string key;
+    append_field(key, installation);
+    append_field(key, session_record);
+    return hash_text(key);
+}
+
+std::string_view change_code(diagnostics::Change change) {
+    switch (change) {
+    case diagnostics::Change::missing_locally: return "missing_locally";
+    case diagnostics::Change::missing_remotely: return "missing_on_peer";
+    case diagnostics::Change::different: return "contract_differs";
+    case diagnostics::Change::order: return "load_order_differs";
+    }
+    return {};
+}
+
+std::wstring chat_text(std::wstring text, std::size_t limit = 76) {
+    for (auto& ch : text)
+        if (ch < 32 || (ch >= 127 && ch < 160)) ch = L' ';
+    if (text.size() > limit) {
+        text.resize(limit - 1);
+        if (!text.empty() && text.back() >= 0xd800 && text.back() <= 0xdbff) text.pop_back();
+        text += L'…';
+    }
+    return text;
 }
 
 struct NativeEnvironment {
@@ -184,17 +246,25 @@ T read(std::uint32_t address) {
     return value;
 }
 
-std::string setup_selection(std::uint32_t rise) {
+struct SetupSelection {
+    std::uint64_t game_mod{};
+    std::uint64_t scenario_mod{};
+    std::string scope;
+};
+
+SetupSelection setup_selection(std::uint32_t rise) {
     const auto connection = read<std::uint32_t>(rise + 0x80622c);
     if (!connection) return {};
-    const auto mod = read<std::array<char, 8>>(connection + 0xa3e);
-    const auto scenario = read<std::array<char, 8>>(connection + 0xa7f);
+    const auto mod = read<std::uint64_t>(connection + 0xa3e);
+    const auto scenario = read<std::uint64_t>(connection + 0xa7f);
+    const auto scenario_or_script = read<std::array<char, 180>>(connection + 0x2c6);
     const auto save = read<std::array<wchar_t, 260>>(connection + 0x37a);
-    std::string selection(mod.data(), mod.size());
-    selection.append(scenario.data(), scenario.size());
+    std::string selection(reinterpret_cast<const char*>(&mod), sizeof(mod));
+    selection.append(reinterpret_cast<const char*>(&scenario), sizeof(scenario));
     selection += utf8(std::wstring_view(save.data(), wcsnlen_s(save.data(), save.size())));
     selection.push_back('\0');
-    return selection;
+    selection.append(scenario_or_script.data(), strnlen_s(scenario_or_script.data(), scenario_or_script.size()));
+    return {mod, scenario, std::move(selection)};
 }
 
 std::string player_id(std::uint32_t address) {
@@ -257,15 +327,24 @@ struct AutomaticAttempt {
     exchange::Status status{exchange::Status::unknown};
     std::uint64_t next_read{};
     std::optional<exchange::StartDecision> last_decision;
+    std::uint64_t notice_until{};
+    bool notice_named{};
 };
 }
 
 struct State {
     Sdk sdk{};
     fs::path game;
+    std::wstring log_path;
     std::future<LocalContent> inspection;
     std::optional<LocalContent> content;
     bool inspection_failed{};
+    std::future<ActiveContent> active_package_inspection;
+    PackageProjection active_packages;
+    std::optional<ActiveContent> active_package_content;
+    std::uint64_t active_package_round{};
+    std::string package_projection_error;
+    std::string inspection_error, package_inspection_error;
     bool additive_enabled{};
     std::uint32_t rise{}, proxy{}, net{};
     exchange::Exchange exchange;
@@ -280,10 +359,15 @@ struct State {
     std::optional<Observed> last_result;
     std::array<AutomaticAttempt, 3> automatic;
     std::map<std::string, std::uint64_t> unconfirmed;
-    std::set<std::string> confirmed_peers;
     std::optional<exchange::Status> last_agreement;
     Notice notice{}, displayed{};
     std::uint32_t notice_window{};
+    std::uint64_t next_details_post{};
+    std::uint64_t timeout_notice_until{};
+    std::string visible_details_binding;
+    std::vector<std::wstring> detail_lines, displayed_lines;
+    bool named_conflicts{};
+    std::vector<std::string> logged_conflicts;
 
     void reset(Lobby lobby) noexcept {
         last_lobby = lobby;
@@ -294,11 +378,16 @@ struct State {
         next_read = next_post = 0;
         automatic = {};
         unconfirmed.clear();
-        confirmed_peers.clear();
         last_agreement.reset();
         last_post.clear();
         notice = displayed = Notice::none;
         notice_window = 0;
+        next_details_post = timeout_notice_until = 0;
+        visible_details_binding.clear();
+        detail_lines.clear();
+        displayed_lines.clear();
+        named_conflicts = false;
+        logged_conflicts.clear();
         if (lobby) ++round;
     }
 
@@ -306,11 +395,54 @@ struct State {
         if (content) return true;
         if (inspection.valid() && inspection.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
             try { content = inspection.get(); }
-            catch (const std::exception& e) { inspection_failed = true; runtime_event(e.what()); }
+            catch (const std::exception& e) { inspection_failed = true; inspection_error = e.what(); runtime_event(e.what()); }
             catch (...) { inspection_failed = true; }
         }
         if (!content) notice = inspection_failed ? Notice::local_error : Notice::waiting;
         return content.has_value();
+    }
+
+    bool active_packages_available(PackageProjection projection) {
+        if (active_package_inspection.valid()) {
+            if (active_package_inspection.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                notice = Notice::waiting;
+                return false;
+            }
+            try { active_package_content = active_package_inspection.get(); }
+            catch (const std::exception& e) { package_inspection_error = e.what(); runtime_event(e.what()); }
+            catch (...) { runtime_event("MPFINGERPRINT active package inspection failed"); }
+        }
+        if (active_package_round != round || active_packages != projection) {
+            active_package_round = round;
+            active_packages = std::move(projection);
+            active_package_content.reset();
+            package_inspection_error.clear();
+            active_package_inspection = std::async(std::launch::async,
+                [](std::vector<mods::ActivePackage> packages) {
+                    ActiveContent result;
+                    result.digest = mods::active_packages_fingerprint(packages, &result.details);
+                    return result;
+                }, active_packages.active);
+        }
+        if (!active_package_content) notice = active_package_inspection.valid() ? Notice::waiting : Notice::local_error;
+        return active_package_content.has_value();
+    }
+
+    exchange::Status check_active_packages(const SetupSelection& selection) {
+        try {
+            auto projection = project_packages(rise, game, content->packages, selection.game_mod,
+                                               selection.scenario_mod, additive_enabled);
+            package_projection_error.clear();
+            if (active_packages_available(std::move(projection))) return exchange::Status::matched;
+        } catch (const std::exception& error) {
+            if (package_projection_error != error.what()) {
+                package_projection_error = error.what();
+                runtime_event("MPFINGERPRINT active packages: " + package_projection_error);
+            }
+            notice = Notice::local_error;
+        }
+        agreement.invalidate();
+        return notice == Notice::local_error ? exchange::Status::local_error : exchange::Status::pending;
     }
 
     std::optional<std::string> property(Lobby lobby, const Entity& member, const char* key,
@@ -322,25 +454,242 @@ struct State {
         return std::string(value, size);
     }
 
-    void post(Lobby lobby, const EntityName& local, std::uint64_t now,
-              const std::vector<std::pair<const char*, std::string>>& writes) {
+    using Writes = std::vector<std::pair<const char*, std::string>>;
+
+    HRESULT send_properties(Lobby lobby, const EntityName& local, const Writes& writes) const {
+        std::vector<const char*> keys, values;
+        for (const auto& [key, value] : writes) {
+            keys.push_back(key);
+            values.push_back(value.c_str());
+        }
+        const MemberUpdate update{static_cast<std::uint32_t>(keys.size()), keys.data(), values.data()};
+        const auto entity = local.native();
+        return sdk.post(lobby, &entity, nullptr, &update, nullptr);
+    }
+
+    void post(Lobby lobby, const EntityName& local, std::uint64_t now, const Writes& writes) {
         if (writes.empty()) return;
         std::string signature;
-        std::vector<const char*> keys, values;
         for (const auto& [key, value] : writes) {
             append_field(signature, key);
             append_field(signature, value);
-            keys.push_back(key);
-            values.push_back(value.c_str());
         }
         if (now < next_post && signature == last_post) return;
         last_post = std::move(signature);
         next_post = now + 5000;
-        const MemberUpdate update{static_cast<std::uint32_t>(keys.size()), keys.data(), values.data()};
-        const auto entity = local.native();
-        const auto hr = sdk.post(lobby, &entity, nullptr, &update, nullptr);
+        const auto hr = send_properties(lobby, local, writes);
         if (SUCCEEDED(hr)) runtime_event("MPFINGERPRINT published round=" + std::to_string(round));
         else runtime_event("MPFINGERPRINT submit_rejected hr=" + std::to_string(static_cast<std::uint32_t>(hr)));
+    }
+
+    diagnostics::Inventory diagnostic_inventory() const {
+        diagnostics::Inventory inventory{content->details, {}};
+        for (const auto& item : active_package_content->details)
+            inventory.active.push_back({item.id, item.digest});
+        // Include registration differences even when a declared package is
+        // inactive on both peers. These records follow the native package order.
+        std::string_view registrations(active_packages.registration);
+        constexpr std::string_view header = "resolver-v2\nregistration\n";
+        if (registrations.starts_with(header)) {
+            registrations.remove_prefix(header.size());
+            while (!registrations.empty()) {
+                const auto end = registrations.find('\n');
+                if (end == registrations.npos) break;
+                const auto record = registrations.substr(0, end);
+                const auto tab = record.find('\t');
+                if (tab != record.npos)
+                    inventory.active.push_back({"state:" + std::string(record.substr(0, tab)),
+                                                hash_text(record.substr(tab + 1))});
+                registrations.remove_prefix(end + 1);
+            }
+        }
+        if (!content->supplement.empty()) inventory.active.push_back({"snapshot", content->supplement});
+        return inventory;
+    }
+
+    std::optional<diagnostics::Packet> read_details(Lobby lobby, const EntityName& member,
+                                                   const std::string& binding) const {
+        const auto entity = member.native();
+        std::array<std::string, diagnostics::max_chunks> chunks;
+        for (std::size_t i = 0; i < chunks.size(); ++i) {
+            auto value = property(lobby, entity, detail_keys[i], diagnostics::max_chunk_bytes);
+            if (value) chunks[i] = std::move(*value);
+        }
+        return diagnostics::decode(binding, chunks);
+    }
+
+    void publish_details(Lobby lobby, const EntityName& local, std::string_view session,
+                         const diagnostics::Inventory& inventory, std::uint64_t now) {
+        const auto binding = details_binding(content->installed, session);
+        if (visible_details_binding == binding) return;
+        if (read_details(lobby, local, binding)) {
+            visible_details_binding = binding;
+            runtime_event("MPFINGERPRINT diagnostics visible round=" + std::to_string(round));
+            return;
+        }
+        if (now < next_details_post) return;
+        next_details_post = now + 5000;
+        const auto chunks = diagnostics::encode(binding, inventory);
+        Writes writes;
+        for (std::size_t i = 0; i < chunks.size(); ++i) writes.emplace_back(detail_keys[i], chunks[i]);
+        if (writes.empty()) return;
+        const auto status = send_properties(lobby, local, writes);
+        if (FAILED(status))
+            runtime_event("MPFINGERPRINT diagnostics submit_rejected hr=" + std::to_string(static_cast<std::uint32_t>(status)));
+    }
+
+    std::wstring mod_name(std::string_view id) const {
+        if (id == "snapshot") return german_messages() ? L"Zusatzdaten (Match.ronmods)" : L"Additional data (Match.ronmods)";
+        const auto separator = id.find(':');
+        if (separator == id.npos) return additive_mods::to_wide(id);
+        const auto kind = id.substr(0, separator);
+        id.remove_prefix(separator + 1);
+        if (kind == "workshop") return L"Steam Workshop #" + additive_mods::to_wide(id);
+        if (kind == "declared" || kind == "state") {
+            if (const auto named = content->names.find(id); named != content->names.end() && !named->second.empty())
+                return named->second;
+        }
+        return additive_mods::to_wide(id);
+    }
+
+    std::wstring difference_text(const diagnostics::Difference& difference) const {
+        const bool german = german_messages();
+        auto label = chat_text(mod_name(difference.id), 46);
+        switch (difference.change) {
+        case diagnostics::Change::missing_locally:
+            return label + (difference.active ? (german ? L" – lokal nicht aktiv" : L" – not active locally")
+                                              : (german ? L" – fehlt bei dir" : L" – missing locally"));
+        case diagnostics::Change::missing_remotely:
+            return label + (difference.active ? (german ? L" – beim Mitspieler nicht aktiv" : L" – not active for a peer")
+                                              : (german ? L" – fehlt beim Mitspieler" : L" – missing for a peer"));
+        case diagnostics::Change::order:
+            return label + (german ? L" – andere Ladereihenfolge" : L" – different load order");
+        case diagnostics::Change::different:
+            if (difference.id.starts_with("state:"))
+                return label + (german ? L" – anders aktiviert" : L" – different activation");
+            return label + (german ? L" – Version, Inhalt oder Einstellungen abweichend" : L" – version, content or settings differ");
+        }
+        return label;
+    }
+
+    void report_conflicts(Lobby lobby, const exchange::View& view, const diagnostics::Inventory& inventory,
+                          const std::vector<EntityName>& peers, const std::map<std::string, std::string>& installations,
+                          const std::vector<std::string>& conflicting) {
+        std::set<std::wstring> lines;
+        std::vector<std::string> log;
+        bool incomplete = false;
+        for (const auto& id : conflicting) {
+            const auto installation = installations.find(id);
+            const auto member = std::ranges::find(view.members, id, &exchange::Member::id);
+            const auto peer = std::ranges::find_if(peers, [&](const EntityName& name) { return name.key() == id; });
+            std::optional<diagnostics::Packet> packet;
+            if (installation != installations.end() && member != view.members.end() && member->property &&
+                peer != peers.end())
+                packet = read_details(lobby, *peer, details_binding(installation->second, *member->property));
+
+            if (!packet || !packet->complete) {
+                incomplete = true;
+                log.push_back(packet ? "peer inventory truncated" : "peer inventory unavailable");
+            }
+            if (!packet) continue;
+            const auto differences = diagnostics::compare(inventory, *packet);
+            for (const auto& difference : differences) {
+                lines.insert(difference_text(difference));
+                log.push_back(std::string(difference.active ? "active " : "installed ") + difference.id +
+                              " " + std::string(change_code(difference.change)));
+            }
+            if (differences.empty() && packet->complete)
+                log.push_back("no package-level difference in peer inventory; compare session selection and additional inputs");
+        }
+
+        detail_lines.clear();
+        named_conflicts = !lines.empty();
+        constexpr std::size_t chat_limit = 4;
+        for (const auto& line : lines) {
+            if (detail_lines.size() == chat_limit) break;
+            detail_lines.push_back(line);
+        }
+        if (lines.size() > chat_limit)
+            detail_lines.emplace_back(german_messages() ? L"Weitere Abweichungen stehen im Launcher-Protokoll."
+                                                       : L"More differences are listed in the launcher log.");
+        if (incomplete)
+            detail_lines.emplace_back(german_messages() ? L"Modliste vom Mitspieler unvollständig. Details im Launcher-Protokoll."
+                                                       : L"Peer mod list incomplete. See the launcher log for details.");
+        if (detail_lines.empty())
+            detail_lines.emplace_back(german_messages() ? L"Details zu Auswahl und Zusatzdaten stehen im Launcher-Protokoll."
+                                                       : L"See the launcher log for selection and additional data.");
+        if (log != logged_conflicts) {
+            logged_conflicts = std::move(log);
+            for (const auto& entry : logged_conflicts) runtime_event("MPFINGERPRINT conflict " + entry);
+            if (incomplete) {
+                for (const auto& item : inventory.installed)
+                    runtime_event("MPFINGERPRINT local installed " + item.id + " " + item.digest);
+                for (const auto& item : inventory.active)
+                    runtime_event("MPFINGERPRINT local active " + item.id + " " + item.digest);
+            }
+        }
+    }
+
+    std::vector<std::wstring> lobby_details(Notice current) const {
+        std::vector<std::wstring> lines;
+        if (current == Notice::install_mismatch || current == Notice::session_mismatch) lines = detail_lines;
+        if (current == Notice::missing)
+            lines.emplace_back(german_messages() ? L"Alle Spieler müssen mit aktiver Mod-Prüfung erneut beitreten."
+                                                : L"All players must rejoin with mod checking enabled.");
+        if (current == Notice::local_error) {
+            const auto& error = !package_projection_error.empty() ? package_projection_error :
+                !package_inspection_error.empty() ? package_inspection_error : inspection_error;
+            if (german_messages() && error == "Unsupported session snapshot format")
+                lines.emplace_back(L"Die .ronmods-Datei neben dem Profil hat ein ungültiges Format.");
+            else if (german_messages() && error.starts_with("Selected Workshop package is missing or ambiguous: "))
+                lines.push_back(L"Ausgewählte Workshop-Mod fehlt oder ist mehrfach installiert: #" +
+                                additive_mods::to_wide(error.substr(error.find_last_of(' ') + 1)));
+            else if (german_messages() && error.starts_with("Selected Workshop package is disabled or has the wrong type: "))
+                lines.push_back(L"Ausgewählte Workshop-Mod ist deaktiviert oder hat den falschen Typ: #" +
+                                additive_mods::to_wide(error.substr(error.find_last_of(' ') + 1)));
+            else if (!error.empty()) lines.push_back(chat_text(additive_mods::to_wide(error)));
+        }
+        if (current == Notice::install_mismatch || current == Notice::session_mismatch ||
+            current == Notice::local_error || current == Notice::timeout) {
+            lines.emplace_back(german_messages() ? L"Launcher-Protokoll (vollständiger Pfad):" : L"Launcher log (full path):");
+            // Divide long paths into display lines without omitting any characters.
+            for (std::size_t start = 0; start < log_path.size();) {
+                auto count = (std::min)(std::size_t{76}, log_path.size() - start);
+                if (start + count < log_path.size()) {
+                    const auto separator = log_path.find_last_of(L"\\/", start + count - 1);
+                    if (separator != std::wstring::npos && separator > start + count / 2)
+                        count = separator - start + 1;
+                    if (log_path[start + count - 1] >= 0xd800 && log_path[start + count - 1] <= 0xdbff) --count;
+                }
+                lines.push_back(log_path.substr(start, count));
+                start += count;
+            }
+        }
+        return lines;
+    }
+
+    std::uint64_t show_quickmatch_rejection(exchange::Status status) const {
+        const bool german = german_messages();
+        std::wstring message;
+        switch (status) {
+        case exchange::Status::mismatch:
+            message = german ? L"Pflichtmods weichen ab" : L"Required mods differ";
+            if (named_conflicts) message += L" – " + chat_text(detail_lines.front(), 32);
+            break;
+        case exchange::Status::incompatible:
+            message = german ? L"RONModBase-Version stimmt nicht überein" : L"RONModBase versions differ";
+            break;
+        case exchange::Status::local_error:
+            message = german ? L"Lokale Mods konnten nicht geprüft werden" : L"Could not check local mods";
+            break;
+        case exchange::Status::unconfirmed:
+            message = german ? L"Mod-Bestätigung eines Spielers fehlt" : L"A player's mod confirmation is missing";
+            break;
+        default:
+            message = german ? L"Lobby-Modprüfung nicht abgeschlossen" : L"Lobby mod check did not complete";
+            break;
+        }
+        return set_quickmatch_notice(std::move(message), log_path);
     }
 
     std::vector<std::string> native_selection(const NativeRoster& roster) const {
@@ -411,18 +760,24 @@ struct State {
             names.push_back({members[i].id, members[i].type});
         }
 
-        if (!content_available()) return exchange::Status::pending;
+        if (!content_available()) {
+            agreement.invalidate();
+            return inspection_failed ? exchange::Status::local_error : exchange::Status::pending;
+        }
+        const auto selection = setup_selection(rise);
+        const auto package_status = check_active_packages(selection);
+        if (package_status != exchange::Status::matched) return package_status;
         std::string effective = content->installed;
         append_field(effective, content->supplement);
-        append_field(effective, effective_package_order(rise, game, content->packages, additive_enabled));
-        exchange::View view{lobby_id, owner_name.key(), local_name.key(), setup_selection(rise), hash_text(effective), {}};
+        append_field(effective, active_packages.registration);
+        append_field(effective, active_package_content->digest);
+        exchange::View view{lobby_id, owner_name.key(), local_name.key(), selection.scope, hash_text(effective), {}};
         std::set<std::string> connected;
         std::map<std::string, std::string> installations;
         std::vector<agreement::Vote> votes;
         std::optional<std::string> proposal;
         std::set<std::string> missing;
-        bool missing_established = false;
-        bool installation_difference = false;
+        std::set<std::string> previous_protocol;
         for (const auto& member : names) {
             const auto native = member.native();
             auto& current = view.members.emplace_back(exchange::Member{member.key(), {}});
@@ -437,18 +792,14 @@ struct State {
                     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
                 })) {
                 installations.emplace(current.id, *installation);
-                confirmed_peers.insert(current.id);
-                installation_difference |= current.id != view.local && *installation != content->installed;
             } else if (current.id != view.local) {
                 missing.insert(current.id);
-                const auto entry = unconfirmed.try_emplace(current.id, now).first;
-                missing_established |= now - entry->second >= 5000;
+                unconfirmed.try_emplace(current.id, now);
+                if (property(lobby, native, "ronfixes_install_v1", 64))
+                    previous_protocol.insert(current.id);
             }
         }
         std::erase_if(unconfirmed, [&](const auto& value) { return !missing.contains(value.first); });
-        std::erase_if(confirmed_peers, [&](const auto& id) {
-            return !std::ranges::contains(view.members, id, &exchange::Member::id);
-        });
         for (const auto& id_key : connected) view.scope += id_key + '\n';
         const auto result = exchange.poll(view, fresh_challenge);
         report(result, names.size());
@@ -475,43 +826,75 @@ struct State {
         const auto confirmed_mismatch = [&](const auto& id) {
             return installations.contains(id) && std::ranges::contains(result.mismatching, id);
         };
-        if (!canonical.empty()) {
-            const auto known_difference = std::ranges::any_of(canonical, [&](const auto& id) {
-                const auto value = installations.find(id);
-                return id != view.local && value != installations.end() && value->second != content->installed;
-            });
-            const auto has_unconfirmed_peer = std::ranges::any_of(canonical, [&](const auto& id) {
-                return id != view.local && !confirmed_peers.contains(id);
-            });
-            const auto all_present = std::ranges::all_of(canonical, [&](const auto& id) {
-                return installations.contains(id);
-            });
-            agreed = agreement.poll(view, result, canonical, proposal, votes, local_confirmed && all_present && !known_difference,
-                                    fresh_challenge);
-            decision = exchange::compatibility_status(local_confirmed && all_present ? agreed.status : exchange::Status::pending,
-                known_difference || std::ranges::any_of(canonical, confirmed_mismatch), has_unconfirmed_peer);
-        } else {
-            // Withdraw any previously published proposal when the native roster cannot be established.
-            agreed = agreement.poll(view, result, canonical, proposal, votes, false, fresh_challenge);
-        }
+        const bool installation_difference = std::ranges::any_of(canonical, [&](const auto& id) {
+            const auto value = installations.find(id);
+            return id != view.local && value != installations.end() && value->second != content->installed;
+        });
+        const bool session_difference = std::ranges::any_of(canonical, confirmed_mismatch);
+        const bool incompatible = std::ranges::any_of(canonical, [&](const auto& id) {
+            return previous_protocol.contains(id);
+        });
+        const bool missing_established = std::ranges::any_of(canonical, [&](const auto& id) {
+            const auto entry = unconfirmed.find(id);
+            return entry != unconfirmed.end() && now - entry->second >= 5000;
+        });
+        const bool all_present = !canonical.empty() && local_confirmed &&
+            std::ranges::all_of(canonical, [&](const auto& id) { return installations.contains(id); });
+        // A temporary loss of the required roster or its installation evidence withdraws an existing proposal.
+        const bool can_agree = all_present && !installation_difference && !session_difference;
+        agreed = agreement.poll(view, can_agree ? result : exchange::ExchangeResult{}, canonical, proposal,
+                                votes, can_agree, fresh_challenge);
+        if (installation_difference || session_difference) decision = exchange::Status::mismatch;
+        else if (incompatible) decision = exchange::Status::incompatible;
+        else if (missing_established) decision = exchange::Status::unconfirmed;
+        else if (can_agree) decision = agreed.status;
+        else if (!canonical.empty()) decision = exchange::Status::pending;
         if (!required && last_agreement != decision) {
             last_agreement = decision;
             runtime_event("MPFINGERPRINT agreement=" + std::string(status_name(decision)));
         }
         if (installation_difference) notice = Notice::install_mismatch;
-        else if (std::ranges::any_of(result.mismatching, confirmed_mismatch)) notice = Notice::session_mismatch;
+        else if (session_difference) notice = Notice::session_mismatch;
+        else if (incompatible) notice = Notice::incompatible;
         else if (missing_established) notice = Notice::missing;
-        else if (decision == exchange::Status::matched && missing.empty()) notice = Notice::matched;
+        else if (decision == exchange::Status::matched) notice = Notice::matched;
         else notice = Notice::waiting;
 
         if (!required && connected.contains(view.local)) {
-            std::vector<std::pair<const char*, std::string>> writes;
+            Writes writes;
             if (!local_confirmed)
                 writes.emplace_back(exchange::installation_key, content->installed);
             if (result.desired_property) writes.emplace_back(exchange::property_key, *result.desired_property);
             if (agreed.propose) writes.emplace_back(agreement::proposal_key, *agreed.propose);
             if (agreed.vote) writes.emplace_back(agreement::vote_key, *agreed.vote);
             post(lobby, local_name, now, writes);
+            try {
+                const auto local_member = std::ranges::find(view.members, view.local, &exchange::Member::id);
+                const bool can_publish = writes.empty() && local_confirmed && local_member != view.members.end() &&
+                    local_member->property && visible_details_binding != details_binding(content->installed, *local_member->property);
+                const bool conflict = installation_difference || session_difference;
+                if (!conflict) {
+                    named_conflicts = false;
+                    detail_lines.clear();
+                    logged_conflicts.clear();
+                }
+                if (!conflict && !can_publish) return decision;
+                const auto inventory = diagnostic_inventory();
+                if (conflict) {
+                    std::vector<std::string> conflicting;
+                    for (const auto& id : canonical) {
+                        const auto installation = installations.find(id);
+                        if (id != view.local && installation != installations.end() &&
+                            (installation->second != content->installed || confirmed_mismatch(id)))
+                            conflicting.push_back(id);
+                    }
+                    report_conflicts(lobby, view, inventory, names, installations, conflicting);
+                }
+                // Do not queue optional diagnostic updates ahead of a handshake update.
+                if (can_publish) publish_details(lobby, local_name, *local_member->property, inventory, now);
+            } catch (const std::exception& error) {
+                runtime_event("MPFINGERPRINT optional diagnostics: " + std::string(error.what()));
+            }
         }
         return decision;
     }
@@ -531,7 +914,14 @@ struct State {
         for (const auto& [id, observer] : roster.players)
             if (!observer) humans.push_back(id);
         const Polling polling(busy);
-        return poll(reinterpret_cast<const std::uint8_t*>(qloc), &humans, &roster);
+        try {
+            return poll(reinterpret_cast<const std::uint8_t*>(qloc), &humans, &roster);
+        } catch (const std::exception& error) {
+            runtime_event(error.what());
+            agreement.invalidate();
+            notice = Notice::local_error;
+            return exchange::Status::local_error;
+        }
     }
 
     exchange::StartDecision automatic_decision(AutomaticPath path, std::uint32_t qloc) {
@@ -539,17 +929,27 @@ struct State {
         if (last_lobby != lobby) reset(lobby);
         const auto now = GetTickCount64();
         auto& attempt = automatic[static_cast<std::size_t>(path)];
-        if (now >= attempt.next_read) {
-            attempt.status = check_participants(qloc, path == AutomaticPath::quickmatch);
+        if (now >= attempt.next_read || attempt.status == exchange::Status::matched) {
+            try {
+                attempt.status = check_participants(qloc, path == AutomaticPath::quickmatch);
+            } catch (...) {
+                attempt.status = exchange::Status::local_error;
+                notice = Notice::local_error;
+            }
             attempt.next_read = now + 250;
         }
         const auto decision = attempt.window.check(attempt.status, now, 15000);
         if (attempt.last_decision != decision) {
+            if (decision == exchange::StartDecision::reject)
+                timeout_notice_until = now + 8000;
+            else if (decision == exchange::StartDecision::proceed)
+                timeout_notice_until = 0;
             attempt.last_decision = decision;
             const auto route = path == AutomaticPath::quickmatch ? "quickmatch" :
                 path == AutomaticPath::legacy ? "legacy_quickmatch" : "countdown";
             runtime_event("MPFINGERPRINT automatic=" + std::string(route) +
-                " state=" + std::string(status_name(attempt.status)));
+                " state=" + std::string(status_name(attempt.status)) +
+                (decision == exchange::StartDecision::reject ? " start=rejected" : ""));
         }
         return decision;
     }
@@ -567,6 +967,7 @@ void after_dispatch(safetyhook::Context& context) noexcept {
     try { active->poll(reinterpret_cast<const std::uint8_t*>(context.esi)); }
     catch (...) {
         active->exchange.reset();
+        active->agreement.invalidate();
         active->notice = Notice::local_error;
         const State::Observed unknown{exchange::Status::unknown, 0, 0, 0};
         if (active->last_result != unknown) runtime_event("MPFINGERPRINT state=unknown reason=local_error");
@@ -582,6 +983,10 @@ void before_manual_start(safetyhook::Context& context) noexcept {
     try {
         if (!context.edi || context.edi != read<std::uint32_t>(state.rise + 0x8ab3a0) ||
             (read<std::uint32_t>(context.edi + 0x1f24) & 2u)) return;
+        // PlayFab's NetSys or a live PlayFab lobby identifies the Steam multiplayer route.
+        const auto system = read<std::uint32_t>(state.rise + 0xa335c8);
+        if (!state.game_lobby_service() && (!state.net || !system ||
+            read<std::uint32_t>(system) != state.net + 0x7637c)) return;
         if (state.thread.load(std::memory_order_relaxed) == GetCurrentThreadId() && !state.busy && state.net) {
             const auto service = state.proxy + 0xc3a88;
             if (read<std::uint32_t>(service) == state.proxy + 0x9adc4) {
@@ -594,26 +999,20 @@ void before_manual_start(safetyhook::Context& context) noexcept {
                 }
             }
         }
-    } catch (...) {}
+    } catch (...) {
+        status = exchange::Status::local_error;
+        state.notice = Notice::local_error;
+    }
 
-    switch (status) {
-        case exchange::Status::pending:
-            context.esi = 0;
-            runtime_event("MPFINGERPRINT prestart=held state=pending");
-            break;
-        case exchange::Status::mismatch:
-            context.esi = 0;
-            runtime_event("MPFINGERPRINT prestart=held state=mismatch");
-            break;
-        case exchange::Status::matched:
-            runtime_event("MPFINGERPRINT prestart=matched");
-            break;
-        case exchange::Status::advisory:
-            runtime_event("MPFINGERPRINT prestart=unconfirmed_peers");
-            break;
-        default:
-            runtime_event("MPFINGERPRINT prestart=unverified");
-            break;
+    if (status == exchange::Status::matched) {
+        runtime_event("MPFINGERPRINT prestart=matched");
+    } else {
+        context.esi = 0;
+        if (status == exchange::Status::unknown) {
+            state.notice = Notice::waiting;
+            state.timeout_notice_until = GetTickCount64() + 5000;
+        }
+        runtime_event("MPFINGERPRINT prestart=held state=" + std::string(status_name(status)));
     }
 }
 bool current_setup(const State& state, std::uint32_t setup) {
@@ -633,13 +1032,27 @@ void quickmatch_ready(safetyhook::Context& context) noexcept {
         const auto service = active->game_lobby_service();
         if (!service) return;
         const auto decision = active->automatic_decision(AutomaticPath::quickmatch, service);
-        if (decision == exchange::StartDecision::proceed) return;
+        if (decision == exchange::StartDecision::proceed) {
+            set_quickmatch_notice({});
+            return;
+        }
         // Ready is retried by GameSpy. Rejection uses its existing leave and re-search path.
         context.eip = active->rise + 0x55e1e5;
         if (decision == exchange::StartDecision::reject) {
+            auto& attempt = active->automatic[static_cast<std::size_t>(AutomaticPath::quickmatch)];
+            const auto now = GetTickCount64();
+            if (attempt.status == exchange::Status::mismatch && !active->named_conflicts) {
+                if (!attempt.notice_until) {
+                    active->show_quickmatch_rejection(attempt.status);
+                    attempt.notice_until = now + 5000;
+                }
+                // Allow the optional inventory to arrive without admitting the match.
+                if (now < attempt.notice_until) return;
+            }
             const auto system = read<std::uint32_t>(active->rise + 0xa335c8);
             if (system && read<std::uint32_t>(system) == active->net + 0x7637c) {
                 context.eip = active->rise + 0x55df4f;
+                active->show_quickmatch_rejection(attempt.status);
                 runtime_event("MPFINGERPRINT quickmatch=restart_search");
             }
         }
@@ -651,9 +1064,10 @@ void legacy_ready(safetyhook::Context& context) noexcept {
     try {
         if (!context.eax || !active || !callback_thread(*active) || !current_setup(*active, context.esi)) return;
         const auto service = active->game_lobby_service();
-        if (service && active->automatic_decision(AutomaticPath::legacy, service) == exchange::StartDecision::wait)
+        // Keep both roles on the native not-ready path. The Quickmatch host timeout
+        // or a native disconnect can end the setup without entering the start barrier.
+        if (service && active->automatic_decision(AutomaticPath::legacy, service) != exchange::StartDecision::proceed)
             context.eax = 0;
-        // The common entry handles rejection and cleanup for guests without a UI timeout.
     } catch (...) {}
 }
 
@@ -665,11 +1079,17 @@ void retry_legacy(safetyhook::Context& context) noexcept {
             if (context.esi != active->notice_window) {
                 active->notice_window = context.esi;
                 active->displayed = Notice::none;
+                active->displayed_lines.clear();
             }
-            if (active->notice != active->displayed) {
-                const auto text = notice_text(active->notice);
+            const auto current = active->notice == Notice::waiting && GetTickCount64() < active->timeout_notice_until
+                ? Notice::timeout : active->notice;
+            auto details = active->lobby_details(current);
+            if (current != active->displayed || details != active->displayed_lines) {
+                const auto text = notice_text(current);
                 if (!text.empty()) lobby_notice(active->rise, text);
-                active->displayed = active->notice;
+                for (const auto& line : details) lobby_notice(active->rise, line);
+                active->displayed = current;
+                active->displayed_lines = std::move(details);
             }
         }
         const auto& attempt = active->automatic[static_cast<std::size_t>(AutomaticPath::legacy)];
@@ -686,8 +1106,33 @@ void legacy_quickmatch_dispatch(safetyhook::Context& context) noexcept {
     try {
         if (!active || !context.esi || context.ecx != context.esi || !callback_thread(*active)) return;
         const auto service = active->game_lobby_service();
-        if (service && active->automatic_decision(AutomaticPath::legacy, service) == exchange::StartDecision::wait)
-            context.eip = active->rise + 0x5767c3;
+        if (!service) return;
+        const auto decision = active->automatic_decision(AutomaticPath::legacy, service);
+        auto& attempt = active->automatic[static_cast<std::size_t>(AutomaticPath::legacy)];
+        if (decision == exchange::StartDecision::proceed) {
+            attempt.notice_until = 0;
+            attempt.notice_named = false;
+            set_quickmatch_notice({});
+            return;
+        }
+
+        context.eip = active->rise + 0x5767c3;
+        if (decision == exchange::StartDecision::reject) {
+            const auto now = GetTickCount64();
+            if (!attempt.notice_until || (!attempt.notice_named && active->named_conflicts)) {
+                // Native stop hides this search window. Give its status a
+                // complete pass before stopping, while still gating the start.
+                attempt.notice_until = now + active->show_quickmatch_rejection(attempt.status);
+                attempt.notice_named = active->named_conflicts;
+            }
+            if (now < attempt.notice_until) return;
+            // Use the native Quickmatch stop path with the same GameSpyQuick
+            // object as the displaced call. It leaves the lobby and cancels
+            // the connection before the normal process epilogue.
+            using Stop = void (__thiscall*)(void*);
+            reinterpret_cast<Stop>(active->rise + 0x5754f0)(reinterpret_cast<void*>(context.esi));
+            runtime_event("MPFINGERPRINT legacy_quickmatch=cancel");
+        }
     } catch (...) {}
 }
 
@@ -719,6 +1164,8 @@ void countdown_ready(safetyhook::Context& context) noexcept {
                 return;
             }
         }
+        active->exchange.reset();
+        active->agreement.invalidate();
         // The native send sequence publishes the same Ready=1 used by
         // SetupWin's ordinary all-peer countdown cancellation.
         *reinterpret_cast<std::uint8_t*>(context.ecx + 0x3a) = 1;
@@ -740,9 +1187,8 @@ void before_network_game(safetyhook::Context& context) noexcept {
         if (!service) return;
         managed = true;
         const auto status = active->check_participants(service);
-        if (status == exchange::Status::matched || status == exchange::Status::advisory) {
-            runtime_event(status == exchange::Status::matched ? "MPFINGERPRINT network_entry=matched"
-                : "MPFINGERPRINT network_entry=unconfirmed_peers");
+        if (status == exchange::Status::matched) {
+            runtime_event("MPFINGERPRINT network_entry=matched");
             return;
         }
         runtime_event("MPFINGERPRINT network_entry=rejected state=" + std::string(status_name(status)));
@@ -765,20 +1211,16 @@ std::vector<HookRequest> Binding::prepare(HMODULE proxy, HMODULE sdk, const RoNF
         identity.machine != IMAGE_FILE_MACHINE_I386)
         throw std::runtime_error("Unsupported PlayFab identity for fingerprint exchange");
 
-    auto snapshot_path = fs::path(host.profile);
-    snapshot_path.replace_extension(L".ronmods");
     auto state = std::make_unique<State>();
     state->game = fs::path(host.game_exe).parent_path();
+    state->log_path = fs::absolute(host.log_path).lexically_normal().wstring();
     state->additive_enabled = host.feature_enabled && host.feature_enabled(host.context, "additive_mods");
-    std::vector<NativePlugin> natives;
-    RoNFixesNetworkedPluginV1 entry{};
-    if (host.networked_plugin) {
-        for (std::uint32_t index = 0; host.networked_plugin(host.context, index, &entry); ++index)
-            natives.push_back({entry.id, entry.version, entry.path, entry.configuration ? entry.configuration : ""});
-    }
-    state->inspection = std::async(std::launch::async, load_content, state->game, snapshot_path, std::move(natives));
     state->rise = reinterpret_cast<std::uint32_t>(GetModuleHandleW(nullptr));
     state->proxy = reinterpret_cast<std::uint32_t>(proxy);
+    constexpr std::array<std::uint8_t, 10> quickmatch_stop{0x56, 0x6a, 0x01, 0x8b, 0xf1,
+        0xe8, 0xa6, 0xe5, 0xff, 0xff};
+    if (read<std::array<std::uint8_t, quickmatch_stop.size()>>(state->rise + 0x5754f0) != quickmatch_stop)
+        throw std::runtime_error("Unexpected Quickmatch stop helper bytes");
     if (const auto net = GetModuleHandleW(L"CrossplayNetLib.dll"); net &&
         is_ee2024_net(inspect_binary(module_path(net))))
         state->net = reinterpret_cast<std::uint32_t>(net);
@@ -794,9 +1236,21 @@ std::vector<HookRequest> Binding::prepare(HMODULE proxy, HMODULE sdk, const RoNF
              HookKind::mid_hook, reinterpret_cast<void*>(after_dispatch)}};
 }
 
+void Binding::start(const RoNFixesPluginHostV1& host) {
+    auto snapshot_path = fs::path(host.profile);
+    snapshot_path.replace_extension(L".ronmods");
+    std::vector<NativePlugin> natives;
+    RoNFixesNetworkedPluginV1 entry{};
+    if (!host.networked_plugin) throw std::runtime_error("Native compatibility inventory unavailable");
+    for (std::uint32_t index = 0; host.networked_plugin(host.context, index, &entry); ++index)
+        natives.push_back({entry.id, entry.version, entry.path, entry.configuration ? entry.configuration : ""});
+    state_->inspection = std::async(std::launch::async, load_content, state_->game, snapshot_path, std::move(natives));
+}
+
 std::vector<HookRequest> Binding::start_hooks() const {
     // The displaced TEST/JLE consumes ESI before any lobby lock or button disable.
-    return {{"fingerprint_check_before_manual_start", 0x1c5df8, {0x85, 0xf6, 0x0f, 0x8e, 0x1c, 0x01, 0, 0},
+    return {quickmatch_notice_hook(state_->rise),
+            {"fingerprint_check_before_manual_start", 0x1c5df8, {0x85, 0xf6, 0x0f, 0x8e, 0x1c, 0x01, 0, 0},
              HookKind::mid_hook, reinterpret_cast<void*>(before_manual_start)},
             {"fingerprint_quickmatch_ready", 0x55e1ad, {0x8b, 0x86, 0xbc, 0x63, 0, 0},
              HookKind::mid_hook, reinterpret_cast<void*>(quickmatch_ready)},

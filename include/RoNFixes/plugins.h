@@ -6,6 +6,10 @@
 
 #define RONMODBASE_PLUGIN_ABI 1u
 #define RONFIXES_GET_PLUGIN_V1_EXPORT "RoNFixesGetPluginV1"
+#define RONFIXES_PLUGIN_NETWORK_MODE_V1_EXPORT "RoNFixesGetPluginNetworkModeV1"
+
+#define RF_NETWORK_LOCAL 0u
+#define RF_NETWORK_REQUIRED 1u
 
 #define RF_HOOK_INLINE 1u
 #define RF_HOOK_MID 2u
@@ -27,7 +31,7 @@ typedef struct RoNFixesNetworkedPluginV1 {
     const char* id;
     const char* version;
     const wchar_t* path;
-    const char* configuration; /* Sorted enabled feature IDs, separated by LF. */
+    const char* configuration; /* Sorted required feature IDs and setting values, separated by LF. */
 } RoNFixesNetworkedPluginV1;
 
 /* The host and strings are valid during each stage. Mapping handles are borrowed.
@@ -44,7 +48,8 @@ typedef struct RoNFixesPluginHostV1 {
     uint32_t (__stdcall *install_late_hook_group)(void* context, const RoNFixesHookV1* hooks, uint32_t count);
     uint32_t (__stdcall *remove_late_hook_group)(void* context, void* image);
     uint32_t (__stdcall *feature_enabled)(void* context, const char* id);
-    /* Enumerate configured third-party NetworkMode=1 DLLs during a stage.
+    /* Enumerate DLLs with network-required behavior during a stage. Prepare
+       describes configured features and start describes effective features.
        Returns 1 for an entry and 0 at the end. Strings are borrowed. */
     uint32_t (__stdcall *networked_plugin)(void* context, uint32_t index, RoNFixesNetworkedPluginV1* entry);
 } RoNFixesPluginHostV1;
@@ -72,5 +77,11 @@ typedef struct RoNFixesPluginV1 {
    them and calls start with the hooks installed. Both stages return zero for
    success. On failure the host rolls back hooks before calling abort. */
 typedef const RoNFixesPluginV1* (__stdcall *RoNFixesGetPluginV1Fn)(void);
+
+/* Optional undecorated export. For each additional feature, return
+   RF_NETWORK_LOCAL or RF_NETWORK_REQUIRED. The V1 descriptor still declares
+   the DLL mode and supplies the defaults when this export is absent.
+   This query runs before prepare and has no access to game state. */
+typedef uint32_t (__stdcall *RoNFixesGetPluginNetworkModeV1Fn)(const char* feature_id);
 
 #endif

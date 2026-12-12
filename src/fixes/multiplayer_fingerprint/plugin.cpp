@@ -30,6 +30,14 @@ std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
     });
 }
 
+std::uint32_t __stdcall start(const RoNFixesPluginHostV1* host) noexcept {
+    return support::prepare(host, [](const auto& api) {
+        if (!binding) return static_cast<std::uint32_t>(rf::Status::invalid_request);
+        binding->start(api);
+        return support::success;
+    });
+}
+
 std::uint32_t __stdcall status(const char* id) noexcept {
     if (!id || std::string_view(id) != feature_id) return RF_FEATURE_UNKNOWN;
     return binding ? RF_FEATURE_ACTIVE : RF_FEATURE_UNAVAILABLE;
@@ -39,7 +47,7 @@ void __stdcall abort_preparation() noexcept { binding.reset(); }
 
 constexpr RoNFixesPluginV1 plugin{
     sizeof(RoNFixesPluginV1), feature_id, "1.0.0", 0, nullptr, nullptr,
-    prepare, support::start, status, abort_preparation, features
+    prepare, start, status, abort_preparation, features
 };
 }
 

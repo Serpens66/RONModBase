@@ -31,7 +31,7 @@ std::uint32_t __stdcall status(const char* id) noexcept {
 void __stdcall abort_preparation() noexcept { binding.reset(); }
 
 constexpr RoNFixesPluginV1 plugin{
-    sizeof(RoNFixesPluginV1), feature_id, "1.0.0", 0, feature_id, nullptr,
+    sizeof(RoNFixesPluginV1), feature_id, "1.0.0", RF_NETWORK_LOCAL, feature_id, nullptr,
     prepare, rf::plugin_support::start, status, abort_preparation
 };
 }

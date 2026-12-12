@@ -41,4 +41,22 @@ PackageSet inspect_package_set(std::span<const std::filesystem::path> roots);
 void finalize_package_set(PackageSet& set);
 std::vector<std::string> compare_package_sets(const PackageSet& local, const PackageSet& peer);
 
+struct PackageFingerprintItem {
+    std::string id;
+    std::string digest;
+};
+
+std::vector<PackageFingerprintItem> installed_package_fingerprints(const PackageSet& packages);
+
+struct ActivePackage {
+    std::filesystem::path root;
+    std::uint64_t workshop_id{};
+    bool operator==(const ActivePackage&) const = default;
+};
+
+// Packages are supplied in native precedence order. A resolved package with no
+// sidecar is required by default. Local packages are omitted from this digest.
+std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
+                                        std::vector<PackageFingerprintItem>* items = nullptr);
+
 }

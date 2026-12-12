@@ -8,12 +8,20 @@
 
 static LONG phase;
 #ifndef RF_FIXTURE_HOOK_PLUGIN
+#pragma comment(linker, "/EXPORT:RoNFixesGetPluginNetworkModeV1=_RoNFixesGetPluginNetworkModeV1@4")
 static uint32_t feature_selected;
-static const char* const features[] = { "fixture_option", NULL };
+static const char* const features[] = { "fixture_option", "fixture_bundle_option", "fixture_local", NULL };
+
+uint32_t __stdcall RoNFixesGetPluginNetworkModeV1(const char* id) {
+    return strcmp(id, "fixture_local") == 0 ? RF_NETWORK_LOCAL : RF_NETWORK_REQUIRED;
+}
 
 static uint32_t __stdcall feature_status(const char* id) {
-    if (!id || strcmp(id, "fixture_option") != 0) return RF_FEATURE_UNKNOWN;
-    return feature_selected ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
+    if (!id) return RF_FEATURE_UNKNOWN;
+    if (strcmp(id, "fixture_option") == 0) return feature_selected ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
+    if (strcmp(id, "fixture_bundle_option") == 0)
+        return feature_selected ? RF_FEATURE_ACTIVE_VIA_BUNDLE : RF_FEATURE_OFF;
+    return strcmp(id, "fixture_local") == 0 ? RF_FEATURE_ACTIVE : RF_FEATURE_UNKNOWN;
 }
 #endif
 
@@ -57,10 +65,17 @@ static uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) {
 }
 
 static uint32_t __stdcall start(const RoNFixesPluginHostV1* host) {
-    (void)host;
 #ifdef RF_FIXTURE_HOOK_PLUGIN
+    (void)host;
     if (!original || ((Target)original)() != 7) return ERROR_INVALID_STATE;
     if (*rollback_log) return ERROR_CANCELLED;
+#else
+    RoNFixesNetworkedPluginV1 entry;
+    if (!host->networked_plugin(host->context, 0, &entry) ||
+        strcmp(entry.id, "fixture_plugin") != 0 ||
+        strcmp(entry.configuration, feature_selected ? "fixture_bundle_option\nfixture_option\n" : "") != 0 ||
+        host->networked_plugin(host->context, 1, &entry))
+        return ERROR_INVALID_STATE;
 #endif
     return InterlockedCompareExchange(&phase, 2, 1) == 1 ? 0 : ERROR_INVALID_STATE;
 }
