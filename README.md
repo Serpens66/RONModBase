@@ -14,6 +14,10 @@ RONModBase is the mod host for **Rise of Nations: Extended Edition**, Steam buil
 
 The regular Steam **Play** button starts the unmodified game. The Windows starter accepts `-Game "D:\Games\Rise of Nations\riseofnations.exe"` to specify a separate matching game path. To choose another INI in the RONModBase folder, use `-Profile filename.ini` on Windows or `-profile filename.ini` on Linux. [Profiles and logs](docs/Portable_Release.md).
 
+### Steam Workshop
+
+Subscribe to ordinary XML and BHS packages through Steam and select them in the game as usual. Install native add-ons such as RoNFixes into the RONModBase folder and select their profiles with the launcher. The Workshop inventory supports compatibility checks for declared data packages. [Package guide](docs/Mod_Packages.md).
+
 ## Build or write a mod
 
 [Build the Win32 host and package it](docs/Build_and_Packaging.md) or use the [plugin interface](docs/Mod_Packages.md#start-a-native-plugin) to build your own native plugin. The [runtime contract](docs/Architecture.md) covers build identity, hook plans and rollback. [Additive rule mods](docs/Additive_Mods.md) cover data-only fragments. Native DLL add-ons are installed locally and enabled in a profile.
@@ -39,6 +43,10 @@ RONModBase ist die Mod-Basis für **Rise of Nations: Extended Edition**, Steam-B
 3. Für die optionalen [RoNFixes-Spielfixes](https://github.com/Serpens66/RoNFixes) entpacke das passende Zusatzpaket in denselben Ordner. Öffne unter Windows **Start-RoNFixes.cmd**, unter Linux **Start-RoNFixes**. Jeder Starter wählt sein Profil.
 
 Die normale Steam-Schaltfläche **Spielen** startet das Originalspiel. Mit `-Game "D:\Spiele\Rise of Nations\riseofnations.exe"` kannst du dem Windows-Starter eine andere passende Spiel-EXE übergeben. Wähle eine andere INI im RONModBase-Ordner mit `-Profile datei.ini` unter Windows oder `-profile datei.ini` unter Linux. [Profile und Logs](docs/Portable_Release.md#deutsch).
+
+### Steam Workshop
+
+Gewöhnliche XML- und BHS-Pakete abonnierst du über Steam und wählst sie wie gewohnt im Spiel. Native Zusatzpakete wie RoNFixes installierst du im RONModBase-Ordner und wählst ihr Profil über den Starter. Die Workshop-Inventur unterstützt den Kompatibilitätsabgleich deklarierter Datenpakete. [Paketleitfaden](docs/Mod_Packages.md#deutsch).
 
 ## Selbst bauen oder Mods erstellen
 
