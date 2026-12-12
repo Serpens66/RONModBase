@@ -9,6 +9,7 @@
 namespace rf {
 class Log;
 struct HookRequest;
+struct WorkshopPlan;
 
 class NativePlugins {
     struct State;
@@ -19,7 +20,7 @@ public:
                   std::uintptr_t restart_mapping, std::uintptr_t artifact_mapping);
     ~NativePlugins();
     void queue(void* image, HookRequest hook);
-    void prepare(const Config& config, FeatureSnapshot& features, Log& log, bool fixture);
+    void prepare(Config& config, FeatureSnapshot& features, Log& log, bool fixture, const WorkshopPlan* workshop);
     void start(Log& log);
     void retain() noexcept;
     std::uint32_t status(std::string_view feature, std::uint32_t published) const noexcept;

@@ -116,24 +116,34 @@ def release_files(install, version):
     }
     files["manifest.json"] = json.dumps(manifest, indent=2).replace("\n", "\r\n").encode() + b"\r\n"
     files["README.md"] = (ROOT / "docs" / "Portable_Release.md").read_bytes().replace(
-        b"Linux_Steam_Proton.md", b"docs/Linux_Steam_Proton.md")
+        b"Linux_Steam_Proton.md", b"docs/Linux_Steam_Proton.md").replace(b"Workshop.md", b"docs/Workshop.md")
     return files
 
 
-def windows_zip(files):
+def add_windows_starters(files):
     for name in ("Start-RONModBase.cmd", "Start-RONModBase.ps1"):
         files[name] = (ROOT / "scripts" / "windows" / name).read_bytes()
+
+
+def portable_zip(files):
     result = io.BytesIO()
     with zipfile.ZipFile(result, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, data in sorted(files.items()):
-            archive.writestr(zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0)), data, zipfile.ZIP_DEFLATED)
+            entry = zipfile.ZipInfo(name, (1980, 1, 1, 0, 0, 0))
+            entry.create_system = 3
+            mode = 0o755 if name == "Start-RONModBase" else 0o644
+            entry.external_attr = (0o100000 | mode) << 16
+            archive.writestr(entry, data, zipfile.ZIP_DEFLATED)
     return result.getvalue()
 
 
-def linux_tar(files, starter, go_root, release):
+def add_linux_starter(files, starter, go_root):
     files["Start-RONModBase"] = linux_executable(starter)
     files["licenses/Go.txt"] = (go_root / "LICENSE").read_bytes()
     files["licenses/Go-PATENTS.txt"] = (go_root / "PATENTS").read_bytes()
+
+
+def linux_tar(files, release):
     result = io.BytesIO()
     with gzip.GzipFile(fileobj=result, mode="wb", mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w") as archive:
@@ -162,10 +172,14 @@ def main():
     if output.exists():
         parser.error("choose a new output directory")
     common = release_files(args.install_directory, args.version)
-    products = {f"{release}-Windows.zip": windows_zip(common.copy())}
+    windows = common.copy()
+    add_windows_starters(windows)
+    products = {f"{release}-Windows.zip": portable_zip(windows)}
     if args.linux_starter:
-        products[f"{release}-Linux-Steam-Proton.tar.gz"] = linux_tar(
-            common, args.linux_starter, args.go_root, release)
+        add_linux_starter(common, args.linux_starter, args.go_root)
+        products[f"{release}-Linux-Steam-Proton.tar.gz"] = linux_tar(common, release)
+        add_windows_starters(common)
+        products[f"{release}-Portable.zip"] = portable_zip(common)
     output.mkdir(parents=True, exist_ok=False)
     for name, data in products.items():
         (output / name).write_bytes(data)

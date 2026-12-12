@@ -3,6 +3,7 @@
 #include "module.hpp"
 #include "platform.hpp"
 #include "plugins.hpp"
+#include "workshop_plan.hpp"
 #include <RoNFixes/camera_zoom.h>
 #include <RoNFixes/mod_events.h>
 #include <algorithm>
@@ -50,7 +51,9 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
     try {
         if(!opaque) return static_cast<DWORD>(rf::Status::invalid_request);
         const auto& request=*static_cast<const rf::BootstrapRequest*>(opaque);
-        const bool with_outbox = request.version == rf::abi_version && request.size == sizeof(request);
+        const bool with_workshop = request.version == rf::abi_version && request.size == sizeof(request);
+        const bool with_outbox = with_workshop || (request.version == rf::abi_without_workshop
+            && request.size == offsetof(rf::BootstrapRequest, workshop_mapping));
         const bool without_outbox = request.version == rf::abi_without_artifact_outbox
             && request.size == offsetof(rf::BootstrapRequest, artifact_mapping);
         if(request.magic!=rf::bootstrap_magic || (!with_outbox && !without_outbox)
@@ -61,7 +64,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         if(initialized.load(std::memory_order_relaxed)) return static_cast<DWORD>(rf::Status::ok);
         rf::Log log(request.log_path);
         rf::configure_runtime_log(request.log_path);
-        log.write("RONModBase 0.1.0; "+rf::environment_description());
+        log.write("RONModBase 0.2.0; "+rf::environment_description());
         const std::filesystem::path path = rf::module_path();
         auto identity=rf::inspect_binary(path);
         log.write("Host="+rf::utf8(path.wstring())+" SHA256="+identity.sha256+" GUID="+identity.guid+" age="+std::to_string(identity.age));
@@ -102,7 +105,16 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             plugins->queue(host, std::move(probe));
         }
 #endif
-        try { plugins->prepare(config, features, log, fixture); }
+        rf::Handle workshop_channel(with_workshop ? reinterpret_cast<HANDLE>(request.workshop_mapping) : nullptr);
+        std::unique_ptr<const rf::WorkshopPlan, decltype(&UnmapViewOfFile)> workshop(
+            workshop_channel ? static_cast<const rf::WorkshopPlan*>(
+                MapViewOfFile(workshop_channel.get(), FILE_MAP_READ, 0, 0, sizeof(rf::WorkshopPlan))) : nullptr,
+            &UnmapViewOfFile);
+        if (workshop_channel && !workshop) {
+            log.write("Cannot map approved Workshop plugin plan");
+            return static_cast<DWORD>(rf::Status::invalid_request);
+        }
+        try { plugins->prepare(config, features, log, fixture, workshop.get()); }
         catch (const std::exception& ex) {
             log.write(std::string("Plugin preflight rejected: ") + ex.what());
             return static_cast<DWORD>(rf::Status::plugin_error);

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define RONMODBASE_PLUGIN_ABI 1u
 #define RONFIXES_GET_PLUGIN_V1_EXPORT "RoNFixesGetPluginV1"
 
 #define RF_HOOK_INLINE 1u

@@ -2,6 +2,7 @@
 #include "core/platform.hpp"
 #include "mods/runtime_observation.hpp"
 #include "dialog.hpp"
+#include "mods/mod_settings_dialog.hpp"
 #include "rules.hpp"
 
 #include <MsXml6.h>
@@ -400,13 +401,21 @@ void insert_button(IXMLDOMElement* pane, const wchar_t* name, const wchar_t* lab
     const ComPtr<IXMLDOMNode> result(inserted);
 }
 
+constexpr wchar_t settings_button[] = L"btn-ronmodbase-settings";
+bool show_rules_buttons{};
+std::filesystem::path settings_profile;
+
 void __fastcall pane_init(void* self, void*, void* element, void* window) {
     // The audited XMLElement carries the real IXMLDOMElement at +0x20.
     if (const auto pane = field<IXMLDOMElement*>(element, 0x20)) {
         try {
             const auto german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
-            insert_button(pane, combination_button, german ? L"Kombination erstellen" : L"Create combination", L"595", L"77", L"185");
-            insert_button(pane, details_button, german ? L"Mod-Details" : L"Mod details", L"420", L"226", L"120");
+            if (show_rules_buttons) {
+                insert_button(pane, combination_button, german ? L"Kombination erstellen" : L"Create combination", L"595", L"77", L"185");
+                insert_button(pane, details_button, german ? L"Mod-Details" : L"Mod details", L"420", L"226", L"120");
+            }
+            if (!settings_profile.empty())
+                insert_button(pane, settings_button, german ? L"Mod-Einstellungen" : L"Mod settings", L"620", L"226", L"160");
         } catch (const std::exception& error) {
             runtime_event(error.what());
         }
@@ -439,7 +448,7 @@ std::vector<ModSource> snapshot_sources(const fs::path& root) {
 
 void __fastcall pane_click(void* self, void*, const void* id) {
     const auto name = native_text(id);
-    if (name != combination_button && name != details_button) {
+    if (name != combination_button && name != details_button && name != settings_button) {
         reinterpret_cast<void(__thiscall*)(void*, const void*)>(original_pane_click)(self, id);
         return;
     }
@@ -450,7 +459,11 @@ void __fastcall pane_click(void* self, void*, const void* id) {
             static_cast<void>(show_combination_dialog(game_window(), root, sources));
         } else {
             const auto package = at<void*(__thiscall*)(void*, int)>(0x2ac380)(at<void*>(workshop_window), 0);
-            if (!package || !has_file(package, 11, metadata_filename)) {
+            if (name == settings_button) {
+                // Capture the path before entering the modal dialog.
+                const auto directory = package ? package_root(package, root) : std::nullopt;
+                mod_settings::edit_settings(game_window(), root, settings_profile, directory.value_or(fs::path{}));
+            } else if (!package || !has_file(package, 11, metadata_filename)) {
                 MessageBoxW(game_window(), L"Select a mod with a RoNFixes description.", L"RoNFixes", MB_OK | MB_ICONINFORMATION);
             } else if (const auto directory = package_root(package, root)) {
                 show_details_dialog(game_window(), load_mod_metadata(*directory / metadata_filename));
@@ -467,9 +480,12 @@ ModuleCheck check(const BuildIdentity& identity) {
     return {Status::ok, "Solo additive rule mods and Workshop mod details"};
 }
 
-std::vector<HookRequest> hooks(const BuildIdentity&) {
+std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& profile) {
     base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
-    return {
+    show_rules_buttons = with_rules;
+    settings_profile = profile;
+    std::vector<HookRequest> plan;
+    if (with_rules) plan = {
         {"additive_mod_list_build", 0x1a86b0, {0x55,0x8b,0xec,0x6a,0xff}, HookKind::inline_hook,
             reinterpret_cast<void*>(build_list), &original_build_list},
         {"additive_mod_dropdown_classification", 0x635c20, {0x55,0x8b,0xec,0x6a,0xff}, HookKind::inline_hook,
@@ -484,10 +500,11 @@ std::vector<HookRequest> hooks(const BuildIdentity&) {
             reinterpret_cast<void*>(unload_mod), &original_unload_mod},
         {"additive_rules_filename", 0x627c8a, {0xc6,0x45,0xfc,0x00,0x8d,0x4d,0xd4}, HookKind::mid_hook,
             reinterpret_cast<void*>(redirect_rules)},
-        {"additive_mod_manager_buttons", 0x2acb80, {0x55,0x8b,0xec,0x56,0x8b,0xf1}, HookKind::inline_hook,
-            reinterpret_cast<void*>(pane_init), &original_pane_init},
-        {"additive_mod_manager_click", 0x2ac620, {0x55,0x8b,0xec,0x83,0xe4,0xf8}, HookKind::inline_hook,
-            reinterpret_cast<void*>(pane_click), &original_pane_click},
     };
+    plan.push_back({"additive_mod_manager_buttons", 0x2acb80, {0x55,0x8b,0xec,0x56,0x8b,0xf1}, HookKind::inline_hook,
+        reinterpret_cast<void*>(pane_init), &original_pane_init});
+    plan.push_back({"additive_mod_manager_click", 0x2ac620, {0x55,0x8b,0xec,0x83,0xe4,0xf8}, HookKind::inline_hook,
+        reinterpret_cast<void*>(pane_click), &original_pane_click});
+    return plan;
 }
 }

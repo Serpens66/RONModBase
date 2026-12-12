@@ -10,7 +10,7 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("Base profile must only select platform features");
         for (auto id : rf::features) {
             const bool enabled = id == "game_restart" || id == "local_mod_startup" ||
-                id == "local_mod_scripts" || id == "multiplayer_fingerprint";
+                id == "local_mod_scripts" || id == "mod_settings" || id == "multiplayer_fingerprint";
             if (selected.status(id) != (enabled ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_OFF))
                 throw std::runtime_error("Unexpected standard status for " + std::string(id));
         }

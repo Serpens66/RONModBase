@@ -13,13 +13,14 @@ std::vector<HookRequest> hooks(const BuildIdentity& identity);
 
 namespace rf::additive_mods {
 ModuleCheck check(const BuildIdentity& identity);
-std::vector<HookRequest> hooks(const BuildIdentity& identity);
+std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& settings_profile);
 }
 
 namespace {
 constexpr char plugin_id[] = "mod_content";
 bool observation{};
 bool additive_rules{};
+bool settings{};
 
 std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
     return rf::plugin_support::prepare(host, [](const auto& api) {
@@ -30,11 +31,18 @@ std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
             if (result != rf::plugin_support::success) return result;
             observation = true;
         }
-        if (api.feature_enabled(api.context, "additive_mods")) {
-            const auto result = rf::plugin_support::prepare_fix(api, "additive_mods",
-                rf::additive_mods::check, rf::additive_mods::hooks);
+        const auto rules_enabled = api.feature_enabled(api.context, "additive_mods") != 0;
+        const auto settings_enabled = api.feature_enabled(api.context, "mod_settings") != 0;
+        if (rules_enabled || settings_enabled) {
+            const auto check = rf::additive_mods::check(rf::inspect_binary(api.game_exe));
+            if (check.status != rf::Status::ok) return static_cast<std::uint32_t>(check.status);
+            const auto plan = rf::additive_mods::hooks(rules_enabled,
+                settings_enabled ? std::filesystem::path(api.profile) : std::filesystem::path{});
+            const auto result = rf::plugin_support::submit(api, GetModuleHandleW(nullptr),
+                rules_enabled ? "additive_mods" : "mod_settings", plan);
             if (result != rf::plugin_support::success) return result;
-            additive_rules = true;
+            additive_rules = rules_enabled;
+            settings = settings_enabled;
         }
         return rf::plugin_support::success;
     });
@@ -64,6 +72,7 @@ std::uint32_t __stdcall start(const RoNFixesPluginHostV1* host) noexcept {
 std::uint32_t __stdcall status(const char* id) noexcept {
     const std::string_view name(id);
     if (name == "mod_observation") return observation ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
+    if (name == "mod_settings") return settings ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "additive_mods") return additive_rules ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     return RF_FEATURE_UNKNOWN;
 }
@@ -73,6 +82,7 @@ void __stdcall abort_preparation() noexcept {
     rf::mods::abort_mod_observation();
     observation = false;
     additive_rules = false;
+    settings = false;
 }
 
 constexpr RoNFixesPluginV1 plugin{

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(RONModBase VERSION 0.1.0 LANGUAGES C CXX)
+project(RONModBase VERSION 0.2.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
   message(FATAL_ERROR "RONModBase requires MSVC targeting Win32; Linux runs the resulting PE32 package through Proton.")
 endif()
@@ -31,7 +31,8 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/fixes/additive_mods/rules.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
-  src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp)
+  src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
+  src/mods/mod_settings.cpp src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp)
 target_include_directories(ronmodbase_sdk PUBLIC src include)
 target_link_libraries(ronmodbase_sdk PUBLIC safetyhook::safetyhook bcrypt ole32 oleaut32 comctl32)
 target_compile_definitions(ronmodbase_sdk PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -60,7 +61,8 @@ add_library(ronmodbase_components STATIC
   src/fixes/game_restart/module.cpp
   src/fixes/multiplayer_mod_acquisition/module.cpp
   src/fixes/mod_observation/module.cpp src/fixes/mod_observation/context.cpp
-  src/fixes/mod_observation/artifact.cpp src/mods/runtime_observation.cpp)
+  src/fixes/mod_observation/artifact.cpp src/mods/runtime_observation.cpp
+  src/mods/mod_settings_dialog.cpp)
 target_link_libraries(ronmodbase_components PUBLIC RONModBase::SDK)
 
 add_library(RONModBase SHARED src/core/runtime.cpp src/core/exports.def)
@@ -92,8 +94,11 @@ target_sources(ronmodbase_plugin_multiplayer_fingerprint PRIVATE
 
 get_property(ronmodbase_plugin_targets GLOBAL PROPERTY RONMODBASE_PLUGIN_TARGETS)
 add_dependencies(RONModBase ${ronmodbase_plugin_targets})
-add_executable(RONModBaseLauncher src/launcher/main.cpp)
-target_link_libraries(RONModBaseLauncher PRIVATE RONModBase::SDK)
+add_library(ronmodbase_workshop STATIC
+  src/mods/workshop_discovery.cpp src/mods/workshop_packages.cpp)
+target_link_libraries(ronmodbase_workshop PUBLIC RONModBase::SDK)
+add_executable(RONModBaseLauncher src/launcher/main.cpp src/launcher/workshop.cpp)
+target_link_libraries(RONModBaseLauncher PRIVATE ronmodbase_workshop shell32)
 add_executable(RONModBaseMods src/mods/main.cpp)
 target_link_libraries(RONModBaseMods PRIVATE RONModBase::SDK)
 add_custom_command(TARGET RONModBase POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -105,6 +110,18 @@ set(RONMODBASE_PYTHON "" CACHE FILEPATH "Optional Python interpreter for launche
 option(RONMODBASE_INSTALL_SYMBOLS "Install debugging PDBs" OFF)
 
 if(BUILD_TESTING)
+  add_executable(ModSettingsTests tests/mod_settings_tests.cpp)
+  target_link_libraries(ModSettingsTests PRIVATE RONModBase::SDK)
+  add_test(NAME mod_settings_model COMMAND ModSettingsTests)
+  add_executable(ModSettingsRenderTests tests/mod_settings_render_tests.cpp)
+  target_link_libraries(ModSettingsRenderTests PRIVATE RONModBase::SDK)
+  add_test(NAME mod_settings_render COMMAND ModSettingsRenderTests)
+  add_executable(WorkshopDiscoveryTests tests/workshop_discovery_tests.cpp)
+  target_link_libraries(WorkshopDiscoveryTests PRIVATE ronmodbase_workshop)
+  add_test(NAME workshop_discovery COMMAND WorkshopDiscoveryTests)
+  add_executable(WorkshopPackageTests tests/workshop_packages_tests.cpp)
+  target_link_libraries(WorkshopPackageTests PRIVATE ronmodbase_workshop)
+  add_test(NAME workshop_packages COMMAND WorkshopPackageTests)
   add_executable(RoNFixesAdditiveModsTests tests/additive_mods_tests.cpp)
   target_link_libraries(RoNFixesAdditiveModsTests PRIVATE RONModBase::SDK)
   add_test(NAME additive_mods COMMAND RoNFixesAdditiveModsTests)
@@ -153,6 +170,10 @@ if(BUILD_TESTING)
   add_library(RoNFixesFixturePlugin SHARED tests/fixture_plugin.c)
   target_include_directories(RoNFixesFixturePlugin PRIVATE include)
   set_target_properties(RoNFixesFixturePlugin PROPERTIES OUTPUT_NAME fixture_plugin)
+  add_executable(WorkshopPlanTests tests/workshop_plan_tests.cpp)
+  target_link_libraries(WorkshopPlanTests PRIVATE RONModBase::SDK)
+  add_dependencies(WorkshopPlanTests RoNFixesFixturePlugin)
+  add_test(NAME workshop_bootstrap_plan COMMAND WorkshopPlanTests "$<TARGET_FILE:RoNFixesFixturePlugin>")
   add_library(RoNFixesFixtureHookPlugin SHARED tests/fixture_plugin.c)
   target_include_directories(RoNFixesFixtureHookPlugin PRIVATE include)
   target_compile_definitions(RoNFixesFixtureHookPlugin PRIVATE RF_FIXTURE_HOOK_PLUGIN=1)
@@ -178,6 +199,16 @@ if(BUILD_TESTING)
   set_tests_properties(core launcher_bootstrap feature_status_profiles feature_status_before_bootstrap
     launcher_all_features_off feature_status_via_bundle PROPERTIES TIMEOUT 40)
   if(RONMODBASE_PYTHON)
+    add_library(ModSettingsExample SHARED examples/mod-settings/native/settings_example.c)
+    target_include_directories(ModSettingsExample PRIVATE include)
+    set_target_properties(ModSettingsExample PROPERTIES OUTPUT_NAME settings_example)
+    add_test(NAME mod_settings_plugin_startup COMMAND "${RONMODBASE_PYTHON}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/mod_settings_bootstrap_test.py"
+      --launcher "$<TARGET_FILE:RONModBaseLauncher>" --probe "$<TARGET_FILE:RoNFixesProbe>"
+      --game "$<TARGET_FILE:RoNFixesFixture>" --plugin "$<TARGET_FILE:ModSettingsExample>"
+      --profile "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixture_off.ini"
+      --manifest "${CMAKE_CURRENT_SOURCE_DIR}/examples/mod-settings/native/ronmodbase-settings.xml")
+    set_tests_properties(mod_settings_plugin_startup PROPERTIES TIMEOUT 65)
     add_test(NAME bootstrap_contracts COMMAND "${RONMODBASE_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bootstrap_test.py"
       --bin "$<TARGET_FILE_DIR:RoNFixesFixture>" --plugin "$<TARGET_FILE:RoNFixesFixturePlugin>"
       --hook-plugin "$<TARGET_FILE:RoNFixesFixtureHookPlugin>")

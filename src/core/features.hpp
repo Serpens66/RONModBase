@@ -6,9 +6,9 @@
 #include <stdexcept>
 
 namespace rf {
-inline constexpr std::array<std::string_view, 7> features{
+inline constexpr std::array<std::string_view, 8> features{
     "additive_mods", "game_restart", "local_mod_scripts", "local_mod_startup",
-    "mod_observation", "multiplayer_fingerprint", "multiplayer_mod_acquisition"
+    "mod_observation", "mod_settings", "multiplayer_fingerprint", "multiplayer_mod_acquisition"
 };
 
 inline constexpr bool valid_feature_id(std::string_view id) noexcept {
@@ -19,7 +19,7 @@ inline constexpr bool valid_feature_id(std::string_view id) noexcept {
 }
 
 inline constexpr std::string_view fix_plugin(std::string_view id) noexcept {
-    if (id == "mod_observation" || id == "additive_mods") return "mod_content";
+    if (id == "mod_observation" || id == "mod_settings" || id == "additive_mods") return "mod_content";
     return id;
 }
 

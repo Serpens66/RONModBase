@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Metadata for the Serp_besser revision with 364 COST fields and authored costs at 40 percent. -->
+<SETTINGS format="1" id="serp.besser">
+  <OPTION id="unit_cost" name="Unit cost" type="integer"
+    default="40" min="1" max="100" step="1" unit="%"/>
+  <BINDINGS>
+    <XML option="unit_cost" file="Data/unitrules.xml" selector="/ROOT/UNIT/COST"
+      op="scale-cost" count="364" reference="40"/>
+  </BINDINGS>
+</SETTINGS>

@@ -1,0 +1,430 @@
+#include "workshop_packages.hpp"
+
+#include "core/features.hpp"
+#include "fixes/additive_mods/rules.hpp"
+#include <RoNFixes/plugins.h>
+#include <objbase.h>
+#include <array>
+#include <charconv>
+#include <cstddef>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace rf::workshop {
+namespace {
+namespace fs = std::filesystem;
+constexpr std::uint32_t supported_build = 14787288;
+constexpr std::size_t manifest_limit = 32 * 1024;
+constexpr std::size_t dll_limit = 64;
+constexpr std::uint64_t package_limit = 512ULL * 1024 * 1024;
+
+[[noreturn]] void io_error(std::string_view action, const fs::path& path, DWORD error) {
+    throw std::runtime_error(std::string(action) + " " + utf8(path.wstring()) +
+        " (Win32 " + std::to_string(error) + ")");
+}
+
+bool missing(DWORD error) { return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND; }
+
+std::string_view trim(std::string_view text) {
+    const auto first = text.find_first_not_of(" \t\r");
+    if (first == text.npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+}
+
+template<class T>
+T positive_decimal(std::string_view text) {
+    if (text.empty() || text.front() == '0')
+        throw std::runtime_error("Expected a positive decimal integer");
+    T value{};
+    const auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec != std::errc{} || result.ptr != text.data() + text.size() ||
+        value == 0)
+        throw std::runtime_error("Expected a positive decimal integer");
+    return value;
+}
+
+void check_item(std::string_view id) { static_cast<void>(positive_decimal<std::uint64_t>(id)); }
+
+bool dll_id(std::string_view id) {
+    // DOS device names are reserved even when a file extension is present.
+    if (id == "con" || id == "prn" || id == "aux" || id == "nul" ||
+        (id.size() == 4 && (id.starts_with("com") || id.starts_with("lpt")) &&
+         id.back() >= '0' && id.back() <= '9')) return false;
+    return valid_feature_id(id) && id != "ronmodbase" && !is_fix_plugin(id);
+}
+
+bool digest_value(std::string_view text) {
+    return text.size() == 64 && std::ranges::all_of(text, [](char c) {
+        return (c >= 'a' && c <= 'f') || (c >= '0' && c <= '9');
+    });
+}
+
+void require_regular(HANDLE file, const fs::path& path, bool directory) {
+    FILE_ATTRIBUTE_TAG_INFO info{};
+    if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &info, sizeof(info)))
+        io_error("Cannot inspect", path, GetLastError());
+    const auto flags = info.FileAttributes;
+    if ((flags & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
+        ((flags & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory || GetFileType(file) != FILE_TYPE_DISK)
+        throw std::runtime_error("Expected a regular Workshop path: " + utf8(path.wstring()));
+}
+
+Handle open_regular(const fs::path& path, bool directory, bool optional = false) {
+    const auto access = directory ? FILE_READ_ATTRIBUTES : GENERIC_READ;
+    const auto share = directory ? (FILE_SHARE_READ | FILE_SHARE_WRITE) : FILE_SHARE_READ;
+    const auto flags = FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : 0);
+    Handle file(CreateFileW(path.c_str(), access, share, nullptr, OPEN_EXISTING, flags, nullptr));
+    if (!file) {
+        const auto error = GetLastError();
+        if (optional && missing(error)) return {};
+        io_error("Cannot open", path, error);
+    }
+    require_regular(file.get(), path, directory);
+    return file;
+}
+
+std::vector<Handle> lock_tree(const fs::path& path, bool create) {
+    // Keep parent directories stable while resolving child names. Reparse points
+    // are rejected before anything inside the directory is inspected.
+    const auto absolute = fs::absolute(path).lexically_normal();
+    auto current = absolute.root_path();
+    std::vector<Handle> result;
+    result.push_back(open_regular(current, true));
+    for (const auto& part : absolute.relative_path()) {
+        if (part.empty()) continue;
+        current /= part;
+        auto directory = open_regular(current, true, create);
+        if (!directory) {
+            if (!CreateDirectoryW(current.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
+                io_error("Cannot create", current, GetLastError());
+            directory = open_regular(current, true);
+        }
+        result.push_back(std::move(directory));
+    }
+    return result;
+}
+
+std::uint64_t size_of(HANDLE file, const fs::path& path) {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size)) io_error("Cannot determine size of", path, GetLastError());
+    return static_cast<std::uint64_t>(size.QuadPart);
+}
+
+void seek(HANDLE file, std::uint64_t offset, const fs::path& path) {
+    LARGE_INTEGER position{};
+    position.QuadPart = static_cast<LONGLONG>(offset);
+    if (!SetFilePointerEx(file, position, nullptr, FILE_BEGIN)) io_error("Cannot seek in", path, GetLastError());
+}
+
+void read_exact(HANDLE file, void* buffer, DWORD size, const fs::path& path) {
+    DWORD count{};
+    if (!ReadFile(file, buffer, size, &count, nullptr)) io_error("Cannot read", path, GetLastError());
+    if (count != size) throw std::runtime_error("Unexpected end of " + utf8(path.wstring()));
+}
+
+void write_exact(HANDLE file, const void* buffer, DWORD size, const fs::path& path) {
+    DWORD count{};
+    if (!WriteFile(file, buffer, size, &count, nullptr)) io_error("Cannot write", path, GetLastError());
+    if (count != size) throw std::runtime_error("Short write to " + utf8(path.wstring()));
+}
+
+std::string read_text(HANDLE file, const fs::path& path, std::size_t limit) {
+    const auto size = size_of(file, path);
+    if (size > limit) throw std::runtime_error("Workshop metadata is too large: " + utf8(path.wstring()));
+    std::string result(static_cast<std::size_t>(size), '\0');
+    if (!result.empty()) read_exact(file, result.data(), static_cast<DWORD>(result.size()), path);
+    return result;
+}
+
+std::string text_digest(std::string_view text) {
+    return sha256({reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
+}
+
+Package parse_manifest(const std::string& item_id, const fs::path& root, std::string_view text) {
+    if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
+    if (!std::ranges::all_of(text, [](unsigned char c) {
+            return (c >= 32 && c <= 126) || c == '\t' || c == '\r' || c == '\n';
+        })) throw std::runtime_error("Only ASCII keys and values are allowed in the Workshop manifest");
+
+    Package package;
+    package.item_id = item_id;
+    package.source = root;
+    std::string_view section;
+    std::set<std::string_view> sections;
+    std::map<std::string_view, std::string_view> details;
+    while (!text.empty()) {
+        const auto newline = text.find('\n');
+        const auto line = trim(text.substr(0, newline));
+        text = newline == text.npos ? std::string_view{} : text.substr(newline + 1);
+        if (line.empty() || line.front() == ';' || line.front() == '#') continue;
+        if (line.front() == '[' && line.back() == ']') {
+            section = line.substr(1, line.size() - 2);
+            if ((section != "package" && section != "plugins" && section != "fixes") ||
+                !sections.insert(section).second)
+                throw std::runtime_error("Invalid or repeated Workshop manifest section");
+            continue;
+        }
+        const auto split = line.find('=');
+        if (section.empty() || split == line.npos) throw std::runtime_error("Invalid Workshop manifest line");
+        const auto key = trim(line.substr(0, split));
+        const auto value = trim(line.substr(split + 1));
+        if (section == "package") {
+            if ((key != "format" && key != "id" && key != "version" && key != "game_build" &&
+                 key != "sdk_abi") || !details.emplace(key, value).second)
+                throw std::runtime_error("Invalid or repeated Workshop package key");
+            continue;
+        }
+        if (value != "true" && value != "false")
+            throw std::runtime_error("Expected a Boolean Workshop option");
+        const bool enabled = value == "true";
+        if (section == "fixes") {
+            if (!valid_feature_id(key) || std::ranges::find(features, key) != features.end() ||
+                is_fix_plugin(key) || !package.fixes.emplace(key, enabled).second)
+                throw std::runtime_error("Invalid, reserved or repeated Workshop fix option");
+            if (package.fixes.size() > 256) throw std::runtime_error("Too many Workshop fix options");
+            continue;
+        }
+        if (!dll_id(key) || !package.plugins.emplace(key, enabled).second)
+            throw std::runtime_error("Invalid, reserved or repeated Workshop DLL name");
+        if (package.plugins.size() > dll_limit) throw std::runtime_error("Too many DLLs in the Workshop package");
+    }
+    if (details.size() != 5 || details.at("format") != "1" || details.at("id").size() > 80 ||
+        !additive_mods::valid_mod_id(details.at("id")) || details.at("version").size() > 80 ||
+        package.plugins.empty())
+        throw std::runtime_error("Invalid or incomplete Workshop package header");
+    package.id = details.at("id");
+    package.version = details.at("version");
+    static_cast<void>(additive_mods::parse_mod_version(package.version));
+    package.game_build = positive_decimal<std::uint32_t>(details.at("game_build"));
+    package.sdk_abi = positive_decimal<std::uint32_t>(details.at("sdk_abi"));
+    for (const auto& entry : package.plugins) package.dlls.push_back(entry.first);
+    return package;
+}
+
+void check_pe(HANDLE file, std::uint64_t size, const fs::path& path) {
+    IMAGE_DOS_HEADER dos{};
+    read_exact(file, &dos, sizeof(dos), path);
+    constexpr auto header_size = sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
+    if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
+        static_cast<std::uint64_t>(dos.e_lfanew) + header_size > size)
+        throw std::runtime_error("Invalid Workshop DLL image: " + utf8(path.wstring()));
+    seek(file, static_cast<std::uint64_t>(dos.e_lfanew), path);
+    DWORD signature{};
+    IMAGE_FILE_HEADER header{};
+    read_exact(file, &signature, sizeof(signature), path);
+    read_exact(file, &header, sizeof(header), path);
+    if (signature != IMAGE_NT_SIGNATURE || header.Machine != IMAGE_FILE_MACHINE_I386 ||
+        !(header.Characteristics & IMAGE_FILE_DLL))
+        throw std::runtime_error("Workshop DLL must be a Win32 DLL: " + utf8(path.wstring()));
+    seek(file, 0, path);
+}
+
+struct Source {
+    struct Dll {
+        std::string hash;
+        Handle file;
+        fs::path path;
+        std::uint64_t size{};
+    };
+    Package package;
+    std::vector<Handle> directories;
+    std::vector<Dll> dlls;
+};
+
+std::optional<Source> capture(const std::string& item_id, const fs::path& item_root) {
+    check_item(item_id);
+    const auto root = fs::absolute(item_root).lexically_normal();
+    auto directories = lock_tree(root, false);
+    const auto manifest = root / manifest_name;
+    auto manifest_file = open_regular(manifest, false, true);
+    if (!manifest_file) return std::nullopt;
+
+    const auto text = read_text(manifest_file.get(), manifest, manifest_limit);
+    Source source{parse_manifest(item_id, root, text), std::move(directories), {}};
+    std::string identity = "ronmodbase-workshop-v1\n" + text_digest(text) + '\n';
+    const auto plugins = root / L"plugins";
+    source.directories.push_back(open_regular(plugins, true));
+    std::set<std::wstring, std::less<>> expected;
+    for (const auto& dll : source.package.dlls)
+        expected.insert(fs::path(dll + ".dll").wstring());
+    for (const auto& entry : fs::directory_iterator(plugins)) {
+        const auto name = entry.path().filename().wstring();
+        if (expected.erase(name) != 1)
+            throw std::runtime_error("Unexpected file in Workshop plugins folder: " + utf8(name));
+    }
+    if (!expected.empty()) throw std::runtime_error("Workshop plugin file is missing");
+    std::uint64_t total{};
+    for (const auto& dll : source.package.dlls) {
+        const auto path = plugins / (dll + ".dll");
+        auto file = open_regular(path, false);
+        const auto size = size_of(file.get(), path);
+        if (size < sizeof(IMAGE_DOS_HEADER) || size > package_limit - total)
+            throw std::runtime_error("Invalid or oversized Workshop DLL: " + utf8(path.wstring()));
+        total += size;
+        check_pe(file.get(), size, path);
+        auto hash = file_handle_sha256(file.get());
+        identity += dll + ".dll " + hash + '\n';
+        source.dlls.push_back({std::move(hash), std::move(file), path, size});
+    }
+    source.package.digest = text_digest(identity);
+    return source;
+}
+
+fs::path marker(std::string_view id, const fs::path& state) {
+    check_item(id);
+    return fs::absolute(state).lexically_normal() / L"approvals" / (std::string(id) + ".txt");
+}
+
+void require_approval_marker(const fs::path& path) {
+    const auto flags = GetFileAttributesW(path.c_str());
+    if (flags == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (!missing(error)) io_error("Cannot inspect the approval marker", path, error);
+    } else if (flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        throw std::runtime_error("Expected a regular Workshop approval marker: " + utf8(path.wstring()));
+    }
+}
+
+std::wstring unique_name() {
+    GUID guid{};
+    wchar_t buffer[40]{};
+    if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, buffer, static_cast<int>(std::size(buffer))))
+        throw std::runtime_error("Cannot create a unique Workshop state name");
+    return buffer;
+}
+
+Handle new_file(const fs::path& path) {
+    Handle out(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!out) io_error("Cannot create", path, GetLastError());
+    return out;
+}
+
+void flush(HANDLE file, const fs::path& path) {
+    if (!FlushFileBuffers(file)) io_error("Cannot flush", path, GetLastError());
+}
+}
+
+bool Package::compatible() const noexcept {
+    return game_build == supported_build && sdk_abi == RONMODBASE_PLUGIN_ABI;
+}
+
+StagedPackage::StagedPackage(StagedPackage&& other) noexcept
+    : directories_(std::move(other.directories_)), files_(std::move(other.files_)),
+      directory_(std::exchange(other.directory_, {})), created_files_(std::move(other.created_files_)),
+      plugins(std::exchange(other.plugins, {})) {}
+
+void StagedPackage::cleanup() noexcept {
+    if (directory_.empty()) return;
+    files_.clear();
+    for (const auto& path : created_files_) DeleteFileW(path.c_str());
+    directories_.clear();
+    if (!plugins.empty()) RemoveDirectoryW(plugins.c_str());
+    RemoveDirectoryW(directory_.c_str());
+}
+
+StagedPackage::~StagedPackage() { cleanup(); }
+
+std::optional<Package> inspect(const std::string& item_id, const fs::path& item_root) {
+    auto source = capture(item_id, item_root);
+    if (!source) return std::nullopt;
+    return std::move(source->package);
+}
+
+bool is_approved(const Package& package, const fs::path& state_root) {
+    if (!package.compatible() || !digest_value(package.digest)) return false;
+    const auto path = marker(package.item_id, state_root);
+    if (GetFileAttributesW(path.parent_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (missing(error)) return false;
+        io_error("Cannot inspect approval directory", path.parent_path(), error);
+    }
+    const auto lock = lock_tree(path.parent_path(), false);
+    auto file = open_regular(path, false, true);
+    return file && size_of(file.get(), path) == package.digest.size() &&
+        read_text(file.get(), path, package.digest.size()) == package.digest;
+}
+
+void approve(const Package& package, const fs::path& state_root) {
+    if (!package.compatible() || !digest_value(package.digest))
+        throw std::runtime_error("Cannot approve an incompatible or unidentified Workshop package");
+    const auto path = marker(package.item_id, state_root);
+    const auto locks = lock_tree(path.parent_path(), true);
+    require_approval_marker(path);
+    const auto temporary = path.parent_path() / (unique_name() + L".tmp");
+    {
+        auto file = new_file(temporary);
+        try {
+            write_exact(file.get(), package.digest.data(), static_cast<DWORD>(package.digest.size()), temporary);
+            flush(file.get(), temporary);
+        } catch (...) {
+            file = {};
+            DeleteFileW(temporary.c_str());
+            throw;
+        }
+    }
+    if (!MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const auto error = GetLastError();
+        DeleteFileW(temporary.c_str());
+        io_error("Cannot record approval for", path, error);
+    }
+}
+
+void revoke(std::string_view item_id, const fs::path& state_root) {
+    const auto path = marker(item_id, state_root);
+    if (GetFileAttributesW(path.parent_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (missing(error)) return;
+        io_error("Cannot inspect approval directory", path.parent_path(), error);
+    }
+    const auto locks = lock_tree(path.parent_path(), false);
+    require_approval_marker(path);
+    if (!DeleteFileW(path.c_str())) {
+        const auto error = GetLastError();
+        if (!missing(error)) io_error("Cannot remove approval for", path, error);
+    }
+}
+
+StagedPackage stage(const Package& package, const fs::path& state_root) {
+    if (!is_approved(package, state_root)) throw std::runtime_error("Workshop package needs approval");
+    const auto source = capture(package.item_id, package.source);
+    if (!source || source->package.digest != package.digest)
+        throw std::runtime_error("Workshop package changed after inspection; review the new version");
+
+    StagedPackage result;
+    const auto sessions = fs::absolute(state_root).lexically_normal() / L"sessions";
+    result.directories_ = lock_tree(sessions, true);
+    const auto directory = sessions / unique_name();
+    if (!CreateDirectoryW(directory.c_str(), nullptr)) io_error("Cannot create session directory", directory, GetLastError());
+    result.directory_ = directory;
+    result.directories_.push_back(open_regular(directory, true));
+    const auto plugins = directory / L"plugins";
+    if (!CreateDirectoryW(plugins.c_str(), nullptr)) io_error("Cannot create plugin directory", plugins, GetLastError());
+    result.plugins = plugins;
+    result.directories_.push_back(open_regular(plugins, true));
+    result.created_files_.reserve(source->dlls.size());
+    result.files_.reserve(source->dlls.size());
+    std::array<std::uint8_t, 64 * 1024> buffer{};
+    for (const auto& dll : source->dlls) {
+        const auto target = plugins / dll.path.filename();
+        {
+            auto out = new_file(target);
+            result.created_files_.push_back(target);
+            seek(dll.file.get(), 0, dll.path);
+            auto remaining = dll.size;
+            while (remaining) {
+                const auto count = static_cast<DWORD>(std::min<std::uint64_t>(remaining, buffer.size()));
+                read_exact(dll.file.get(), buffer.data(), count, dll.path);
+                write_exact(out.get(), buffer.data(), count, target);
+                remaining -= count;
+            }
+            flush(out.get(), target);
+        }
+        auto lock = open_regular(target, false);
+        if (file_handle_sha256(lock.get()) != dll.hash)
+            throw std::runtime_error("Copied Workshop DLL differs from approved content");
+        result.files_.push_back(std::move(lock));
+    }
+    return result;
+}
+}

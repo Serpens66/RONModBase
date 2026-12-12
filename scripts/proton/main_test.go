@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -200,5 +201,89 @@ func TestNormalExitRequiresLauncherEvidence(t *testing.T) {
 	fixture(t, log, "APPLICATION_RELEASED\r\nAPPLICATION_EXIT=125\r\n")
 	if reportedSuccess(0, log) {
 		t.Fatal("accepted a game failure masked by Proton's exit status")
+	}
+}
+
+func TestWorkshopFlagsAndLauncherArguments(t *testing.T) {
+	for _, test := range []struct {
+		name                            string
+		input                           []string
+		want                            []string
+		checkOnly, management, rejected bool
+	}{
+		{name: "default"},
+		{name: "disabled", input: []string{"-no-workshop"}, want: []string{"--no-workshop"}},
+		{name: "status", input: []string{"-workshop-status"}, want: []string{"--workshop-status"}, management: true},
+		{name: "approve", input: []string{"-workshop-approve", "12=digest"}, want: []string{"--workshop-approve", "12=digest"}, management: true},
+		{name: "revoke", input: []string{"-workshop-revoke", "12"}, want: []string{"--workshop-revoke", "12"}, management: true},
+		{name: "empty approve", input: []string{"-workshop-approve="}, rejected: true},
+		{name: "two modes", input: []string{"-no-workshop", "-workshop-status"}, rejected: true},
+		{name: "check combined", input: []string{"-workshop-status"}, checkOnly: true, rejected: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			flags := flag.NewFlagSet(test.name, flag.ContinueOnError)
+			flags.Bool("no-workshop", false, "")
+			flags.Bool("workshop-status", false, "")
+			flags.String("workshop-approve", "", "")
+			flags.String("workshop-revoke", "", "")
+			if err := flags.Parse(test.input); err != nil {
+				t.Fatal(err)
+			}
+			args, err := workshopFlags(flags, test.checkOnly)
+			if test.rejected {
+				if err == nil {
+					t.Fatal("accepted conflicting or incomplete flags")
+				}
+				return
+			}
+			plan := launchPlan{workshopArgs: args}
+			if err != nil || !slices.Equal(args, test.want) || plan.workshopManagement() != test.management {
+				t.Fatalf("launcher mode %q, management %t, error: %v", args, plan.workshopManagement(), err)
+			}
+			wantTail := append(append([]string{}, test.want...), "--", "-game-example")
+			got := launchArguments(plan, "game", "log", []string{"-game-example"})
+			if !slices.Equal(got[len(got)-len(wantTail):], wantTail) {
+				t.Fatalf("Workshop mode must precede the game tail: %q", got)
+			}
+		})
+	}
+}
+
+func TestWorkshopFoldersAcrossLibraries(t *testing.T) {
+	base := t.TempDir()
+	primary := filepath.Join(base, "Steam")
+	secondary := filepath.Join(base, "Steam Library 2")
+	var expected []string
+	for _, library := range []string{primary, secondary} {
+		folder := filepath.Join(library, "steamapps", "workshop", "content", appID)
+		if err := os.MkdirAll(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		canonicalFolder, err := filepath.EvalSymlinks(folder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected = append(expected, canonicalFolder)
+	}
+	folders, err := workshopFoldersFor([]string{primary, secondary, primary, filepath.Join(base, "missing")})
+	if err != nil || !slices.Equal(folders, expected) {
+		t.Fatalf("workshop folders %q, want %q: %v", folders, expected, err)
+	}
+	plan := launchPlan{packageDir: "package", workshopFolders: folders}
+	value := "PRESSURE_VESSEL_FILESYSTEMS_RO=package:" + strings.Join(expected, ":")
+	if !slices.Contains(launchEnv(plan, "game", nil), value) {
+		t.Fatalf("Workshop directories not mounted read-only: %q", launchEnv(plan, "game", nil))
+	}
+}
+
+func TestWorkshopExitRequiresCommandEvidence(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "launcher.log")
+	fixture(t, log, "WORKSHOP pending_approval\r\nAPPLICATION_EXIT=0\r\n")
+	if reportedWorkshopSuccess(0, log) {
+		t.Fatal("game exit should not confirm a management command")
+	}
+	fixture(t, log, "WORKSHOP approved\r\nWORKSHOP_COMMAND_STATUS=0\r\n")
+	if !reportedWorkshopSuccess(0, log) || reportedWorkshopSuccess(125, log) {
+		t.Fatal("the Workshop command requires exit code zero and its own marker")
 	}
 }

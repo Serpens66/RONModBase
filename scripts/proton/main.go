@@ -35,6 +35,62 @@ const (
 type launchPlan struct {
 	packageDir, steam, game, state, profile string
 	tools                                   toolPair
+	workshopArgs, workshopFolders           []string
+}
+
+func (plan launchPlan) workshopManagement() bool {
+	return len(plan.workshopArgs) != 0 && plan.workshopArgs[0] != "--no-workshop"
+}
+
+func workshopFlags(flags *flag.FlagSet, checkOnly bool) ([]string, error) {
+	var args []string
+	var modes int
+	var err error
+	flags.Visit(func(option *flag.Flag) {
+		value := option.Value.String()
+		switch option.Name {
+		case "no-workshop", "workshop-status":
+			if value == "true" {
+				args = append(args, "--"+option.Name)
+				modes++
+			}
+		case "workshop-approve", "workshop-revoke":
+			if value == "" {
+				err = fmt.Errorf("-%s benötigt eine Workshop-Auswahl", option.Name)
+			}
+			args = append(args, "--"+option.Name, value)
+			modes++
+		}
+	})
+	if modes > 1 || (checkOnly && modes != 0) {
+		return nil, errors.New("einen Workshop-Modus wählen und getrennt von -check-only ausführen")
+	}
+	return args, err
+}
+
+func workshopFoldersFor(libraries []string) ([]string, error) {
+	var folders []string
+	for _, library := range libraries {
+		folder := filepath.Join(library, "steamapps", "workshop", "content", appID)
+		info, err := os.Stat(folder)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			continue
+		}
+		folder, err = filepath.EvalSymlinks(folder)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(folders, folder) {
+			folders = append(folders, folder)
+		}
+	}
+	return folders, nil
 }
 
 func matchesHash(path, want string) bool {
@@ -154,11 +210,14 @@ func launchArguments(plan launchPlan, game, log string, extra []string) []string
 	args := []string{filepath.Join(plan.tools.runtime, "_v2-entry-point"), "--verb=" + verb, "--",
 		filepath.Join(plan.tools.proton, "proton"), verb, filepath.Join(plan.packageDir, launcher),
 		"--game", filepath.Join(game, gameEXE), "--dll", filepath.Join(plan.packageDir, dll),
-		"--config", plan.profile, "--log", log, "--"}
-	return append(args, extra...)
+		"--config", plan.profile, "--log", log}
+	args = append(args, plan.workshopArgs...)
+	return append(append(args, "--"), extra...)
 }
 
 func launchEnv(plan launchPlan, game string, inherited []string) []string {
+	// Explicitly expose subscriptions from secondary Steam libraries to the container.
+	readonly := append([]string{plan.packageDir}, plan.workshopFolders...)
 	override := map[string]string{
 		"SteamAppId": appID, "SteamGameId": appID, "STEAM_COMPAT_APP_ID": appID,
 		"STEAM_COMPAT_CLIENT_INSTALL_PATH": plan.steam, "STEAM_COMPAT_INSTALL_PATH": game,
@@ -166,7 +225,7 @@ func launchEnv(plan launchPlan, game string, inherited []string) []string {
 		"STEAM_COMPAT_SHADER_PATH":       filepath.Join(plan.state, "shadercache"),
 		"STEAM_COMPAT_TOOL_PATHS":        plan.tools.proton + ":" + plan.tools.runtime,
 		"PROTON_LOG_DIR":                 filepath.Join(plan.state, "logs"),
-		"PRESSURE_VESSEL_FILESYSTEMS_RO": plan.packageDir,
+		"PRESSURE_VESSEL_FILESYSTEMS_RO": strings.Join(readonly, ":"),
 		"PRESSURE_VESSEL_FILESYSTEMS_RW": plan.state,
 	}
 	var env []string
@@ -285,6 +344,14 @@ func reportedSuccess(code int, log string) bool {
 		(code == 0 && slices.Contains(lines, "APPLICATION_EXIT=0"))
 }
 
+func reportedWorkshopSuccess(code int, log string) bool {
+	if code != 0 {
+		return false
+	}
+	data, err := os.ReadFile(log)
+	return err == nil && slices.Contains(strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"), "WORKSHOP_COMMAND_STATUS=0")
+}
+
 func openSteamURI(uri string) error {
 	command := exec.Command("steam", uri)
 	if err := command.Start(); err != nil {
@@ -339,7 +406,15 @@ func notify(failure error) {
 func run() error {
 	checkOnly := flag.Bool("check-only", false, "Paket, Spiel und installierte Steam-Tools prüfen")
 	profile := flag.String("profile", config, "INI-Profil aus dem RONModBase-Ordner")
+	flag.Bool("no-workshop", false, "Spiel ohne native Workshop-Zusatzpakete starten")
+	flag.Bool("workshop-status", false, "Workshop-Pakete und Freigabe anzeigen")
+	flag.String("workshop-approve", "", "Workshop-Inhalt über ITEM=SHA256 freigeben")
+	flag.String("workshop-revoke", "", "Workshop-Freigabe über ITEM widerrufen")
 	flag.Parse()
+	workshopArgs, err := workshopFlags(flag.CommandLine, *checkOnly)
+	if err != nil {
+		return err
+	}
 	if runtime.GOOS != "linux" || os.Getenv("SNAP") != "" {
 		return errors.New("dieser Starter ist für x86-64-Linux mit nativem Steam vorgesehen")
 	}
@@ -358,7 +433,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	plan := launchPlan{packageDir: filepath.Dir(self)}
+	plan := launchPlan{packageDir: filepath.Dir(self), workshopArgs: workshopArgs}
+	if plan.workshopManagement() && len(flag.Args()) != 0 {
+		return errors.New("Workshop-Befehle akzeptieren keine Spielargumente")
+	}
 	if err := verifyPackage(plan.packageDir); err != nil {
 		return err
 	}
@@ -408,6 +486,16 @@ func run() error {
 	if *checkOnly {
 		fmt.Printf("Steam-Build %s, Paket und Steam-Tools geprüft.\nSpiel: %s\nProton: %s\nRuntime: %s\nRONModBase-Daten: %s\n", buildID, plan.game, plan.tools.name, plan.tools.runtime, plan.state)
 		return nil
+	}
+	if !slices.Contains(plan.workshopArgs, "--no-workshop") {
+		if plan.workshopFolders, err = workshopFoldersFor(libraries); err != nil {
+			return err
+		}
+		for _, folder := range plan.workshopFolders {
+			if strings.Contains(folder, ":") {
+				return fmt.Errorf("Proton-Workshop-Pfad mit Doppelpunkt wird nicht unterstützt: %s", folder)
+			}
+		}
 	}
 	return launch(plan, flag.Args())
 }

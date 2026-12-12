@@ -8,7 +8,7 @@ RONModBase is the mod host for **Rise of Nations: Extended Edition**, Steam buil
 
 ## Install and start
 
-1. Download the [RONModBase release package](https://github.com/Serpens66/RONModBase/releases) or [build the package from source](docs/Build_and_Packaging.md) if a binary release is unavailable. Extract the package to a writable folder of your choice. Keep this folder outside the Steam game installation.
+1. Download the [RONModBase release package](https://github.com/Serpens66/RONModBase/releases) named **RONModBase-Portable.zip** or [build the package from source](docs/Build_and_Packaging.md) if a binary release is unavailable. Extract the package to a writable folder of your choice. Keep this folder outside the Steam game installation.
 2. Start Steam and sign in. On Windows, double-click **Start-RONModBase.cmd**. On Linux, run **Start-RONModBase** from the Proton package. Both look for the supported game build. [Linux requirements and troubleshooting](docs/Linux_Steam_Proton.md).
 3. To add the optional [RoNFixes bug fixes](https://github.com/Serpens66/RoNFixes), extract the corresponding add-on archive into the same folder and run **Start-RoNFixes.cmd** on Windows or **Start-RoNFixes** on Linux. Each shortcut selects its own profile.
 
@@ -16,13 +16,15 @@ The regular Steam **Play** button starts the unmodified game. The Windows starte
 
 ### Steam Workshop
 
-Subscribe to ordinary XML and BHS packages through Steam and select them in the game as usual. Install native add-ons such as RoNFixes into the RONModBase folder and select their profiles with the launcher. The Workshop inventory supports compatibility checks for declared data packages. [Package guide](docs/Mod_Packages.md).
+Subscribe to ordinary XML and BHS packages through Steam and select them in the game as usual. The Workshop-enabled starter also finds subscribed native add-ons and asks you to approve their content before loading. Native add-ons are still available as local archives. [Workshop setup and package format](docs/Workshop.md).
 
 ## Build or write a mod
 
-[Build the Win32 host and package it](docs/Build_and_Packaging.md) or use the [plugin interface](docs/Mod_Packages.md#start-a-native-plugin) to build your own native plugin. The [runtime contract](docs/Architecture.md) covers build identity, hook plans and rollback. [Additive rule mods](docs/Additive_Mods.md) cover data-only fragments. Native DLL add-ons are installed locally and enabled in a profile.
+[Build the Win32 host and package it](docs/Build_and_Packaging.md) or use the [plugin interface](docs/Mod_Packages.md#start-a-native-plugin) to build your own native plugin. The [runtime contract](docs/Architecture.md) covers build identity, hook plans and rollback. [Additive rule mods](docs/Additive_Mods.md) cover data-only fragments. For subscription distribution, follow the [native Workshop guide](docs/Workshop.md#author-a-native-package).
 
 RONModBase is released under the [MIT License](LICENSE), with separately licensed [dependencies](third_party/Versions.md).
+
+[In-game mod settings](docs/Mod_Settings.md) cover configurable XML and BHS packages and native startup options.
 
 ## Credits
 
@@ -38,7 +40,7 @@ RONModBase ist die Mod-Basis für **Rise of Nations: Extended Edition**, Steam-B
 
 ## Installieren und starten
 
-1. Lade das [RONModBase-Release](https://github.com/Serpens66/RONModBase/releases) herunter. Falls noch kein Binärpaket verfügbar ist, [baue es aus dem Quellcode](docs/Build_and_Packaging.md#deutsch). Entpacke das Paket in einen eigenen beschreibbaren Ordner außerhalb der Steam-Spielinstallation.
+1. Lade das [RONModBase-Release](https://github.com/Serpens66/RONModBase/releases) **RONModBase-Portable.zip** herunter. Falls noch kein Binärpaket verfügbar ist, [baue es aus dem Quellcode](docs/Build_and_Packaging.md#deutsch). Entpacke das Paket in einen eigenen beschreibbaren Ordner außerhalb der Steam-Spielinstallation.
 2. Öffne Steam und melde dich an. Öffne unter Windows **Start-RONModBase.cmd**, unter Linux **Start-RONModBase** aus dem Proton-Paket. Beide Starter suchen den unterstützten Spielbuild. [Linux-Voraussetzungen und Fehlerbehebung](docs/Linux_Steam_Proton.md#deutsch).
 3. Für die optionalen [RoNFixes-Spielfixes](https://github.com/Serpens66/RoNFixes) entpacke das passende Zusatzpaket in denselben Ordner. Öffne unter Windows **Start-RoNFixes.cmd**, unter Linux **Start-RoNFixes**. Jeder Starter wählt sein Profil.
 
@@ -46,11 +48,15 @@ Die normale Steam-Schaltfläche **Spielen** startet das Originalspiel. Mit `-Gam
 
 ### Steam Workshop
 
-Gewöhnliche XML- und BHS-Pakete abonnierst du über Steam und wählst sie wie gewohnt im Spiel. Native Zusatzpakete wie RoNFixes installierst du im RONModBase-Ordner und wählst ihr Profil über den Starter. Die Workshop-Inventur unterstützt den Kompatibilitätsabgleich deklarierter Datenpakete. [Paketleitfaden](docs/Mod_Packages.md#deutsch).
+Gewöhnliche XML- und BHS-Pakete abonnierst du über Steam und wählst sie wie gewohnt im Spiel. Der Workshop-fähige Starter erkennt auch abonnierte native Zusatzpakete und fragt vor dem Laden nach deiner Freigabe. Du kannst native Zusatzpakete weiterhin aus lokalen Archiven installieren. [Workshop-Einrichtung und Paketformat](docs/Workshop.md#deutsch).
+
+### Mod-Einstellungen
+
+[Mod-Einstellungen im Spiel](docs/Mod_Settings.md#deutsch) ermöglichen konfigurierbare XML- und BHS-Pakete und Startwerte für native Plugins.
 
 ## Selbst bauen oder Mods erstellen
 
-[Bauanleitung für Win32 und Release-Pakete](docs/Build_and_Packaging.md#deutsch) · [Plugin-Schnittstelle](docs/Mod_Packages.md#native-plugins) · [Build-Prüfung, Hook-Pläne und Rücknahme](docs/Architecture.md#deutsch) · [Additive Regelmods](docs/Additive_Mods.md#deutsch). Native DLL-Zusatzpakete werden lokal installiert und im Profil aktiviert.
+[Bauanleitung für Win32 und Release-Pakete](docs/Build_and_Packaging.md#deutsch) · [Plugin-Schnittstelle](docs/Mod_Packages.md#native-plugins) · [Build-Prüfung, Hook-Pläne und Rücknahme](docs/Architecture.md#deutsch) · [Additive Regelmods](docs/Additive_Mods.md#deutsch). Für die Verteilung per Abo gilt der [Leitfaden für native Workshop-Pakete](docs/Workshop.md#native-pakete-erstellen).
 
 RONModBase steht unter der [MIT-Lizenz](LICENSE). Die [Abhängigkeiten](third_party/Versions.md#deutsch) behalten ihre jeweiligen Lizenzen.
 

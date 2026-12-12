@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -115,6 +116,18 @@ func launch(plan launchPlan, args []string) error {
 	command.Dir = game
 	command.Env = launchEnv(plan, game, os.Environ())
 	command.Stdout, command.Stderr = output, output
+	if plan.workshopManagement() {
+		command.Stdout = io.MultiWriter(os.Stdout, output)
+		command.Stderr = io.MultiWriter(os.Stderr, output)
+		fmt.Printf("Workshop-Befehl über Proton ausführen. Protokolle unter %s\n", logs)
+		if err := command.Run(); err != nil {
+			return fmt.Errorf("Workshop-Befehl fehlgeschlagen: %w\nProton: %s\nLauncher: %s", err, output.Name(), log)
+		}
+		if !reportedWorkshopSuccess(0, log) {
+			return fmt.Errorf("der RONModBase-Launcher hat den Workshop-Befehl nicht bestätigt\nProton: %s\nLauncher: %s", output.Name(), log)
+		}
+		return nil
+	}
 	fmt.Printf("Spiel und Proton starten. Protokolle unter %s\n", logs)
 	if err := command.Run(); err != nil {
 		var exit *exec.ExitError

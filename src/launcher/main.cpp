@@ -3,12 +3,14 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "mods/artifact_sidecar.hpp"
+#include "workshop.hpp"
 #include <tlhelp32.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <stdexcept>
 #include <vector>
@@ -151,7 +153,8 @@ struct GameResult {
 GameResult run_game(const std::filesystem::path& game, const std::filesystem::path& dll,
                     const std::filesystem::path& config, const std::filesystem::path& log,
                     const rf::BuildIdentity& identity, const rf::BuildIdentity& dll_identity,
-                    rf::Log& logger, std::wstring& command, bool restarted, bool observe_artifacts) {
+                    rf::Log& logger, std::wstring& command, bool restarted, bool observe_artifacts,
+                    HANDLE workshop_mapping) {
     rf::Handle mapping;
     std::unique_ptr<rf::PendingRestart, decltype(&UnmapViewOfFile)> restart(nullptr, &UnmapViewOfFile);
     rf::Handle artifact_mapping;
@@ -203,6 +206,13 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
         else
             logger.write("MODARTIFACT could not duplicate outbox");
     }
+    if (workshop_mapping) {
+        HANDLE remote_workshop{};
+        require(DuplicateHandle(GetCurrentProcess(), workshop_mapping, child.info.hProcess,
+                               &remote_workshop, FILE_MAP_READ, FALSE, 0) != FALSE,
+                "Duplicate approved Workshop selection into the owned game");
+        request.workshop_mapping = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(remote_workshop));
+    }
     RemoteBuffer remote_request(child.info.hProcess,&request,sizeof(request));
     auto status=run_remote(child,reinterpret_cast<void*>(remote_base+offset),remote_request.pointer);
     logger.write("INITIALIZATION_STATUS="+std::to_string(status));
@@ -231,9 +241,24 @@ int wmain(int argc,wchar_t** argv) {
         auto root=std::filesystem::path(rf::module_path()).parent_path();
         std::filesystem::path game,dll=root/L"RONModBase.dll",config=root/L"RONModBase.ini",log=root/L"logs"/L"RONModBase.log";
         std::vector<std::wstring> arguments;
+        rf::WorkshopRequest workshop_request;
         for(int i=1;i<argc;++i) {
             std::wstring_view arg=argv[i];
             if(arg==L"--") { for(++i;i<argc;++i) arguments.emplace_back(argv[i]); break; }
+            if (arg == L"--no-workshop" || arg == L"--workshop-status" ||
+                arg == L"--workshop-approve" || arg == L"--workshop-revoke") {
+                if (workshop_request.action != rf::WorkshopAction::start)
+                    throw std::runtime_error("Choose only one Workshop mode");
+                if (arg == L"--no-workshop") workshop_request.action = rf::WorkshopAction::disabled;
+                else if (arg == L"--workshop-status") workshop_request.action = rf::WorkshopAction::status;
+                else {
+                    if (i + 1 >= argc) throw std::runtime_error("Expected a Workshop item selection");
+                    workshop_request.action = arg == L"--workshop-approve"
+                        ? rf::WorkshopAction::approve : rf::WorkshopAction::revoke;
+                    workshop_request.selection = argv[++i];
+                }
+                continue;
+            }
             if(i+1>=argc) throw std::runtime_error("Expected --game EXE [--dll DLL] [--config INI] [--log LOG] [-- game arguments]");
             if(arg==L"--game") game=rf::host_path(argv[++i]); else if(arg==L"--dll") dll=rf::host_path(argv[++i]);
             else if(arg==L"--config") config=rf::host_path(argv[++i]); else if(arg==L"--log") log=rf::host_path(argv[++i]);
@@ -244,6 +269,22 @@ int wmain(int argc,wchar_t** argv) {
         auto identity=rf::inspect_binary(game); auto dll_identity=rf::inspect_binary(dll);
         if(dll_identity.machine!=IMAGE_FILE_MACHINE_I386) throw std::runtime_error("DLL must be x86");
         rf::Log logger(log); logger.write("Launcher 0.2.0; "+rf::environment_description()+"; game="+rf::utf8(game.wstring()));
+        rf::WorkshopSession workshop;
+        if (rf::is_ee2024(identity) && workshop_request.action != rf::WorkshopAction::disabled) {
+            std::optional<rf::Config> profile;
+            try { profile = rf::load_config(config); }
+            catch (const std::exception&) {
+                if (workshop_request.action != rf::WorkshopAction::start) throw;
+                // The bootstrap reports invalid profiles in its normal error path.
+            }
+            if (profile && !workshop.prepare(workshop_request, game, *profile, logger)) {
+                logger.write("WORKSHOP_COMMAND_STATUS=0");
+                return 0;
+            }
+        } else if (workshop_request.action != rf::WorkshopAction::start &&
+                   workshop_request.action != rf::WorkshopAction::disabled) {
+            throw std::runtime_error("Workshop discovery requires the supported game build");
+        }
         std::wstring command=rf::quote_argument(game.wstring());
         for(const auto& argument:arguments) command+=L" "+rf::quote_argument(argument);
         bool restarted = false;
@@ -256,7 +297,7 @@ int wmain(int argc,wchar_t** argv) {
                 }
             }
             if (observe_artifacts) rf::configure_runtime_log(log);
-            auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts);
+            auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping());
             if (result.restart_command.empty()) return static_cast<int>(result.exit);
             // CreateProcessW receives the exact native line and explicit
             // application path, including the original WinMain argument tail.

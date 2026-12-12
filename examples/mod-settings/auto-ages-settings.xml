@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Metadata for the standalone Auto Ages package. The script is supplied separately. -->
+<SETTINGS format="1" id="serp.auto_ages">
+  <OPTION id="minutes_per_age" name="Minutes per age" type="integer"
+    default="10" min="1" max="60" step="1" unit="min"/>
+  <BINDINGS>
+    <BHS option="minutes_per_age" file="scenario/Scripts/Auto_Ages_10_Min/Auto_Ages_10_Min.bhs"/>
+  </BINDINGS>
+</SETTINGS>

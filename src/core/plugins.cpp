@@ -1,5 +1,9 @@
 #include "plugins.hpp"
 #include "platform.hpp"
+#include "workshop_plan.hpp"
+#include "mods/mod_settings.hpp"
+#include "mods/mod_settings_paths.hpp"
+#include <RoNFixes/settings.h>
 #include "hooks/manager.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <psapi.h>
@@ -43,6 +47,7 @@ struct NativePlugins::State {
         std::string id;
         std::wstring path;
         std::string configuration;
+        std::uint32_t workshop_package{};
         HMODULE library{};
         const RoNFixesPluginV1* descriptor{};
         bool packaged{}, prepared{}, submitting{}, rejected{};
@@ -175,7 +180,8 @@ void NativePlugins::queue(void* image, HookRequest hook) {
     state_->image_for(image).plans.push_back(std::move(hook));
 }
 
-void NativePlugins::prepare(const Config& config, FeatureSnapshot& snapshot, Log& log, bool fixture) {
+void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log, bool fixture,
+                            const WorkshopPlan* workshop) {
     state_->config = &config;
     std::set<std::string_view> packaged;
     if (!fixture) {
@@ -185,11 +191,12 @@ void NativePlugins::prepare(const Config& config, FeatureSnapshot& snapshot, Log
             if (enabled && is_fix_plugin(id)) packaged.insert(id);
     }
     const auto profile_plugins = std::filesystem::path(state_->profile).parent_path() / L"plugins";
-    auto load = [&](std::string_view id, const std::filesystem::path& directory, bool builtin) {
+    auto load = [&](std::string_view id, const std::filesystem::path& directory, bool builtin, std::uint32_t workshop_package = 0) {
         auto loaded = std::make_unique<State::Loaded>(*state_, std::string(id), builtin);
         auto& entry = *loaded;
         const auto path = directory / (entry.id + ".dll");
         entry.path = path.wstring();
+        entry.workshop_package = workshop_package;
         entry.library = LoadLibraryExW(path.c_str(), nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!entry.library)
@@ -210,6 +217,21 @@ void NativePlugins::prepare(const Config& config, FeatureSnapshot& snapshot, Log
     for (const auto& [id, enabled] : config.plugins)
         if (enabled && !is_fix_plugin(id)) load(id, profile_plugins, false);
 
+    if (workshop) {
+        if (workshop->plugin_count > workshop->plugins.size() || workshop->option_count > workshop->options.size())
+            throw std::runtime_error("Invalid Workshop plan count");
+        std::set<std::string_view> ids;
+        for (const auto& entry : state_->plugins) ids.insert(entry->id);
+        for (const auto& plugin : std::span(workshop->plugins).first(workshop->plugin_count)) {
+            if (plugin.id[std::size(plugin.id) - 1] || plugin.directory[std::size(plugin.directory) - 1] ||
+                !valid_feature_id(plugin.id) || !plugin.package || is_fix_plugin(plugin.id) ||
+                !std::filesystem::path(plugin.directory).is_absolute() || !ids.insert(plugin.id).second)
+                throw std::runtime_error("Invalid or conflicting Workshop plugin selection");
+        }
+        for (const auto& plugin : std::span(workshop->plugins).first(workshop->plugin_count))
+            load(plugin.id, plugin.directory, false, plugin.package);
+    }
+
     for (auto& entry : state_->plugins) {
         auto& plugin = *entry;
         if (plugin.packaged) continue;
@@ -219,19 +241,64 @@ void NativePlugins::prepare(const Config& config, FeatureSnapshot& snapshot, Log
                 throw std::runtime_error(plugin.id + ": invalid or duplicate feature " + std::string(id));
         };
         register_feature(plugin.descriptor->id);
-        std::set<std::string_view> selected;
         if (const auto ids = plugin.descriptor->features) {
             if (!plugin.descriptor->feature_status)
                 throw std::runtime_error(plugin.id + ": feature declarations require a status callback");
-            for (auto next = ids; *next; ++next) {
-                register_feature(*next);
-                if (config.enabled(*next)) selected.insert(*next);
-            }
+            for (auto next = ids; *next; ++next) register_feature(*next);
         }
-        for (auto id : selected) {
-            plugin.configuration.append(id);
-            plugin.configuration.push_back('\n');
+    }
+    if (workshop) {
+        std::set<std::string_view> options;
+        for (const auto& option : std::span(workshop->options).first(workshop->option_count)) {
+            if (option.id[std::size(option.id) - 1] || !valid_feature_id(option.id) || !option.package ||
+                option.enabled > 1 || !options.insert(option.id).second)
+                throw std::runtime_error("Invalid or duplicate Workshop plugin option");
+            const auto owner = state_->feature_owners.find(option.id);
+            if (owner == state_->feature_owners.end() || owner->second->workshop_package != option.package ||
+                owner->second->id == option.id)
+                throw std::runtime_error("Workshop package does not own option " + std::string(option.id));
+            // An explicit choice in the player's local profile overrides a packaged default.
+            config.fixes.try_emplace(option.id, option.enabled != 0);
         }
+    }
+    // Compute the same identity for local and Workshop copies with equivalent settings.
+    for (const auto& [id, plugin] : state_->feature_owners) {
+        if (id == plugin->id || !config.enabled(id)) continue;
+        plugin->configuration.append(id);
+        plugin->configuration.push_back('\n');
+    }
+
+    // Resolve every settings snapshot before the first plugin prepares. A
+    // fingerprint provider can then observe the complete active configuration.
+    for (auto& entry : state_->plugins) {
+        auto& plugin = *entry;
+        if (plugin.packaged) continue;
+        const auto apply = reinterpret_cast<RONModBaseApplyStartupSettingsV1Fn>(
+            GetProcAddress(plugin.library, RONMODBASE_STARTUP_SETTINGS_V1_EXPORT));
+        if (!apply) continue;
+
+        const auto manifest_file = mod_settings::native_manifest(state_->profile, plugin.id);
+        const auto manifest = mod_settings::load_manifest(manifest_file);
+        if (manifest.plugin != plugin.id || !manifest.bindings.empty())
+            throw std::runtime_error(plugin.id + ": startup settings manifest has the wrong owner or data bindings");
+        const auto values = mod_settings::resolve(manifest,
+            mod_settings::load_preset(manifest, mod_settings::preset_directory(state_->profile, plugin.id)));
+        std::vector<RONModBaseSettingV1> settings;
+        for (const auto& option : manifest.options) {
+            if (option.scope != mod_settings::Scope::startup)
+                throw std::runtime_error(plugin.id + ": only startup settings are supported by this SDK entry point");
+            const auto& value = values.at(option.id);
+            const auto kind = option.kind == mod_settings::Kind::boolean ? RMB_SETTING_BOOLEAN :
+                option.kind == mod_settings::Kind::integer ? RMB_SETTING_INTEGER : RMB_SETTING_DECIMAL;
+            settings.push_back({option.id.c_str(), static_cast<std::uint32_t>(kind),
+                mod_settings::numeric_value(option, value)});
+        }
+        // Separate the numeric snapshot from the legacy enabled-feature lines.
+        for (const auto& [id, value] : values)
+            plugin.configuration.append("setting:" + id + "=" + value + "\n");
+        if (apply(settings.data(), static_cast<std::uint32_t>(settings.size())) != 0)
+            throw std::runtime_error(plugin.id + ": startup settings rejected");
+        log.write("Plugin startup settings accepted: " + plugin.id);
     }
 
     std::set<std::string_view> claims;

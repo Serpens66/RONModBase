@@ -2,7 +2,11 @@
 param(
     [string]$Game,
     [string]$Profile = "RONModBase.ini",
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$NoWorkshop,
+    [switch]$WorkshopStatus,
+    [string]$WorkshopApprove,
+    [string]$WorkshopRevoke
 )
 
 $ErrorActionPreference = 'Stop'
@@ -136,6 +140,36 @@ function Find-SteamGame {
 }
 
 try {
+    $workshopModes = 0
+    $workshopArguments = @()
+    $workshopManagement = $false
+    if ($NoWorkshop) {
+        $workshopModes += 1
+        $workshopArguments += '--no-workshop'
+    }
+    if ($WorkshopStatus) {
+        $workshopModes += 1
+        $workshopManagement = $true
+        $workshopArguments += '--workshop-status'
+    }
+    if ($PSBoundParameters.ContainsKey('WorkshopApprove')) {
+        if ($WorkshopApprove -cnotmatch '^[1-9][0-9]{0,19}=[0-9a-f]{64}$') {
+            throw 'Pass -WorkshopApprove ITEM=SHA256 using the item and digest from -WorkshopStatus.'
+        }
+        $workshopModes += 1
+        $workshopManagement = $true
+        $workshopArguments += @('--workshop-approve', $WorkshopApprove)
+    }
+    if ($PSBoundParameters.ContainsKey('WorkshopRevoke')) {
+        if ($WorkshopRevoke -notmatch '^[1-9][0-9]{0,19}$') { throw 'Pass -WorkshopRevoke ITEM with a numeric Workshop ID.' }
+        $workshopModes += 1
+        $workshopManagement = $true
+        $workshopArguments += @('--workshop-revoke', $WorkshopRevoke)
+    }
+    if ($workshopModes -gt 1 -or ($CheckOnly -and $workshopModes)) {
+        throw 'Choose one Workshop mode and run it separately from -CheckOnly.'
+    }
+
     $launcher = Join-Path $PSScriptRoot 'RONModBaseLauncher.exe'
     $dll = Join-Path $PSScriptRoot 'RONModBase.dll'
     if ($Profile -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\.ini$') {
@@ -150,7 +184,7 @@ try {
 
     $sessionId = (Get-Process -Id $PID).SessionId
     $steam = @(Get-Process -Name 'steam' -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $sessionId })
-    if (!$CheckOnly -and !$steam.Count) { throw 'Start Steam and sign in before starting RONModBase.' }
+    if (!$CheckOnly -and !$WorkshopRevoke -and !$steam.Count) { throw 'Start Steam and sign in before starting RONModBase.' }
 
     if ($Game) {
         $exe = Get-Item -LiteralPath $Game
@@ -171,8 +205,8 @@ try {
     Write-Host "Verified Rise of Nations Steam build $buildId at $gamePath"
     if ($CheckOnly) { exit 0 }
 
-    if (Get-Process -Name 'rise','riseofnations','patriots' -ErrorAction SilentlyContinue |
-            Where-Object { $_.SessionId -eq $sessionId }) {
+    if (!$workshopManagement -and (Get-Process -Name 'rise','riseofnations','patriots' -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $sessionId })) {
         throw 'Close Rise of Nations before starting RONModBase.'
     }
 
@@ -186,14 +220,14 @@ try {
     try {
         $env:SteamAppId = $appId
         $env:SteamGameId = $appId
-        & $launcher --game $gamePath --dll $dll --config $config --log $logPath
+        & $launcher --game $gamePath --dll $dll --config $config --log $logPath @workshopArguments
         $code = $LASTEXITCODE
     } finally {
         $env:SteamAppId = $previousAppId
         $env:SteamGameId = $previousGameId
     }
     # The game uses 8008 for process shutdown, including a normal quit.
-    if ($code -eq 8008) { exit 0 }
+    if (!$workshopManagement -and $code -eq 8008) { exit 0 }
     exit $code
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)

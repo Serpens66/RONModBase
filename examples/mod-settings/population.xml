@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<SETTINGS format="1" id="example.population-settings">
+  <OPTION id="population" name="Population limit" type="integer"
+    default="200" min="200" max="300" step="1"/>
+  <BINDINGS>
+    <XML option="population" file="Data/rules.xml" op="set"
+      selector="/ROOT/CONSTANTS/POP_CAP/@entry7"/>
+    <XML option="population" file="Data/rules.xml" op="set"
+      selector="/ROOT/CATEGORIES[@id='poplimits']/CATEGORY[6]/DATA"/>
+    <XML option="population" file="Data/rules.xml" op="set"
+      selector="/ROOT/CATEGORIES[@id='poplimits']/CATEGORY[6]/@name"/>
+  </BINDINGS>
+</SETTINGS>
