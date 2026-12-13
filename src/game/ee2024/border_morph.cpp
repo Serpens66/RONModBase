@@ -130,6 +130,7 @@ void __stdcall update_masks_for_side(void* object, int enable) noexcept {
     set_masks(side, active_raster(), points(side + morph_vertices), enable != 0);
 }
 
+// MorphSideStrip::clear keeps its object in ECX across the native call.
 __declspec(naked) void update_masks() {
     __asm {
         push ecx

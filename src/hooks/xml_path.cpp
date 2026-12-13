@@ -1,14 +1,22 @@
 #include "hooks/xml_path.hpp"
 #include "core/platform.hpp"
 #include "hooks/preserve_thread_state.hpp"
+#include "fixes/additive_mods/generic_xml_patch.hpp"
+#include "fixes/additive_mods/rules.hpp"
+#include "fixes/additive_mods/xml_combination.hpp"
+#include "mods/tooltip_xml.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <format>
+#include <mutex>
 #include <stdexcept>
 
 namespace rf {
 namespace {
+namespace fs = std::filesystem;
 std::atomic<XmlPathDispatch*> dispatcher{};
 constexpr std::size_t max_path_length = 32766;
 
@@ -32,6 +40,174 @@ std::wstring_view native_text(std::uintptr_t base, const void* value) {
     const auto text = reinterpret_cast<ReadText>(base + 0x61f0a0)(value);
     const auto length = *reinterpret_cast<const std::uint16_t*>(static_cast<const std::byte*>(value) + 8);
     return text ? std::wstring_view(text, length) : std::wstring_view{};
+}
+
+bool equal_path(std::wstring_view first, std::wstring_view second) noexcept {
+    return first.size() == second.size() && CompareStringOrdinal(first.data(), static_cast<int>(first.size()),
+        second.data(), static_cast<int>(second.size()), TRUE) == CSTR_EQUAL;
+}
+
+fs::path selected_package(std::uintptr_t base, const fs::path& game) {
+    // Use the same selection routine as GameMod::load and GameMod::unload.
+    using ActiveMod = const std::byte*(__thiscall*)(void*);
+    const auto find = reinterpret_cast<ActiveMod>(base + 0x623c10);
+    const auto package = find(reinterpret_cast<void*>(base + 0xad6760));
+    if (!package || package[0x150] == std::byte{}) return {};
+
+    struct SkyString {
+        const wchar_t* text;
+        char* narrow;
+        std::uint32_t length;
+        std::uint32_t capacity;
+    };
+    static_assert(sizeof(SkyString) == 16);
+    const auto& directory = *reinterpret_cast<const SkyString*>(package + 0x124);
+    if (!directory.text || !directory.length || directory.length >= 32767) return {};
+    const fs::path path(std::wstring_view(directory.text, directory.length));
+    const auto storage = *reinterpret_cast<const std::uint32_t*>(package + 0x140);
+    if (storage == 7 && !path.has_parent_path() && !path.has_root_path() && path != L"." && path != L"..")
+        return game / L"mods" / path;
+    if (storage == 0 && path.is_absolute()) return path;
+    return {};
+}
+
+class OverlayFiles {
+    std::mutex mutex_;
+    fs::path directory_;
+    std::vector<fs::path> files_;
+public:
+    ~OverlayFiles() {
+        for (const auto& file : files_) DeleteFileW(file.c_str());
+        if (!directory_.empty()) RemoveDirectoryW(directory_.c_str());
+    }
+
+    fs::path write(std::string_view xml) {
+        const std::lock_guard lock(mutex_);
+        if (directory_.empty()) {
+            const auto temp = std::filesystem::temp_directory_path();
+            for (unsigned attempt = 0; attempt < 8; ++attempt) {
+                auto candidate = temp / std::format(L"RoNModBase-XML-{}-{}-{}", GetCurrentProcessId(),
+                                                    GetTickCount64(), attempt);
+                if (std::filesystem::create_directory(candidate)) {
+                    directory_ = std::move(candidate);
+                    break;
+                }
+            }
+            if (directory_.empty()) throw std::runtime_error("Could not create XML working directory");
+        }
+        auto file = directory_ / (std::to_wstring(files_.size()) + L".xml");
+        if (file.native().size() >= MAX_PATH)
+            throw std::runtime_error("XML working path exceeds the native filename limit");
+        files_.push_back(file);
+        additive_mods::write_immutable_content(file, xml);
+        return file;
+    }
+};
+
+bool permits_gameplay_patch(const fs::path& root) {
+    const auto manifest = root / L"ronfixes-info.xml";
+    return !std::filesystem::exists(manifest) ||
+        additive_mods::load_mod_metadata(manifest).network_mode == additive_mods::NetworkMode::networked;
+}
+
+void assign_filename(std::uintptr_t image, void* target, const fs::path& filename) {
+    if (filename.native().size() >= MAX_PATH)
+        throw std::runtime_error("XML path exceeds the native filename limit");
+    using Assign = void*(__thiscall*)(void*, const wchar_t*);
+    reinterpret_cast<Assign>(image + 0x61dc60)(target, filename.c_str());
+}
+
+void overlay(safetyhook::Context& context) noexcept {
+    const PreserveThreadState preserve;
+    try {
+        const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+        const auto target = reinterpret_cast<void*>(context.edi);
+        const auto name = native_text(image, target);
+        const auto current = dispatcher.load(std::memory_order_acquire);
+        if (name.empty() || (current && current->exact_source(name))) return;
+
+        const auto marker = name.find_last_of(L"/\\");
+        auto filename = std::wstring(marker == name.npos ? name : name.substr(marker + 1));
+        for (auto& ch : filename) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
+        const auto extension = filename.rfind(L".xml");
+        if (extension == filename.npos || filename.substr(0, extension).ends_with(L".patch")) return;
+        const auto suffix = std::wstring_view(filename).substr(extension + 4);
+        if (!suffix.empty() && suffix != L".7" && suffix != L".10" && suffix != L".12" && suffix != L".16") return;
+
+        static const auto game = fs::path(module_path()).parent_path();
+        const auto input = fs::path(name);
+        const auto final_path = (input.is_absolute() ? input : game / input).lexically_normal();
+        const auto relative = final_path.lexically_relative(game);
+        auto patch_name = filename;
+        patch_name.insert(extension, L".patch");
+        if (relative.empty() || relative.native().starts_with(L"..") || relative.is_absolute()) {
+            // Workshop replacements outside the game root still win over their adjacent patch.
+            auto sidecar = final_path.parent_path() / patch_name;
+            if (std::filesystem::is_regular_file(sidecar))
+                runtime_event("XML patches: full Workshop XML takes precedence over its patch");
+            return;
+        }
+        const auto stock_directory = relative.begin();
+        if (stock_directory == relative.end() || equal_path(stock_directory->native(), L"mods")) {
+            auto sidecar = final_path.parent_path() / patch_name;
+            if (std::filesystem::is_regular_file(sidecar))
+                runtime_event("XML patches: full local XML takes precedence over its patch");
+            return;
+        }
+
+        if (!relative.has_parent_path() || !additive_mods::valid_xml_combination_path(relative)) return;
+        const auto text_file = tooltip_xml::classify(filename);
+        const bool presentation = text_file && equal_path(relative.parent_path().native(), L"data");
+        const auto package = selected_package(image, game);
+        fs::path patch;
+        if (!package.empty()) {
+            // XML::init keeps the requested suffix at EBP+0xC even if its native
+            // probe found no localized stock file. Only a full mod file can supply
+            // that variant. A patch still needs the actual selected stock variant.
+            const auto requested = *reinterpret_cast<const wchar_t* const*>(context.ebp + 0xc);
+            const auto wanted = requested ? std::wstring_view(requested) : std::wstring_view{};
+            const auto directory = package / relative.parent_path();
+            if ((wanted == L".7" || wanted == L".10" || wanted == L".12" || wanted == L".16") &&
+                (suffix.empty() || suffix == wanted)) {
+                const auto full = directory / (filename.substr(0, extension + 4) + std::wstring(wanted));
+                if (fs::is_regular_file(full) && fs::is_regular_file(package / L"info.xml")) {
+                    if (fs::is_regular_file(directory / (filename.substr(0, extension) + L".patch.xml" + std::wstring(wanted))))
+                        runtime_event("XML patches: full localized XML takes precedence over its patch");
+                    if (presentation || permits_gameplay_patch(package)) assign_filename(image, target, full);
+                    return;
+                }
+            }
+            const auto candidate = directory / patch_name;
+            if (fs::is_regular_file(candidate) && fs::is_regular_file(package / L"info.xml"))
+                patch = candidate;
+        }
+        if (patch.empty() && !presentation) return;
+        if (!fs::is_regular_file(final_path)) return;
+
+        const auto started = std::chrono::steady_clock::now();
+        std::string xml;
+        if (presentation && !text_file->patch) {
+            xml = tooltip_xml::prepare(final_path, patch, text_file->kind);
+        } else {
+            if (patch.empty() || !permits_gameplay_patch(package)) return;
+            if (equal_path(relative.parent_path().native(), L"data") && equal_path(relative.filename().native(), L"rules.xml")) {
+                const std::array patches{additive_mods::load_rule_patch(patch, patch.parent_path().parent_path().filename().wstring())};
+                xml = additive_mods::merge_rules(final_path, patches).xml;
+            } else {
+                xml = additive_mods::apply_generic_xml_patch(final_path, patch);
+            }
+        }
+        static OverlayFiles working;
+        const auto output = working.write(xml);
+        assign_filename(image, target, output);
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started);
+        runtime_event(std::format("XML patches: prepared {} in {} ms", utf8(relative.native()), elapsed.count()));
+    } catch (const std::exception& error) {
+        runtime_event(error.what());
+    } catch (...) {
+        runtime_event("XML patches: could not prepare native XML");
+    }
 }
 
 void redirect(safetyhook::Context& context) noexcept {
@@ -176,6 +352,12 @@ std::wstring XmlPathDispatch::resolve(std::wstring_view logical, std::wstring_vi
 HookRequest XmlPathDispatch::plan() {
     return {"xml_resolved_path", 0x627c8a, {0xc6, 0x45, 0xfc, 0x00, 0x8d, 0x4d, 0xd4},
             HookKind::mid_hook, reinterpret_cast<void*>(redirect), nullptr, "xml_paths", "ronmodbase"};
+}
+
+HookRequest XmlPathDispatch::overlay_plan() {
+    // All locale branches converge with EDI pointing to the final XML::filename.
+    return {"xml_overlay_path", 0x627d70, {0xf6, 0x47, 0x0a, 0x01, 0x8b, 0x07},
+            HookKind::mid_hook, reinterpret_cast<void*>(overlay), nullptr, "xml_patches", "ronmodbase"};
 }
 
 HookRequest XmlPathDispatch::exact_plan() {

@@ -1,6 +1,8 @@
 #include "package_set.hpp"
 #include "core/features.hpp"
 #include "core/platform.hpp"
+#include "fixes/additive_mods/xml_combination.hpp"
+#include "mods/tooltip_xml.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -280,8 +282,59 @@ std::vector<PackageFingerprintItem> installed_package_fingerprints(const Package
     return items;
 }
 
+namespace {
+void append_xml_loader_contract(std::string& contract, const std::vector<PackageFile>& files,
+                                const ActiveXmlLoader& loader) {
+    if (!std::ranges::any_of(files, [](const auto& file) {
+            return _stricmp(file.relative_path.c_str(), "info.xml") == 0;
+        })) return;
+    bool has_gameplay_patch = false;
+    bool locale_dependent = false;
+    std::set<fs::path> stock_inputs;
+    for (const auto& file : files) {
+        auto relative = fs::path(additive_mods::to_wide(file.relative_path));
+        if (!additive_mods::valid_xml_combination_path(relative)) continue;
+        auto name = relative.filename().wstring();
+        for (auto& ch : name) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
+        if (_wcsicmp(relative.parent_path().c_str(), L"data") == 0 &&
+            tooltip_xml::classify(name)) continue;
+        const auto extension = name.rfind(L".xml");
+        const auto suffix = name.substr(extension + 4);
+        const bool patch = name.substr(0, extension).ends_with(L".patch");
+        if (!patch && suffix.empty()) continue;
+        has_gameplay_patch = true;
+        if (!suffix.empty()) locale_dependent = true;
+        if (!patch) continue;
+
+        name.erase(extension - 6, 6);
+        const auto input = relative.parent_path() / name;
+        stock_inputs.insert(input);
+        // An unsuffixed patch may be active only when Vanilla falls back to English.
+        if (suffix.empty()) {
+            for (const std::wstring_view locale : {L".7", L".10", L".12", L".16"}) {
+                const auto localized = relative.parent_path() / (name + std::wstring(locale));
+                if (!fs::is_regular_file(loader.game_root / localized)) continue;
+                locale_dependent = true;
+                stock_inputs.insert(localized);
+            }
+        }
+    }
+    if (!has_gameplay_patch) return;
+    if (!loader.available)
+        throw std::runtime_error("The selected game data needs RONModBase XML patch support");
+    append_field(contract, "xml-loader-v2");
+    if (locale_dependent) append_field(contract, loader.language);
+    for (const auto& input : stock_inputs) {
+        const auto stock = loader.game_root / input;
+        append_field(contract, location(input));
+        append_field(contract, fs::is_regular_file(stock) ? stable_file_sha256(stock) : "missing");
+    }
+}
+}
+
 std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
-                                        std::vector<PackageFingerprintItem>* items) {
+                                        std::vector<PackageFingerprintItem>* items,
+                                        const ActiveXmlLoader* loader) {
     std::set<std::string, std::less<>> identities;
     std::string fingerprint = "RONModBase active packages v1\n";
     for (const auto& active : packages) {
@@ -334,6 +387,7 @@ std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
         append_field(contract, version);
         append_field(contract, dependencies);
         append_field(contract, digest(files));
+        if (loader) append_xml_loader_contract(contract, payload, *loader);
         fingerprint += contract;
         if (items) items->push_back({std::move(identity), digest(contract)});
     }

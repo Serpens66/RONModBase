@@ -1,8 +1,6 @@
 #include "tooltip_game.hpp"
 #include "game_language.hpp"
-#include "tooltip_templates.hpp"
 #include "tooltip_values.hpp"
-#include "core/platform.hpp"
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -13,14 +11,10 @@ namespace rf::tooltip_game {
 namespace {
 constexpr std::uint32_t parse_numbers = 0x8c4b50;
 constexpr std::uint32_t parse_strings = 0xad7150;
-constexpr std::int32_t capitalism_type = 0x325;
-constexpr std::size_t type_index_offset = 4;
-constexpr std::size_t description_offset = 0xd8;
 constexpr std::size_t first_custom_position = 7;
 
 std::uintptr_t executable{};
 std::atomic<const TooltipValues*> providers{};
-void* original_description{};
 void* original_load_help{};
 void* original_parse_list{};
 
@@ -56,32 +50,6 @@ std::wstring_view text_of(const NativeString& value) {
     if (!size) return {};
     const auto text = at<const wchar_t*(__thiscall*)(const NativeString*)>(0x61f0a0)(&value);
     return text ? std::wstring_view(text, size) : std::wstring_view{};
-}
-
-struct RestoreString {
-    NativeString& target;
-    OwnedString saved;
-    ~RestoreString() { saved.assign_to(target); }
-};
-
-NativeString* __fastcall description(void* self, void*, NativeString* result) {
-    const auto original = reinterpret_cast<NativeString*(__thiscall*)(void*, NativeString*)>(original_description);
-    const auto object = static_cast<std::byte*>(self);
-    std::int32_t type{};
-    std::memcpy(&type, object + type_index_offset, sizeof(type));
-    if (type != capitalism_type) return original(self, result);
-
-    auto& source = *reinterpret_cast<NativeString*>(object + description_offset);
-    std::optional<std::wstring> replacement;
-    try { replacement = tooltip_templates::capitalism(text_of(source)); }
-    catch (const std::exception& error) { runtime_event(error.what()); }
-    if (!replacement) return original(self, result);
-
-    // Let Vanilla populate its two number slots and parse the temporary template.
-    const RestoreString restore{source, OwnedString(source)};
-    const OwnedString text(replacement->c_str());
-    text.assign_to(source);
-    return original(self, result);
 }
 
 struct ParseContext {
@@ -154,8 +122,6 @@ std::vector<HookRequest> hooks(std::uintptr_t image) {
     executable = image;
     constexpr auto prologue = std::array<std::uint8_t, 5>{0x55, 0x8b, 0xec, 0x6a, 0xff};
     return {
-        {"tooltip_bonus_description", 0x2626e0, {prologue.begin(), prologue.end()}, HookKind::inline_hook,
-            reinterpret_cast<void*>(description), &original_description},
         {"tooltip_load_help", 0x4bd7f0, {prologue.begin(), prologue.end()}, HookKind::inline_hook,
             reinterpret_cast<void*>(load_help), &original_load_help},
         {"tooltip_parse_list", 0x629650, {prologue.begin(), prologue.end()}, HookKind::inline_hook,

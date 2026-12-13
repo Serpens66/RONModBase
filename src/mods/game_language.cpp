@@ -1,5 +1,4 @@
 #include "game_language.hpp"
-#include "tooltip_templates.hpp"
 #include "workshop_strings.hpp"
 #include "core/platform.hpp"
 
@@ -138,89 +137,6 @@ ComPtr<IXMLDOMElement> make_fallback_entry(const workshop_strings::Help& help, s
     return ComPtr<IXMLDOMElement>(entry);
 }
 
-bool append_discount(IXMLDOMNode& entry, const wchar_t* text) {
-    IXMLDOMDocument* raw_document{};
-    if (FAILED(entry.get_ownerDocument(&raw_document)) || !raw_document) return false;
-    const ComPtr<IXMLDOMDocument> document(raw_document);
-    const Bstr bullet_name(SysAllocString(L"BULLET"));
-    const Bstr sentence(SysAllocString(text));
-    if (!bullet_name || !sentence) return false;
-    IXMLDOMElement* raw_bullet{};
-    if (FAILED(document->createElement(bullet_name.get(), &raw_bullet)) || !raw_bullet) return false;
-    const ComPtr<IXMLDOMElement> bullet(raw_bullet);
-    IXMLDOMText* raw_text{};
-    if (FAILED(document->createTextNode(sentence.get(), &raw_text)) || !raw_text) return false;
-    const ComPtr<IXMLDOMText> line(raw_text);
-    IXMLDOMNode* inserted{};
-    const auto bullet_status = entry.appendChild(bullet.get(), &inserted);
-    if (inserted) inserted->Release();
-    if (FAILED(bullet_status)) return false;
-    inserted = nullptr;
-    const auto line_status = entry.appendChild(line.get(), &inserted);
-    if (inserted) inserted->Release();
-    return SUCCEEDED(line_status);
-}
-
-ComPtr<IXMLDOMNodeList> select_nodes(IXMLDOMNode& node, const wchar_t* query) {
-    const Bstr path(SysAllocString(query));
-    IXMLDOMNodeList* raw_nodes{};
-    if (path) node.selectNodes(path.get(), &raw_nodes);
-    return ComPtr<IXMLDOMNodeList>(raw_nodes);
-}
-
-ComPtr<IXMLDOMNode> node_at(IXMLDOMNodeList& nodes, long index) {
-    IXMLDOMNode* node{};
-    nodes.get_item(index, &node);
-    return ComPtr<IXMLDOMNode>(node);
-}
-
-ComPtr<IXMLDOMElement> wonder_entry(IXMLDOMNode& root, std::wstring_view key) {
-    const bool pyramids = key == L"BUILDINGS/PYRAMIDS";
-    const auto entry = find(&root, pyramids ? L"BUILDINGS/ENTRY[@name='PYRAMIDS']"
-                                         : L"BUILDINGS/ENTRY[@name='HANGINGGARDENS']");
-    const auto strings = entry ? select_nodes(*entry, L"STRING") : ComPtr<IXMLDOMNodeList>{};
-    long string_count{};
-    if (!strings || FAILED(strings->get_length(&string_count)) || string_count != 1) return {};
-    const auto first_string = node_at(*strings, 0);
-    BSTR raw_text{};
-    if (!first_string || FAILED(first_string->get_text(&raw_text))) return {};
-    const Bstr full_text(raw_text);
-    if (!full_text) return {};
-    const auto known = tooltip_templates::wonder_template(key, {full_text.get(), SysStringLen(full_text.get())});
-    if (!known.recognized) return {};
-
-    // Unknown or extended entries stay on Vanilla's path, without a DOM copy.
-    IXMLDOMNode* raw_copy{};
-    if (FAILED(entry->cloneNode(VARIANT_TRUE, &raw_copy)) || !raw_copy) return {};
-    const ComPtr<IXMLDOMNode> copy(raw_copy);
-    const auto str = find(copy.get(), L"STRING");
-    if (!str) return {};
-    if (known.added_line) {
-        if (!append_discount(*str, known.added_line)) return {};
-    } else {
-        const auto copied_nodes = select_nodes(*str, L"text()");
-        long count{};
-        if (!copied_nodes || FAILED(copied_nodes->get_length(&count))) return {};
-        bool changed = false;
-        for (long index = 0; index < count; ++index) {
-            const auto node = node_at(*copied_nodes, index);
-            BSTR raw_segment{};
-            if (!node || FAILED(node->get_text(&raw_segment))) return {};
-            const Bstr text(raw_segment);
-            if (!text) continue;
-            const auto replacement = tooltip_templates::wonder_text(key, {text.get(), SysStringLen(text.get())});
-            if (!replacement) continue;
-            const Bstr new_text(SysAllocString(replacement->c_str()));
-            if (changed || !new_text || FAILED(node->put_text(new_text.get()))) return {};
-            changed = true;
-        }
-        if (!changed) return {};
-    }
-    IXMLDOMElement* element{};
-    copy->QueryInterface(__uuidof(IXMLDOMElement), reinterpret_cast<void**>(&element));
-    return ComPtr<IXMLDOMElement>(element);
-}
-
 void* __fastcall help_lookup(void* self, void*, void* result, const void* path, int create, int flag) {
     if (reinterpret_cast<std::uintptr_t>(self) == executable + global_help_xml && path && !create && !flag) {
         try {
@@ -245,14 +161,6 @@ void* __fastcall help_lookup(void* self, void*, void* result, const void* path, 
                     return reinterpret_cast<void*(__thiscall*)(void*, IXMLDOMElement*)>(
                         executable + 0x6248c0)(result, entry.release());
                 }
-            }
-            for (const std::wstring_view key : {L"BUILDINGS/PYRAMIDS", L"BUILDINGS/HANGINGGARDENS"}) {
-                if (!same_name(native_path, key)) continue;
-                const auto root = *reinterpret_cast<IXMLDOMElement**>(static_cast<std::byte*>(self) + msxml_element);
-                auto entry = root ? wonder_entry(*root, key) : ComPtr<IXMLDOMElement>{};
-                if (entry) return reinterpret_cast<void*(__thiscall*)(void*, IXMLDOMElement*)>(
-                    executable + 0x6248c0)(result, entry.release());
-                break;
             }
         } catch (const std::exception& error) {
             runtime_event(error.what());
@@ -322,11 +230,11 @@ std::vector<HookRequest> hooks(bool patch_workshop_help) {
     workshop_help_enabled = patch_workshop_help;
     std::vector<HookRequest> plan{
         {"game_language_help_init", 0x52d250, {0x55,0x8b,0xec,0x64,0xa1,0x00,0x00,0x00,0x00},
-            HookKind::inline_hook, reinterpret_cast<void*>(help_init), &original_help_init},
-        {"workshop_help_lookup", 0x52d340, {0x55,0x8b,0xec,0x6a,0xff},
-            HookKind::inline_hook, reinterpret_cast<void*>(help_lookup), &original_help_lookup}
+            HookKind::inline_hook, reinterpret_cast<void*>(help_init), &original_help_init}
     };
     if (patch_workshop_help) {
+        plan.push_back({"workshop_help_lookup", 0x52d340, {0x55,0x8b,0xec,0x6a,0xff},
+            HookKind::inline_hook, reinterpret_cast<void*>(help_lookup), &original_help_lookup});
         plan.push_back({"workshop_help_disabled_button", 0x43f1b0, {0x55,0x8b,0xec,0x6a,0xff},
             HookKind::inline_hook, reinterpret_cast<void*>(button_move), &original_button_move});
         plan.push_back({"workshop_help_set", 0x3b9840, {0x55,0x8b,0xec,0x6a,0xff},

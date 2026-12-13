@@ -118,6 +118,33 @@ int main() try {
     rejects([&] { active_packages_fingerprint(std::array{selected[1], selected[1]}); }, "duplicate active package");
     rejects([&] { active_packages_fingerprint(std::array{ActivePackage{mods / L"unknown"}}); }, "Cannot inspect");
 
+    const auto language_game = mods / L"language-game";
+    const auto language_mod = mods / L"LanguageAware";
+    write(language_mod / L"info.xml", "standard game mod");
+    write(language_mod / L"Data" / L"help.patch.xml.7", "local help contribution");
+    const auto language_packages = std::array{ActivePackage{language_mod}};
+    ActiveXmlLoader english{language_game, "en", true}, german{language_game, "de", true};
+    ActiveXmlLoader unavailable{language_game, "en", false};
+    const auto fingerprint_for = [&](const ActiveXmlLoader& loader) {
+        return active_packages_fingerprint(language_packages, nullptr, &loader);
+    };
+    check(fingerprint_for(english) == fingerprint_for(german) &&
+          fingerprint_for(english) == fingerprint_for(unavailable),
+          "Display-only text patches must not make the game language a multiplayer requirement");
+    write(language_mod / L"Data" / L"unitrules.patch.xml", "a gameplay contribution");
+    write(language_game / L"Data" / L"unitrules.xml", "stock input");
+    check(fingerprint_for(english) == fingerprint_for(german) &&
+          fingerprint_for(english) != active_packages_fingerprint(language_packages),
+          "An unsuffixed gameplay patch requires the loader without otherwise requiring the same language");
+    const auto stock_digest = fingerprint_for(english);
+    write(language_game / L"Data" / L"unitrules.xml", "customized base XML");
+    check(fingerprint_for(english) != stock_digest, "Patched gameplay stock input must participate");
+
+    write(language_game / L"Data" / L"unitrules.xml.7", "locale-dependent stock file");
+    check(fingerprint_for(english) != fingerprint_for(german),
+          "Gameplay patches applied to different stock variants require agreement on language");
+    rejects([&] { fingerprint_for(unavailable); }, "needs RONModBase XML patch support");
+
     const auto native_workshop = workshop / L"432";
     write(native_workshop / L"ronmodbase-workshop.ini",
           "[package]\nformat=1\nid=demo.native\nversion=1.0.0\ngame_build=14787288\nsdk_abi=1\n"

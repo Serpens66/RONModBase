@@ -1,3 +1,4 @@
+#include <RoNFixes/feature_status.h>
 #include "module.hpp"
 #include "native_lobby.hpp"
 #include "core/platform.hpp"
@@ -344,6 +345,7 @@ struct State {
     PackageProjection active_packages;
     std::optional<ActiveContent> active_package_content;
     std::uint64_t active_package_round{};
+    std::string active_package_language;
     std::string package_projection_error;
     std::string inspection_error, package_inspection_error;
     bool additive_enabled{};
@@ -414,17 +416,24 @@ struct State {
             catch (const std::exception& e) { package_inspection_error = e.what(); runtime_event(e.what()); }
             catch (...) { runtime_event("MPFINGERPRINT active package inspection failed"); }
         }
-        if (active_package_round != round || active_packages != projection) {
+        const auto language = game_language::active_or_english();
+        if (active_package_round != round || active_packages != projection || active_package_language != language) {
             active_package_round = round;
+            active_package_language = language;
             active_packages = std::move(projection);
             active_package_content.reset();
             package_inspection_error.clear();
+            const auto host = GetModuleHandleW(L"RONModBase.dll");
+            const auto query = host ? reinterpret_cast<RoNFixesQueryFeatureV1Fn>(
+                GetProcAddress(host, RONFIXES_QUERY_FEATURE_V1_EXPORT)) : nullptr;
+            constexpr std::string_view feature = "xml_patches";
+            const bool available = query && query(feature.data(), static_cast<std::uint32_t>(feature.size())) == RF_FEATURE_ACTIVE;
             active_package_inspection = std::async(std::launch::async,
-                [](std::vector<mods::ActivePackage> packages) {
+                [](std::vector<mods::ActivePackage> packages, mods::ActiveXmlLoader loader) {
                     ActiveContent result;
-                    result.digest = mods::active_packages_fingerprint(packages, &result.details);
+                    result.digest = mods::active_packages_fingerprint(packages, &result.details, &loader);
                     return result;
-                }, active_packages.active);
+                }, active_packages.active, mods::ActiveXmlLoader{game, active_package_language, available});
         }
         if (!active_package_content) notice = active_package_inspection.valid() ? Notice::waiting : Notice::local_error;
         return active_package_content.has_value();

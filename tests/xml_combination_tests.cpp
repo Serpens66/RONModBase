@@ -1,3 +1,4 @@
+#include "fixes/additive_mods/generic_xml_patch.hpp"
 #include "fixes/additive_mods/xml_combination.hpp"
 #include "hooks/xml_path.hpp"
 #include <windows.h>
@@ -33,8 +34,8 @@ std::string read(const fs::path& file) {
 
 class Fixture {
 public:
-    fs::path root = fs::temp_directory_path() / (L"ronmodbase-xml-combination-" +
-        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    fs::path root = fs::temp_directory_path() / (L"rbx-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64()));
     Fixture() { check(fs::create_directory(root), "Cannot create XML combination fixture"); }
     ~Fixture() { std::error_code error; fs::remove_all(root, error); }
 };
@@ -44,11 +45,6 @@ std::string rules(std::string_view cap, std::string_view farms) {
         "\" entry1=\"100\"/><FARMS_PER_CITY_BASE value=\"" + std::string(farms) + "\"/></CONSTANTS></ROOT>";
 }
 
-std::string unit(std::string_view type, std::string_view cost) {
-    return "<UNIT><NAME>Same name</NAME><GRAPH>same</GRAPH><WHERE>same</WHERE><TYPENAME>" + std::string(type) +
-        "</TYPENAME><COST>" + std::string(cost) + "</COST></UNIT>";
-}
-
 void verify_game_data(const fs::path& game, const fs::path& source) {
     const auto combined = merge_xml_combination(game, std::array{source});
     check(combined.conflicts.empty() && combined.files.contains(L"Data/rules.xml") &&
@@ -56,52 +52,166 @@ void verify_game_data(const fs::path& game, const fs::path& source) {
         "Ordinary game XML did not produce the expected gameplay files");
 }
 
-void verify_section_merging(const fs::path& game, const fs::path& mod_a, const fs::path& mod_b) {
-    const auto relative = fs::path(L"Data") / L"rules.xml";
-    const auto base = rules("70", "5");
-    const auto with_categories = [](std::string xml, std::string_view values) {
-        xml.insert(xml.find("</ROOT>"), "<CATEGORIES id=\"playerslots\">" + std::string(values) + "</CATEGORIES>");
-        return xml;
-    };
-    const auto original = "<CATEGORY name=\"Open\"/><CATEGORY name=\"Closed\"/>";
-    write(game / relative, with_categories(base, original));
-    write(mod_a / relative, with_categories(rules("70","7"), "<CATEGORY name=\"Open\"/>"));
-    write(mod_b / relative, with_categories(rules("90","5"), original));
-    const auto changes = merge_xml_combination(game, std::array{mod_a,mod_b});
-    const auto& combined = changes.files.at(relative);
-    check(changes.conflicts.empty() && combined.contains("entry0=\"90\"") && combined.contains("value=\"7\"") &&
-        !combined.contains("Closed"), "An independent structural section swallowed a scalar change");
-    write(mod_b / relative, with_categories(rules("90","5"), "<CATEGORY name=\"Closed\"/>"));
-    const auto overlap = merge_xml_combination(game, std::array{mod_a,mod_b});
-    check(overlap.conflicts.size() == 1 && overlap.conflicts.front().whole_section &&
-        overlap.files.at(relative).contains("Closed") && overlap.files.at(relative).contains("value=\"7\""),
-        "Different section replacements were not resolved locally");
+const XmlConflict& conflict_for(const XmlCombination& combination, const fs::path& file, bool whole_file) {
+    const auto row = std::ranges::find_if(combination.conflicts, [&](const auto& conflict) {
+        return conflict.file == file && conflict.whole_file == whole_file;
+    });
+    check(row != combination.conflicts.end(), "Expected an XML conflict for this path");
+    return *row;
 }
 
-void verify_building_support_merging(const fs::path& game, const fs::path& a, const fs::path& b) {
-    const auto relative = fs::path(L"Data") / L"buildingrules.xml";
-    const auto building = [](std::string_view resource, std::string_view amount, std::string_view hits) {
-        return "<BUILDINGS><BUILDING><NAME>Barracks</NAME><SUPPORT0>" + std::string(resource) +
-            "</SUPPORT0><SUPPORTVALUE0>" + std::string(amount) + "</SUPPORTVALUE0><HITS>" +
-            std::string(hits) + "</HITS></BUILDING></BUILDINGS>";
+void verify_replacements(const fs::path& game, const fs::path& a, const fs::path& b, const fs::path& c) {
+    const auto relative = fs::path(L"Data") / L"rules.xml";
+    write(game / relative, rules("70", "5"));
+    write(a / relative, rules("80", "5"));
+    write(b / relative, "<ROOT><CONSTANTS><FARMS_PER_CITY_BASE value=\"7\"/></CONSTANTS></ROOT>");
+    write(c / relative, rules("80", "5"));
+
+    check(has_xml_combination_inputs(game, a) && !has_xml_combination_inputs(game, game / L"no-package"),
+        "Incorrect XML eligibility");
+    const auto preview = merge_xml_combination(game, std::array{a,c,b});
+    const auto& row = conflict_for(preview, relative, true);
+    check(preview.conflicts.size() == 1 && row.alternatives.size() == 3 &&
+        row.alternatives[1].sources == std::vector<std::size_t>{0,1},
+        "Identical replacements did not share a file alternative");
+    check(preview.files.at(relative) == read(b / relative), "A missing entry was restored in a full replacement");
+
+    const auto selected = merge_xml_combination(game, std::array{b,a,c}, {{row.key, row.alternatives[1].key}});
+    check(selected.files.at(relative) == read(a / relative), "Explicit file choice was lost on reorder");
+
+    write(c / relative, rules("70", "5"));
+    check(merge_xml_combination(game, std::array{c}).files.at(relative) == read(c / relative),
+        "An exact stock copy lost its role as a full replacement");
+
+    const auto new_file = fs::path(L"Data") / L"new_fixes.xml";
+    write(a / new_file, "<ROOT><VALUE>1</VALUE></ROOT>");
+    write(b / new_file, "<ROOT><VALUE>2</VALUE></ROOT>");
+    const auto added = merge_xml_combination(game, std::array{a,b});
+    const auto& added_row = conflict_for(added, new_file, true);
+    check(!added_row.has_original && added.files.at(new_file) == read(b / new_file),
+        "New-file conflict did not preserve file alternatives");
+    const auto without = merge_xml_combination(game, std::array{a,b},
+        {{added_row.key, added_row.alternatives.front().key}});
+    check(!without.files.contains(new_file), "Could not choose the absence of an added file");
+}
+
+void verify_rule_patches(const fs::path& game, const fs::path& a, const fs::path& b, const fs::path& c) {
+    const auto relative = fs::path(L"Data") / L"rules.xml";
+    const auto fragment = fs::path(L"Data") / L"rules.patch.xml";
+    write(game / relative, rules("70", "5"));
+    write(a / fragment, "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"80\"/></CONSTANTS></ROOT>");
+    write(b / fragment, "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"90\"/>"
+        "<FARMS_PER_CITY_BASE value=\"7\"/></CONSTANTS></ROOT>");
+    write(c / fragment, "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"80\"/></CONSTANTS></ROOT>");
+    const auto preview = merge_xml_combination(game, std::array{a,c,b});
+    const auto& row = conflict_for(preview, relative, false);
+    check(preview.conflicts.size() == 1 && row.field == L"COMMERCE_CAP/@entry0" &&
+        row.alternatives[1].sources == std::vector<std::size_t>{0,1} &&
+        row.alternatives[row.proposed].label == L"90", "Rule conflict lost values or owners");
+    const auto chosen = merge_xml_combination(game, std::array{a,c,b}, {{row.key, row.alternatives[1].key}});
+    check(!chosen.files.contains(relative) && chosen.files.at(fragment).contains("entry0=\"80\"") &&
+        chosen.files.at(fragment).contains("value=\"7\""), "Rules stopped merging at field level");
+}
+
+void verify_text_patches(const fs::path& game, const fs::path& a, const fs::path& b, const fs::path& c) {
+    const auto relative = fs::path(L"Data") / L"help.xml.7";
+    const auto fragment = fs::path(L"Data") / L"help.patch.xml.7";
+    const auto text = [](std::string_view entries) {
+        return "<ROOT><BUILDINGS>" + std::string(entries) + "</BUILDINGS></ROOT>";
     };
-    write(game / relative, building("timber", "50", "120"));
-    write(a / relative, building("food", "50", "140"));
-    write(b / relative, building("timber", "20", "120"));
-    const auto combined = merge_xml_combination(game, std::array{a,b});
-    const auto& xml = combined.files.at(relative);
-    check(combined.conflicts.size() == 1 && xml.contains("<SUPPORT0>timber</SUPPORT0>") &&
-        xml.contains("<SUPPORTVALUE0>20</SUPPORTVALUE0>") && xml.contains("<HITS>140</HITS>"),
-        "Building ramp resource and amount mixed across mods");
-    const auto& conflict = combined.conflicts.front();
-    check(conflict.field.ends_with(L"SUPPORT0 + SUPPORTVALUE0") &&
-        conflict.alternatives.size() == 3 && conflict.alternatives[1].label == L"food / 50" &&
-        conflict.alternatives[2].label == L"timber / 20", "Paired ramp choices lost values or owners");
-    const XmlCombinationChoices choose_first{{conflict.key, conflict.alternatives[1].key}};
-    const auto selected = merge_xml_combination(game, std::array{a,b}, choose_first);
-    check(selected.files.at(relative).contains("<SUPPORT0>food</SUPPORT0>") &&
-        selected.files.at(relative).contains("<SUPPORTVALUE0>50</SUPPORTVALUE0>"),
-        "Explicit paired ramp choice did not restore the complete pair");
+    write(game / relative, text("<ENTRY name=\"COLOSSUS\"><STRING>Vanilla</STRING></ENTRY>"
+        "<ENTRY name=\"PYRAMIDS\"><STRING>Original</STRING></ENTRY>"));
+    write(a / fragment, text("<ENTRY name=\"COLOSSUS\"><STRING>Update A</STRING></ENTRY>"));
+    write(b / fragment, text("<ENTRY name=\"COLOSSUS\"><STRING>Update B</STRING></ENTRY>"
+        "<ENTRY name=\"NEW\"><STRING>$NUMBER7</STRING></ENTRY>"));
+    const auto preview = merge_xml_combination(game, std::array{a,b});
+    const auto& row = conflict_for(preview, relative, false);
+    check(preview.conflicts.size() == 1 && row.alternatives[0].label.contains(L"Vanilla") &&
+        row.alternatives[row.proposed].label.contains(L"Update B"), "Text conflict lost its base or proposals");
+    const auto selected = merge_xml_combination(game, std::array{a,b}, {{row.key, row.alternatives[1].key}});
+    check(!selected.files.contains(relative) && selected.files.at(fragment).contains("Update A") &&
+        selected.files.at(fragment).contains("$NUMBER7") && !selected.files.at(fragment).contains("PYRAMIDS"),
+        "A localized patch did not preserve independent entries in patch format");
+
+    const auto saved = save_xml_combination(game / L"mods", L"Localized", selected);
+    check(read(saved / fragment) == selected.files.at(fragment) &&
+        read(saved / L"info.xml").contains("Data\\help.patch.xml.7"), "Localized patch was not installed or listed");
+
+    write(c / relative, text("<ENTRY name=\"OTHER\"><STRING>Only full file</STRING></ENTRY>"));
+    const auto mixed = merge_xml_combination(game, std::array{a,b,c});
+    const auto& file = conflict_for(mixed, relative, true);
+    check(mixed.files.at(relative) == read(c / relative) && !mixed.files.contains(fragment),
+        "Last full replacement lost precedence over the patch set");
+    const auto patch_option = std::ranges::find(file.alternatives, true, &XmlAlternative::patch_set);
+    check(patch_option != file.alternatives.end() && patch_option->sources == std::vector<std::size_t>{0,1},
+        "Patch set did not list its providers");
+    const auto from_patch = merge_xml_combination(game, std::array{a,b,c},
+        {{file.key, patch_option->key}, {row.key, row.alternatives[1].key}});
+    check(!from_patch.files.contains(relative) && from_patch.files.at(fragment).contains("Update A"),
+        "Explicit patch set selection did not preserve the text choices");
+
+    write(c / fragment, text("<ENTRY name=\"OTHER\"><STRING>Unused patch</STRING></ENTRY>"));
+    check(!merge_xml_combination(game, std::array{c}).files.contains(fragment),
+        "Same-package patch overrode a full replacement");
+
+    write(a / fragment, text("<ENTRY name=\"colossus\"><STRING>Silently unreachable</STRING></ENTRY>"));
+    bool rejected = false;
+    try {
+        static_cast<void>(merge_xml_combination(game, std::array{a}));
+    } catch (const ContentError& error) {
+        rejected = std::string_view(error.what()).contains("must use uppercase");
+    }
+    check(rejected, "Combiner accepted a help key that Vanilla cannot resolve");
+
+}
+
+void verify_generic_patches(const fs::path& game, const fs::path& a, const fs::path& b) {
+    const auto relative = fs::path(L"Data") / L"unitrules.xml";
+    const auto fragment = fs::path(L"Data") / L"unitrules.patch.xml";
+    write(game / relative, "<ROOT><UNIT name=\"Same name\" cost=\"1\" hp=\"10\"/></ROOT>");
+    write(a / fragment, "<PATCH><SET select=\"/ROOT/UNIT/@cost\">2</SET></PATCH>");
+    write(b / fragment, "<PATCH><SET select=\"/ROOT/UNIT[@name='Same name']/@cost\">3</SET>"
+        "<SET select=\"/ROOT/UNIT/@hp\">20</SET></PATCH>");
+    const auto preview = merge_xml_combination(game, std::array{a,b});
+    const auto& row = conflict_for(preview, relative, false);
+    check(preview.conflicts.size() == 1 && row.alternatives[0].label == L"1" &&
+        row.alternatives[row.proposed].label == L"3", "Generic selectors for one field did not conflict");
+    const auto explicit_choice = merge_xml_combination(game, std::array{a,b}, {{row.key, row.alternatives[1].key}});
+    const auto saved = save_xml_combination(game / L"mods", L"Generic", explicit_choice);
+    const auto generated = apply_generic_xml_patch(game / relative, saved / fragment);
+    check(generated.contains("cost=\"2\"") && generated.contains("hp=\"20\""),
+        "Generic patch output lost the chosen or disjoint edit");
+
+    write(a / fragment, "<PATCH><SET select=\"/ROOT/UNIT/@name\">Collision</SET></PATCH>");
+    write(b / fragment, "<PATCH><APPEND select=\"/ROOT\"><UNIT name=\"Collision\"/></APPEND></PATCH>");
+    bool collision_reported = false;
+    try {
+        static_cast<void>(merge_xml_combination(game, std::array{a,b}));
+    } catch (const ContentError& error) {
+        collision_reported = std::string_view(error.what()).contains("duplicate a patched entry");
+    }
+    check(collision_reported, "Combiner produced a patch with duplicate entry identities");
+    write(a / fragment, "<PATCH><SET select=\"/ROOT/UNIT/@cost\">2</SET></PATCH>");
+    write(b / fragment, "<PATCH><SET select=\"/ROOT/UNIT/@hp\">20</SET></PATCH>");
+
+    const auto nested = fs::path(L"scenario") / L"tutorial7" / L"languages.xml.7";
+    const auto nested_patch = fs::path(L"scenario") / L"tutorial7" / L"languages.patch.xml.7";
+    write(game / nested, "<ROOT><ITEM name=\"base\" flag=\"1\"/><OTHER flag=\"2\"/></ROOT>");
+    write(a / nested_patch, "<PATCH><REMOVE select=\"/ROOT/ITEM\"/></PATCH>");
+    write(b / nested_patch, "<PATCH><SET select=\"/ROOT/ITEM/@flag\">5</SET>"
+        "<SET select=\"/ROOT/OTHER/@flag\">7</SET></PATCH>");
+    write(a / L"info.xml", "<ROOT><INFO name=\"Metadata only\"/></ROOT>");
+    const auto nested_preview = merge_xml_combination(game, std::array{a,b});
+    const auto& nested_row = conflict_for(nested_preview, nested, false);
+    check(nested_row.alternatives.size() == 3 && !nested_preview.files.contains(L"info.xml"),
+        "Hierarchical overlap was not a conflict or metadata entered the combination");
+    const auto remove = merge_xml_combination(game, std::array{a,b},
+        {{nested_row.key, nested_row.alternatives[1].key}});
+    const auto nested_saved = save_xml_combination(game / L"mods", L"Nested", remove);
+    const auto nested_result = apply_generic_xml_patch(game / nested, nested_saved / nested_patch);
+    check(!nested_result.contains("<ITEM") && nested_result.contains("flag=\"7\"") &&
+        read(nested_saved / L"info.xml").contains("scenario\\tutorial7\\languages.patch.xml.7"),
+        "A localized nested patch lost its path or a disjoint contribution");
 }
 
 constexpr std::wstring_view map_path = L"mapstyles\\example.xml";
@@ -180,68 +290,18 @@ int wmain(int argc, wchar_t** argv) try {
         return 0;
     }
     const Fixture fixture;
-    const auto game = fixture.root / L"game";
-    const auto a = fixture.root / L"a";
-    const auto b = fixture.root / L"b";
-    const auto c = fixture.root / L"c";
-    const auto d = fixture.root / L"d";
-    const auto e = fixture.root / L"e";
-    const auto rules_file = fs::path(L"Data") / L"rules.xml";
-    const auto unit_file = fs::path(L"Data") / L"unitrules.xml";
-    write(game / rules_file, rules("70", "5"));
-    write(a / rules_file, rules("80", "5"));
-    write(b / rules_file, rules("70", "7"));
-    write(c / rules_file, rules("80", "5"));
-    write(d / L"Data/rules.patch.xml", "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"90\"/></CONSTANTS></ROOT>");
-    write(e / rules_file, "<?xml version=\"1.0\"?><ROOT> \n <CONSTANTS><COMMERCE_CAP entry1=\"100\" entry0=\"70\" />"
-        "<FARMS_PER_CITY_BASE value=\"5\"/></CONSTANTS></ROOT>");
-    check(has_xml_combination_inputs(game, a) && has_xml_combination_inputs(game, d) &&
-          !has_xml_combination_inputs(game, game / L"no-package"), "Incorrect XML eligibility");
-    const auto independent = merge_xml_combination(game, std::array{a,b});
-    check(independent.conflicts.empty(), "Unchanged complete fields created a conflict");
-    check(independent.files.at(rules_file).contains("entry0=\"80\"") &&
-          independent.files.at(rules_file).contains("value=\"7\""), "One-mod changes were lost");
-    check(merge_xml_combination(game, std::array{e}).files.empty(), "Formatting alone became an override");
+    for (const auto* category : {L"full", L"rules", L"text", L"generic"}) {
+        const auto group = fixture.root / category;
+        const auto game = group / L"game";
+        const auto a = group / L"a";
+        const auto b = group / L"b";
+        const auto c = group / L"c";
+        if (std::wstring_view(category) == L"full") verify_replacements(game, a, b, c);
+        if (std::wstring_view(category) == L"rules") verify_rule_patches(game, a, b, c);
+        if (std::wstring_view(category) == L"text") verify_text_patches(game, a, b, c);
+        if (std::wstring_view(category) == L"generic") verify_generic_patches(game, a, b);
+    }
 
-    const auto ordered = std::array{a,b,c,d,e};
-    const auto overlap = merge_xml_combination(game, ordered);
-    check(overlap.conflicts.size() == 1, "Expected only the commerce conflict");
-    const auto& row = overlap.conflicts.front();
-    check(row.field == L"COMMERCE_CAP/@entry0" && row.alternatives.size() == 3 &&
-        row.alternatives[1].sources == std::vector<std::size_t>{0,2} &&
-        row.alternatives[row.proposed].label == L"90", "Incorrect choices or provenance for five mods");
-    const XmlCombinationChoices choose_80{{row.key, row.alternatives[1].key}};
-    const auto reversed = merge_xml_combination(game, std::array{d,c,b,e,a}, choose_80);
-    check(reversed.files.at(rules_file).contains("entry0=\"80\"") &&
-          reversed.files.at(rules_file).contains("value=\"7\""), "Saved choice or disjoint value lost on reorder");
-
-    write(game / unit_file, "<ROOT>" + unit("one","1f") + unit("two","2f") + "</ROOT>");
-    write(a / unit_file, "<ROOT>" + unit("one","5f") + unit("two","2f") + "</ROOT>");
-    write(b / unit_file, "<ROOT>" + unit("one","1f") + unit("two","6f") + "</ROOT>");
-    write(c / unit_file, "<ROOT>" + unit("two","3f") + unit("one","1f") + "</ROOT>");
-    const auto units = merge_xml_combination(game, std::array{a,b});
-    check(units.conflicts.empty() && units.files.at(unit_file).contains("<COST>5f</COST>") &&
-        units.files.at(unit_file).contains("<COST>6f</COST>"), "Disambiguated unit edits did not merge");
-    const auto structural = merge_xml_combination(game, std::array{a,c});
-    check(structural.conflicts.size() == 1 && structural.conflicts.front().whole_file &&
-        structural.files.at(unit_file) == read(c / unit_file), "Structural change lacked an exact file choice");
-
-    const auto new_file = fs::path(L"Data") / L"new_fixes.xml";
-    write(a / new_file, "<ROOT><VALUE>1</VALUE></ROOT>");
-    write(b / new_file, "<ROOT><VALUE>2</VALUE></ROOT>");
-    const auto added = merge_xml_combination(game, std::array{a,b});
-    check(added.conflicts.size() == 1 && !added.conflicts.front().has_original &&
-        added.files.at(new_file) == read(b / new_file), "New-file conflict did not preserve file alternatives");
-    const auto& added_row = added.conflicts.front();
-    const auto without_added = merge_xml_combination(game, std::array{a,b}, {{added_row.key, added_row.alternatives[0].key}});
-    check(!without_added.files.contains(new_file), "Could not choose the absence of an added file");
-
-    const auto output = save_xml_combination(fixture.root / L"mods", L"Multi", without_added);
-    check(read(output / L"info.xml").contains("Data\\unitrules.xml") &&
-          read(output / L"info.xml").contains("Data\\rules.xml") &&
-          read(output / rules_file) == without_added.files.at(rules_file), "Generated multi-file package was incomplete");
-    verify_section_merging(fixture.root / L"section-game", fixture.root / L"section-a", fixture.root / L"section-b");
-    verify_building_support_merging(fixture.root / L"build-game", fixture.root / L"build-a", fixture.root / L"build-b");
     verify_xml_path_resolution();
     verify_xml_path_claims(fixture.root);
     return 0;

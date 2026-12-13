@@ -113,6 +113,9 @@ std::string xml_escape(std::wstring_view text) {
             case '<': result += "&lt;"; break;
             case '>': result += "&gt;"; break;
             case '"': result += "&quot;"; break;
+            case '\r': result += "&#13;"; break;
+            case '\n': result += "&#10;"; break;
+            case '\t': result += "&#9;"; break;
             default: result += c;
         }
     }
@@ -353,6 +356,20 @@ RulePatch load_rule_patch(const path& file, std::wstring name) {
     return result;
 }
 
+std::string serialize_rule_patch(std::span<const RuleChange> changes) {
+    std::map<std::wstring, std::vector<const RuleChange*>> by_element;
+    for (const auto& change : changes) by_element[change.field.element].push_back(&change);
+    std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ROOT>\r\n  <CONSTANTS>\r\n";
+    for (const auto& [element, fields] : by_element) {
+        xml += "    <" + rf::utf8(element);
+        for (const auto* field : fields) {
+            xml += " " + rf::utf8(field->field.attribute) + "=\"" + xml_escape(field->value) + "\"";
+        }
+        xml += "/>\r\n";
+    }
+    return xml + "  </CONSTANTS>\r\n</ROOT>\r\n";
+}
+
 RuleMerge merge_rules(const path& base_path, std::span<const RulePatch> patches, const RuleChoices& choices) {
     const Apartment apartment;
     auto doc = read_xml(base_path);
@@ -449,10 +466,10 @@ path save_xml_files(const path& mods_root, std::wstring_view name,
     std::string listed;
     std::uint64_t total_size = 0;
     for (const auto& [relative, bytes] : files) {
-        require(relative.parent_path() == L"Data" && relative.extension() == L".xml" &&
-            relative.filename().wstring().find_first_of(L"<>:\"/\\|?*") == std::wstring::npos,
+        require(valid_xml_combination_path(relative),
             "Invalid XML combination output path");
         const auto generated = stage / relative;
+        std::filesystem::create_directories(generated.parent_path());
         write_new_file(generated, bytes);
         auto check_doc = read_xml(generated);
         auto check_root = root_of(*check_doc);
@@ -461,7 +478,8 @@ path save_xml_files(const path& mods_root, std::wstring_view name,
             named_child(*check_root, L"CONSTANTS", true);
         }
         total_size += bytes.size();
-        listed += "    <FILE path=\"Data\\" + xml_escape(relative.filename().wstring()) +
+        auto manifest_path = relative;
+        listed += "    <FILE path=\"" + xml_escape(manifest_path.make_preferred().wstring()) +
             "\" size=\"" + std::to_string(bytes.size()) + "\" directory=\"0\"/>\r\n";
     }
     const auto summary = legacy ? "RoNFixes rules combination" : "RONModBase XML combination";

@@ -32,5 +32,6 @@ public:
     std::wstring resolve(std::wstring_view logical, std::wstring_view resolved) const;
     static HookRequest plan();
     static HookRequest exact_plan();
+    static HookRequest overlay_plan();
 };
 }

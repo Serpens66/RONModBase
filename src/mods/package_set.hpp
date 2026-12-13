@@ -56,7 +56,13 @@ struct ActivePackage {
 
 // Packages are supplied in native precedence order. A resolved package with no
 // sidecar is required by default. Local packages are omitted from this digest.
+struct ActiveXmlLoader {
+    std::filesystem::path game_root;
+    std::string language;
+    bool available{};
+};
 std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
-                                        std::vector<PackageFingerprintItem>* items = nullptr);
+                                        std::vector<PackageFingerprintItem>* items = nullptr,
+                                        const ActiveXmlLoader* loader = nullptr);
 
 }

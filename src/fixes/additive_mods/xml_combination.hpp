@@ -14,6 +14,7 @@ struct XmlAlternative {
     std::wstring label;
     std::vector<std::size_t> sources; // Index in the supplied merge order.
     bool present{true};
+    bool patch_set{};
 };
 
 struct XmlConflict {
@@ -35,6 +36,7 @@ struct XmlCombination {
     std::map<std::filesystem::path, std::string> files;
 };
 
+bool valid_xml_combination_path(const std::filesystem::path& relative);
 bool has_xml_combination_inputs(const std::filesystem::path& game_root,
                                 const std::filesystem::path& package_dir);
 XmlCombination merge_xml_combination(const std::filesystem::path& game_root,

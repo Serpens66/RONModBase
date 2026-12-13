@@ -1,6 +1,8 @@
 #include "mods/tooltip_values.hpp"
+#include "mods/tooltip_xml.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <stdexcept>
 
@@ -131,12 +133,46 @@ void defaults_and_validation() {
           text.last_language == "en", "Valid Unicode output or language fallback failed");
 }
 
+void stock_templates(const std::filesystem::path& data) {
+    using namespace rf::tooltip_xml;
+    const auto started = std::chrono::steady_clock::now();
+    for (const std::wstring_view suffix : {L"", L".7", L".10", L".12", L".16"}) {
+        const auto help = prepare(data / filename(Kind::help, false, suffix), {}, Kind::help);
+        const auto find_entry = [&](std::string_view name) {
+            const auto start = help.find("<ENTRY name=\"" + std::string(name) + "\"");
+            const auto end = help.find("</ENTRY>", start);
+            check(start != help.npos && end != help.npos, "Could not locate stock wonder template");
+            return std::string_view(help).substr(start, end - start);
+        };
+        for (const auto name : {"PYRAMIDS", "HANGINGGARDENS"}) {
+            const auto description = find_entry(name);
+            const auto slot = description.find("$NUMBER4");
+            check(slot != description.npos && description.find("$NUMBER4", slot + 8) == description.npos,
+                  "Wrong count of discount placeholders");
+        }
+        const auto lookup = prepare(data / filename(Kind::rules_lookup, false, suffix), {}, Kind::rules_lookup);
+        const auto category = lookup.find("<CAT hash=\"3630095\"");
+        const auto row = lookup.find("<STRING hash=\"500231088\" hash_i=\"505352868\"", category);
+        const auto end = lookup.find("</STRING>", row);
+        check(category != lookup.npos && row != lookup.npos && end != lookup.npos, "Missing Capitalism lookup");
+        const auto description = std::string_view(lookup).substr(row, end - row);
+        const auto income = description.find("$NUMBER0");
+        const auto gift = description.find("$NUMBER1");
+        check(income < gift && gift != description.npos &&
+              description.find("$NUMBER0", income + 8) == description.npos &&
+              description.find("$NUMBER1", gift + 8) == description.npos, "Wrong oil placeholders");
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
+    std::cout << "Ten stock language XML documents prepared in " << elapsed.count() << " ms\n";
 }
 
-int main() {
+}
+
+int wmain(int argc, wchar_t** argv) {
     try {
         conflict_contract();
         defaults_and_validation();
+        if (argc == 2) stock_templates(argv[1]);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

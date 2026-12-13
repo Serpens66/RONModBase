@@ -36,13 +36,17 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/hooks/river_search.cpp
   src/game/ee2024/minimap_mountains.cpp
   src/game/ee2024/mountain_placement.cpp src/game/ee2024/terrain_transition_budget.cpp
-  src/game/ee2024/terrain_surface.cpp
+  src/game/ee2024/terrain_surface.cpp src/game/ee2024/terrain_picking.cpp
+  src/game/ee2024/world_coordinates.cpp src/game/ee2024/path_search_budget.cpp
+  src/game/ee2024/border_morph.cpp src/game/ee2024/border_morph_producers.cpp
   src/game/ee2024/border_cache.cpp
   src/game/ee2024/border_cleanup.cpp
   src/game/ee2024/border_geometry.cpp
   src/game/ee2024/mountain_point_indices.cpp
   src/fixes/additive_mods/rules.cpp
   src/fixes/additive_mods/xml_combination.cpp
+  src/fixes/additive_mods/generic_xml_patch.cpp
+  src/mods/tooltip_xml.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
   src/mods/lobby_mod_diagnostics.cpp
@@ -190,6 +194,8 @@ if(BUILD_TESTING)
     endif()
     add_executable(RoNFixesModAcquisitionTests tests/mod_acquisition_tests.cpp)
     target_link_libraries(RoNFixesModAcquisitionTests PRIVATE ronmodbase_components)
+    add_test(NAME tooltip_stock_languages COMMAND TooltipValuesTests "${RONMODBASE_GAME_DIR}/Data")
+    set_tests_properties(tooltip_stock_languages PROPERTIES LABELS game)
     add_test(NAME multiplayer_mod_acquisition COMMAND RoNFixesModAcquisitionTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
     set_tests_properties(multiplayer_mod_acquisition PROPERTIES LABELS "game")
     add_executable(CameraZoomTests tests/camera_zoom_tests.cpp)
@@ -200,6 +206,14 @@ if(BUILD_TESTING)
     target_link_libraries(SharedGameplayFixTests PRIVATE RONModBase::SDK)
     add_test(NAME shared_gameplay_fixes_native COMMAND SharedGameplayFixTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
     set_tests_properties(shared_gameplay_fixes_native PROPERTIES LABELS "game")
+    add_executable(TerrainPickingTests tests/terrain_picking_tests.cpp)
+    target_link_libraries(TerrainPickingTests PRIVATE RONModBase::SDK)
+    add_test(NAME terrain_picking_native COMMAND TerrainPickingTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(terrain_picking_native PROPERTIES LABELS "game")
+    add_executable(PathSearchBudgetTests tests/path_search_budget_tests.cpp)
+    target_link_libraries(PathSearchBudgetTests PRIVATE RONModBase::SDK)
+    add_test(NAME path_search_budget_native COMMAND PathSearchBudgetTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(path_search_budget_native PROPERTIES LABELS "game")
   endif()
   add_executable(RoNFixesTests tests/core_tests.cpp src/hooks/manager.cpp)
   target_compile_definitions(RoNFixesTests PRIVATE RONFIXES_TESTING=1)

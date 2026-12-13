@@ -14,11 +14,17 @@
 #include "game/ee2024/border_cache.hpp"
 #include "game/ee2024/border_cleanup.hpp"
 #include "game/ee2024/border_geometry.hpp"
+#include "game/ee2024/border_morph.hpp"
+#include "game/ee2024/border_morph_producers.hpp"
 #include "game/ee2024/random_ranges.hpp"
+#include "game/ee2024/path_search_budget.hpp"
 #include "game/ee2024/minimap_mountains.hpp"
 #include "game/ee2024/mountain_placement.hpp"
 #include "game/ee2024/mountain_point_indices.hpp"
+#include "game/ee2024/terrain_picking.hpp"
 #include "game/ee2024/terrain_surface.hpp"
+#include "game/ee2024/world_coordinates.hpp"
+#include <RoNFixes/world_coordinates.h>
 #include "game/ee2024/terrain_transition_budget.hpp"
 #include "hooks/xml_path.hpp"
 #include "hooks/city_capture.hpp"
@@ -139,8 +145,11 @@ struct NativePlugins::State {
         std::set<std::string_view, std::less<>> required_features;
         bool networked{};
         std::uint32_t workshop_package{};
+        bool world_coordinate_capacity{};
         std::uint32_t territory_budget{};
         std::uint32_t river_search_budget{};
+        std::uint32_t block_search_budget{};
+        std::uint32_t tile_search_budget{};
         std::uint32_t integer_random_mapping{};
         bool fast_mountain_placement{};
         bool city_capture_subscribed{};
@@ -198,16 +207,22 @@ struct NativePlugins::State {
     bool simulation_frame_queued{};
     SimulationStateDispatch simulation_state;
     bool simulation_state_queued{};
+    std::uint32_t world_coordinate_floor{};
     std::uint32_t territory_budget{};
     RiverSearch river_search;
     std::uint32_t river_search_budget{};
     std::string_view river_search_owner;
+    struct SearchBudgetClaim { std::uint32_t multiplier{}; std::string_view owner; };
+    SearchBudgetClaim block_search_budget;
+    SearchBudgetClaim tile_search_budget;
     std::uint32_t integer_random_mapping{};
     std::optional<std::uint8_t> territory_border_opacity;
     std::string_view territory_border_owner;
     bool wide_border_cleanup{};
     bool wide_border_geometry{};
+    bool wide_border_morph{};
     bool wide_border_cache{};
+    bool terrain_picking{};
     bool rectangular_terrain_surface{};
     bool flat_minimap_mountains{};
     bool fast_mountain_placement{};
@@ -449,12 +464,19 @@ struct NativePlugins::State {
                 plugin.configuration.append("engine:simulation_state=" + std::to_string(plugin.simulation_state_version) +
                     "," + std::to_string(plugin.simulation_state_length) + "\n");
             }
+            if (plugin.world_coordinate_capacity)
+                plugin.configuration.append("engine:world_coordinate_floor=" +
+                    std::to_string(world_coordinate_floor) + "\n");
             if (plugin.territory_budget)
                 plugin.configuration.append("engine:territory_update_budget=" +
                     std::to_string(plugin.territory_budget) + "\n");
             if (plugin.river_search_budget)
                 plugin.configuration.append("engine:river_search_budget=" +
                     std::to_string(plugin.river_search_budget) + "\n");
+            if (plugin.block_search_budget)
+                plugin.configuration.append("engine:block_search_budget=" + std::to_string(plugin.block_search_budget) + "\n");
+            if (plugin.tile_search_budget)
+                plugin.configuration.append("engine:tile_search_budget=" + std::to_string(plugin.tile_search_budget) + "\n");
             if (plugin.integer_random_mapping)
                 plugin.configuration.append("engine:integer_random_mapping=" +
                     std::to_string(plugin.integer_random_mapping) + "\n");
@@ -543,6 +565,24 @@ const TooltipValues& NativePlugins::tooltip_values() const noexcept {
     return state_->tooltip_values;
 }
 
+std::uint32_t NativePlugins::request_world_coordinate_capacity(void* image, std::uint32_t minimum_entries_per_side,
+                                                              RONModBaseHookConflictV1* conflict) {
+    if (!minimum_entries_per_side || minimum_entries_per_side > RONMODBASE_WORLD_COORDINATE_CAPACITY_MAX)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& floor = state_->world_coordinate_floor;
+    if (!floor) {
+        auto plans = world_coordinates::plans(reinterpret_cast<std::uintptr_t>(image));
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+    }
+    floor = std::max(floor, minimum_entries_per_side);
+    (*current)->world_coordinate_capacity = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
 std::uint32_t NativePlugins::request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted) {
     if (!blocks || blocks >= INT32_MAX) return RONMODBASE_HOOK_GROUP_REFUSED;
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
@@ -605,6 +645,62 @@ std::uint32_t NativePlugins::request_river_search_budget(void* image, std::uint3
     }
 
     (*current)->river_search_budget = budget;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_path_search_budget(void* image, std::uint32_t block, std::uint32_t tile,
+                                                       RONModBasePathSearchBudgetClaimV1* claim) {
+    const auto valid = [](std::uint32_t value) {
+        return !value || (value >= RONMODBASE_PATH_SEARCH_STOCK_MULTIPLIER && value <= RONMODBASE_PATH_SEARCH_MAX_MULTIPLIER);
+    };
+    if ((!block && !tile) || !valid(block) || !valid(tile)) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& block_claim = state_->block_search_budget;
+    auto& tile_claim = state_->tile_search_budget;
+    const auto report = [&] {
+        if (!claim) return;
+        *claim = {};
+        claim->block_multiplier = block_claim.multiplier;
+        claim->tile_multiplier = tile_claim.multiplier;
+        if (block_claim.multiplier) block_claim.owner.copy(claim->block_owner, sizeof(claim->block_owner) - 1);
+        if (tile_claim.multiplier) tile_claim.owner.copy(claim->tile_owner, sizeof(claim->tile_owner) - 1);
+    };
+    const bool block_conflict = block && block_claim.multiplier && block_claim.multiplier != block;
+    const bool tile_conflict = tile && tile_claim.multiplier && tile_claim.multiplier != tile;
+    if (block_conflict || tile_conflict) {
+        report();
+        const auto& prior = block_conflict ? block_claim : tile_claim;
+        try { runtime_event(std::format("{} requested {} search budget {}; {} owns budget {}", (*current)->id,
+                                        block_conflict ? "block" : "tile", block_conflict ? block : tile,
+                                        prior.owner, prior.multiplier)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+
+    if (!block_claim.multiplier && !tile_claim.multiplier) {
+        auto plans = path_search_budget::plans(reinterpret_cast<std::uintptr_t>(image));
+        RONModBaseHookConflictV1 conflict{};
+        const auto result = try_queue_shared_group(image, plans, &conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            if (claim && result == RONMODBASE_HOOK_GROUP_CONFLICT) {
+                report();
+                claim->hook_conflict = conflict;
+            }
+            return result;
+        }
+    }
+    auto& plugin = **current;
+    if (block) {
+        if (!block_claim.multiplier) block_claim = {block, plugin.id};
+        plugin.block_search_budget = block;
+    }
+    if (tile) {
+        if (!tile_claim.multiplier) tile_claim = {tile, plugin.id};
+        plugin.tile_search_budget = tile;
+    }
+    report();
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
@@ -678,6 +774,34 @@ std::uint32_t NativePlugins::request_wide_border_cache(void* image, RONModBaseHo
     return result;
 }
 
+std::uint32_t NativePlugins::request_wide_border_morph(void* image, RONModBaseHookConflictV1* conflict) {
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->wide_border_morph) return RONMODBASE_HOOK_GROUP_OK;
+
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    auto plans = border_morph::plans(base);
+    const auto append = [&](auto more) {
+        plans.reserve(plans.size() + more.size());
+        for (auto& plan : more) plans.push_back(std::move(plan));
+    };
+    append(border_morph_producers::plans(base));
+    if (!state_->wide_border_geometry) append(border_geometry::plans(base));
+    if (!state_->wide_border_cache) append(border_cache::plans(base));
+    if (!state_->wide_border_cleanup) append(border_cleanup::plans());
+    if (!state_->rectangular_terrain_surface) append(terrain_surface::plans(base));
+
+    const auto result = try_queue_shared_group(image, plans, conflict);
+    if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+    border_geometry::enable_wide_morph();
+    border_cache::enable_wide_morph();
+    state_->wide_border_morph = true;
+    state_->wide_border_geometry = true;
+    state_->wide_border_cache = true;
+    state_->wide_border_cleanup = true;
+    state_->rectangular_terrain_surface = true;
+    return result;
+}
+
 std::uint32_t NativePlugins::request_wide_border_geometry(void* image, RONModBaseHookConflictV1* conflict) {
     if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     if (state_->wide_border_geometry) return RONMODBASE_HOOK_GROUP_OK;
@@ -721,6 +845,16 @@ std::uint32_t NativePlugins::request_wide_mountain_point_indices(void* image, RO
     auto plans = state_->mountain_points.plans();
     const auto result = try_queue_shared_group(image, plans, conflict);
     if (result == RONMODBASE_HOOK_GROUP_OK) state_->wide_mountain_point_image = image;
+    return result;
+}
+
+std::uint32_t NativePlugins::request_terrain_picking(void* image, RONModBaseHookConflictV1* conflict) {
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->terrain_picking) return RONMODBASE_HOOK_GROUP_OK;
+
+    auto plans = terrain_picking::plans(reinterpret_cast<std::uintptr_t>(image));
+    const auto result = try_queue_shared_group(image, plans, conflict);
+    state_->terrain_picking = result == RONMODBASE_HOOK_GROUP_OK;
     return result;
 }
 
@@ -1216,6 +1350,8 @@ void NativePlugins::start(Log& log) {
     if (state_->simulation_frame_queued) state_->simulation.attach();
     if (state_->simulation_state_queued) state_->simulation_state.attach();
     if (state_->river_search_budget) state_->river_search.attach(state_->river_search_budget);
+    path_search_budget::attach(state_->block_search_budget.multiplier, state_->tile_search_budget.multiplier);
+    if (state_->world_coordinate_floor) world_coordinates::attach(state_->world_coordinate_floor);
     if (state_->terrain_transition_limit) state_->terrain_transition.attach(*state_->terrain_transition_limit);
     if (state_->wide_mountain_point_image)
         state_->mountain_points.attach(reinterpret_cast<std::uintptr_t>(state_->wide_mountain_point_image));

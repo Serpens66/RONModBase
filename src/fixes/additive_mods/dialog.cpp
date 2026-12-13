@@ -469,6 +469,9 @@ std::wstring alternative_label(const XmlConflict& row, std::size_t index) {
             ? text(L"Basisdatei", L"Base file", L"Fichier de base", L"File base", L"Archivo base")
             : text(L"Keine Datei", L"No file", L"Aucun fichier", L"Nessun file", L"Sin archivo");
     }
+    if (row.alternatives.at(index).patch_set)
+        return text(L"Patches zusammenführen", L"Merge patches", L"Fusionner les correctifs",
+                    L"Combina patch", L"Combinar parches");
     return std::wstring(text(L"Dateistand ", L"File version ", L"Version de fichier ",
         L"Versione del file ", L"Versión de archivo ")) + std::to_wstring(index);
 }

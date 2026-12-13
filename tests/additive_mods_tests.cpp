@@ -1,4 +1,5 @@
 #include "fixes/additive_mods/rules.hpp"
+#include "fixes/additive_mods/generic_xml_patch.hpp"
 #include <windows.h>
 #include <array>
 #include <exception>
@@ -58,6 +59,43 @@ public:
 
 int main() try {
     const Fixtures files;
+    const auto generic_base = files / L"generic-base.xml";
+    const auto generic_patch = files / L"generic-base.patch.xml";
+    const std::string original =
+        "<ROOT><ITEM name='a' value='vanilla'/><ITEM name='b'/><ITEM name='c'/>"
+        "<LIST><ROW/><ROW/></LIST><REMOVE text='anything'/></ROOT>";
+    fixture(generic_base, original);
+    fixture(generic_patch,
+        "<PATCH>"
+        "<SET select=\"/ROOT/ITEM[@name='a']/@value\">patched</SET>"
+        "<SET select=\"/ROOT/ITEM[@name='b']\" attribute=\"score\">10</SET>"
+        "<SET select=\"/ROOT/ITEM[@name='b']\">leaf text</SET>"
+        "<REPLACE select=\"/ROOT/ITEM[@name='c']\"><ITEM name=\"c\">changed</ITEM></REPLACE>"
+        "<APPEND select=\"/ROOT\"><ITEM name=\"new\"/></APPEND>"
+        "<REMOVE select=\"/ROOT/LIST/ROW[1]\"/>"
+        "<SET select=\"/ROOT/LIST/ROW[2]\">other row</SET>"
+        "<REMOVE select=\"/ROOT/REMOVE/@text\"/>"
+        "</PATCH>");
+    const auto generic_edits = load_generic_xml_patch(generic_base, generic_patch);
+    verify(generic_edits.size() == 8 && generic_edits.front().base == L"vanilla" &&
+        generic_edits.front().value == L"patched", "Explicit XML patch attributes");
+    fixture(generic_patch, serialize_generic_xml_patch(generic_edits));
+    const auto patched = apply_generic_xml_patch(generic_base, generic_patch);
+    verify(patched.contains("value=\"patched\"") && patched.contains("score=\"10\">leaf text</ITEM>") &&
+        patched.contains("<ITEM name=\"c\">changed</ITEM>") && patched.contains("<ITEM name=\"new\"/>") &&
+        patched.contains("<REMOVE/>") && patched.contains("<LIST><ROW>other row</ROW></LIST>"),
+        "Generic patch operations or original positional selectors");
+    verify(read(generic_base) == original, "Generic patch overwrote original file");
+    fixture(generic_patch, "<PATCH><APPEND select=\"/ROOT\"><ITEM name=\"collision\"/></APPEND>"
+        "<SET select=\"/ROOT/ITEM[@name='a']/@name\">collision</SET></PATCH>");
+    rejects([&] { apply_generic_xml_patch(generic_base, generic_patch); }, "duplicate a patched entry");
+
+    fixture(generic_patch,
+        "<PATCH><REMOVE select=\"/ROOT/LIST\"/><SET select=\"/ROOT/LIST/ROW[2]\">overlap</SET></PATCH>");
+    rejects([&] { apply_generic_xml_patch(generic_base, generic_patch); }, "Overlapping");
+    fixture(generic_patch, "<PATCH><REMOVE select=\"/ROOT/ITEM\"/></PATCH>");
+    rejects([&] { apply_generic_xml_patch(generic_base, generic_patch); }, "exactly one");
+
     const auto legacy_info = files / L"legacy-info.xml";
     verify(!load_vanilla_mod_metadata(legacy_info), "Missing legacy manifest");
     fixture(legacy_info,

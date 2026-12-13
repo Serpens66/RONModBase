@@ -6,6 +6,7 @@
 #define RONMODBASE_REQUEST_TERRITORY_BORDER_OPACITY_V1_EXPORT "RoNModBaseRequestTerritoryBorderOpacityV1"
 #define RONMODBASE_REQUEST_WIDE_BORDER_CLEANUP_V1_EXPORT "RoNModBaseRequestWideBorderCleanupV1"
 #define RONMODBASE_REQUEST_WIDE_BORDER_CACHE_V1_EXPORT "RoNModBaseRequestWideBorderCacheV1"
+#define RONMODBASE_REQUEST_WIDE_BORDER_MORPH_V1_EXPORT "RoNModBaseRequestWideBorderMorphV1"
 #define RONMODBASE_REQUEST_WIDE_BORDER_GEOMETRY_V1_EXPORT "RoNModBaseRequestWideBorderGeometryV1"
 #define RONMODBASE_TERRITORY_BORDER_OPACITY_UNKNOWN UINT32_MAX
 
@@ -41,10 +42,17 @@ typedef uint32_t (__stdcall *RONModBaseRequestWideBorderGeometryV1Fn)(RONModBase
 
 /* During prepare, request an ownership render cache that covers rectangular
    worlds and stores full raster indices. Territory simulation and the network
-   inventory follow their existing contracts. A transition that can emit
-   corners above 255 is displayed immediately while the native animation
-   represents its control points as byte pairs. Equal requests share one hook
+   inventory follow their existing contracts. With the native byte-pair
+   animation, a transition that can emit corners above 255 is shown immediately.
+   The wide morph service enables those animations. Equal requests share one hook
    group. An overlapping claim identifies the earlier owner on CONFLICT. */
 typedef uint32_t (__stdcall *RONModBaseRequestWideBorderCacheV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* During prepare, request full coordinates for animated border transitions.
+   RONModBase reserves the transition path and any of its shared prerequisites
+   that are still missing as one group. Existing accepted requests are reused.
+   This local option covers active render grids up to 511 tiles per axis.
+   Earlier overlapping claims are reported on CONFLICT. */
+typedef uint32_t (__stdcall *RONModBaseRequestWideBorderMorphV1Fn)(RONModBaseHookConflictV1* conflict);
 
 #endif

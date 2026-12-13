@@ -100,6 +100,7 @@ ModMetadata load_mod_metadata(const std::filesystem::path& path);
 // Legacy packages have no ModBase ID or network declaration.
 std::optional<ModMetadata> load_vanilla_mod_metadata(const std::filesystem::path& info_xml);
 RulePatch load_rule_patch(const std::filesystem::path& path, std::wstring name);
+std::string serialize_rule_patch(std::span<const RuleChange> changes);
 RuleMerge merge_rules(const std::filesystem::path& base_path, std::span<const RulePatch> patches,
                       const RuleChoices& choices = {});
 void write_immutable_content(const std::filesystem::path& path, std::string_view xml);

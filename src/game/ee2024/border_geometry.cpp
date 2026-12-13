@@ -61,6 +61,7 @@ void record_strip_vertex(safetyhook::Context& context) noexcept {
         std::uint32_t point = UINT32_MAX;
         if (high & vertex_tag) {
             const auto low = read<std::uint16_t>(context.esi, 8);
+            // Low Y moves from byte 1 to byte 2. The two high bits become bits 8 and 24.
             point = (low & 0xffu) | ((high & 1u) << 8) | ((low & 0xff00u) << 8) | ((high & 2u) << 23);
         }
         std::memcpy(reinterpret_cast<void*>(context.ecx + context.edx * sizeof(point)), &point, sizeof(point));

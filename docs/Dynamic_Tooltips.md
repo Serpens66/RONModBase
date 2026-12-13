@@ -8,7 +8,7 @@ RONModBase korrigiert die Standardvorlagen für Kapitalismus, Pyramiden und Hän
 | Pyramiden | `$NUMBER4` | `PYRAMIDS_CITY_DISCOUNT` |
 | Hängende Gärten | `$NUMBER4` | `HANGING_GARDENS_INDUSTRY_DISCOUNT` |
 
-RONModBase erkennt den vollständigen Text der ausgelieferten Vorlagen und gezielt geprüfter Varianten von Serp_besser und CBP XML only. Beim Vergleich zählen nur Unterschiede im Leerraum als gleichwertig. Ein abweichender Textwert, Zusatztext oder fehlender Eintrag geht unverändert an RoN zurück. Die Wunderhilfe wird erst nach einem Treffer kopiert. Eigene Vorlagen können die bereits von RoN befüllten Platzhalter verwenden. Das Prozentzeichen steht im Text, etwa in `$NUMBER4 %`. Die Positionsnummer gehört zum jeweiligen Tooltip. `$NUMBER4` kann bei einem anderen Gebäude einen anderen Wert enthalten.
+RONModBase bereitet die Vorlagen beim Laden der Vanilla-Sprachdateien vor. Eine vom Spiel gewählte vollständige Mod-Datei hat Vorrang. Mit `Data/help.patch.xml` oder `Data/rules_string_lookup.patch.xml` kann ein Mod einzelne Einträge liefern und die übrigen von der korrigierten Basis erben. Für Deutsch lautet der Dateiname zum Beispiel `help.patch.xml.7`. Die vorhandenen Platzhalter stehen auch in eigenen Vorlagen zur Verfügung. Das Prozentzeichen steht im Text, etwa in `$NUMBER4 %`. Die Positionsnummer gehört zum jeweiligen Tooltip. [XML-Patchformate](Additive_Mods.md#deutsch)
 
 ## Werte aus einem nativen Mod
 

@@ -5,6 +5,7 @@
 
 #define RONMODBASE_REQUEST_FAST_MOUNTAIN_PLACEMENT_V1_EXPORT "RoNModBaseRequestFastMountainPlacementV1"
 #define RONMODBASE_REQUEST_WIDE_MOUNTAIN_POINT_INDICES_V1_EXPORT "RoNModBaseRequestWideMountainPointIndicesV1"
+#define RONMODBASE_REQUEST_TERRAIN_PICKING_V1_EXPORT "RoNModBaseRequestTerrainPickingV1"
 #define RONMODBASE_REQUEST_RECTANGULAR_TERRAIN_SURFACE_V1_EXPORT "RoNModBaseRequestRectangularTerrainSurfaceV1"
 #define RONMODBASE_REQUEST_TERRAIN_TRANSITION_BUDGET_V1_EXPORT "RoNModBaseRequestTerrainTransitionBudgetV1"
 #define RONMODBASE_TERRAIN_TRANSITION_BUDGET_UNKNOWN UINT32_MAX
@@ -40,5 +41,12 @@ typedef uint32_t (__stdcall *RONModBaseRequestTerrainTransitionBudgetV1Fn)(uint3
    active render buffers before entering the native loops. This local option
    shares one hook group and reports an earlier overlapping owner on CONFLICT. */
 typedef uint32_t (__stdcall *RONModBaseRequestRectangularTerrainSurfaceV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* During prepare, request local mouse-to-terrain projection with separate
+   limits for the active world axes and checked rectangular height sampling.
+   All callers share one hook group. An overlap returns the earlier owner and
+   leaves this group unapplied. The selected coordinates still use the native
+   command format. This service does not change the supported generation sizes. */
+typedef uint32_t (__stdcall *RONModBaseRequestTerrainPickingV1Fn)(RONModBaseHookConflictV1* conflict);
 
 #endif
