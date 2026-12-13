@@ -30,7 +30,8 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
   src/core/dialog_ui.cpp src/mods/game_language.cpp
-  src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/hooks/renderer_module.cpp src/fixes/additive_mods/rules.cpp
+  src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/hooks/renderer_module.cpp
+  src/hooks/xml_path.cpp src/fixes/additive_mods/rules.cpp
   src/fixes/additive_mods/xml_combination.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp

@@ -4,6 +4,7 @@
 #include <RoNFixes/plugins.h>
 #include <RoNFixes/native_hooks.h>
 #include <RoNFixes/settings_ui.h>
+#include <RoNFixes/xml_paths.h>
 #include <windows.h>
 #include <filesystem>
 #include <memory>
@@ -23,6 +24,8 @@ public:
                   std::uintptr_t restart_mapping, std::uintptr_t artifact_mapping);
     ~NativePlugins();
     bool preparing_plugin() const noexcept;
+    std::uint32_t request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted);
+    std::uint32_t subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve);
     void queue(void* image, HookRequest hook);
     std::uint32_t try_queue_shared_group(void* image, std::span<HookRequest> hooks);
     std::uint32_t try_queue_shared(void* image, HookRequest hook, bool replace);

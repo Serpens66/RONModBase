@@ -178,12 +178,17 @@ Identity identity(const Node& node) {
     return result;
 }
 
-struct FieldChange {
-    std::wstring display;
+struct FieldValue {
     IXMLDOMElement* element;
     std::wstring attribute;
     Value original;
     Value value;
+};
+
+struct FieldChange {
+    std::wstring display;
+    FieldValue primary;
+    std::optional<FieldValue> secondary;
 };
 
 using Changes = std::map<std::wstring, FieldChange>;
@@ -193,13 +198,39 @@ Value attr_value(const Node& node, const std::wstring& attr) {
     return value == node.attrs.end() ? std::nullopt : Value{value->second};
 }
 
+bool couple_building_support(const Node& base, const Node& input, const std::wstring& key,
+                             const std::wstring& label, Changes& changes) {
+    // The engine applies each ramp amount to its paired resource. A field-wise merge could charge a third cost.
+    for (const auto* slot : {L"0", L"1"}) {
+        const auto resource = std::wstring(L"SUPPORT") + slot;
+        const auto amount = std::wstring(L"SUPPORTVALUE") + slot;
+        const auto type_node = std::ranges::find(base.children, resource, &Node::name);
+        const auto amount_node = std::ranges::find(base.children, amount, &Node::name);
+        if (type_node == base.children.end() || amount_node == base.children.end()) continue;
+        const auto type_index = type_node - base.children.begin();
+        const auto amount_index = amount_node - base.children.begin();
+        const auto type_key = key + L"/" + std::to_wstring(type_index) + L"/text()";
+        const auto amount_key = key + L"/" + std::to_wstring(amount_index) + L"/text()";
+        if (!changes.contains(type_key) && !changes.contains(amount_key)) continue;
+        if (std::ranges::count(base.children, resource, &Node::name) != 1 ||
+            std::ranges::count(base.children, amount, &Node::name) != 1) return false;
+        changes.erase(type_key);
+        changes.erase(amount_key);
+        changes.emplace(key + L"/ramp:" + slot, FieldChange{
+            label + L"/" + resource + L" + " + amount,
+            {type_node->element.get(), {}, type_node->text, input.children[type_index].text},
+            FieldValue{amount_node->element.get(), {}, amount_node->text, input.children[amount_index].text}});
+    }
+    return true;
+}
+
 bool collect_diff(const Node& base, const Node& input, const std::wstring& key, const std::wstring& label,
                   Changes& changes) {
     if (base.name != input.name || base.mixed != input.mixed ||
         base.children.size() != input.children.size()) return false;
     if (base.text != input.text) {
         if (!base.mixed.empty() || !input.mixed.empty()) return false;
-        changes.emplace(key + L"/text()", FieldChange{label, base.element.get(), {}, base.text, input.text});
+        changes.emplace(key + L"/text()", FieldChange{label, {base.element.get(), {}, base.text, input.text}, {}});
     }
     std::set<std::wstring> attr_names;
     for (const auto& [name, unused] : base.attrs) attr_names.insert(name);
@@ -210,7 +241,7 @@ bool collect_diff(const Node& base, const Node& input, const std::wstring& key, 
         if (old == value) continue;
         if (name == L"xmlns" || name.contains(L':')) return false;
         changes.emplace(key + L"/@" + name, FieldChange{label + L"/@" + name,
-            base.element.get(), name, old, value});
+            {base.element.get(), name, old, value}, {}});
     }
 
     std::map<std::wstring, std::size_t> tag_count;
@@ -238,7 +269,7 @@ bool collect_diff(const Node& base, const Node& input, const std::wstring& key, 
             (id.label.empty() ? L"" : L" [" + id.label + L"]");
         if (!collect_diff(original, changed, field_key, field_label, changes)) return false;
     }
-    return true;
+    return base.name != L"BUILDING" || couple_building_support(base, input, key, label, changes);
 }
 
 std::wstring section_label(const Node& section) {
@@ -298,8 +329,8 @@ void apply_fragment(const RulePatch& patch, const Node& base, Node& input, Chang
         const auto field_key = L"/" + std::to_wstring(base_group - base.children.begin()) +
             L"/" + std::to_wstring(base_item - base_group->children.begin()) + L"/@" + change.field.attribute;
         changes.insert_or_assign(field_key, FieldChange{L"CONSTANTS/" + change.field.element + L"/@" +
-            change.field.attribute, base_item->element.get(), change.field.attribute,
-            base_item->attrs.at(change.field.attribute), change.value});
+            change.field.attribute, {base_item->element.get(), change.field.attribute,
+            base_item->attrs.at(change.field.attribute), change.value}, {}});
         item->attrs.at(change.field.attribute) = change.value;
         set_attribute(*item->element, change.field.attribute, change.value);
     }
@@ -321,6 +352,18 @@ struct FileInput {
 
 XmlAlternative alternative(const Value& value) {
     return {value ? L"value:" + *value : L"absent", value.value_or(L""), {}, value.has_value()};
+}
+
+XmlAlternative alternative(const FieldChange& change, bool original) {
+    const auto& primary = original ? change.primary.original : change.primary.value;
+    if (!change.secondary) return alternative(primary);
+    const auto& secondary = original ? change.secondary->original : change.secondary->value;
+    auto first = alternative(primary);
+    const auto second = alternative(secondary);
+    std::wstring pair_key = L"pair:";
+    append_field(pair_key, first.key);
+    append_field(pair_key, second.key);
+    return {std::move(pair_key), first.label + L" / " + second.label, {}, true};
 }
 
 void offer(XmlConflict& conflict, XmlAlternative candidate, std::size_t source) {
@@ -372,9 +415,9 @@ void put_text(IXMLDOMDocument2& document, IXMLDOMElement& element, std::wstring_
     require(SUCCEEDED(status), "Cannot write XML text");
 }
 
-void set_value(IXMLDOMDocument2& document, const FieldChange& field, const XmlAlternative& choice) {
-    if (field.attribute.empty()) put_text(document, *field.element, choice.label);
-    else if (choice.present) set_attribute(*field.element, field.attribute, choice.label);
+void set_value(IXMLDOMDocument2& document, const FieldValue& field) {
+    if (field.attribute.empty()) put_text(document, *field.element, field.value.value_or(L""));
+    else if (field.value) set_attribute(*field.element, field.attribute, *field.value);
     else require(SUCCEEDED(field.element->removeAttribute(Bstr(field.attribute).get())),
                  "Cannot remove XML attribute");
 }
@@ -421,8 +464,8 @@ bool merge_section(const path& relative, Document& base, std::size_t index, cons
 void merge_fields(const path& relative, Document& base, const std::vector<FileInput>& inputs,
                   const XmlCombinationChoices& choices, XmlCombination& result) {
     struct Field {
-        const FieldChange& target;
         XmlConflict conflict;
+        std::map<std::wstring, const FieldChange*> candidates;
     };
     std::map<std::wstring, Field> fields;
     std::map<std::wstring, std::size_t> replaced;
@@ -434,16 +477,19 @@ void merge_fields(const path& relative, Document& base, const std::vector<FileIn
             // A whole-section choice covers the scalar edits inside it.
             const auto section = key.find(L'/', 1);
             if (section != std::wstring::npos && replaced.contains(key.substr(0, section + 1))) continue;
-            auto [entry, inserted] = fields.try_emplace(key, Field{change, {}});
-            auto& row = entry->second.conflict;
+            auto [entry, inserted] = fields.try_emplace(key);
+            auto& field = entry->second;
+            auto& row = field.conflict;
             if (inserted) {
                 auto label = change.display;
                 if (relative.filename() == L"rules.xml" && label.starts_with(L"CONSTANTS/"))
                     label.erase(0, std::wstring_view(L"CONSTANTS/").size());
                 row = {relative.generic_wstring() + L":" + key, relative, std::move(label),
-                       {alternative(change.original)}, 0, 0, false, change.original.has_value()};
+                       {alternative(change, true)}, 0, 0, false, change.primary.original.has_value()};
             }
-            offer(row, alternative(change.value), input.source);
+            auto candidate = alternative(change, false);
+            field.candidates.try_emplace(candidate.key, &change);
+            offer(row, std::move(candidate), input.source);
         }
     }
     bool changed = false;
@@ -452,7 +498,9 @@ void merge_fields(const path& relative, Document& base, const std::vector<FileIn
     for (auto& [key, field] : fields) {
         const auto selected = choose(field.conflict, choices, result);
         if (selected == 0) continue;
-        set_value(*base.document, field.target, field.conflict.alternatives[selected]);
+        const auto* change = field.candidates.at(field.conflict.alternatives[selected].key);
+        set_value(*base.document, change->primary);
+        if (change->secondary) set_value(*base.document, *change->secondary);
         changed = true;
     }
     if (changed) result.files.emplace(relative, serialize_rules(*base.document));

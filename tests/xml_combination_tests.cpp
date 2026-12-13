@@ -1,4 +1,5 @@
 #include "fixes/additive_mods/xml_combination.hpp"
+#include "hooks/xml_path.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -77,6 +78,65 @@ void verify_section_merging(const fs::path& game, const fs::path& mod_a, const f
         "Different section replacements were not resolved locally");
 }
 
+void verify_building_support_merging(const fs::path& game, const fs::path& a, const fs::path& b) {
+    const auto relative = fs::path(L"Data") / L"buildingrules.xml";
+    const auto building = [](std::string_view resource, std::string_view amount, std::string_view hits) {
+        return "<BUILDINGS><BUILDING><NAME>Barracks</NAME><SUPPORT0>" + std::string(resource) +
+            "</SUPPORT0><SUPPORTVALUE0>" + std::string(amount) + "</SUPPORTVALUE0><HITS>" +
+            std::string(hits) + "</HITS></BUILDING></BUILDINGS>";
+    };
+    write(game / relative, building("timber", "50", "120"));
+    write(a / relative, building("food", "50", "140"));
+    write(b / relative, building("timber", "20", "120"));
+    const auto combined = merge_xml_combination(game, std::array{a,b});
+    const auto& xml = combined.files.at(relative);
+    check(combined.conflicts.size() == 1 && xml.contains("<SUPPORT0>timber</SUPPORT0>") &&
+        xml.contains("<SUPPORTVALUE0>20</SUPPORTVALUE0>") && xml.contains("<HITS>140</HITS>"),
+        "Building ramp resource and amount mixed across mods");
+    const auto& conflict = combined.conflicts.front();
+    check(conflict.field.ends_with(L"SUPPORT0 + SUPPORTVALUE0") &&
+        conflict.alternatives.size() == 3 && conflict.alternatives[1].label == L"food / 50" &&
+        conflict.alternatives[2].label == L"timber / 20", "Paired ramp choices lost values or owners");
+    const XmlCombinationChoices choose_first{{conflict.key, conflict.alternatives[1].key}};
+    const auto selected = merge_xml_combination(game, std::array{a,b}, choose_first);
+    check(selected.files.at(relative).contains("<SUPPORT0>food</SUPPORT0>") &&
+        selected.files.at(relative).contains("<SUPPORTVALUE0>50</SUPPORTVALUE0>"),
+        "Explicit paired ramp choice did not restore the complete pair");
+}
+
+constexpr std::wstring_view map_path = L"mapstyles\\example.xml";
+wchar_t first_path[64] = L"C:\\a.b\\map.xml";
+bool saw_owned_path{};
+
+const wchar_t* __stdcall prefer_xml_path(const RONModBaseXmlPathEventV1* event) {
+    check(event->size == sizeof(*event) && !event->accepted_owner &&
+        std::wstring_view(event->resolved_path, event->resolved_length) == L"stock",
+        "Incorrect initial XML resolution event");
+    return std::wstring_view(event->logical_path, event->logical_length) == map_path ? first_path : nullptr;
+}
+
+const wchar_t* __stdcall fallback_xml_path(const RONModBaseXmlPathEventV1* event) {
+    if (std::wstring_view(event->logical_path, event->logical_length) == map_path) {
+        saw_owned_path = event->accepted_owner && std::string_view(event->accepted_owner) == "preferred" &&
+            std::wstring_view(event->accepted_path) == first_path;
+        // The selected path must already be copied. Later callbacks can invalidate their own or prior storage.
+        first_path[0] = L'Z';
+        return L"C:\\fallback.xml";
+    }
+    return std::wstring_view(event->logical_path, event->logical_length) == L"rules.xml"
+        ? L"C:\\rules.xml" : nullptr;
+}
+
+void verify_xml_path_resolution() {
+    rf::XmlPathDispatch dispatch;
+    check(dispatch.subscribe("preferred", prefer_xml_path) && dispatch.subscribe("fallback", fallback_xml_path) &&
+        !dispatch.subscribe("preferred", fallback_xml_path), "Unexpected XML subscriber registration");
+    check(dispatch.resolve(map_path, L"stock") == L"C:\\a.b\\map.xml" && saw_owned_path,
+        "XML subscriber priority or winner information was lost");
+    check(dispatch.resolve(L"rules.xml", L"stock") == L"C:\\rules.xml" &&
+        dispatch.resolve(L"other.xml", L"stock").empty(), "XML fallback or pass-through was lost");
+}
+
 }
 
 int wmain(int argc, wchar_t** argv) try {
@@ -146,6 +206,8 @@ int wmain(int argc, wchar_t** argv) try {
           read(output / L"info.xml").contains("Data\\rules.xml") &&
           read(output / rules_file) == without_added.files.at(rules_file), "Generated multi-file package was incomplete");
     verify_section_merging(fixture.root / L"section-game", fixture.root / L"section-a", fixture.root / L"section-b");
+    verify_building_support_merging(fixture.root / L"build-game", fixture.root / L"build-a", fixture.root / L"build-b");
+    verify_xml_path_resolution();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

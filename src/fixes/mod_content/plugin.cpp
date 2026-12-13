@@ -3,6 +3,7 @@
 #include "mods/artifact_sidecar.hpp"
 #include "mods/runtime_observation.hpp"
 #include <RoNFixes/feature_status.h>
+#include <RoNFixes/xml_paths.h>
 
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginNetworkModeV1=_RoNFixesGetPluginNetworkModeV1@4")
@@ -16,13 +17,15 @@ std::vector<HookRequest> hooks(const BuildIdentity& identity);
 
 namespace rf::additive_mods {
 ModuleCheck check(const BuildIdentity& identity);
-std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& settings_profile);
+std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& settings_profile, bool shared_xml_path);
+const wchar_t* __stdcall rules_path(const RONModBaseXmlPathEventV1* event) noexcept;
 }
 
 namespace {
 constexpr char plugin_id[] = "mod_content";
 bool observation{};
 bool additive_rules{};
+bool additive_conflict{};
 bool settings{};
 
 std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
@@ -34,13 +37,28 @@ std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
             if (result != rf::plugin_support::success) return result;
             observation = true;
         }
-        const auto rules_enabled = api.feature_enabled(api.context, "additive_mods") != 0;
+        auto rules_enabled = api.feature_enabled(api.context, "additive_mods") != 0;
         const auto settings_enabled = api.feature_enabled(api.context, "mod_settings") != 0;
+        bool shared_xml_path = false;
+        if (rules_enabled) {
+            HMODULE host_module{};
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               reinterpret_cast<LPCWSTR>(api.submit_hook), &host_module);
+            const auto subscribe = host_module ? reinterpret_cast<RONModBaseSubscribeXmlPathV1Fn>(
+                GetProcAddress(host_module, RONMODBASE_SUBSCRIBE_XML_PATH_V1_EXPORT)) : nullptr;
+            if (subscribe) {
+                const auto result = subscribe(rf::additive_mods::rules_path);
+                shared_xml_path = result == RONMODBASE_HOOK_GROUP_OK;
+                additive_conflict = result == RONMODBASE_HOOK_GROUP_CONFLICT;
+                if (!shared_xml_path && !additive_conflict) return static_cast<std::uint32_t>(rf::Status::hook_error);
+                rules_enabled = shared_xml_path;
+            }
+        }
         if (rules_enabled || settings_enabled) {
             const auto check = rf::additive_mods::check(rf::inspect_binary(api.game_exe));
             if (check.status != rf::Status::ok) return static_cast<std::uint32_t>(check.status);
             const auto plan = rf::additive_mods::hooks(rules_enabled,
-                settings_enabled ? std::filesystem::path(api.profile) : std::filesystem::path{});
+                settings_enabled ? std::filesystem::path(api.profile) : std::filesystem::path{}, shared_xml_path);
             const auto result = rf::plugin_support::submit(api, GetModuleHandleW(nullptr),
                 rules_enabled ? "additive_mods" : "mod_settings", plan);
             if (result != rf::plugin_support::success) return result;
@@ -76,7 +94,8 @@ std::uint32_t __stdcall status(const char* id) noexcept {
     const std::string_view name(id);
     if (name == "mod_observation") return observation ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "mod_settings") return settings ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
-    if (name == "additive_mods") return additive_rules ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
+    if (name == "additive_mods")
+        return additive_rules ? RF_FEATURE_ACTIVE : additive_conflict ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_OFF;
     return RF_FEATURE_UNKNOWN;
 }
 
@@ -85,6 +104,7 @@ void __stdcall abort_preparation() noexcept {
     rf::mods::abort_mod_observation();
     observation = false;
     additive_rules = false;
+    additive_conflict = false;
     settings = false;
 }
 

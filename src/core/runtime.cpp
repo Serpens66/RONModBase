@@ -112,6 +112,23 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestSharedFixV1(std::uint32_t fix) 
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestTerritoryBudgetV1(
+    std::uint32_t blocks, std::uint32_t* accepted) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_territory_budget(pending_fixes->image, blocks, accepted); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeXmlPathV1(RONModBaseResolveXmlPathV1Fn resolve) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_xml_path(pending_fixes->image, resolve); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseQueryCameraZoomOutLimitV1(std::uint32_t* level) noexcept {
     if (!level) return RONMODBASE_CAMERA_ZOOM_INVALID_ARGUMENT;
     if (!initialized.load(std::memory_order_acquire)) return RONMODBASE_CAMERA_ZOOM_NOT_READY;

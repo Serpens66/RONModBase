@@ -1,9 +1,9 @@
 #include "artifact.hpp"
 #include "context.hpp"
 #include "core/module.hpp"
+#include "hooks/preserve_thread_state.hpp"
 #include "mods/runtime_observation.hpp"
 #include <cstddef>
-#include <intrin.h>
 #include <iterator>
 #include <string_view>
 
@@ -14,14 +14,6 @@ constexpr std::uint32_t xml_loaded = 0x627e08;
 constexpr std::uint32_t bhs_read = 0x5bbfe0;
 constexpr std::uint32_t tga_decoded = 0x112d3f;
 constexpr std::uint32_t scenario_read = 0x5b1622;
-
-class PreserveThreadState {
-    alignas(16) unsigned char floating_[512];
-    const DWORD last_error_;
-public:
-    PreserveThreadState() noexcept : last_error_(GetLastError()) { _fxsave(floating_); }
-    ~PreserveThreadState() noexcept { SetLastError(last_error_); _fxrstor(floating_); }
-};
 
 // Read by the game's own string routines at both source paths. An owned
 // string's first pointer addresses StringGuts; its first field is the text.

@@ -6,6 +6,8 @@ EXPORTS
     RoNModBaseRequestCameraZoomOutLimitV1=_RoNModBaseRequestCameraZoomOutLimitV1@4
     RoNModBaseQueryCameraZoomOutLimitV1=_RoNModBaseQueryCameraZoomOutLimitV1@4
     RoNModBaseRequestSharedFixV1=_RoNModBaseRequestSharedFixV1@4
+    RoNModBaseRequestTerritoryBudgetV1=_RoNModBaseRequestTerritoryBudgetV1@8
+    RoNModBaseSubscribeXmlPathV1=_RoNModBaseSubscribeXmlPathV1@4
     RoNFixesReadModEventV1=_RoNFixesReadModEventV1@16
     RoNModBaseGetGameLanguageV1=_RoNModBaseGetGameLanguageV1@0
     RoNModBaseGetDialogStyleV1=_RoNModBaseGetDialogStyleV1@0

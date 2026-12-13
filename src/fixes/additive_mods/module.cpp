@@ -7,6 +7,7 @@
 #include "mods/workshop_strings.hpp"
 #include "rules.hpp"
 #include "xml_combination.hpp"
+#include <RoNFixes/xml_paths.h>
 
 #include <MsXml6.h>
 #include <array>
@@ -116,6 +117,7 @@ struct PreparedRules {
     fs::path file;
     bool owns_directory{};
     bool load_reported{};
+    bool conflict_reported{};
     bool observation_bound{};
     std::uint32_t size{};
     // Native String holds a refcounted copy. Keep the disk snapshot available
@@ -342,21 +344,28 @@ void __fastcall unload_mod(void* game_mod, void*) {
     if (prepared && (!game || field<void*>(game, game_current_package) != prepared->package)) prepared.reset();
 }
 
-void redirect_rules(safetyhook::Context& context) {
-    if (!prepared) return;
+bool applies_rules_path(std::wstring_view name) {
+    if (!prepared) return false;
     const auto game = *at<void**>(game_pointer);
     if (!game || field<void*>(game, game_current_package) != prepared->package ||
-        !field<const std::uint8_t>(prepared->package, package_active)) return;
-    const auto source = field<void*>(reinterpret_cast<void*>(context.ebp), 0xc);
-    const auto name = native_text(source);
-    if (!equal_name(name, L"rules.xml") && !equal_name(name, L"data\\rules.xml") && !equal_name(name, L"data/rules.xml")) return;
-    // EDI is the native XML filename String after prepend_content_dir and
-    // before the loader tests locale suffixes and opens the file.
-    prepared->native_path->assign_to(reinterpret_cast<void*>(context.edi));
+        !field<const std::uint8_t>(prepared->package, package_active)) return false;
+    return equal_name(name, L"rules.xml") || equal_name(name, L"data\\rules.xml") ||
+           equal_name(name, L"data/rules.xml");
+}
+
+void report_rules_path() {
     if (!prepared->load_reported) {
         prepared->load_reported = true;
         runtime_event("additive_mods: redirected native rules.xml to prepared Solo snapshot");
     }
+}
+
+void redirect_rules(safetyhook::Context& context) {
+    if (!prepared) return;
+    const auto source = field<void*>(reinterpret_cast<void*>(context.ebp), 0xc);
+    if (!applies_rules_path(native_text(source))) return;
+    prepared->native_path->assign_to(reinterpret_cast<void*>(context.edi));
+    report_rules_path();
 }
 
 struct ComRelease {
@@ -610,7 +619,21 @@ ModuleCheck check(const BuildIdentity& identity) {
     return {Status::ok, "Solo additive rule mods and Workshop mod details"};
 }
 
-std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& profile) {
+const wchar_t* __stdcall rules_path(const RONModBaseXmlPathEventV1* event) noexcept {
+    if (!applies_rules_path({event->logical_path, event->logical_length})) return nullptr;
+    if (event->accepted_owner) {
+        if (!prepared->conflict_reported) {
+            prepared->conflict_reported = true;
+            try { runtime_event(std::string("additive_mods: rules.xml already redirected by ") + event->accepted_owner); }
+            catch (...) {}
+        }
+        return nullptr;
+    }
+    report_rules_path();
+    return prepared->file.c_str();
+}
+
+std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& profile, bool shared_xml_path) {
     base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     show_rules_buttons = with_rules;
     settings_profile = profile;
@@ -628,9 +651,10 @@ std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& pro
             reinterpret_cast<void*>(load_mod), &original_load_mod},
         {"additive_mod_unload", 0x1a98b0, {0x55,0x8b,0xec,0x64,0xa1,0x00,0x00,0x00,0x00}, HookKind::inline_hook,
             reinterpret_cast<void*>(unload_mod), &original_unload_mod},
-        {"additive_rules_filename", 0x627c8a, {0xc6,0x45,0xfc,0x00,0x8d,0x4d,0xd4}, HookKind::mid_hook,
-            reinterpret_cast<void*>(redirect_rules)},
     };
+    if (with_rules && !shared_xml_path)
+        plan.push_back({"additive_rules_filename", 0x627c8a, {0xc6,0x45,0xfc,0x00,0x8d,0x4d,0xd4},
+            HookKind::mid_hook, reinterpret_cast<void*>(redirect_rules)});
     plan.push_back({"additive_mod_manager_buttons", 0x2acb80, {0x55,0x8b,0xec,0x56,0x8b,0xf1}, HookKind::inline_hook,
         reinterpret_cast<void*>(pane_init), &original_pane_init});
     plan.push_back({"additive_mod_manager_click", 0x2ac620, {0x55,0x8b,0xec,0x83,0xe4,0xf8}, HookKind::inline_hook,

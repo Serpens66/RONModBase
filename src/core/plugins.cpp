@@ -8,6 +8,8 @@
 #include "hooks/manager.hpp"
 #include "hooks/context_dispatch.hpp"
 #include "hooks/renderer_module.hpp"
+#include "game/ee2024/territory_budget.hpp"
+#include "hooks/xml_path.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <psapi.h>
 #include <atomic>
@@ -118,6 +120,7 @@ struct NativePlugins::State {
         std::set<std::string_view, std::less<>> required_features;
         bool networked{};
         std::uint32_t workshop_package{};
+        std::uint32_t territory_budget{};
         HMODULE library{};
         const RoNFixesPluginV1* descriptor{};
         const RONModBaseSettingsEditorV1* settings_editor{};
@@ -142,6 +145,9 @@ struct NativePlugins::State {
     std::mutex late_mutex;
     ContextDispatch contexts;
     RendererModuleDispatch renderer_modules;
+    XmlPathDispatch xml_paths;
+    bool xml_path_queued{};
+    std::uint32_t territory_budget{};
     std::atomic<bool> running{};
 
     ~State() {
@@ -365,6 +371,9 @@ struct NativePlugins::State {
                 plugin.configuration.push_back('\n');
             }
             plugin.configuration.append(plugin.settings_configuration);
+            if (plugin.territory_budget)
+                plugin.configuration.append("engine:territory_update_budget=" +
+                    std::to_string(plugin.territory_budget) + "\n");
             plugin.networked = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED ||
                 !plugin.configuration.empty();
         }
@@ -424,6 +433,35 @@ bool NativePlugins::preparing_plugin() const noexcept {
     return std::ranges::any_of(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
 }
 
+std::uint32_t NativePlugins::request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted) {
+    if (!blocks || blocks >= INT32_MAX) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& budget = state_->territory_budget;
+    if (!budget) {
+        auto plans = territory_budget::plans(blocks);
+        const auto result = try_queue_shared_group(image, plans);
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            if (result == RONMODBASE_HOOK_GROUP_CONFLICT && accepted) *accepted = 0;
+            return result;
+        }
+        budget = blocks;
+        try { runtime_event(std::format("Territory update budget: {} blocks ({})", budget, (*current)->id)); }
+        catch (...) {}
+    }
+
+    if (accepted) *accepted = budget;
+    if (budget != blocks) {
+        try { runtime_event(std::format("{} requested {} territory blocks; {} already reserved",
+                                        (*current)->id, blocks, budget)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->territory_budget = budget;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
 std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookRequest> hooks) {
     auto& target = state_->image_for(image);
     for (std::size_t index = 0; index < hooks.size(); ++index) {
@@ -440,6 +478,20 @@ std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookR
     target.plans.reserve(target.plans.size() + hooks.size());
     for (auto& hook : hooks) target.plans.push_back(std::move(hook));
     return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve) {
+    if (!resolve) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!state_->xml_path_queued) {
+        auto plan = XmlPathDispatch::plan();
+        const auto result = try_queue_shared_group(image, std::span(&plan, 1));
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->xml_path_queued = true;
+    }
+    return state_->xml_paths.subscribe((*current)->id, resolve)
+        ? RONMODBASE_HOOK_GROUP_OK : RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
 std::uint32_t NativePlugins::try_queue_shared(void* image, HookRequest hook, bool replace) {
@@ -669,6 +721,7 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
 }
 
 void NativePlugins::start(Log& log) {
+    state_->xml_paths.attach();
     for (auto& target : state_->images) target.manager->prepare("startup plugins", target.plans);
     for (auto& target : state_->images) {
         target.manager->activate();

@@ -84,6 +84,8 @@ static int before_bootstrap(const wchar_t* probe_path) {
         GetProcAddress(probe, RONMODBASE_QUERY_CAMERA_ZOOM_OUT_LIMIT_V1_EXPORT));
     const auto shared_fix = reinterpret_cast<RONModBaseRequestSharedFixV1Fn>(
         GetProcAddress(probe, RONMODBASE_REQUEST_SHARED_FIX_V1_EXPORT));
+    const auto territory = reinterpret_cast<RONModBaseRequestTerritoryBudgetV1Fn>(
+        GetProcAddress(probe, RONMODBASE_REQUEST_TERRITORY_BUDGET_V1_EXPORT));
     const auto game_language = reinterpret_cast<RoNModBaseGetGameLanguageV1Fn>(
         GetProcAddress(probe, RONMODBASE_GET_GAME_LANGUAGE_V1_EXPORT));
     const auto theme = reinterpret_cast<RONModBaseGetDialogStyleV1Fn>(
@@ -121,6 +123,7 @@ static int before_bootstrap(const wchar_t* probe_path) {
         && camera_query(nullptr) == RONMODBASE_CAMERA_ZOOM_INVALID_ARGUMENT
         && shared_fix && shared_fix(RONMODBASE_FIX_UNSIGNED_COMMAND_UID) == RONMODBASE_HOOK_GROUP_UNAVAILABLE
         && shared_fix(0) == RONMODBASE_HOOK_GROUP_REFUSED
+        && territory && territory(2048, &untouched) == RONMODBASE_HOOK_GROUP_UNAVAILABLE && untouched == 99
         && !RoNFixesExample_HasFartherZoom(probe)
         && initialized && initialized(nullptr) == 10
         && expect_status(query, "farther_zoom", RF_FEATURE_NOT_READY);

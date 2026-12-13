@@ -2,6 +2,7 @@
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/command_uid.hpp"
 #include "game/ee2024/mining_cache.hpp"
+#include "game/ee2024/territory_budget.hpp"
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -78,7 +79,23 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto& plan : mining)
             require(std::equal(plan.expected.begin(), plan.expected.end(), image.get() + plan.rva),
                     "Rollback must restore both mining instructions");
-        std::cout << "PASS: command UID and mining groups, relocated guard, and rollback\n";
+        const auto territory = rf::territory_budget::plans(2048);
+        require(territory.size() == 2, "Both territory budget comparisons are required");
+        manager.install("shared territory budget", territory);
+        require(manager.count() == 2 && manager.recheck() == 0, "Both territory guards must be installed intact");
+        for (const auto& plan : territory) {
+            std::uint32_t budget_operand{};
+            const auto* site = image.get() + plan.rva;
+            const auto prefix = plan.expected.size() - sizeof(budget_operand);
+            std::memcpy(&budget_operand, site + prefix, sizeof(budget_operand));
+            require(budget_operand == 2048 && std::equal(plan.expected.begin(), plan.expected.begin() + prefix, site),
+                    "Both territory instructions must preserve their opcode and share the new budget");
+        }
+        require(manager.remove("shared territory budget"), "Could not roll back territory patch");
+        for (const auto& plan : territory)
+            require(std::equal(plan.expected.begin(), plan.expected.end(), image.get() + plan.rva),
+                    "Rollback must restore both territory instructions");
+        std::cout << "PASS: command UID, mining and territory groups, relocated guard, and rollback\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
