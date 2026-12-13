@@ -29,12 +29,18 @@ FetchContent_GetProperties(Zydis SOURCE_DIR ronmodbase_zydis_source)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
-  src/core/dialog_ui.cpp src/mods/game_language.cpp
+  src/core/dialog_ui.cpp src/mods/game_language.cpp src/mods/tooltip_game.cpp src/mods/tooltip_values.cpp
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/hooks/renderer_module.cpp
   src/hooks/xml_path.cpp src/hooks/city_capture.cpp src/hooks/buildings.cpp src/hooks/economy.cpp src/hooks/simulation.cpp
   src/hooks/simulation_state.cpp
   src/hooks/river_search.cpp
   src/game/ee2024/minimap_mountains.cpp
+  src/game/ee2024/mountain_placement.cpp src/game/ee2024/terrain_transition_budget.cpp
+  src/game/ee2024/terrain_surface.cpp
+  src/game/ee2024/border_cache.cpp
+  src/game/ee2024/border_cleanup.cpp
+  src/game/ee2024/border_geometry.cpp
+  src/game/ee2024/mountain_point_indices.cpp
   src/fixes/additive_mods/rules.cpp
   src/fixes/additive_mods/xml_combination.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
@@ -123,6 +129,9 @@ set(RONMODBASE_PYTHON "" CACHE FILEPATH "Optional Python interpreter for launche
 option(RONMODBASE_INSTALL_SYMBOLS "Install debugging PDBs" OFF)
 
 if(BUILD_TESTING)
+  add_executable(TooltipValuesTests tests/tooltip_values_tests.cpp)
+  target_link_libraries(TooltipValuesTests PRIVATE RONModBase::SDK)
+  add_test(NAME tooltip_values COMMAND TooltipValuesTests)
   add_executable(ModSettingsTests tests/mod_settings_tests.cpp)
   target_link_libraries(ModSettingsTests PRIVATE RONModBase::SDK)
   add_test(NAME mod_settings_model COMMAND ModSettingsTests)

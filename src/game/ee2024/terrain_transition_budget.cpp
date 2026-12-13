@@ -31,7 +31,9 @@ bool patch_fits(const void* terrain, const void* coord, std::int32_t limit) noex
 
     // Each bucket contains one Vert3Array per base texture. The count is in vertices.
     const auto vertices = field<const void*>(buckets, bucket * sizeof(void*));
-    return vertices && field<std::int32_t>(vertices, texture * 0x1c + 4) <= limit;
+    if (!vertices) return false;
+    const auto count = field<std::int32_t>(vertices, texture * 0x1c + 4);
+    return count >= 0 && count <= limit;
 }
 
 void __fastcall add_patch_hook(void* terrain, void*, const void* coord, int lod) {

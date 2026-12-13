@@ -6,6 +6,7 @@
 namespace rf::game_language {
 
 std::vector<HookRequest> hooks(bool patch_workshop_help);
+const char* active() noexcept;
 
 inline std::string_view active_or_english() noexcept {
     const auto host = GetModuleHandleW(L"RONModBase.dll");

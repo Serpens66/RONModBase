@@ -5,6 +5,7 @@
 #include <RoNFixes/native_hooks.h>
 #include <RoNFixes/settings_ui.h>
 #include <RoNFixes/xml_paths.h>
+#include <RoNFixes/tooltip_values.h>
 #include <RoNFixes/city_capture.h>
 #include <RoNFixes/buildings.h>
 #include <RoNFixes/economy.h>
@@ -13,6 +14,7 @@
 #include <RoNFixes/random_ranges.h>
 #include <RoNFixes/territory_border.h>
 #include <RoNFixes/minimap_terrain.h>
+#include <RoNFixes/terrain.h>
 #include <windows.h>
 #include <filesystem>
 #include <memory>
@@ -20,6 +22,7 @@
 
 namespace rf {
 class Log;
+class TooltipValues;
 struct HookRequest;
 struct WorkshopPlan;
 
@@ -33,12 +36,23 @@ public:
                   std::uintptr_t restart_mapping, std::uintptr_t artifact_mapping);
     ~NativePlugins();
     bool preparing_plugin() const noexcept;
+    std::uint32_t register_tooltip_value(const RONModBaseTooltipValueRegistrationV1* registration,
+                                         RONModBaseTooltipValueResultV1* result);
+    const TooltipValues& tooltip_values() const noexcept;
     std::uint32_t request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted);
     std::uint32_t request_river_search_budget(void* image, std::uint32_t budget, RONModBaseRiverSearchClaimV1* claim);
     std::uint32_t request_integer_random_mapping(void* image, std::uint32_t mapping, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_territory_border_opacity(void* image, std::uint32_t opacity,
                                                   RONModBaseTerritoryBorderOpacityClaimV1* claim);
+    std::uint32_t request_wide_border_cleanup(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_wide_border_cache(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_wide_border_geometry(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_mountain_style(void* image, std::uint32_t style, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_fast_mountain_placement(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_wide_mountain_point_indices(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_rectangular_terrain_surface(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_terrain_transition_budget(void* image, std::uint32_t limit,
+                                                    RONModBaseTerrainTransitionBudgetClaimV1* claim);
     std::uint32_t subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve);
     std::uint32_t claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
                                   RONModBaseXmlPathConflictV1* conflict);

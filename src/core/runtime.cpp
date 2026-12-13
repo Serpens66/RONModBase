@@ -9,6 +9,7 @@
 #include "game/ee2024/mining_cache.hpp"
 #include "game/ee2024/region_lookup.hpp"
 #include "mods/game_language.hpp"
+#include "mods/tooltip_game.hpp"
 #include "hooks/context_dispatch.hpp"
 #include "hooks/city_capture.hpp"
 #include "hooks/buildings.hpp"
@@ -159,6 +160,16 @@ extern "C" std::uint32_t WINAPI RoNModBaseClaimXmlPathsV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterTooltipValueV1(
+    const RONModBaseTooltipValueRegistrationV1* registration, RONModBaseTooltipValueResultV1* result) noexcept {
+    if (result) *result = {};
+    if (!pending_fixes) return RONMODBASE_TOOLTIP_VALUE_UNAVAILABLE;
+    try { return pending_fixes->plugins.register_tooltip_value(registration, result); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_TOOLTIP_VALUE_UNAVAILABLE;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCityCaptureV1(
     const RONModBaseCityCaptureSubscriberV1* subscription) noexcept {
     if (!subscription) return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -286,10 +297,67 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestTerritoryBorderOpacityV1(std::u
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestWideBorderCleanupV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_wide_border_cleanup(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestWideBorderCacheV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_wide_border_cache(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestWideBorderGeometryV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_wide_border_geometry(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapMountainStyleV1(std::uint32_t style,
     RONModBaseHookConflictV1* conflict) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.request_minimap_mountain_style(pending_fixes->image, style, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestFastMountainPlacementV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_fast_mountain_placement(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestWideMountainPointIndicesV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_wide_mountain_point_indices(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestRectangularTerrainSurfaceV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_rectangular_terrain_surface(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestTerrainTransitionBudgetV1(std::uint32_t limit,
+    RONModBaseTerrainTransitionBudgetClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_terrain_transition_budget(pending_fixes->image, limit, claim); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -398,6 +466,8 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         for (auto& hook : rf::game_language::hooks(config.enabled("additive_mods") ||
                                                    config.enabled("mod_settings")))
             plugins->queue(host, std::move(hook));
+        for (auto& hook : rf::tooltip_game::hooks(reinterpret_cast<std::uintptr_t>(host)))
+            plugins->queue(host, std::move(hook));
 #endif
         rf::Handle workshop_channel(with_workshop ? reinterpret_cast<HANDLE>(request.workshop_mapping) : nullptr);
         std::unique_ptr<const rf::WorkshopPlan, decltype(&UnmapViewOfFile)> workshop(
@@ -448,6 +518,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             plugins->find_export("mod_content", "RoNFixesPluginReadModEventV1"));
         plugins->retain();
         active_plugins = plugins.release();
+        if constexpr (!fixture) rf::tooltip_game::publish(active_plugins->tooltip_values());
         published_features = std::move(features);
         camera_zoom_level = requested_camera_zoom;
         initialized.store(true, std::memory_order_release);

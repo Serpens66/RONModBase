@@ -3,6 +3,7 @@
 #include "game/ee2024/command_uid.hpp"
 #include "game/ee2024/minimap_mountains.hpp"
 #include "game/ee2024/mining_cache.hpp"
+#include "game/ee2024/mountain_placement.hpp"
 #include "game/ee2024/random_ranges.hpp"
 #include "game/ee2024/region_lookup.hpp"
 #include "game/ee2024/territory_border.hpp"
@@ -102,6 +103,71 @@ void verify_minimap_mountains(rf::HookManager& manager, std::uint8_t* image) {
             "The minimap must pass mountain feature zero and retain a native call return address");
     require(manager.remove("shared flat minimap mountains") &&
             std::equal(plan.expected.begin(), plan.expected.end(), site), "Minimap rollback changed native bytes");
+}
+
+void verify_native_guard(rf::HookManager& manager, const std::uint8_t* image) {
+    constexpr std::uint32_t rva = 0x6cff0;
+    const rf::HookRequest guard{"distance dependency", rva, {0x56, 0x8b, 0xf2}, rf::HookKind::guard};
+    const rf::HookRequest overlap{"competing write", rva + 1, {0x8b, 0xf2}, rf::HookKind::bytes, nullptr,
+                                  nullptr, {}, {}, {0x90, 0x90}};
+    manager.install("guard only", std::span(&guard, 1));
+    const auto ranges = manager.overlapping(rva + 1, 1);
+    require(ranges.size() == 1 && ranges.front().kind == rf::HookKind::guard && ranges.front().displaced == 0 &&
+            manager.recheck() == 0, "A guarded dependency must be held without a write");
+    bool refused{};
+    try { manager.install_additional("overlapping write", std::span(&overlap, 1)); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && manager.remove("guard only") &&
+            std::equal(guard.expected.begin(), guard.expected.end(), image + rva),
+            "The guarded dependency must block overlapping writes and release without restoring bytes");
+}
+
+void verify_mountain_prefilter() {
+    std::array<std::byte, 0xb8> world{};
+    std::array<std::byte, 0x7c> range{};
+    std::array<std::byte, 0x10> vtable{};
+    std::array<std::byte, 0x20> frame{};
+    std::array start_x{18, 19};
+    std::array start_y{15, 15};
+    std::array offset_x{2, 2};
+    std::array offset_y{1, 1};
+    const auto array = [](void* data, std::size_t offset, std::span<int> values) {
+        write(data, offset + 4, static_cast<int>(values.size()));
+        write(data, offset + 8, static_cast<int>(values.size()));
+        write(data, offset + 0x10, values.data());
+    };
+    array(world.data(), 0x80, start_x);
+    array(world.data(), 0x9c, start_y);
+    array(range.data(), 0x40, offset_x);
+    array(range.data(), 0x5c, offset_y);
+    write(world.data(), 0x18, 100);
+    write(world.data(), 0x1c, 100);
+    write(range.data(), 4, vtable.data());
+    write(frame.data(), 0x0c, 40);
+    write(frame.data(), 0x10, 15);
+    write(frame.data(), 0x14, 15);
+    write(frame.data(), 0x18, world.data() + 0x80);
+    write(frame.data(), 0x1c, world.data() + 0x9c);
+    const auto skips = [&] {
+        safetyhook::Context context{};
+        context.ebp = reinterpret_cast<std::uintptr_t>(frame.data());
+        context.esi = reinterpret_cast<std::uintptr_t>(range.data());
+        rf::mountain_placement::check(context, reinterpret_cast<std::uintptr_t>(world.data()), 1);
+        return context.eip == 1;
+    };
+    require(skips(), "Both start tiles meet the inclusive shortcut threshold");
+    start_x[1] = 20;
+    require(!skips(), "A single start tile below the threshold needs the native check");
+    start_x[1] = -1;
+    require(!skips(), "An out-of-map start must stay on the native path");
+    start_x[1] = 19;
+    offset_x[1] = std::numeric_limits<int>::min();
+    require(!skips(), "An extreme offset must not wrap into an accepted shortcut");
+    array(world.data(), 0x80, {});
+    array(world.data(), 0x9c, {});
+    require(skips(), "No start locations require no distance check");
+    write(world.data(), 0x18, 496);
+    require(!skips(), "An unaudited world dimension must stay on the native path");
 }
 
 void verify_region_lookup(rf::HookManager& manager, std::uint8_t* image) {
@@ -274,6 +340,8 @@ int wmain(int argc, wchar_t** argv) {
         verify_integer_random_mapping(manager, image.get());
         verify_territory_border_opacity(manager, image.get());
         verify_minimap_mountains(manager, image.get());
+        verify_native_guard(manager, image.get());
+        verify_mountain_prefilter();
         std::cout << "PASS: shared gameplay and terrain rendering plans, relocated guards, and rollback\n";
         return 0;
     } catch (const std::exception& error) {

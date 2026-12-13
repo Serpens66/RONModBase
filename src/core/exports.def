@@ -9,6 +9,7 @@ EXPORTS
     RoNModBaseRequestTerritoryBudgetV1=_RoNModBaseRequestTerritoryBudgetV1@8
     RoNModBaseSubscribeXmlPathV1=_RoNModBaseSubscribeXmlPathV1@4
     RoNModBaseClaimXmlPathsV1=_RoNModBaseClaimXmlPathsV1@12
+    RoNModBaseRegisterTooltipValueV1=_RoNModBaseRegisterTooltipValueV1@8
     RoNModBaseSubscribeCityCaptureV1=_RoNModBaseSubscribeCityCaptureV1@4
     RoNModBaseQueryBuildingRoomV1=_RoNModBaseQueryBuildingRoomV1@4
     RoNModBaseSubscribeBuildingCompletedV1=_RoNModBaseSubscribeBuildingCompletedV1@4
@@ -23,7 +24,14 @@ EXPORTS
     RoNModBaseReadRiverSearchStatsV1=_RoNModBaseReadRiverSearchStatsV1@4
     RoNModBaseRequestIntegerRandomMappingV1=_RoNModBaseRequestIntegerRandomMappingV1@8
     RoNModBaseRequestTerritoryBorderOpacityV1=_RoNModBaseRequestTerritoryBorderOpacityV1@8
+    RoNModBaseRequestWideBorderCleanupV1=_RoNModBaseRequestWideBorderCleanupV1@4
+    RoNModBaseRequestWideBorderCacheV1=_RoNModBaseRequestWideBorderCacheV1@4
+    RoNModBaseRequestWideBorderGeometryV1=_RoNModBaseRequestWideBorderGeometryV1@4
     RoNModBaseRequestMinimapMountainStyleV1=_RoNModBaseRequestMinimapMountainStyleV1@8
+    RoNModBaseRequestFastMountainPlacementV1=_RoNModBaseRequestFastMountainPlacementV1@4
+    RoNModBaseRequestWideMountainPointIndicesV1=_RoNModBaseRequestWideMountainPointIndicesV1@4
+    RoNModBaseRequestRectangularTerrainSurfaceV1=_RoNModBaseRequestRectangularTerrainSurfaceV1@4
+    RoNModBaseRequestTerrainTransitionBudgetV1=_RoNModBaseRequestTerrainTransitionBudgetV1@8
     RoNFixesReadModEventV1=_RoNFixesReadModEventV1@16
     RoNModBaseGetGameLanguageV1=_RoNModBaseGetGameLanguageV1@0
     RoNModBaseGetDialogStyleV1=_RoNModBaseGetDialogStyleV1@0
