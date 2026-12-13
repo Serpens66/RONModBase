@@ -47,6 +47,11 @@ bool equal_path(std::wstring_view first, std::wstring_view second) noexcept {
         second.data(), static_cast<int>(second.size()), TRUE) == CSTR_EQUAL;
 }
 
+const fs::path& game_install_path() {
+    static const auto game = fs::path(module_path()).parent_path();
+    return game;
+}
+
 fs::path selected_package(std::uintptr_t base, const fs::path& game) {
     // Use the same selection routine as GameMod::load and GameMod::unload.
     using ActiveMod = const std::byte*(__thiscall*)(void*);
@@ -134,7 +139,7 @@ void overlay(safetyhook::Context& context) noexcept {
         const auto suffix = std::wstring_view(filename).substr(extension + 4);
         if (!suffix.empty() && suffix != L".7" && suffix != L".10" && suffix != L".12" && suffix != L".16") return;
 
-        static const auto game = fs::path(module_path()).parent_path();
+        const auto& game = game_install_path();
         const auto input = fs::path(name);
         const auto final_path = (input.is_absolute() ? input : game / input).lexically_normal();
         const auto relative = final_path.lexically_relative(game);
@@ -157,7 +162,7 @@ void overlay(safetyhook::Context& context) noexcept {
 
         if (!relative.has_parent_path() || !additive_mods::valid_xml_combination_path(relative)) return;
         const auto text_file = tooltip_xml::classify(filename);
-        const bool presentation = text_file && equal_path(relative.parent_path().native(), L"data");
+        const bool presentation = additive_mods::is_presentation_xml_path(relative);
         const auto package = selected_package(image, game);
         fs::path patch;
         if (!package.empty()) {
@@ -181,15 +186,15 @@ void overlay(safetyhook::Context& context) noexcept {
             if (fs::is_regular_file(candidate) && fs::is_regular_file(package / L"info.xml"))
                 patch = candidate;
         }
-        if (patch.empty() && !presentation) return;
+        if (patch.empty() && !(presentation && text_file)) return;
         if (!fs::is_regular_file(final_path)) return;
 
         const auto started = std::chrono::steady_clock::now();
         std::string xml;
-        if (presentation && !text_file->patch) {
+        if (presentation && text_file && !text_file->patch) {
             xml = tooltip_xml::prepare(final_path, patch, text_file->kind);
         } else {
-            if (patch.empty() || !permits_gameplay_patch(package)) return;
+            if (patch.empty() || (!presentation && !permits_gameplay_patch(package))) return;
             if (equal_path(relative.parent_path().native(), L"data") && equal_path(relative.filename().native(), L"rules.xml")) {
                 const std::array patches{additive_mods::load_rule_patch(patch, patch.parent_path().parent_path().filename().wstring())};
                 xml = additive_mods::merge_rules(final_path, patches).xml;
@@ -238,6 +243,10 @@ void exact_filename(safetyhook::Context& context) noexcept {
         context.eax = 0;
     }
 }
+}
+
+std::filesystem::path active_xml_package() {
+    return selected_package(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)), game_install_path());
 }
 
 XmlPathDispatch::~XmlPathDispatch() {

@@ -20,6 +20,8 @@ EXPORTS
     RoNModBaseSubscribeSimulationFrameV1=_RoNModBaseSubscribeSimulationFrameV1@4
     RoNModBaseSubscribeSimulationRulesV1=_RoNModBaseSubscribeSimulationRulesV1@8
     RoNModBaseReadTerritorySnapshotV1=_RoNModBaseReadTerritorySnapshotV1@24
+    RoNModBaseRequestPathTreeCacheV1=_RoNModBaseRequestPathTreeCacheV1@4
+    RoNModBaseReadPathTreeCacheStatsV1=_RoNModBaseReadPathTreeCacheStatsV1@4
     RoNModBaseRequestPathSearchBudgetV1=_RoNModBaseRequestPathSearchBudgetV1@12
     RoNModBaseRequestRiverSearchBudgetV1=_RoNModBaseRequestRiverSearchBudgetV1@8
     RoNModBaseRequestWorldCoordinateCapacityV1=_RoNModBaseRequestWorldCoordinateCapacityV1@8
@@ -31,6 +33,7 @@ EXPORTS
     RoNModBaseRequestWideBorderCacheV1=_RoNModBaseRequestWideBorderCacheV1@4
     RoNModBaseRequestWideBorderMorphV1=_RoNModBaseRequestWideBorderMorphV1@4
     RoNModBaseRequestWideBorderGeometryV1=_RoNModBaseRequestWideBorderGeometryV1@4
+    RoNModBaseRequestMinimapDragCenterV1=_RoNModBaseRequestMinimapDragCenterV1@4
     RoNModBaseRequestMinimapMountainStyleV1=_RoNModBaseRequestMinimapMountainStyleV1@8
     RoNModBaseRequestFastMountainPlacementV1=_RoNModBaseRequestFastMountainPlacementV1@4
     RoNModBaseRequestWideMountainPointIndicesV1=_RoNModBaseRequestWideMountainPointIndicesV1@4

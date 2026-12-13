@@ -3,6 +3,7 @@
 #include "module.hpp"
 #include "platform.hpp"
 #include "plugins.hpp"
+#include "game/ee2024/path_tree_cache.hpp"
 #include "workshop_plan.hpp"
 #include "game/ee2024/camera_zoom.hpp"
 #include "game/ee2024/command_uid.hpp"
@@ -267,6 +268,19 @@ extern "C" std::uint32_t WINAPI RoNModBaseReadTerritorySnapshotV1(RONModBaseTerr
     return rf::SimulationDispatch::read_territory(cells, cell_capacity, cell_count, cities, city_capacity, city_count);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestPathTreeCacheV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_path_tree_cache(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadPathTreeCacheStatsV1(RONModBasePathTreeCacheStatsV1* stats) noexcept {
+    if (!stats || !initialized.load(std::memory_order_acquire)) return 0;
+    return rf::PathTreeCache::read_stats(*stats);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRequestPathSearchBudgetV1(std::uint32_t block, std::uint32_t tile,
                                                                     RONModBasePathSearchBudgetClaimV1* claim) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
@@ -351,6 +365,14 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestWideBorderMorphV1(RONModBaseHoo
 extern "C" std::uint32_t WINAPI RoNModBaseRequestWideBorderGeometryV1(RONModBaseHookConflictV1* conflict) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.request_wide_border_geometry(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapDragCenterV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_minimap_drag_center(pending_fixes->image, conflict); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;

@@ -7,6 +7,8 @@
 #include <map>
 
 namespace rf {
+std::filesystem::path active_xml_package();
+
 class XmlPathDispatch {
     struct Subscriber {
         std::string owner;

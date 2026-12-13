@@ -12,6 +12,7 @@
 #include <RoNFixes/simulation.h>
 #include <RoNFixes/river_search.h>
 #include <RoNFixes/path_search_budget.h>
+#include <RoNFixes/path_tree_cache.h>
 #include <RoNFixes/random_ranges.h>
 #include <RoNFixes/territory_border.h>
 #include <RoNFixes/minimap_terrain.h>
@@ -44,6 +45,7 @@ public:
                                                     RONModBaseHookConflictV1* conflict);
     std::uint32_t request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted);
     std::uint32_t request_river_search_budget(void* image, std::uint32_t budget, RONModBaseRiverSearchClaimV1* claim);
+    std::uint32_t request_path_tree_cache(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_path_search_budget(void* image, std::uint32_t block, std::uint32_t tile,
                                             RONModBasePathSearchBudgetClaimV1* claim);
     std::uint32_t request_integer_random_mapping(void* image, std::uint32_t mapping, RONModBaseHookConflictV1* conflict);
@@ -53,6 +55,7 @@ public:
     std::uint32_t request_wide_border_cache(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_wide_border_morph(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_wide_border_geometry(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_minimap_drag_center(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_mountain_style(void* image, std::uint32_t style, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_fast_mountain_placement(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_wide_mountain_point_indices(void* image, RONModBaseHookConflictV1* conflict);

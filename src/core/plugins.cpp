@@ -18,7 +18,9 @@
 #include "game/ee2024/border_morph_producers.hpp"
 #include "game/ee2024/random_ranges.hpp"
 #include "game/ee2024/path_search_budget.hpp"
+#include "game/ee2024/path_tree_cache.hpp"
 #include "game/ee2024/minimap_mountains.hpp"
+#include "game/ee2024/minimap_drag.hpp"
 #include "game/ee2024/mountain_placement.hpp"
 #include "game/ee2024/mountain_point_indices.hpp"
 #include "game/ee2024/terrain_picking.hpp"
@@ -148,6 +150,7 @@ struct NativePlugins::State {
         bool world_coordinate_capacity{};
         std::uint32_t territory_budget{};
         std::uint32_t river_search_budget{};
+        bool path_tree_cache{};
         std::uint32_t block_search_budget{};
         std::uint32_t tile_search_budget{};
         std::uint32_t integer_random_mapping{};
@@ -213,6 +216,8 @@ struct NativePlugins::State {
     std::uint32_t river_search_budget{};
     std::string_view river_search_owner;
     struct SearchBudgetClaim { std::uint32_t multiplier{}; std::string_view owner; };
+    PathTreeCache path_tree_cache;
+    bool path_tree_cache_queued{};
     SearchBudgetClaim block_search_budget;
     SearchBudgetClaim tile_search_budget;
     std::uint32_t integer_random_mapping{};
@@ -225,6 +230,7 @@ struct NativePlugins::State {
     bool terrain_picking{};
     bool rectangular_terrain_surface{};
     bool flat_minimap_mountains{};
+    bool minimap_drag_center{};
     bool fast_mountain_placement{};
     TerrainTransitionBudget terrain_transition;
     MountainPointIndices mountain_points;
@@ -473,6 +479,7 @@ struct NativePlugins::State {
             if (plugin.river_search_budget)
                 plugin.configuration.append("engine:river_search_budget=" +
                     std::to_string(plugin.river_search_budget) + "\n");
+            if (plugin.path_tree_cache) plugin.configuration.append("engine:path_tree_cache_v1\n");
             if (plugin.block_search_budget)
                 plugin.configuration.append("engine:block_search_budget=" + std::to_string(plugin.block_search_budget) + "\n");
             if (plugin.tile_search_budget)
@@ -648,6 +655,19 @@ std::uint32_t NativePlugins::request_river_search_budget(void* image, std::uint3
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
+std::uint32_t NativePlugins::request_path_tree_cache(void* image, RONModBaseHookConflictV1* conflict) {
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!state_->path_tree_cache_queued) {
+        auto plans = state_->path_tree_cache.plans();
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->path_tree_cache_queued = true;
+    }
+    (*current)->path_tree_cache = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
 std::uint32_t NativePlugins::request_path_search_budget(void* image, std::uint32_t block, std::uint32_t tile,
                                                        RONModBasePathSearchBudgetClaimV1* claim) {
     const auto valid = [](std::uint32_t value) {
@@ -809,6 +829,15 @@ std::uint32_t NativePlugins::request_wide_border_geometry(void* image, RONModBas
     auto plans = border_geometry::plans(reinterpret_cast<std::uintptr_t>(image));
     const auto result = try_queue_shared_group(image, plans, conflict);
     state_->wide_border_geometry = result == RONMODBASE_HOOK_GROUP_OK;
+    return result;
+}
+
+std::uint32_t NativePlugins::request_minimap_drag_center(void* image, RONModBaseHookConflictV1* conflict) {
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->minimap_drag_center) return RONMODBASE_HOOK_GROUP_OK;
+    auto plans = minimap_drag::plans(reinterpret_cast<std::uintptr_t>(image));
+    const auto result = try_queue_shared_group(image, plans, conflict);
+    state_->minimap_drag_center = result == RONMODBASE_HOOK_GROUP_OK;
     return result;
 }
 
@@ -1351,6 +1380,7 @@ void NativePlugins::start(Log& log) {
     if (state_->simulation_state_queued) state_->simulation_state.attach();
     if (state_->river_search_budget) state_->river_search.attach(state_->river_search_budget);
     path_search_budget::attach(state_->block_search_budget.multiplier, state_->tile_search_budget.multiplier);
+    if (state_->path_tree_cache_queued) state_->path_tree_cache.attach();
     if (state_->world_coordinate_floor) world_coordinates::attach(state_->world_coordinate_floor);
     if (state_->terrain_transition_limit) state_->terrain_transition.attach(*state_->terrain_transition_limit);
     if (state_->wide_mountain_point_image)

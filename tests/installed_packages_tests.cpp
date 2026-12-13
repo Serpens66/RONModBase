@@ -122,6 +122,9 @@ int main() try {
     const auto language_mod = mods / L"LanguageAware";
     write(language_mod / L"info.xml", "standard game mod");
     write(language_mod / L"Data" / L"help.patch.xml.7", "local help contribution");
+    write(language_mod / L"Data" / L"resourcerules_strings.patch.xml.7", "local rare-resource description");
+    write(language_mod / L"Data" / L"typenames.patch.xml.7", "local display name");
+    write(language_mod / L"Data" / L"tooltip_values.xml.7", "local display bindings");
     const auto language_packages = std::array{ActivePackage{language_mod}};
     ActiveXmlLoader english{language_game, "en", true}, german{language_game, "de", true};
     ActiveXmlLoader unavailable{language_game, "en", false};

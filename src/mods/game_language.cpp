@@ -1,4 +1,5 @@
 #include "game_language.hpp"
+#include "tooltip_game.hpp"
 #include "workshop_strings.hpp"
 #include "core/platform.hpp"
 
@@ -221,6 +222,7 @@ void __fastcall help_init(void* self, void*, const void* explicit_name) {
     const auto language = reinterpret_cast<unsigned(__cdecl*)()>(executable + get_game_language)();
     const auto code = language < language_codes.size() ? language_codes[language] : nullptr;
     published.store(code, std::memory_order_release);
+    tooltip_game::reload_bindings(code);
     logged_workshop_fallback.store(false, std::memory_order_relaxed);
 }
 }

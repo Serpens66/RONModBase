@@ -41,6 +41,7 @@ public:
     std::uint32_t register_value(std::string_view owner, const RONModBaseTooltipValueRegistrationV1* registration,
                                  RONModBaseTooltipValueResultV1* result);
     bool empty() const noexcept { return providers_.empty(); }
+    bool contains(std::wstring_view key) const noexcept { return providers_.contains(key); }
     std::optional<Values> resolve(std::wstring_view key, const char* language) const noexcept;
 };
 

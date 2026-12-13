@@ -37,6 +37,7 @@ struct XmlCombination {
 };
 
 bool valid_xml_combination_path(const std::filesystem::path& relative);
+bool is_presentation_xml_path(const std::filesystem::path& relative);
 bool has_xml_combination_inputs(const std::filesystem::path& game_root,
                                 const std::filesystem::path& package_dir);
 XmlCombination merge_xml_combination(const std::filesystem::path& game_root,

@@ -3,6 +3,7 @@
 #include "fixes/additive_mods/xml_nodes.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <map>
 #include <set>
@@ -136,7 +137,7 @@ ComPtr<IXMLDOMElement> unique_entry(IXMLDOMNode& group, const Key& key, Kind kin
     for (auto& child : elements(group)) {
         const auto candidate = key_of(*child, kind, depth);
         if (candidate.entry != key.entry || candidate.name != key.name) continue;
-        require(!result, "Ambiguous Vanilla tooltip key " + rf::utf8(key.name));
+        if (result) return {};
         result = std::move(child);
     }
     return result;
@@ -153,9 +154,60 @@ void append(IXMLDOMNode& parent, IXMLDOMNode& child) {
     require(SUCCEEDED(status), "Could not append tooltip XML");
 }
 
+ComPtr<IXMLDOMElement> stock_help_line(IXMLDOMElement& category, std::wstring_view id) {
+    const auto entry = unique_entry(category, {std::wstring(id), true}, Kind::help, 1);
+    ComPtr<IXMLDOMElement> line;
+    if (!entry) return {};
+    for (auto& child : elements(*entry)) {
+        if (node_name(*child) != L"STRING") continue;
+        if (line) return {};
+        line = std::move(child);
+    }
+    return line;
+}
+
+struct PendingText {
+    ComPtr<IXMLDOMNode> node;
+    std::wstring text;
+    bool changed{};
+};
+
+std::vector<PendingText> text_nodes(IXMLDOMNode& parent) {
+    std::vector<PendingText> parts;
+    for (auto& child : children(parent)) {
+        DOMNodeType type{};
+        require(SUCCEEDED(child->get_nodeType(&type)), "Could not read tooltip node type");
+        if (type != NODE_TEXT && type != NODE_CDATA_SECTION) continue;
+        auto text = node_text(*child);
+        parts.push_back({std::move(child), std::move(text)});
+    }
+    return parts;
+}
+
+bool replace_clauses(IXMLDOMNode& node, std::span<const tooltip_templates::TextReplacement> edits) {
+    auto parts = text_nodes(node);
+    // Resolve every clause before mutating this entry. Unknown or repeated clauses preserve the entry.
+    for (const auto& edit : edits) {
+        PendingText* match{};
+        std::size_t offset{};
+        for (auto& part : parts) {
+            const auto position = part.text.find(edit.before);
+            if (position == std::wstring::npos) continue;
+            if (match || part.text.find(edit.before, position + edit.before.size()) != std::wstring::npos)
+                return false;
+            match = &part;
+            offset = position;
+        }
+        if (!match) return false;
+        match->text.replace(offset, edit.before.size(), edit.after);
+        match->changed = true;
+    }
+    for (auto& part : parts) if (part.changed) set_text(*part.node, part.text);
+    return true;
+}
+
 bool correct_wonder(Document& stock, IXMLDOMElement& buildings, std::wstring_view id, const VanillaTemplate& known) {
-    const auto entry = unique_entry(buildings, {std::wstring(id), true}, Kind::help, 1);
-    const auto node = entry ? named_child(*entry, L"STRING", false) : nullptr;
+    const auto node = stock_help_line(buildings, id);
     if (!node) return false;
     const auto full_text = node_text(*node);
     const auto measure = tooltip_templates::detail::fingerprint(full_text);
@@ -175,40 +227,87 @@ bool correct_wonder(Document& stock, IXMLDOMElement& buildings, std::wstring_vie
         append(*node, *owned_line);
         return true;
     }
-    bool changed = false;
     const auto discount = pyramids ? known.pyramids_discount : known.gardens_discount;
-    for (const auto& child : children(*node)) {
-        DOMNodeType type{};
-        require(SUCCEEDED(child->get_nodeType(&type)), "Could not read tooltip node type");
-        if (type != NODE_TEXT && type != NODE_CDATA_SECTION) continue;
-        const auto text = node_text(*child);
-        if (tooltip_templates::detail::fingerprint(text) != discount) continue;
-        const auto replacement = tooltip_templates::wonder_text(key, text);
-        if (changed || !replacement) return false;
-        set_text(*child, *replacement);
-        changed = true;
+    auto parts = text_nodes(*node);
+    const auto matches_discount = [discount](const PendingText& part) {
+        return tooltip_templates::detail::fingerprint(part.text) == discount;
+    };
+    const auto match = std::ranges::find_if(parts, matches_discount);
+    if (match == parts.end() || std::find_if(match + 1, parts.end(), matches_discount) != parts.end()) return false;
+    const auto replacement = tooltip_templates::wonder_text(key, match->text);
+    if (!replacement) return false;
+    set_text(*match->node, *replacement);
+    return true;
+}
+
+bool guarded_help_edit(IXMLDOMElement& category, std::wstring_view id, std::uint64_t signature,
+                       std::span<const tooltip_templates::TextReplacement> edits) {
+    const auto line = stock_help_line(category, id);
+    return line && tooltip_templates::detail::fingerprint(node_text(*line)) == signature && replace_clauses(*line, edits);
+}
+
+bool correct_help(Document& stock, const VanillaTemplate& known, const tooltip_templates::LocalizedExpansion& extra,
+                  const tooltip_templates::NationExpansion& nations) {
+    using tooltip_templates::TextReplacement;
+    bool changed = false;
+    if (const auto buildings = unique_entry(*stock.root, {L"BUILDINGS", false}, Kind::help, 0)) {
+        changed |= correct_wonder(stock, *buildings, L"PYRAMIDS", known);
+        changed |= correct_wonder(stock, *buildings, L"HANGINGGARDENS", known);
+        changed |= guarded_help_edit(*buildings, L"FORBIDDENCITY", extra.forbidden_city,
+                                     std::array{extra.forbidden_city_income});
+        changed |= guarded_help_edit(*buildings, L"PORCELAIN", extra.porcelain,
+                                     std::array{extra.porcelain_income});
+        constexpr std::array fort_hp{TextReplacement{L"33%", L"$NUMBER3%"}};
+        changed |= guarded_help_edit(*buildings, L"REDFORT", extra.red_fort, fort_hp);
+        changed |= guarded_help_edit(*buildings, L"REDFORTCTW", extra.red_fort_ctw, fort_hp);
+        if (known.suffix == L".10") {
+            changed |= guarded_help_edit(*buildings, L"TERRACOTTAARMY", 0x2ff7e8c75ce96e23ull,
+                                         std::array{TextReplacement{L"$NUMBER3", L"$STRING3"}});
+        }
+    }
+    if (const auto tribes = unique_entry(*stock.root, {L"TRIBES", false}, Kind::help, 0)) {
+        changed |= guarded_help_edit(*tribes, L"TRIBE22", extra.dutch,
+                                     std::array{extra.dutch_interest, TextReplacement{L"10%", L"$NUMBER5%"}});
+        changed |= guarded_help_edit(*tribes, L"TRIBE11", nations.british, std::array{nations.fishing_boats});
+        changed |= guarded_help_edit(*tribes, L"TRIBE18", nations.iroquois,
+                                     std::array{TextReplacement{L"10%", L"$NUMBER1%"}});
+        changed |= guarded_help_edit(*tribes, L"TRIBE20", nations.americans, std::array{nations.land_upgrades});
+        changed |= guarded_help_edit(*tribes, L"TRIBE20CTW", nations.americans_ctw,
+                                     std::array{nations.land_upgrades_ctw});
+    }
+    return changed;
+}
+
+bool correct_lookup(Document& stock, const VanillaTemplate& known, const tooltip_templates::LocalizedExpansion& extra) {
+    const auto category = unique_entry(*stock.root, {L"3630095", false}, Kind::rules_lookup, 0);
+    if (!category) return false;
+    bool changed = false;
+    if (const auto row = unique_entry(*category, {L"500231088:505352868", true}, Kind::rules_lookup, 1);
+        row && elements(*row).empty()) {
+        const auto text = node_text(*row);
+        if (tooltip_templates::detail::fingerprint(text) == known.capitalism) {
+            if (const auto replacement = tooltip_templates::capitalism(text)) {
+                set_text(*row, *replacement);
+                changed = true;
+            }
+        }
+    }
+    const auto socialism = unique_entry(*category, {L"783216897:788610393", true}, Kind::rules_lookup, 1);
+    if (socialism && tooltip_templates::detail::fingerprint(node_text(*socialism)) == extra.socialism) {
+        changed |= replace_clauses(*socialism, std::array{tooltip_templates::TextReplacement{L"20%", L"$NUMBER0%"}});
     }
     return changed;
 }
 
 bool correct_stock(Document& stock, Kind kind, std::wstring_view suffix) {
+    static_assert(std::size(templates) == std::size(tooltip_templates::expansions));
+    static_assert(std::size(templates) == std::size(tooltip_templates::nation_expansions));
     const auto known = std::ranges::find(templates, suffix, &VanillaTemplate::suffix);
     if (known == std::end(templates)) return false;
-    if (kind == Kind::help) {
-        const auto buildings = named_child(*stock.root, L"BUILDINGS", false);
-        return buildings && correct_wonder(stock, *buildings, L"PYRAMIDS", *known) &&
-            correct_wonder(stock, *buildings, L"HANGINGGARDENS", *known);
-    }
-    const auto category = unique_entry(*stock.root, {L"3630095", false}, kind, 0);
-    const auto row = category ? unique_entry(*category, {L"500231088:505352868", true}, kind, 1) : nullptr;
-    if (!row || !elements(*row).empty()) return false;
-    const auto value = node_text(*row);
-    const auto measure = tooltip_templates::detail::fingerprint(value);
-    if (measure != known->capitalism) return false;
-    const auto replacement = tooltip_templates::capitalism(value);
-    if (!replacement) return false;
-    set_text(*row, *replacement);
-    return true;
+    const auto index = known - std::begin(templates);
+    const auto& extra = tooltip_templates::expansions[index];
+    return kind == Kind::help ? correct_help(stock, *known, extra, tooltip_templates::nation_expansions[index])
+                              : correct_lookup(stock, *known, extra);
 }
 
 std::wstring variant_of(const path& stock, Kind kind) {
@@ -342,7 +441,7 @@ std::wstring filename(Kind kind, bool patch, std::wstring_view suffix) {
 std::vector<Entry> inspect(const path& stock, const path& patch, Kind kind) {
     const Apartment apartment;
     auto base = load(stock);
-    if (!correct_stock(base, kind, variant_of(stock, kind))) base = load(stock);
+    correct_stock(base, kind, variant_of(stock, kind));
     std::vector<Entry> result;
     process_patch(base, patch, kind, &result);
     return result;
@@ -364,7 +463,8 @@ std::string serialize(Kind kind, std::span<const Entry> entries) {
 std::string prepare(const path& stock, const path& patch, Kind kind) {
     const Apartment apartment;
     auto base = load(stock);
-    require(correct_stock(base, kind, variant_of(stock, kind)), "Unrecognized Vanilla tooltip template in " + location(stock));
+    const auto corrected = correct_stock(base, kind, variant_of(stock, kind));
+    require(corrected || !patch.empty(), "Unrecognized Vanilla tooltip template in " + location(stock));
     if (!patch.empty()) process_patch(base, patch, kind, nullptr);
     return serialize_rules(*base.document);
 }

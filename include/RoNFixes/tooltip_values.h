@@ -63,9 +63,10 @@ typedef struct RONModBaseTooltipValueResultV1 {
 } RONModBaseTooltipValueResultV1;
 
 /* Register synchronously during plugin prepare. The host infers the owner and
-   copies the key. Use an exact BUILDINGS/ key and index 7, 8 or 9. ASCII case
-   is ignored. NUMBER and STRING indices are independent. Providers run only
-   where the game's building tooltip path parses its help text.
+   copies the key. Use an exact BUILDINGS/ key parsed by the game, or
+   UNITS/THECEO, UNITS/THESENATOR or UNITS/THEMONARCH, and index 7, 8 or 9.
+   ASCII case is ignored. NUMBER and STRING indices are independent.
+   An SDK provider takes precedence over a mod's XML binding for its slot.
    Send force=0 to detect a conflict and force=1 to replace the current owner.
    A later plugin can replace this registration during its own prepare. The
    result pointer is optional. No game data is changed by the registration. */

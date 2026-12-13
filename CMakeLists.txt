@@ -30,14 +30,16 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
   src/core/dialog_ui.cpp src/mods/game_language.cpp src/mods/tooltip_game.cpp src/mods/tooltip_values.cpp
+  src/mods/tooltip_bindings.cpp src/mods/tooltip_rule_values.cpp
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/hooks/renderer_module.cpp
   src/hooks/xml_path.cpp src/hooks/city_capture.cpp src/hooks/buildings.cpp src/hooks/economy.cpp src/hooks/simulation.cpp
   src/hooks/simulation_state.cpp
   src/hooks/river_search.cpp
-  src/game/ee2024/minimap_mountains.cpp
+  src/game/ee2024/minimap_mountains.cpp src/game/ee2024/minimap_drag.cpp
   src/game/ee2024/mountain_placement.cpp src/game/ee2024/terrain_transition_budget.cpp
   src/game/ee2024/terrain_surface.cpp src/game/ee2024/terrain_picking.cpp
   src/game/ee2024/world_coordinates.cpp src/game/ee2024/path_search_budget.cpp
+  src/game/ee2024/path_tree_cache.cpp
   src/game/ee2024/border_morph.cpp src/game/ee2024/border_morph_producers.cpp
   src/game/ee2024/border_cache.cpp
   src/game/ee2024/border_cleanup.cpp
@@ -210,10 +212,18 @@ if(BUILD_TESTING)
     target_link_libraries(TerrainPickingTests PRIVATE RONModBase::SDK)
     add_test(NAME terrain_picking_native COMMAND TerrainPickingTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
     set_tests_properties(terrain_picking_native PROPERTIES LABELS "game")
+    add_executable(MinimapDragTests tests/minimap_drag_tests.cpp)
+    target_link_libraries(MinimapDragTests PRIVATE RONModBase::SDK)
+    add_test(NAME minimap_drag_native COMMAND MinimapDragTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(minimap_drag_native PROPERTIES LABELS "game")
     add_executable(PathSearchBudgetTests tests/path_search_budget_tests.cpp)
     target_link_libraries(PathSearchBudgetTests PRIVATE RONModBase::SDK)
     add_test(NAME path_search_budget_native COMMAND PathSearchBudgetTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
     set_tests_properties(path_search_budget_native PROPERTIES LABELS "game")
+    add_executable(PathTreeCacheTests tests/path_tree_cache_tests.cpp)
+    target_link_libraries(PathTreeCacheTests PRIVATE RONModBase::SDK)
+    add_test(NAME path_tree_cache_native COMMAND PathTreeCacheTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(path_tree_cache_native PROPERTIES LABELS "game")
   endif()
   add_executable(RoNFixesTests tests/core_tests.cpp src/hooks/manager.cpp)
   target_compile_definitions(RoNFixesTests PRIVATE RONFIXES_TESTING=1)

@@ -405,6 +405,16 @@ bool valid_xml_combination_path(const path& relative) {
     return valid_output_path(relative);
 }
 
+bool is_presentation_xml_path(const path& relative) {
+    if (lower_ascii(relative.parent_path().generic_wstring()) != L"data") return false;
+    const auto name = source_name(lower_ascii(relative.filename().wstring()));
+    if (!name) return false;
+    const auto end = name->target.rfind(L".xml");
+    const auto stem = std::wstring_view(name->target).substr(0, end);
+    return stem == L"help" || stem == L"rules_string_lookup" ||
+           stem == L"resourcerules_strings" || stem == L"typenames" || stem == L"tooltip_values";
+}
+
 bool has_xml_combination_inputs(const path&, const path& package_dir) {
     return !source_files(package_dir).empty();
 }

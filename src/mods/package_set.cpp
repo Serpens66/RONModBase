@@ -2,7 +2,6 @@
 #include "core/features.hpp"
 #include "core/platform.hpp"
 #include "fixes/additive_mods/xml_combination.hpp"
-#include "mods/tooltip_xml.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -294,10 +293,9 @@ void append_xml_loader_contract(std::string& contract, const std::vector<Package
     for (const auto& file : files) {
         auto relative = fs::path(additive_mods::to_wide(file.relative_path));
         if (!additive_mods::valid_xml_combination_path(relative)) continue;
+        if (additive_mods::is_presentation_xml_path(relative)) continue;
         auto name = relative.filename().wstring();
         for (auto& ch : name) if (ch >= L'A' && ch <= L'Z') ch += L'a' - L'A';
-        if (_wcsicmp(relative.parent_path().c_str(), L"data") == 0 &&
-            tooltip_xml::classify(name)) continue;
         const auto extension = name.rfind(L".xml");
         const auto suffix = name.substr(extension + 4);
         const bool patch = name.substr(0, extension).ends_with(L".patch");

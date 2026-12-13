@@ -1,6 +1,7 @@
 #include "fixes/additive_mods/generic_xml_patch.hpp"
 #include "fixes/additive_mods/xml_combination.hpp"
 #include "hooks/xml_path.hpp"
+#include "mods/tooltip_xml.hpp"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -39,6 +40,55 @@ public:
     Fixture() { check(fs::create_directory(root), "Cannot create XML combination fixture"); }
     ~Fixture() { std::error_code error; fs::remove_all(root, error); }
 };
+
+void verify_tooltip_migration(const fs::path& data, const fs::path& package) {
+    namespace tooltips = rf::tooltip_xml;
+    using tooltips::Kind;
+    const auto mod_data = package / L"Data";
+    check(fs::is_regular_file(package / L"info.xml"), "Additive package needs a dropdown manifest");
+    const auto entries = [](const std::string& xml, std::string_view id) {
+        const auto start = xml.find("<ENTRY name=\"" + std::string(id) + "\"");
+        const auto end = xml.find("</ENTRY>", start);
+        check(start != xml.npos && end != xml.npos, "Missing migrated help entry");
+        return std::string_view(xml).substr(start, end - start);
+    };
+    for (const std::wstring_view suffix : {L"", L".7", L".10", L".12", L".16"}) {
+        const auto prepare = [&](Kind kind) {
+            const auto stock = tooltips::filename(kind, false, suffix);
+            const auto sidecar = mod_data / tooltips::filename(kind, true, suffix);
+            check(!fs::exists(mod_data / stock), "Full language file masks the additive migration");
+            return tooltips::prepare(data / stock, fs::exists(sidecar) ? sidecar : fs::path{}, kind);
+        };
+        const auto help = prepare(Kind::help);
+        for (const auto key : {"PYRAMIDS", "HANGINGGARDENS"}) {
+            check(entries(help, key).contains("$NUMBER4"), "Migrated wonder lost its dynamic discount");
+        }
+        check(entries(help, "FORBIDDENCITY").contains("$NUMBER2"), "Missing dynamic Forbidden City income");
+        check(entries(help, "PORCELAIN").contains("$NUMBER3"), "Missing dynamic Porcelain Tower market wealth");
+        check(entries(help, "REDFORT").contains("$NUMBER3"), "Missing dynamic Red Fort hit points");
+        check(entries(help, "TRIBE22").contains("$NUMBER7"), "Missing dynamic Dutch interest cap");
+        check(entries(help, "TRIBE11").contains("$NUMBER8"), "Missing dynamic British fishing boats");
+        check(entries(help, "TRIBE18").contains("$NUMBER1"), "Missing dynamic Iroquois health");
+        check(entries(help, "TRIBE20").contains("$NUMBER8"), "Missing dynamic American upgrade discount");
+        const auto rules = prepare(Kind::rules_lookup);
+        const auto category = rules.find("<CAT hash=\"3630095\"");
+        const auto oil = rules.find("<STRING hash=\"500231088\" hash_i=\"505352868\"", category);
+        const auto end = rules.find("</STRING>", oil);
+        check(oil != rules.npos && end != rules.npos &&
+            std::string_view(rules).substr(oil, end - oil).contains("$NUMBER0") &&
+            std::string_view(rules).substr(oil, end - oil).contains("$NUMBER1"), "Missing stable Capitalism template");
+    }
+    for (const auto& file : fs::directory_iterator(mod_data)) {
+        const auto name = file.path().filename().wstring();
+        const auto marker = name.find(L".patch.xml");
+        if (marker == name.npos || tooltips::classify(name)) continue;
+        auto stock = name;
+        stock.erase(marker, 6);
+        check(!fs::exists(mod_data / stock), "Full XML file masks a generic migration patch");
+        check(!apply_generic_xml_patch(data / stock, file.path()).empty(), "Empty generic migration result");
+    }
+    std::cout << rf::utf8(package.filename().wstring()) << ": five effective language variants prepared\n";
+}
 
 std::string rules(std::string_view cap, std::string_view farms) {
     return "<ROOT><CONSTANTS><!-- keep --><COMMERCE_CAP entry0=\"" + std::string(cap) +
@@ -285,6 +335,10 @@ void verify_xml_path_claims(const fs::path& root) {
 }
 
 int wmain(int argc, wchar_t** argv) try {
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--tooltip-migration") {
+        verify_tooltip_migration(argv[2], argv[3]);
+        return 0;
+    }
     if (argc == 3) {
         verify_game_data(argv[1], argv[2]);
         return 0;

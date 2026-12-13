@@ -1,4 +1,5 @@
 #include "tooltip_values.hpp"
+#include "tooltip_bindings.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -6,18 +7,10 @@
 namespace rf {
 namespace {
 
-constexpr std::wstring_view building_prefix = L"BUILDINGS/";
 constexpr std::uint32_t first_index = 7;
 
 wchar_t uppercase_ascii(wchar_t character) noexcept {
     return character >= L'a' && character <= L'z' ? static_cast<wchar_t>(character - (L'a' - L'A')) : character;
-}
-
-bool valid_key(std::wstring_view key) noexcept {
-    return key.size() > building_prefix.size() && key.back() != L'/' &&
-        std::equal(building_prefix.begin(), building_prefix.end(), key.begin(),
-                   [](wchar_t expected, wchar_t actual) { return expected == uppercase_ascii(actual); }) &&
-        std::none_of(key.begin(), key.end(), [](wchar_t character) { return character < L' '; });
 }
 
 }
@@ -39,7 +32,7 @@ std::uint32_t TooltipValues::register_value(std::string_view owner,
         return RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT;
 
     const std::wstring_view key(registration->help_key, registration->help_key_length);
-    if (!valid_key(key)) return RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT;
+    if (!tooltip_bindings::accepts_key(key)) return RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT;
 
     auto key_entry = providers_.find(key);
     if (key_entry == providers_.end()) {
