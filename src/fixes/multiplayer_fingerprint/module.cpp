@@ -622,7 +622,7 @@ struct State {
                           const diagnostics::Inventory& inventory, const std::vector<EntityName>& peers,
                           const std::map<std::string, std::string>& installations,
                           const std::vector<std::string>& conflicting) {
-        std::set<std::wstring> lines;
+        std::vector<diagnostics::Difference> all_differences;
         std::vector<std::string> log;
         bool incomplete = false;
         for (const auto& id : conflicting) {
@@ -641,7 +641,7 @@ struct State {
             if (!packet) continue;
             const auto differences = diagnostics::compare(inventory, *packet);
             for (const auto& difference : differences) {
-                lines.insert(difference_text(difference));
+                all_differences.push_back(difference);
                 log.push_back(std::string(difference.active ? "active " : "installed ") + difference.id +
                               " " + std::string(change_code(difference.change)));
             }
@@ -649,13 +649,14 @@ struct State {
                 log.push_back("no package-level difference in peer inventory; compare session selection and additional inputs");
         }
 
+        const auto summary = diagnostics::lobby_summary(all_differences);
         std::vector<std::wstring> next_lines;
         constexpr std::size_t chat_limit = 4;
-        for (const auto& line : lines) {
+        for (const auto& difference : summary) {
             if (next_lines.size() == chat_limit) break;
-            next_lines.push_back(line);
+            next_lines.push_back(difference_text(difference));
         }
-        if (lines.size() > chat_limit)
+        if (summary.size() > chat_limit)
             next_lines.emplace_back(german_messages() ? L"Weitere Abweichungen stehen im Launcher-Protokoll."
                                                       : L"More differences are listed in the launcher log.");
         if (incomplete)
@@ -665,7 +666,7 @@ struct State {
             next_lines.emplace_back(german_messages() ? L"Details zu Auswahl und Zusatzdaten stehen im Launcher-Protokoll."
                                                       : L"See the launcher log for selection and additional data.");
         detail_lines = std::move(next_lines);
-        named_conflicts = !lines.empty();
+        named_conflicts = !summary.empty();
         if (log != logged_conflicts) {
             logged_conflicts = std::move(log);
             for (const auto& entry : logged_conflicts) runtime_event("MPFINGERPRINT conflict " + entry);

@@ -48,6 +48,26 @@ void compare_changes() {
         "Incomplete reports may prove a difference but cannot prove a remote absence");
 }
 
+void summarize_by_mod() {
+    const std::vector<Difference> differences{
+        {"state:one", Change::different, true},
+        {"declared:one", Change::missing_locally, true},
+        {"declared:one", Change::missing_locally, false},
+        {"declared:two", Change::order, true},
+        {"state:three", Change::different, true},
+        {"plugin:four", Change::different, false},
+        {"local:five", Change::missing_remotely, true}
+    };
+    const auto summary = lobby_summary(differences);
+    check(summary.size() == 5 && has(summary, "declared:one", Change::missing_locally, false),
+        "Five distinct mods receive five rows and a missing installation takes priority");
+    check(has(summary, "declared:two", Change::order, true) &&
+        has(summary, "state:three", Change::different, true) &&
+        has(summary, "plugin:four", Change::different, false) &&
+        has(summary, "local:five", Change::missing_remotely, true),
+        "Other mods preserve their only available reason");
+}
+
 void chunk_binding() {
     Inventory inventory{};
     for (unsigned i = 0; i < 15; ++i)
@@ -102,6 +122,7 @@ void limits() {
 
 int main() try {
     compare_changes();
+    summarize_by_mod();
     chunk_binding();
     limits();
     return 0;

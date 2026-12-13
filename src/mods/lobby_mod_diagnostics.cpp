@@ -205,4 +205,26 @@ std::vector<Difference> compare(const Inventory& local, const Packet& peer) {
     return result;
 }
 
+std::vector<Difference> lobby_summary(std::span<const Difference> differences) {
+    std::map<std::string, const Difference*, std::less<>> by_mod;
+    const auto priority = [](const Difference& difference) {
+        if (!difference.active) return 0;
+        if (difference.id.starts_with("state:")) return 2;
+        return difference.change == Change::order ? 3 : 1;
+    };
+    for (const auto& difference : differences) {
+        // Registration entries describe the same package as declared content.
+        const auto key = difference.id.starts_with("state:")
+            ? "declared:" + difference.id.substr(6) : difference.id;
+        const auto [position, inserted] = by_mod.try_emplace(key, &difference);
+        if (!inserted && priority(difference) < priority(*position->second))
+            position->second = &difference;
+    }
+
+    std::vector<Difference> result;
+    result.reserve(by_mod.size());
+    for (const auto& [key, difference] : by_mod) result.push_back(*difference);
+    return result;
+}
+
 }

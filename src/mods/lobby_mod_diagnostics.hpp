@@ -44,5 +44,8 @@ std::vector<std::string> encode(std::string_view binding, const Inventory& inven
 // Pass slots in property order. An omitted or empty required slot invalidates the packet.
 std::optional<Packet> decode(std::string_view binding, std::span<const std::string> chunks);
 std::vector<Difference> compare(const Inventory& local, const Packet& peer);
+// The lobby shows one actionable reason per mod. Keep the original differences
+// for the detailed launcher log.
+std::vector<Difference> lobby_summary(std::span<const Difference> differences);
 
 }
