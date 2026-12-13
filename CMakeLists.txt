@@ -30,7 +30,7 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
   src/core/dialog_ui.cpp src/mods/game_language.cpp
-  src/game/ee2024/build.cpp src/hooks/manager.cpp src/fixes/additive_mods/rules.cpp
+  src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/fixes/additive_mods/rules.cpp
   src/fixes/additive_mods/xml_combination.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
@@ -172,6 +172,12 @@ if(BUILD_TESTING)
   add_executable(RoNFixesTests tests/core_tests.cpp src/hooks/manager.cpp)
   target_compile_definitions(RoNFixesTests PRIVATE RONFIXES_TESTING=1)
   target_link_libraries(RoNFixesTests PRIVATE RONModBase::SDK shell32)
+  add_executable(ContextDispatchTests tests/context_dispatch_tests.cpp)
+  target_link_libraries(ContextDispatchTests PRIVATE RONModBase::SDK)
+  add_test(NAME context_dispatch COMMAND ContextDispatchTests)
+  add_library(ContextCallbacksExample SHARED examples/context_callbacks.cpp)
+  target_include_directories(ContextCallbacksExample PRIVATE include)
+  set_target_properties(ContextCallbacksExample PROPERTIES OUTPUT_NAME context_example)
   add_executable(RoNFixesFeatureStatusTests tests/feature_status_tests.cpp)
   target_link_libraries(RoNFixesFeatureStatusTests PRIVATE RONModBase::SDK)
   add_test(NAME feature_status_profiles COMMAND RoNFixesFeatureStatusTests "${CMAKE_CURRENT_SOURCE_DIR}/config")
@@ -189,6 +195,16 @@ if(BUILD_TESTING)
   target_include_directories(RoNFixesFixtureHookPlugin PRIVATE include)
   target_compile_definitions(RoNFixesFixtureHookPlugin PRIVATE RF_FIXTURE_HOOK_PLUGIN=1)
   set_target_properties(RoNFixesFixtureHookPlugin PROPERTIES OUTPUT_NAME fixture_hook)
+  foreach(owner IN ITEMS 1 2)
+    if(owner EQUAL 1)
+      set(owner_id fixture_context_a)
+    else()
+      set(owner_id fixture_context_b)
+    endif()
+    add_library(${owner_id} SHARED tests/context_fixture_plugin.c)
+    target_include_directories(${owner_id} PRIVATE include)
+    target_compile_definitions(${owner_id} PRIVATE RON_CONTEXT_FIXTURE_OWNER=${owner})
+  endforeach()
   add_library(RoNFixesProbe SHARED src/core/runtime.cpp src/core/exports.def)
   target_compile_definitions(RoNFixesProbe PRIVATE RONFIXES_TEST_HOST=1)
   target_link_libraries(RoNFixesProbe PRIVATE RONModBase::SDK)
@@ -223,7 +239,8 @@ if(BUILD_TESTING)
     set_tests_properties(mod_settings_plugin_startup PROPERTIES TIMEOUT 65)
     add_test(NAME bootstrap_contracts COMMAND "${RONMODBASE_PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/bootstrap_test.py"
       --bin "$<TARGET_FILE_DIR:RoNFixesFixture>" --plugin "$<TARGET_FILE:RoNFixesFixturePlugin>"
-      --hook-plugin "$<TARGET_FILE:RoNFixesFixtureHookPlugin>")
+      --hook-plugin "$<TARGET_FILE:RoNFixesFixtureHookPlugin>"
+      --context-plugin "$<TARGET_FILE:fixture_context_a>" "$<TARGET_FILE:fixture_context_b>")
     set_tests_properties(bootstrap_contracts PROPERTIES TIMEOUT 180)
   endif()
 endif()

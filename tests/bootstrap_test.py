@@ -36,6 +36,7 @@ def main():
     parser.add_argument("--fixture-dir", type=Path)
     parser.add_argument("--plugin", type=Path)
     parser.add_argument("--hook-plugin", type=Path)
+    parser.add_argument("--context-plugin", type=Path, nargs=2)
     args = parser.parse_args()
     binary = args.bin.resolve()
     fixtures = args.fixture_dir.resolve() if args.fixture_dir else binary
@@ -92,6 +93,25 @@ def main():
                 assert ("APPLICATION_RELEASED" in evidence) == (expected == 0)
                 print(f"PASS {name}: status={expected}; entry released={expected == 0}")
             check_snapshot_tools(binary / "RONModBaseMods.exe", root)
+
+        if args.context_plugin:
+            plugins = root / "plugins"
+            plugins.mkdir(exist_ok=True)
+            for plugin in args.context_plugin:
+                shutil.copyfile(plugin, plugins / plugin.name)
+            profile = root / "context-fixture.ini"
+            profile.write_text("[fixes]\nfarther_zoom=true\nmod_observation=true\n"
+                               "[plugins]\nfixture_context_b=true\nfixture_context_a=true\n", encoding="ascii")
+            log = root / "context-fixture.log"
+            result = subprocess.run([str(launcher), "--game", str(fixture), "--dll", str(probe),
+                                     "--config", str(profile), "--log", str(log), "--",
+                                     "space argument", 'quote"argument', "trailing\\", "--context-plugins"],
+                                    capture_output=True, text=True, timeout=40)
+            evidence = log.read_text(encoding="utf-8")
+            assert result.returncode == 0 and "APPLICATION_RELEASED" in evidence, (result.returncode, evidence)
+            assert "READY hooks=1" in evidence
+            assert "Plugin active: fixture_context_a 1.0.0 NetworkMode=0" in evidence
+            assert "Plugin active: fixture_context_b 1.0.0 NetworkMode=0" in evidence
 
         if args.hook_plugin:
             plugins = root / "plugins"

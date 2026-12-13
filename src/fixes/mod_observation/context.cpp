@@ -1,6 +1,7 @@
 #include "context.hpp"
 #include "mods/runtime_observation.hpp"
 #include <intrin.h>
+#include <exception>
 #include <stdexcept>
 
 namespace rf::mod_observation {
@@ -18,18 +19,29 @@ void* original_gamespy{};
 void* original_solo{};
 
 thread_local unsigned context_depth{};
+ContextBegin begin_dispatch{};
+ContextEnd end_dispatch{};
 
 class DispatchScope {
     bool published_{};
+    void* frame_{};
+    int uncaught_{};
 public:
-    DispatchScope(std::string_view kind, bool allow_nested = false) noexcept {
+    DispatchScope(const char* kind, bool allow_nested = false) noexcept {
         const auto last_error = GetLastError();
         if (context_depth++ == 0 || allow_nested)
             published_ = mods::enter_observed_context(kind);
+        if (published_ && begin_dispatch) {
+            uncaught_ = std::uncaught_exceptions();
+            frame_ = begin_dispatch(kind);
+        }
         SetLastError(last_error);
     }
     ~DispatchScope() {
         const auto last_error = GetLastError();
+        if (frame_)
+            end_dispatch(frame_, std::uncaught_exceptions() > uncaught_
+                ? RONMODBASE_CONTEXT_CPP_UNWIND : RONMODBASE_CONTEXT_RETURNED);
         --context_depth;
         if (published_) mods::leave_observed_context();
         SetLastError(last_error);
@@ -39,7 +51,7 @@ public:
 };
 
 template <class Result = void, class... Args>
-Result forward(std::string_view mode, void* original, void* game, Args... args) {
+Result forward(const char* mode, void* original, void* game, Args... args) {
     const DispatchScope scope(mode);
     return reinterpret_cast<Result(__thiscall*)(void*, Args...)>(original)(game, args...);
 }
@@ -80,7 +92,7 @@ int __fastcall run_gamespy(void* game, void*, bool quick_match) {
 }
 
 void __fastcall run_solo(void* game, void*, int load, int conquest, int initial_result) {
-    std::string_view mode;
+    const char* mode;
     if (conquest != 0) {
         if (initial_result == 4) mode = "replay";
         else if (load != 0 || initial_result == 2) mode = "save.ctw";
@@ -115,6 +127,11 @@ std::vector<HookRequest> context_hooks(const BuildIdentity& identity) {
         {"observe_solo_dispatch", 0x187830, read_seh, HookKind::inline_hook,
             reinterpret_cast<void*>(run_solo), &original_solo},
     };
+}
+
+void bind_context_dispatch(ContextBegin begin, ContextEnd end) noexcept {
+    begin_dispatch = begin;
+    end_dispatch = end;
 }
 
 }

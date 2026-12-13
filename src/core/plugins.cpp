@@ -5,6 +5,7 @@
 #include "mods/mod_settings_paths.hpp"
 #include <RoNFixes/settings.h>
 #include "hooks/manager.hpp"
+#include "hooks/context_dispatch.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <psapi.h>
 #include <atomic>
@@ -12,6 +13,8 @@
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <algorithm>
+#include <cstring>
 
 namespace rf {
 namespace {
@@ -24,18 +27,28 @@ HookRequest copy_hook(const RoNFixesHookV1& hook, std::string_view owner) {
     return {hook.name, hook.rva, {hook.expected, hook.expected + hook.expected_size},
         kind, hook.destination, hook.original_out,
         hook.feature_id && *hook.feature_id
-            ? std::string(owner) + "/" + hook.feature_id : std::string(owner)};
+            ? std::string(hook.feature_id) : std::string(owner), std::string(owner)};
 }
 
-std::unique_ptr<HookManager> image_manager(void* image) {
+struct ReleaseModule {
+    void operator()(void* module) const noexcept { FreeLibrary(static_cast<HMODULE>(module)); }
+};
+using ModuleRef = std::unique_ptr<void, ReleaseModule>;
+
+ModuleRef retain_image(void* image) {
     HMODULE module{};
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        static_cast<const wchar_t*>(image), &module) || module != image)
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, static_cast<const wchar_t*>(image), &module))
         throw std::runtime_error("Hook plan target must be a loaded image base");
+    ModuleRef reference(module);
+    if (module != image) throw std::runtime_error("Hook plan target must be a loaded image base");
+    return reference;
+}
+
+std::unique_ptr<HookManager> image_manager(HMODULE module) {
     const auto path = std::filesystem::path(module_path(module));
     MODULEINFO bounds{};
     if (!K32GetModuleInformation(GetCurrentProcess(), module, &bounds, sizeof(bounds)) ||
-        bounds.lpBaseOfDll != image || !bounds.SizeOfImage)
+        bounds.lpBaseOfDll != module || !bounds.SizeOfImage)
         throw std::runtime_error("Cannot determine loaded image boundaries");
     return std::make_unique<HookManager>(module, bounds.SizeOfImage, utf8(path.filename().wstring()));
 }
@@ -55,13 +68,14 @@ struct NativePlugins::State {
         const RoNFixesPluginV1* descriptor{};
         const RONModBaseSettingsEditorV1* settings_editor{};
         bool has_settings{};
-        bool packaged{}, prepared{}, submitting{}, rejected{};
+        bool packaged{}, prepared{}, submitting{}, rejected{}, subscribing{};
         Loaded(State& state, std::string name, bool builtin)
             : owner(state), id(std::move(name)), packaged(builtin) {}
         ~Loaded() { if (library) FreeLibrary(library); }
     };
     struct Image {
         void* base{};
+        ModuleRef retained;
         std::unique_ptr<HookManager> manager;
         std::vector<HookRequest> plans;
     };
@@ -72,6 +86,7 @@ struct NativePlugins::State {
     std::map<std::string_view, Loaded*, std::less<>> feature_owners;
     std::vector<Image> images;
     std::mutex late_mutex;
+    ContextDispatch contexts;
     std::atomic<bool> running{};
 
     ~State() {
@@ -84,7 +99,24 @@ struct NativePlugins::State {
     Image& image_for(void* base) {
         const auto it = std::ranges::find(images, base, &Image::base);
         if (it != images.end()) return *it;
-        return images.emplace_back(Image{base, image_manager(base), {}});
+        auto retained = retain_image(base);
+        auto manager = image_manager(static_cast<HMODULE>(retained.get()));
+        return images.emplace_back(Image{base, std::move(retained), std::move(manager), {}});
+    }
+
+    static std::uint32_t __stdcall subscribe_context(void* context, const RONModBaseContextSubscriptionV1* spec) noexcept {
+        auto& plugin = *static_cast<Loaded*>(context);
+        if (!plugin.subscribing) return RONMODBASE_CONTEXT_UNAVAILABLE;
+        try { return plugin.owner.contexts.subscribe(plugin.id, spec); }
+        catch (...) { return RONMODBASE_CONTEXT_INTERNAL_ERROR; }
+    }
+
+    static std::uint32_t __stdcall enable_context(void* context, const char* id, std::uint32_t enabled) noexcept {
+        auto& plugin = *static_cast<Loaded*>(context);
+        if (!id || enabled > 1) return RONMODBASE_CONTEXT_INVALID_ARGUMENT;
+        if (!plugin.owner.running.load(std::memory_order_acquire)) return RONMODBASE_CONTEXT_UNAVAILABLE;
+        try { return plugin.owner.contexts.set_enabled(plugin.id, id, enabled != 0); }
+        catch (...) { return RONMODBASE_CONTEXT_INTERNAL_ERROR; }
     }
 
     static std::uint32_t __stdcall submit(void* context, const RoNFixesHookV1* hook) noexcept {
@@ -115,11 +147,14 @@ struct NativePlugins::State {
                 plans.push_back(copy_hook(hooks[i], plugin.id));
             }
             std::scoped_lock lock(state.late_mutex);
-            auto& target = state.image_for(hooks[0].image);
+            const auto base = hooks[0].image;
+            const bool new_image = std::ranges::find(state.images, base, &Image::base) == state.images.end();
+            auto& target = state.image_for(base);
             try {
                 target.manager->install(plugin.id, plans);
             } catch (...) {
-                if (!target.manager->count()) state.images.pop_back();
+                if (new_image && !target.manager->count())
+                    std::erase_if(state.images, [base](const auto& image) { return image.base == base; });
                 throw;
             }
             return 0;
@@ -136,7 +171,7 @@ struct NativePlugins::State {
             std::scoped_lock lock(state.late_mutex);
             const auto it = std::ranges::find(state.images, base, &Image::base);
             if (it == state.images.end()) return 1;
-            it->manager->remove(plugin.id);
+            if (!it->manager->remove(plugin.id)) return 1;
             if (!it->manager->count()) state.images.erase(it);
             return 0;
         } catch (const std::exception& e) { runtime_event(e.what()); }
@@ -220,6 +255,7 @@ NativePlugins::NativePlugins(const std::filesystem::path& game, const std::files
 NativePlugins::~NativePlugins() = default;
 
 void NativePlugins::queue(void* image, HookRequest hook) {
+    if (hook.owner.empty()) hook.owner = "ronmodbase";
     state_->image_for(image).plans.push_back(std::move(hook));
 }
 
@@ -401,13 +437,17 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
     for (const auto& target : state_->images) {
         for (const auto& plan : target.plans)
             if (plan.original_out && !slots.insert(plan.original_out).second)
-                throw std::runtime_error("Original trampoline receiver used twice: " + plan.feature_id + "/" + plan.name);
+                throw std::runtime_error("Original trampoline receiver used twice: " + plan.owner + "/" + plan.feature_id + "/" + plan.name);
         target.manager->validate(target.plans);
     }
 }
 
 void NativePlugins::start(Log& log) {
-    for (auto& target : state_->images) target.manager->install("startup plugins", target.plans);
+    for (auto& target : state_->images) target.manager->prepare("startup plugins", target.plans);
+    for (auto& target : state_->images) {
+        target.manager->activate();
+        target.plans.clear();
+    }
     for (auto& plugin : state_->plugins) {
         const auto host = state_->host(*plugin);
         const auto& descriptor = *plugin->descriptor;
@@ -428,6 +468,72 @@ void NativePlugins::start(Log& log) {
     if (std::ranges::none_of(state_->images, [](const auto& target) {
             return target.base == GetModuleHandleW(nullptr);
         })) log.write("READY hooks=0");
+}
+
+void NativePlugins::start_context_callbacks(Log& log) {
+    for (auto& plugin : state_->plugins) {
+        const auto opt_in = reinterpret_cast<RONModBaseRegisterContextCallbacksV1Fn>(
+            GetProcAddress(plugin->library, RONMODBASE_REGISTER_CONTEXT_CALLBACKS_V1_EXPORT));
+        if (!opt_in) continue;
+        const RONModBaseContextHostV1 host{sizeof(host), plugin.get(), State::subscribe_context, State::enable_context};
+        std::uint32_t result = RONMODBASE_CONTEXT_INTERNAL_ERROR;
+        plugin->subscribing = true;
+        try { result = opt_in(&host); } catch (...) {}
+        plugin->subscribing = false;
+        if (result != RONMODBASE_CONTEXT_OK) {
+            state_->contexts.discard(plugin->id);
+            log.write("Context callbacks refused: " + plugin->id + " (status " + std::to_string(result) + ")");
+        }
+    }
+    state_->contexts.ready();
+}
+
+void* NativePlugins::begin_context(const char* mode) noexcept {
+    try { check_hooks(); }
+    catch (...) {} // Observation must preserve the dispatcher even on diagnostic failure.
+    return state_->contexts.begin(mode);
+}
+
+std::uint32_t NativePlugins::query_hooks(std::uintptr_t image, std::uint32_t rva, std::uint32_t length,
+                                        RONModBaseNativeHookV1* entries, std::uint32_t capacity, std::uint32_t& count) {
+    std::scoped_lock lock(state_->late_mutex);
+    const auto target = std::ranges::find(state_->images, reinterpret_cast<void*>(image), &State::Image::base);
+    if (target == state_->images.end()) {
+        count = 0;
+        return RONMODBASE_HOOK_NO_MATCH;
+    }
+    auto matches = target->manager->overlapping(rva, length);
+    count = static_cast<std::uint32_t>(matches.size());
+    if (!count) return RONMODBASE_HOOK_NO_MATCH;
+    if (count > capacity) return RONMODBASE_HOOK_BUFFER_TOO_SMALL;
+    std::ranges::sort(matches, {}, &HookRange::start);
+    for (std::size_t i = 0; i < matches.size(); ++i) {
+        const auto& range = matches[i];
+        auto& entry = entries[i];
+        entry = {};
+        entry.image = image;
+        entry.rva = range.start;
+        entry.validated_length = range.length;
+        entry.displaced_length = range.displaced;
+        entry.kind = range.kind == HookKind::inline_hook ? RF_HOOK_INLINE : RF_HOOK_MID;
+        if (range.module != "startup plugins") entry.flags |= RONMODBASE_HOOK_LATE;
+        const auto copy = [&](auto& buffer, std::string_view value) {
+            if (value.size() >= sizeof(buffer)) entry.flags |= RONMODBASE_HOOK_TEXT_TRUNCATED;
+            std::memcpy(buffer, value.data(), std::min(value.size(), sizeof(buffer) - 1));
+        };
+        copy(entry.module, target->manager->binary_name());
+        copy(entry.owner, range.owner);
+        copy(entry.feature, range.feature_id);
+        copy(entry.site, range.site);
+    }
+    return RONMODBASE_HOOK_OK;
+}
+
+std::uint32_t NativePlugins::check_hooks() {
+    std::scoped_lock lock(state_->late_mutex);
+    std::uint32_t conflicts = 0;
+    for (const auto& image : state_->images) conflicts += image.manager->recheck();
+    return conflicts;
 }
 
 // Keep the manager, plugin libraries and callback contexts alive until process exit.

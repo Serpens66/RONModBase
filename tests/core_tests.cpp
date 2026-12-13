@@ -75,6 +75,11 @@ int wmain(int argc,wchar_t** argv) {
         check(std::memcmp(code,first.data(),first.size())==0 &&
               std::memcmp(code+64,second.data(),second.size())==0 && manager.count()==0,
               "Rejected plans leave both hook sites untouched");
+        manager.prepare("changed_after_prepare", std::span(&one, 1));
+        code[1] = 8;
+        rejects([&]{ manager.activate(); }, "Live validation rechecks after preparation");
+        check(manager.count() == 0 && code[1] == 8, "An external byte is left intact");
+        code[1] = first[1];
         std::array pair{one,two};
         rejects([&]{manager.install_test_failure("rollback",pair,1);},"Simulated second activation failure");
         check(call(0)==7 && call(64)==11 && manager.count()==0,"All enabled hooks rolled back");
@@ -95,6 +100,15 @@ int wmain(int argc,wchar_t** argv) {
               installed_reason.contains("fixture.exe [feature_overlap] overlap at RVA 0x0"),
               "Installed overlap identifies both hooks and their features");
         check(call(0)==99 && manager.count()==1,"Existing module retained after conflict");
+        const auto entries = manager.overlapping(5, 1);
+        check(entries.size() == 1 && entries[0].length == 6 && entries[0].displaced == 5 &&
+              manager.overlapping(6, 1).empty(), "Registry distinguishes audited, displaced and adjacent ranges");
+        const auto installed_byte = code[0];
+        code[0] = 0xcc;
+        check(manager.recheck() == 1 && !manager.remove("a") && code[0] == 0xcc && original,
+              "Foreign overwrite is observed and prevents physical rollback");
+        code[0] = installed_byte;
+        check(manager.recheck() == 0 && !manager.remove("unknown"), "Restored patch and unknown ownership");
         manager.remove("a"); check(call(0)==7 && manager.count()==0 && !original,"Removal restores original and clears receiver");
         rf::HookRequest middle{"middle",133,{0x90,0x90,0x90,0x90,0x90,0xc3},rf::HookKind::mid_hook,reinterpret_cast<void*>(mid)};
         manager.install("mid",std::span(&middle,1)); check(call(128)==41,"Real MidHook register edit");

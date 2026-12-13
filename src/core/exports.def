@@ -9,3 +9,5 @@ EXPORTS
     RoNModBaseNormalizeSettingV1=_RoNModBaseNormalizeSettingV1@24
     RoNModBaseGetSettingWidgetsV1=_RoNModBaseGetSettingWidgetsV1@0
     RoNModBaseGetLoadedPluginSettingsV1=_RoNModBaseGetLoadedPluginSettingsV1@8
+    RoNModBaseQueryNativeHooksV1=_RoNModBaseQueryNativeHooksV1@28
+    RoNModBaseCheckNativeHooksV1=_RoNModBaseCheckNativeHooksV1@4

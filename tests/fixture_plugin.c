@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <RoNFixes/plugins.h>
 #include <RoNFixes/feature_status.h>
+#include <RoNFixes/native_hooks.h>
 #include <string.h>
 
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
@@ -26,11 +27,44 @@ static uint32_t __stdcall feature_status(const char* id) {
 #endif
 
 #ifdef RF_FIXTURE_HOOK_PLUGIN
+#pragma comment(linker, "/EXPORT:RoNFixesFixtureLateCheck=_RoNFixesFixtureLateCheck@0")
 typedef DWORD (WINAPI *Target)(void);
 static void* original;
+static void* late_original;
 static Target fixture_target;
 static wchar_t rollback_log[1024];
+static RoNFixesPluginHostV1 late_host;
 static DWORD WINAPI destination(void) { return ((Target)original)() + 81; }
+static DWORD WINAPI late_destination(void) { return ((Target)late_original)() + 90; }
+static __declspec(naked) DWORD WINAPI late_target(void) { __asm { mov eax, 7 } __asm { ret } }
+
+uint32_t __stdcall RoNFixesFixtureLateCheck(void) {
+    HMODULE own = GetModuleHandleW(L"fixture_hook.dll");
+    HMODULE probe = GetModuleHandleW(L"RoNFixesProbe.dll");
+    HMODULE main = GetModuleHandleW(NULL);
+    RONModBaseQueryNativeHooksV1Fn query = (RONModBaseQueryNativeHooksV1Fn)
+        GetProcAddress(probe, RONMODBASE_QUERY_NATIVE_HOOKS_V1_EXPORT);
+    if (!own || !query) return 1;
+    uint8_t bytes[] = {0xb8, 8, 0, 0, 0, 0xc3};
+    RoNFixesHookV1 hook = {sizeof(hook), own, (uint32_t)((uintptr_t)late_target - (uintptr_t)own),
+        "late_target", "fixture_hook", bytes, sizeof(bytes), RF_HOOK_INLINE, (void*)late_destination, &late_original};
+    RONModBaseNativeHookV1 entry;
+    uint32_t count;
+    if (!late_host.remove_late_hook_group(late_host.context, main) ||
+        !late_host.install_late_hook_group(late_host.context, &hook, 1) || late_original ||
+        query((uintptr_t)own, hook.rva, 1, &entry, sizeof(entry), 1, &count) != RONMODBASE_HOOK_NO_MATCH ||
+        fixture_target() != 88) return 2;
+    bytes[1] = 7;
+    for (unsigned repeat = 0; repeat < 2; ++repeat) {
+        if (late_host.install_late_hook_group(late_host.context, &hook, 1) || !late_original || late_target() != 97 ||
+            query((uintptr_t)own, hook.rva, 1, &entry, sizeof(entry), 1, &count) != RONMODBASE_HOOK_OK ||
+            count != 1 || entry.flags != RONMODBASE_HOOK_LATE || strcmp(entry.owner, "fixture_hook") ||
+            late_host.remove_late_hook_group(late_host.context, own) || late_original || late_target() != 7 ||
+            query((uintptr_t)own, hook.rva, 1, &entry, sizeof(entry), 1, &count) != RONMODBASE_HOOK_NO_MATCH ||
+            !late_host.remove_late_hook_group(late_host.context, own)) return 3;
+    }
+    return 0;
+}
 #endif
 
 static uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) {
@@ -66,7 +100,7 @@ static uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) {
 
 static uint32_t __stdcall start(const RoNFixesPluginHostV1* host) {
 #ifdef RF_FIXTURE_HOOK_PLUGIN
-    (void)host;
+    late_host = *host;
     if (!original || ((Target)original)() != 7) return ERROR_INVALID_STATE;
     if (*rollback_log) return ERROR_CANCELLED;
 #else

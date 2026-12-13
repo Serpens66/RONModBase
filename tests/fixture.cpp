@@ -4,14 +4,38 @@
 #include "RoNFixes/dialog_ui.h"
 #include "RoNFixes/game_language.h"
 #include "RoNFixes/mod_events.h"
+#include "RoNFixes/native_hooks.h"
 #include "RoNFixes/setting_widgets.h"
 #include "RoNFixes/settings_ui.h"
 #include <iostream>
+#include <atomic>
 #include <string_view>
+#include <thread>
 
 extern "C" BOOL RoNFixesExample_HasFartherZoom(HMODULE ronfixes);
 extern "C" DWORD WINAPI RoNFixesFixtureMarker() { return 0x46585231; }
 extern "C" __declspec(naked) DWORD WINAPI RoNFixesFixtureTarget() { __asm { mov eax, 7 } __asm { ret } }
+static unsigned trace{};
+extern "C" void WINAPI RoNFixesFixtureRecord(unsigned digit) { trace = trace * 10 + digit; }
+
+static bool expect_hook_ownership(HMODULE probe, std::string_view owner, bool installed) {
+    const auto query_hooks = reinterpret_cast<RONModBaseQueryNativeHooksV1Fn>(
+        GetProcAddress(probe, RONMODBASE_QUERY_NATIVE_HOOKS_V1_EXPORT));
+    const auto check_hooks = reinterpret_cast<RONModBaseCheckNativeHooksV1Fn>(
+        GetProcAddress(probe, RONMODBASE_CHECK_NATIVE_HOOKS_V1_EXPORT));
+    const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    const auto rva = reinterpret_cast<std::uintptr_t>(&RoNFixesFixtureTarget) - image;
+    std::uint32_t count = 99, conflicts = 99;
+    RONModBaseNativeHookV1 entry{};
+    if (!query_hooks || !check_hooks || check_hooks(&conflicts) != RONMODBASE_HOOK_OK || conflicts != 0) return false;
+    if (!installed)
+        return query_hooks(image, rva, 1, &entry, sizeof(entry), 1, &count) == RONMODBASE_HOOK_NO_MATCH && count == 0;
+    return query_hooks(image, rva, 1, nullptr, sizeof(entry), 0, &count) == RONMODBASE_HOOK_BUFFER_TOO_SMALL && count == 1
+        && query_hooks(image, rva, 1, &entry, sizeof(entry), 1, &count) == RONMODBASE_HOOK_OK && count == 1
+        && entry.image == image && entry.rva == rva && entry.validated_length == 6 &&
+           entry.displaced_length == 5 && entry.flags == 0 && entry.owner == owner
+        && query_hooks(image, rva + 6, 1, &entry, sizeof(entry), 1, &count) == RONMODBASE_HOOK_NO_MATCH && count == 0;
+}
 
 static RoNFixesQueryFeatureV1Fn resolve_query(HMODULE module) {
     return module ? reinterpret_cast<RoNFixesQueryFeatureV1Fn>(
@@ -66,6 +90,13 @@ static int before_bootstrap(const wchar_t* probe_path) {
         GetProcAddress(probe, RONMODBASE_GET_SETTING_WIDGETS_V1_EXPORT));
     const auto* widgets = get_widgets ? get_widgets() : nullptr;
     RoNFixesModEventV1 event{};
+    const auto hook_list = reinterpret_cast<RONModBaseQueryNativeHooksV1Fn>(
+        GetProcAddress(probe, RONMODBASE_QUERY_NATIVE_HOOKS_V1_EXPORT));
+    const auto check_hooks = reinterpret_cast<RONModBaseCheckNativeHooksV1Fn>(
+        GetProcAddress(probe, RONMODBASE_CHECK_NATIVE_HOOKS_V1_EXPORT));
+    const auto image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    RONModBaseNativeHookV1 hook{};
+    std::uint32_t untouched = 99;
     const bool ready_contract = observe && observe(0, &event, sizeof(event)) == RF_MOD_EVENT_UNAVAILABLE
         && game_language && game_language() == nullptr
         && style && style->size == sizeof(*style) && style->initialize && style->style_control &&
@@ -73,6 +104,8 @@ static int before_bootstrap(const wchar_t* probe_path) {
         && widgets && widgets->size == sizeof(*widgets) && widgets->create && widgets->get_value &&
             widgets->set_value && widget_round_trip(*widgets)
         && plugin_settings && plugin_settings(0, &plugin) == 0
+        && hook_list && hook_list(image, 0, 1, &hook, sizeof(hook), 1, &untouched) == RONMODBASE_HOOK_NOT_READY
+        && check_hooks && check_hooks(&untouched) == RONMODBASE_HOOK_NOT_READY && untouched == 99
         && expect_status(query, "farther_zoom", RF_FEATURE_NOT_READY)
         && camera && camera(1) == RF_FEATURE_NOT_READY && camera(0) == RF_FEATURE_INVALID_ARGUMENT
         && !RoNFixesExample_HasFartherZoom(probe)
@@ -85,13 +118,43 @@ static int before_bootstrap(const wchar_t* probe_path) {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 3 && std::wstring_view(argv[1]) == L"--api-before-bootstrap") return before_bootstrap(argv[2]);
     std::wstring_view scenario = argc == 5 ? argv[4] : L"";
+    if (scenario == L"--context-plugins") {
+        const auto probe = GetModuleHandleW(L"RoNFixesProbe.dll");
+        return RoNFixesFixtureTarget() == 77 && trace == 1243 && expect_hook_ownership(probe, "ronmodbase", true) ? 0 : 31;
+    }
     if (scenario == L"--native-plugin" || scenario == L"--native-hook-plugin") {
         const auto with_hook = scenario == L"--native-hook-plugin";
         const auto module = GetModuleHandleW(with_hook ? L"fixture_hook.dll" : L"fixture_plugin.dll");
         const auto phase = module ? reinterpret_cast<LONG (WINAPI*)()>(
             GetProcAddress(module, "RoNFixesFixturePluginStage")) : nullptr;
         if (!phase || phase() != 2 || RoNFixesFixtureTarget() != (with_hook ? 88 : 7)) return 27;
-        if (with_hook) return 0;
+        if (with_hook) {
+            const auto late = reinterpret_cast<std::uint32_t (WINAPI*)()>(GetProcAddress(module, "RoNFixesFixtureLateCheck"));
+            const auto probe = GetModuleHandleW(L"RoNFixesProbe.dll");
+            const auto list = reinterpret_cast<RONModBaseQueryNativeHooksV1Fn>(
+                GetProcAddress(probe, RONMODBASE_QUERY_NATIVE_HOOKS_V1_EXPORT));
+            if (!late || !list) return 30;
+            std::atomic<bool> observed{}, failed{};
+            std::jthread reader([&](std::stop_token stop) {
+                do {
+                    RONModBaseNativeHookV1 entry{};
+                    std::uint32_t count{};
+                    const auto status = list(reinterpret_cast<std::uintptr_t>(module), 0, UINT32_MAX,
+                                             &entry, sizeof(entry), 1, &count);
+                    if (!(status == RONMODBASE_HOOK_NO_MATCH && count == 0) &&
+                        !(status == RONMODBASE_HOOK_OK && count == 1 && entry.flags == RONMODBASE_HOOK_LATE &&
+                          std::string_view(entry.owner) == "fixture_hook"))
+                        failed.store(true);
+                    observed.store(true);
+                    std::this_thread::yield();
+                } while (!stop.stop_requested());
+            });
+            while (!observed.load()) std::this_thread::yield();
+            const auto status = late();
+            reader.request_stop();
+            reader.join();
+            return status == 0 && !failed.load() && expect_hook_ownership(probe, "fixture_hook", true) ? 0 : 30;
+        }
         const auto query = resolve_query(GetModuleHandleW(L"RoNFixesProbe.dll"));
         return query && expect_status(query, "fixture_plugin", RF_FEATURE_ACTIVE)
             && expect_status(query, "fixture_option", RF_FEATURE_ACTIVE) ? 0 : 28;
@@ -109,6 +172,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto probe = GetModuleHandleW(L"RoNFixesProbe.dll");
     const auto query = resolve_query(probe);
     if (!query) return 23;
+    if (!expect_hook_ownership(probe, "ronmodbase", !all_off)) return 30;
     if (native_settings) {
         const auto list = reinterpret_cast<RONModBaseGetLoadedPluginSettingsV1Fn>(
             GetProcAddress(probe, RONMODBASE_GET_LOADED_PLUGIN_SETTINGS_V1_EXPORT));

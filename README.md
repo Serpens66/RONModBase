@@ -20,7 +20,7 @@ Subscribe to ordinary XML and BHS packages through Steam and select them in the 
 
 ## Build or write a mod
 
-[Build the Win32 host and package it](docs/Build_and_Packaging.md) or use the [plugin interface](docs/Mod_Packages.md#start-a-native-plugin) to build your own native plugin. The [runtime contract](docs/Architecture.md) covers build identity, hook plans and rollback. [Additive rule mods](docs/Additive_Mods.md) cover data-only fragments. For subscription distribution, follow the [native Workshop guide](docs/Workshop.md#author-a-native-package).
+[Build the Win32 host and package it](docs/Build_and_Packaging.md) or use the [plugin interface](docs/Mod_Packages.md#start-a-native-plugin) to build your own native plugin. See the [runtime contract](docs/Architecture.md), [native hook guide](docs/Native_Hooks.md#english) and [shared context callbacks](docs/Mod_Observation.md#win32-context-callbacks). [Additive rule mods](docs/Additive_Mods.md) cover data-only fragments. For subscription distribution, follow the [native Workshop guide](docs/Workshop.md#author-a-native-package).
 
 RONModBase is released under the [MIT License](LICENSE), with separately licensed [dependencies](third_party/Versions.md).
 
@@ -56,7 +56,7 @@ Gewöhnliche XML- und BHS-Pakete abonnierst du über Steam und wählst sie wie g
 
 ## Selbst bauen oder Mods erstellen
 
-[Bauanleitung für Win32 und Release-Pakete](docs/Build_and_Packaging.md#deutsch) · [Plugin-Schnittstelle](docs/Mod_Packages.md#native-plugins) · [Build-Prüfung, Hook-Pläne und Rücknahme](docs/Architecture.md#deutsch) · [Additive Regelmods](docs/Additive_Mods.md#deutsch). Für die Verteilung per Abo gilt der [Leitfaden für native Workshop-Pakete](docs/Workshop.md#native-pakete-erstellen).
+[Bauanleitung für Win32 und Release-Pakete](docs/Build_and_Packaging.md#deutsch) · [Plugin-Schnittstelle](docs/Mod_Packages.md#native-plugins) · [Laufzeitvertrag](docs/Architecture.md#deutsch) · [Native Hooks und Buildwechsel](docs/Native_Hooks.md#deutsch) · [Gemeinsame Kontext-Callbacks](docs/Mod_Observation.md#kontext-callbacks) · [Additive Regelmods](docs/Additive_Mods.md#deutsch). Für die Verteilung per Abo gilt der [Leitfaden für native Workshop-Pakete](docs/Workshop.md#native-pakete-erstellen).
 
 RONModBase steht unter der [MIT-Lizenz](LICENSE). Die [Abhängigkeiten](third_party/Versions.md#deutsch) behalten ihre jeweiligen Lizenzen.
 

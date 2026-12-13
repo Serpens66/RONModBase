@@ -5,6 +5,7 @@
 #include "plugins.hpp"
 #include "workshop_plan.hpp"
 #include "mods/game_language.hpp"
+#include "hooks/context_dispatch.hpp"
 #include <RoNFixes/camera_zoom.h>
 #include <RoNFixes/mod_events.h>
 #include <RoNFixes/settings_ui.h>
@@ -19,8 +20,19 @@ std::atomic<bool> initialized{false};
 rf::FeatureSnapshot published_features;
 rf::NativePlugins* active_plugins{};
 RoNFixesReadModEventV1Fn read_mod_event{};
+void* __stdcall begin_context(const char* mode) noexcept {
+    if (!initialized.load(std::memory_order_acquire)) return nullptr;
+    return active_plugins->begin_context(mode);
+}
+void __stdcall end_context(void* frame, std::uint32_t completion) noexcept {
+    rf::ContextDispatch::end(frame, completion);
+}
 #ifdef RONFIXES_TEST_HOST
-DWORD WINAPI probe_destination() { return 77; }
+DWORD WINAPI probe_destination() {
+    auto* frame = begin_context("fixture");
+    end_context(frame, RONMODBASE_CONTEXT_RETURNED);
+    return 77;
+}
 bool is_fixture(HMODULE host) {
     auto marker=GetProcAddress(host,"RoNFixesFixtureMarker");
     return marker && reinterpret_cast<DWORD (WINAPI*)()>(marker)()==0x46585231;
@@ -47,6 +59,26 @@ extern "C" std::uint32_t WINAPI RoNFixesReadModEventV1(std::uint64_t after, RoNF
         published_features.status("mod_observation") != RF_FEATURE_ACTIVE || !read_mod_event)
         return RF_MOD_EVENT_UNAVAILABLE;
     return read_mod_event(after, event, size);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseQueryNativeHooksV1(
+    std::uintptr_t image, std::uint32_t rva, std::uint32_t length, RONModBaseNativeHookV1* entries,
+    std::uint32_t entry_size, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    if (!image || !length || static_cast<std::uint64_t>(rva) + length > (std::uint64_t{1} << 32) ||
+        (!entries && capacity) || entry_size != sizeof(*entries) || !count)
+        return RONMODBASE_HOOK_INVALID_ARGUMENT;
+    if (!initialized.load(std::memory_order_acquire)) return RONMODBASE_HOOK_NOT_READY;
+    try { return active_plugins->query_hooks(image, rva, length, entries, capacity, *count); }
+    catch (...) { return RONMODBASE_HOOK_INTERNAL_ERROR; }
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseCheckNativeHooksV1(std::uint32_t* conflicts) noexcept {
+    if (!conflicts) return RONMODBASE_HOOK_INVALID_ARGUMENT;
+    if (!initialized.load(std::memory_order_acquire)) return RONMODBASE_HOOK_NOT_READY;
+    try {
+        *conflicts = active_plugins->check_hooks();
+        return RONMODBASE_HOOK_OK;
+    } catch (...) { return RONMODBASE_HOOK_INTERNAL_ERROR; }
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseGetLoadedPluginSettingsV1(
@@ -135,6 +167,19 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         catch (const std::exception& ex) {
             log.write(std::string("Plugin startup rejected: ") + ex.what());
             return static_cast<DWORD>(rf::Status::plugin_error);
+        }
+        if constexpr (fixture) {
+            if (config.enabled("mod_observation")) {
+                plugins->start_context_callbacks(log);
+                features.set("mod_observation", RF_FEATURE_ACTIVE);
+            }
+        } else if (features.status("mod_observation") == RF_FEATURE_ACTIVE) {
+            const auto bind = reinterpret_cast<rf::BindContextDispatch>(
+                plugins->find_export("mod_content", "RoNModBasePluginBindContextDispatchV1"));
+            if (bind) {
+                plugins->start_context_callbacks(log);
+                bind(begin_context, end_context);
+            }
         }
         HMODULE pinned{};
         if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,

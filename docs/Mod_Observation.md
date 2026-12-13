@@ -26,6 +26,22 @@ Resolve `RoNFixesReadModEventV1` on the already loaded DLL and use [the C header
 
 The package and file fields use UTF-8. Artifact events carry a path relative to the game directory or the basename for an artifact outside it. The runtime observer reports local engine activity. The multiplayer package comparison and explicit snapshots are described in [RONModBaseMods](Mod_Packages.md).
 
+### Win32 context callbacks
+
+Enable observation and add the optional undecorated `RONModBaseRegisterContextCallbacksV1` export to your existing plugin. The host calls it after plugin startup and before normal game execution. Use the borrowed host pointer during this call to subscribe. Each subscription has an ID within its plugin and an optional Pre and Post. Return `RONMODBASE_CONTEXT_OK` to keep the subscriptions. Any other return discards the plugin's entire batch. [Callback C header](../include/RoNFixes/context_callbacks.h) · [C++ example](../examples/context_callbacks.cpp)
+
+The existing context hook delivers Pre after recording entry and Post before recording exit. Callbacks run synchronously on the dispatcher's thread, outside the host registry and observation recorder locks. They receive the mode and a process-local invocation ID. That ID belongs to the callback service. The polling API has its own context instance IDs. Nested replay can deliver a separate pair. Menu paths and cancellations that return normally also complete the dispatch. The completion status describes return or C++ unwind.
+
+Pre runs in ascending priority, then by plugin ID and subscription ID. Post runs in reverse order for successfully paired subscribers. A failed Pre loses its Post. A Post-only subscription receives zero state. Each pair can pass a private `uintptr_t` from Pre to Post. Keep callback code, user data and any pointed-to state live for their documented lifetimes. Report callback failures through the return value. The host isolates C++ callback failures at the boundary, and abrupt process termination or hardware faults may prevent cleanup.
+
+Copy the host's context and `set_enabled` function if you need to change activation after startup. Changes affect future invocations. In-flight invocations retain their pairs and still deliver Post. Both the callbacks and the polling events are local observations. Any subscriber that changes shared gameplay must declare that behavior under the multiplayer contract. The context callback payload carries neither a veto nor a replacement return value. [Multiplayer compatibility](Architecture.md#native-multiplayer-compatibility)
+
+<a name="kontext-callbacks"></a>
+
+### Kontext-Callbacks
+
+Aktiviere `mod_observation` und ergänze den optionalen, undekorierten Export `RONModBaseRegisterContextCallbacksV1` im bestehenden Plugin. Die Anmeldung erfolgt nach dem Plugin-Start. Pre läuft nach dem protokollierten Kontexteintritt, Post vor dem protokollierten Austritt. Die Callbacks laufen synchron auf dem Thread des Dispatchers. Niedrigere Prioritäten kommen zuerst, Gleichstände entscheiden Plugin- und Abo-ID. Post läuft für erfolgreich gepaarte Abos in umgekehrter Reihenfolge. Eine logische Deaktivierung greift bei künftigen Aufrufen. Die API dient der lokalen Beobachtung, einschließlich Rückkehr aus Auswahlmenüs und Abbrüchen. Für Aufrufkonvention, Zustand und Fehlerfälle gelten der [C-Header](../include/RoNFixes/context_callbacks.h) und die englische Beschreibung oben. [C++-Beispiel](../examples/context_callbacks.cpp)
+
 ### Save and replay sidecars
 
 The matching launcher writes `<artifact filename>.ronfixes-<SHA256>.obs` next to an observed save or replay **after the owned game process exits**. This includes exit for a managed restart. While the game is running, the adapter records the native stream's file identity, confirms successful close and replay promotion where applicable, and places the evidence in a bounded shared-memory outbox. The launcher checks the same file and exact revision, confirms the native gzip trailer for compressed writes, then hashes the bytes through a stable read handle. Reads queue a digest check for the launcher log. The native events remain available in the game as soon as the observed operations occur.

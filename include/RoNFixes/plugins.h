@@ -45,6 +45,12 @@ typedef struct RoNFixesPluginHostV1 {
     uintptr_t artifact_mapping;
     void* context;
     uint32_t (__stdcall *submit_hook)(void* context, const RoNFixesHookV1* hook);
+    /* A late group targets one loaded image. Call only at an audited,
+       serialized loader boundary, with the original native reference held.
+       Removal requires this plugin's installed late group and quiescent
+       execution. If its live patch bytes differ, the host keeps its image
+       reference and returns failure without restoring those bytes.
+       Both functions return zero on success. */
     uint32_t (__stdcall *install_late_hook_group)(void* context, const RoNFixesHookV1* hooks, uint32_t count);
     uint32_t (__stdcall *remove_late_hook_group)(void* context, void* image);
     uint32_t (__stdcall *feature_enabled)(void* context, const char* id);

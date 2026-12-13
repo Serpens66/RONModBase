@@ -1,3 +1,4 @@
 EXPORTS
     RoNFixesFixtureMarker=_RoNFixesFixtureMarker@0
     RoNFixesFixtureTarget=_RoNFixesFixtureTarget@0
+    RoNFixesFixtureRecord=_RoNFixesFixtureRecord@4

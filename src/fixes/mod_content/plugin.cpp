@@ -1,4 +1,5 @@
 #include "fixes/plugin_support.hpp"
+#include "fixes/mod_observation/context.hpp"
 #include "mods/artifact_sidecar.hpp"
 #include "mods/runtime_observation.hpp"
 #include <RoNFixes/feature_status.h>
@@ -6,6 +7,7 @@
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginNetworkModeV1=_RoNFixesGetPluginNetworkModeV1@4")
 #pragma comment(linker, "/EXPORT:RoNFixesPluginReadModEventV1=_RoNFixesPluginReadModEventV1@16")
+#pragma comment(linker, "/EXPORT:RoNModBasePluginBindContextDispatchV1=_RoNModBasePluginBindContextDispatchV1@8")
 
 namespace rf::mod_observation {
 ModuleCheck check(const BuildIdentity& identity);
@@ -93,6 +95,10 @@ constexpr RoNFixesPluginV1 plugin{
 }
 
 extern "C" const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) { return &plugin; }
+
+extern "C" void __stdcall RoNModBasePluginBindContextDispatchV1(rf::ContextBegin begin, rf::ContextEnd end) noexcept {
+    rf::mod_observation::bind_context_dispatch(begin, end);
+}
 
 extern "C" std::uint32_t __stdcall RoNFixesGetPluginNetworkModeV1(const char* id) {
     // Additive rules also change how partial packages are classified and
