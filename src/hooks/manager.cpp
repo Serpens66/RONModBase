@@ -156,10 +156,13 @@ void HookManager::validate(std::span<const HookRequest> requests, std::string_vi
         if (request.original_out && (request.kind != HookKind::inline_hook || *request.original_out))
             throw std::runtime_error("Invalid original trampoline receiver: " + request_location(request));
         const bool raw = request.kind == HookKind::bytes;
+        const bool guard = request.kind == HookKind::guard;
         const bool valid_bytes = !request.expected.empty() && request.expected.size() == request.replacement.size() &&
                                  !request.destination;
         const bool valid_hook = request.expected.size() >= jump_size && request.destination && request.replacement.empty();
-        if (!(raw ? valid_bytes : valid_hook) ||
+        const bool valid_guard = !request.expected.empty() && request.replacement.empty() && !request.destination;
+        const bool valid_contract = guard ? valid_guard : (raw ? valid_bytes : valid_hook);
+        if (!valid_contract ||
             request.rva > size_ || request.expected.size() > size_ - request.rva)
             throw std::runtime_error("Invalid hook contract: " + request_location(request));
         for (const auto& other : requests.first(i)) {
@@ -198,15 +201,24 @@ void HookManager::prepare(std::string_view module, std::span<const HookRequest> 
     for (const auto& request : requests) {
         auto* site = base_ + request.rva;
         const bool raw = request.kind == HookKind::bytes;
-        const auto span = raw ? InstructionSpan{request.expected.size(), 0} : decode_span(request.expected);
+        const bool guard = request.kind == HookKind::guard;
+        const auto span = guard ? InstructionSpan{} :
+            (raw ? InstructionSpan{request.expected.size(), 0} : decode_span(request.expected));
         Installed item{{std::string(module), request.rva, static_cast<std::uint32_t>(request.expected.size()),
                         request.name, request.feature_id.empty() ? std::string(module) : request.feature_id,
                         request.owner.empty() ? std::string(module) : request.owner, request.kind,
                         static_cast<std::uint32_t>(span.displaced)},
                        {}, request.original_out, request.expected};
-        item.patch.resize(span.displaced);
-        item.observed.resize(span.displaced);
-        item.last_foreign.resize(span.displaced);
+        const auto checked_size = guard ? request.expected.size() : span.displaced;
+        item.patch.resize(checked_size);
+        item.observed.resize(checked_size);
+        item.last_foreign.resize(checked_size);
+        if (guard) {
+            item.patch = request.expected;
+            item.patch_owned = true;
+            prepared.push_back(std::move(item));
+            continue;
+        }
         if (raw) {
             item.patch = request.replacement;
             item.patch_owned = true;
@@ -279,6 +291,7 @@ bool HookManager::write_bytes(Installed& item, std::span<const std::uint8_t> byt
 }
 
 bool HookManager::restore(Installed& item) {
+    if (item.range.kind == HookKind::guard) return true;
     if (item.hook)
         return std::visit([](auto& h) { return static_cast<bool>(h.disable()); }, *item.hook);
     return write_bytes(item, item.expected);
@@ -299,9 +312,10 @@ void HookManager::activate(std::size_t fail_index) {
             if (!readable_span(site, item.expected.size(), item.hook ? nullptr : base_) ||
                 std::memcmp(site, item.expected.data(), item.expected.size()))
                 throw std::runtime_error("Live bytes changed before hook activation: " + binary_name_ + "/" + item.range.site);
-            const bool activated = item.hook
+            const bool guard = item.range.kind == HookKind::guard;
+            const bool activated = guard || (item.hook
                 ? std::visit([](auto& h) { return static_cast<bool>(h.enable()); }, *item.hook)
-                : write_bytes(item, item.patch);
+                : write_bytes(item, item.patch));
             if (!activated)
                 throw std::runtime_error("Hook activation failed: " + item.range.site);
             ++enabled;
@@ -317,7 +331,7 @@ void HookManager::activate(std::size_t fail_index) {
                 }
             }
             if (!intact(item)) throw std::runtime_error("Patch bytes changed after hook activation: " + item.range.site);
-            if (!FlushInstructionCache(GetCurrentProcess(), site, item.range.displaced))
+            if (!guard && !FlushInstructionCache(GetCurrentProcess(), site, item.range.displaced))
                 throw std::runtime_error("Hook activation cache flush failed: " + item.range.site);
         }
     } catch (...) {

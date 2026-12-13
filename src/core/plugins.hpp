@@ -9,6 +9,10 @@
 #include <RoNFixes/buildings.h>
 #include <RoNFixes/economy.h>
 #include <RoNFixes/simulation.h>
+#include <RoNFixes/river_search.h>
+#include <RoNFixes/random_ranges.h>
+#include <RoNFixes/territory_border.h>
+#include <RoNFixes/minimap_terrain.h>
 #include <windows.h>
 #include <filesystem>
 #include <memory>
@@ -30,6 +34,11 @@ public:
     ~NativePlugins();
     bool preparing_plugin() const noexcept;
     std::uint32_t request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted);
+    std::uint32_t request_river_search_budget(void* image, std::uint32_t budget, RONModBaseRiverSearchClaimV1* claim);
+    std::uint32_t request_integer_random_mapping(void* image, std::uint32_t mapping, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_territory_border_opacity(void* image, std::uint32_t opacity,
+                                                  RONModBaseTerritoryBorderOpacityClaimV1* claim);
+    std::uint32_t request_minimap_mountain_style(void* image, std::uint32_t style, RONModBaseHookConflictV1* conflict);
     std::uint32_t subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve);
     std::uint32_t claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
                                   RONModBaseXmlPathConflictV1* conflict);

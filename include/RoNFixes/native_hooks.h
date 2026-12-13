@@ -23,7 +23,8 @@ enum RONModBaseNativeHookFlags {
 };
 
 enum RONModBaseNativePatchKind {
-    RONMODBASE_HOOK_BYTES = 3
+    RONMODBASE_HOOK_BYTES = 3,
+    RONMODBASE_HOOK_GUARD = 4 /* Reserved live bytes with no displacement. */
 };
 
 typedef struct RONModBaseNativeHookV1 {
@@ -31,7 +32,7 @@ typedef struct RONModBaseNativeHookV1 {
     uint32_t rva;
     uint32_t validated_length;
     uint32_t displaced_length;
-    uint32_t kind; /* RF_HOOK_INLINE, RF_HOOK_MID, or RONMODBASE_HOOK_BYTES */
+    uint32_t kind; /* RF_HOOK_INLINE, RF_HOOK_MID, RONMODBASE_HOOK_BYTES, or RONMODBASE_HOOK_GUARD */
     uint32_t flags;
     char module[260];
     char owner[64];

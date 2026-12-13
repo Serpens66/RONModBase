@@ -10,7 +10,7 @@
 #include <variant>
 #include <limits>
 namespace rf {
-enum class HookKind { inline_hook, mid_hook, bytes };
+enum class HookKind { inline_hook, mid_hook, bytes, guard };
 struct HookRequest {
     std::string name;
     std::uint32_t rva{};

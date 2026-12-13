@@ -19,6 +19,11 @@ EXPORTS
     RoNModBaseSubscribeSimulationFrameV1=_RoNModBaseSubscribeSimulationFrameV1@4
     RoNModBaseSubscribeSimulationRulesV1=_RoNModBaseSubscribeSimulationRulesV1@8
     RoNModBaseReadTerritorySnapshotV1=_RoNModBaseReadTerritorySnapshotV1@24
+    RoNModBaseRequestRiverSearchBudgetV1=_RoNModBaseRequestRiverSearchBudgetV1@8
+    RoNModBaseReadRiverSearchStatsV1=_RoNModBaseReadRiverSearchStatsV1@4
+    RoNModBaseRequestIntegerRandomMappingV1=_RoNModBaseRequestIntegerRandomMappingV1@8
+    RoNModBaseRequestTerritoryBorderOpacityV1=_RoNModBaseRequestTerritoryBorderOpacityV1@8
+    RoNModBaseRequestMinimapMountainStyleV1=_RoNModBaseRequestMinimapMountainStyleV1@8
     RoNFixesReadModEventV1=_RoNFixesReadModEventV1@16
     RoNModBaseGetGameLanguageV1=_RoNModBaseGetGameLanguageV1@0
     RoNModBaseGetDialogStyleV1=_RoNModBaseGetDialogStyleV1@0

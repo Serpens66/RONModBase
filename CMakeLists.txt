@@ -33,6 +33,8 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/hooks/renderer_module.cpp
   src/hooks/xml_path.cpp src/hooks/city_capture.cpp src/hooks/buildings.cpp src/hooks/economy.cpp src/hooks/simulation.cpp
   src/hooks/simulation_state.cpp
+  src/hooks/river_search.cpp
+  src/game/ee2024/minimap_mountains.cpp
   src/fixes/additive_mods/rules.cpp
   src/fixes/additive_mods/xml_combination.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp

@@ -9,17 +9,22 @@
 #include "hooks/context_dispatch.hpp"
 #include "hooks/renderer_module.hpp"
 #include "game/ee2024/territory_budget.hpp"
+#include "game/ee2024/territory_border.hpp"
+#include "game/ee2024/random_ranges.hpp"
+#include "game/ee2024/minimap_mountains.hpp"
 #include "hooks/xml_path.hpp"
 #include "hooks/city_capture.hpp"
 #include "hooks/buildings.hpp"
 #include "hooks/economy.hpp"
 #include "hooks/simulation.hpp"
 #include "hooks/simulation_state.hpp"
+#include "hooks/river_search.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <psapi.h>
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <algorithm>
@@ -78,6 +83,7 @@ RONModBaseNativeHookV1 hook_record(const HookManager& manager, void* image, cons
     case HookKind::inline_hook: entry.kind = RF_HOOK_INLINE; break;
     case HookKind::mid_hook: entry.kind = RF_HOOK_MID; break;
     case HookKind::bytes: entry.kind = RONMODBASE_HOOK_BYTES; break;
+    case HookKind::guard: entry.kind = RONMODBASE_HOOK_GUARD; break;
     }
     entry.flags = flags;
     const auto copy = [&](auto& buffer, std::string_view value) {
@@ -126,6 +132,8 @@ struct NativePlugins::State {
         bool networked{};
         std::uint32_t workshop_package{};
         std::uint32_t territory_budget{};
+        std::uint32_t river_search_budget{};
+        std::uint32_t integer_random_mapping{};
         bool city_capture_subscribed{};
         bool city_capture_policy{};
         bool observes_building_completed{};
@@ -181,6 +189,13 @@ struct NativePlugins::State {
     SimulationStateDispatch simulation_state;
     bool simulation_state_queued{};
     std::uint32_t territory_budget{};
+    RiverSearch river_search;
+    std::uint32_t river_search_budget{};
+    std::string_view river_search_owner;
+    std::uint32_t integer_random_mapping{};
+    std::optional<std::uint8_t> territory_border_opacity;
+    std::string_view territory_border_owner;
+    bool flat_minimap_mountains{};
     std::atomic<bool> running{};
 
     ~State() {
@@ -417,6 +432,12 @@ struct NativePlugins::State {
             if (plugin.territory_budget)
                 plugin.configuration.append("engine:territory_update_budget=" +
                     std::to_string(plugin.territory_budget) + "\n");
+            if (plugin.river_search_budget)
+                plugin.configuration.append("engine:river_search_budget=" +
+                    std::to_string(plugin.river_search_budget) + "\n");
+            if (plugin.integer_random_mapping)
+                plugin.configuration.append("engine:integer_random_mapping=" +
+                    std::to_string(plugin.integer_random_mapping) + "\n");
             plugin.networked = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED ||
                 !plugin.configuration.empty();
         }
@@ -503,6 +524,104 @@ std::uint32_t NativePlugins::request_territory_budget(void* image, std::uint32_t
     }
     (*current)->territory_budget = budget;
     return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_river_search_budget(void* image, std::uint32_t budget,
+                                                      RONModBaseRiverSearchClaimV1* claim) {
+    if (!budget) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    const auto report = [&](std::uint32_t accepted, std::string_view owner) {
+        if (!claim) return;
+        *claim = {};
+        claim->accepted_budget = accepted;
+        owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    };
+
+    auto& accepted = state_->river_search_budget;
+    if (!accepted) {
+        auto plans = state_->river_search.plans();
+        RONModBaseHookConflictV1 conflict{};
+        const auto result = try_queue_shared_group(image, plans, &conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            if (result == RONMODBASE_HOOK_GROUP_CONFLICT) report(0, conflict.owner.owner);
+            return result;
+        }
+        accepted = budget;
+        state_->river_search_owner = (*current)->id;
+    }
+    report(accepted, state_->river_search_owner);
+    if (accepted != budget) {
+        try { runtime_event(std::format("{} requested river search budget {}; {} owns budget {}",
+                                        (*current)->id, budget, state_->river_search_owner, accepted)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+
+    (*current)->river_search_budget = budget;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_integer_random_mapping(void* image, std::uint32_t mapping,
+                                                            RONModBaseHookConflictV1* conflict) {
+    if (mapping != RONMODBASE_INTEGER_RANDOM_MIXED_MULTIPLY_HIGH) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    if (!state_->integer_random_mapping) {
+        auto plans = random_ranges::mixed_multiply_high_plans();
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->integer_random_mapping = mapping;
+    }
+    (*current)->integer_random_mapping = mapping;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_territory_border_opacity(void* image, std::uint32_t opacity,
+                                                              RONModBaseTerritoryBorderOpacityClaimV1* claim) {
+    if (opacity > UINT8_MAX) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    const auto report = [&](std::uint32_t value, std::string_view owner) {
+        if (!claim) return;
+        *claim = {};
+        claim->opacity = value;
+        owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    };
+    auto& accepted = state_->territory_border_opacity;
+    if (!accepted) {
+        auto plan = territory_border::opacity_plan(static_cast<std::uint8_t>(opacity));
+        RONModBaseHookConflictV1 conflict{};
+        const auto result = try_queue_shared_group(image, std::span(&plan, 1), &conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            if (result == RONMODBASE_HOOK_GROUP_CONFLICT)
+                report(RONMODBASE_TERRITORY_BORDER_OPACITY_UNKNOWN, conflict.owner.owner);
+            return result;
+        }
+        accepted = static_cast<std::uint8_t>(opacity);
+        state_->territory_border_owner = (*current)->id;
+    }
+
+    report(*accepted, state_->territory_border_owner);
+    if (*accepted == opacity) return RONMODBASE_HOOK_GROUP_OK;
+    try { runtime_event(std::format("{} requested territory border opacity {}; {} owns opacity {}",
+                                    (*current)->id, opacity, state_->territory_border_owner, *accepted)); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_CONFLICT;
+}
+
+std::uint32_t NativePlugins::request_minimap_mountain_style(void* image, std::uint32_t style,
+                                                           RONModBaseHookConflictV1* conflict) {
+    if (style != RONMODBASE_MINIMAP_MOUNTAINS_FLAT) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->flat_minimap_mountains) return RONMODBASE_HOOK_GROUP_OK;
+
+    auto plan = minimap_mountains::flat_plan(reinterpret_cast<std::uintptr_t>(image));
+    const auto result = try_queue_shared_group(image, std::span(&plan, 1), conflict);
+    state_->flat_minimap_mountains = result == RONMODBASE_HOOK_GROUP_OK;
+    return result;
 }
 
 std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookRequest> hooks,
@@ -952,6 +1071,7 @@ void NativePlugins::start(Log& log) {
     if (state_->income_queued || state_->queue_work_queued) state_->economy.attach();
     if (state_->simulation_frame_queued) state_->simulation.attach();
     if (state_->simulation_state_queued) state_->simulation_state.attach();
+    if (state_->river_search_budget) state_->river_search.attach(state_->river_search_budget);
     for (auto& target : state_->images) target.manager->prepare("startup plugins", target.plans);
     for (auto& target : state_->images) {
         target.manager->activate();

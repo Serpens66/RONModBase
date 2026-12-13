@@ -13,6 +13,7 @@
 #include "hooks/city_capture.hpp"
 #include "hooks/buildings.hpp"
 #include "hooks/simulation.hpp"
+#include "hooks/river_search.hpp"
 #include <RoNFixes/buildings.h>
 #include <RoNFixes/camera_zoom.h>
 #include <RoNFixes/economy.h>
@@ -251,6 +252,47 @@ extern "C" std::uint32_t WINAPI RoNModBaseReadTerritorySnapshotV1(RONModBaseTerr
     std::uint32_t cell_capacity, std::uint32_t* cell_count, RONModBaseTerritoryCityV1* cities,
     std::uint32_t city_capacity, std::uint32_t* city_count) noexcept {
     return rf::SimulationDispatch::read_territory(cells, cell_capacity, cell_count, cities, city_capacity, city_count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestRiverSearchBudgetV1(std::uint32_t budget,
+    RONModBaseRiverSearchClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_river_search_budget(pending_fixes->image, budget, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadRiverSearchStatsV1(RONModBaseRiverSearchStatsV1* stats) noexcept {
+    if (!stats || stats->size != sizeof(*stats)) return 0;
+    return rf::RiverSearch::read_stats(*stats);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestIntegerRandomMappingV1(std::uint32_t mapping,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_integer_random_mapping(pending_fixes->image, mapping, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestTerritoryBorderOpacityV1(std::uint32_t opacity,
+    RONModBaseTerritoryBorderOpacityClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_territory_border_opacity(pending_fixes->image, opacity, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapMountainStyleV1(std::uint32_t style,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_minimap_mountain_style(pending_fixes->image, style, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseQueryCameraZoomOutLimitV1(std::uint32_t* level) noexcept {
