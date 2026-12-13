@@ -1,7 +1,7 @@
 #pragma once
 #include <safetyhook.hpp>
-#include <array>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -10,7 +10,7 @@
 #include <variant>
 #include <limits>
 namespace rf {
-enum class HookKind { inline_hook, mid_hook };
+enum class HookKind { inline_hook, mid_hook, bytes };
 struct HookRequest {
     std::string name;
     std::uint32_t rva{};
@@ -22,6 +22,7 @@ struct HookRequest {
     void** original_out{};
     std::string feature_id{};
     std::string owner{};
+    std::vector<std::uint8_t> replacement{};
 };
 struct HookRange {
     std::string module;
@@ -33,13 +34,19 @@ struct HookRange {
 };
 bool ranges_overlap(std::uint32_t a, std::size_t an, std::uint32_t b, std::size_t bn);
 class HookManager {
-    using Hook = std::variant<safetyhook::InlineHook,safetyhook::MidHook>;
+    using Hook = std::variant<safetyhook::InlineHook, safetyhook::MidHook>;
+    struct PatchPage {
+        std::uint8_t* address;
+        std::size_t length;
+        unsigned long protection{};
+    };
     struct Installed {
         HookRange range;
-        Hook hook;
+        std::optional<Hook> hook;
         void** original_out{};
         std::vector<std::uint8_t> expected;
-        std::array<std::uint8_t, 19> patch{}, last_foreign{};
+        std::vector<std::uint8_t> patch, last_foreign, observed;
+        std::vector<PatchPage> pages;
         bool patch_owned{}, foreign_seen{}, foreign_readable{};
     };
     std::uint8_t* base_;
@@ -57,6 +64,8 @@ public:
     void prepare(std::string_view module, std::span<const HookRequest> requests);
     void activate();
     void install(std::string_view module, std::span<const HookRequest> requests);
+    // Install another independent plan under the same rollback owner.
+    void install_additional(std::string_view module, std::span<const HookRequest> requests);
     // Only during bootstrap rollback or at an audited, quiescent unload point.
     bool remove(std::string_view module);
     bool has_group(std::string_view module) const;
@@ -69,7 +78,10 @@ public:
 #endif
 private:
     void validate(std::span<const HookRequest> requests, std::string_view transaction) const;
+    void prepare(std::string_view module, std::span<const HookRequest> requests, bool additional);
     void activate(std::size_t fail_index);
+    static bool write_bytes(Installed& item, std::span<const std::uint8_t> bytes) noexcept;
+    bool restore(Installed& item);
     bool intact(Installed& item) noexcept;
 };
 }

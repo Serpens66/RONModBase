@@ -12,7 +12,7 @@ namespace rf {
 namespace {
 constexpr std::size_t jump_size = 5;
 
-bool executable(const void* address, std::size_t size) {
+bool readable_span(const void* address, std::size_t size, const void* allocation = nullptr) {
     auto p = reinterpret_cast<std::uintptr_t>(address);
     const auto end = p + size;
     if (end < p) return false;
@@ -20,7 +20,8 @@ bool executable(const void* address, std::size_t size) {
         MEMORY_BASIC_INFORMATION region{};
         if (!VirtualQuery(reinterpret_cast<const void*>(p), &region, sizeof(region)) ||
             region.State != MEM_COMMIT || region.Protect & (PAGE_GUARD | PAGE_NOACCESS) ||
-            !(region.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+            (allocation ? region.AllocationBase != allocation :
+             !(region.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))))
             return false;
         const auto next = reinterpret_cast<std::uintptr_t>(region.BaseAddress) + region.RegionSize;
         if (next <= p) return false;
@@ -28,6 +29,8 @@ bool executable(const void* address, std::size_t size) {
     }
     return true;
 }
+
+bool executable(const void* address, std::size_t size) { return readable_span(address, size); }
 
 std::string hex_bytes(std::span<const std::uint8_t> bytes) {
     std::string result;
@@ -152,7 +155,11 @@ void HookManager::validate(std::span<const HookRequest> requests, std::string_vi
         const auto& request = requests[i];
         if (request.original_out && (request.kind != HookKind::inline_hook || *request.original_out))
             throw std::runtime_error("Invalid original trampoline receiver: " + request_location(request));
-        if (request.expected.size() < jump_size || !request.destination ||
+        const bool raw = request.kind == HookKind::bytes;
+        const bool valid_bytes = !request.expected.empty() && request.expected.size() == request.replacement.size() &&
+                                 !request.destination;
+        const bool valid_hook = request.expected.size() >= jump_size && request.destination && request.replacement.empty();
+        if (!(raw ? valid_bytes : valid_hook) ||
             request.rva > size_ || request.expected.size() > size_ - request.rva)
             throw std::runtime_error("Invalid hook contract: " + request_location(request));
         for (const auto& other : requests.first(i)) {
@@ -170,8 +177,8 @@ void HookManager::validate(std::span<const HookRequest> requests, std::string_vi
                     overlap_span(request.rva, request.expected.size(), range.start, range.length));
         }
         auto* site = base_ + request.rva;
-        if (!executable(site, request.expected.size()))
-            throw std::runtime_error("Hook target is not committed executable memory: " + request_location(request));
+        if (!readable_span(site, request.expected.size(), raw ? base_ : nullptr))
+            throw std::runtime_error("Hook target is outside committed memory of the required kind: " + request_location(request));
         if (std::memcmp(site, request.expected.data(), request.expected.size()))
             throw std::runtime_error("Instruction bytes differ: " + request_location(request) +
                 "; expected=" + hex_bytes(request.expected) + "; found=" + hex_bytes({site, request.expected.size()}));
@@ -179,13 +186,43 @@ void HookManager::validate(std::span<const HookRequest> requests, std::string_vi
 }
 
 void HookManager::prepare(std::string_view module, std::span<const HookRequest> requests) {
-    if (!prepared_.empty() || has_group(module)) throw std::runtime_error("Hook group already prepared or installed");
+    prepare(module, requests, false);
+}
+
+void HookManager::prepare(std::string_view module, std::span<const HookRequest> requests, bool additional) {
+    if (!prepared_.empty() || (!additional && has_group(module)))
+        throw std::runtime_error("Hook group already prepared or installed");
     validate(requests, module);
     std::vector<Installed> prepared;
     prepared.reserve(requests.size());
     for (const auto& request : requests) {
-        const auto span = decode_span(request.expected);
         auto* site = base_ + request.rva;
+        const bool raw = request.kind == HookKind::bytes;
+        const auto span = raw ? InstructionSpan{request.expected.size(), 0} : decode_span(request.expected);
+        Installed item{{std::string(module), request.rva, static_cast<std::uint32_t>(request.expected.size()),
+                        request.name, request.feature_id.empty() ? std::string(module) : request.feature_id,
+                        request.owner.empty() ? std::string(module) : request.owner, request.kind,
+                        static_cast<std::uint32_t>(span.displaced)},
+                       {}, request.original_out, request.expected};
+        item.patch.resize(span.displaced);
+        item.observed.resize(span.displaced);
+        item.last_foreign.resize(span.displaced);
+        if (raw) {
+            item.patch = request.replacement;
+            item.patch_owned = true;
+            SYSTEM_INFO system{};
+            GetSystemInfo(&system);
+            // VirtualProtect returns the old protection of the first page only.
+            for (std::size_t offset = 0; offset < span.displaced;) {
+                auto* address = site + offset;
+                const auto page_room = system.dwPageSize - reinterpret_cast<std::uintptr_t>(address) % system.dwPageSize;
+                const auto length = std::min<std::size_t>(span.displaced - offset, page_room);
+                item.pages.push_back({address, length});
+                offset += length;
+            }
+            prepared.push_back(std::move(item));
+            continue;
+        }
         if (span.displaced >= size_ - request.rva || !executable(site + span.displaced, 1))
             throw std::runtime_error("Hook continuation is outside executable image memory: " + request.name);
         Hook hook;
@@ -202,20 +239,17 @@ void HookManager::prepare(std::string_view module, std::span<const HookRequest> 
         const auto& saved = std::visit([](const auto& h) -> const auto& { return h.original_bytes(); }, hook);
         if (saved.size() != span.displaced || !std::equal(saved.begin(), saved.end(), request.expected.begin()))
             throw std::runtime_error("Trampoline differs from audited bytes: " + request.name);
-        prepared.push_back({{std::string(module), request.rva, static_cast<std::uint32_t>(request.expected.size()),
-                             request.name, request.feature_id.empty() ? std::string(module) : request.feature_id,
-                             request.owner.empty() ? std::string(module) : request.owner, request.kind,
-                             static_cast<std::uint32_t>(span.displaced)},
-                            std::move(hook), request.original_out, request.expected});
-        if (const auto* entry = std::get_if<safetyhook::InlineHook>(&prepared.back().hook)) {
+        if (const auto* entry = std::get_if<safetyhook::InlineHook>(&hook)) {
             const auto* target = verify_inline_trampoline(*entry, site + span.displaced, span.relocated);
-            auto& patch = prepared.back().patch;
-            patch.fill(0x90);
+            auto& patch = item.patch;
+            std::ranges::fill(patch, std::uint8_t{0x90});
             patch[0] = 0xe9;
             const auto rel32 = reinterpret_cast<std::uintptr_t>(target) - reinterpret_cast<std::uintptr_t>(site) - jump_size;
             std::memcpy(patch.data() + 1, &rel32, sizeof(rel32));
-            prepared.back().patch_owned = true;
+            item.patch_owned = true;
         }
+        item.hook = std::move(hook);
+        prepared.push_back(std::move(item));
     }
     // Allocate before enabling so failure cannot strand live hooks outside ownership.
     installed_.reserve(installed_.size() + prepared.size());
@@ -224,35 +258,66 @@ void HookManager::prepare(std::string_view module, std::span<const HookRequest> 
 
 void HookManager::activate() { activate(std::numeric_limits<std::size_t>::max()); }
 
+bool HookManager::write_bytes(Installed& item, std::span<const std::uint8_t> bytes) noexcept {
+    std::size_t writable = 0;
+    for (auto& page : item.pages) {
+        MEMORY_BASIC_INFORMATION region{};
+        if (!VirtualQuery(page.address, &region, sizeof(region))) break;
+        constexpr DWORD execute = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        const DWORD protection = region.Protect & execute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+        if (!VirtualProtect(page.address, page.length, protection, &page.protection)) break;
+        ++writable;
+    }
+    const bool ready = writable == item.pages.size();
+    if (ready) std::memcpy(item.pages.front().address, bytes.data(), bytes.size());
+    while (writable) {
+        auto& page = item.pages[--writable];
+        DWORD previous{};
+        if (!VirtualProtect(page.address, page.length, page.protection, &previous)) std::terminate();
+    }
+    return ready;
+}
+
+bool HookManager::restore(Installed& item) {
+    if (item.hook)
+        return std::visit([](auto& h) { return static_cast<bool>(h.disable()); }, *item.hook);
+    return write_bytes(item, item.expected);
+}
+
 void HookManager::activate(std::size_t fail_index) {
     auto prepared = std::move(prepared_);
     prepared_.clear();
     for (auto& item : prepared)
         if (item.original_out)
-            *item.original_out = reinterpret_cast<void*>(std::get<safetyhook::InlineHook>(item.hook).trampoline().address());
+            *item.original_out = reinterpret_cast<void*>(std::get<safetyhook::InlineHook>(*item.hook).trampoline().address());
     std::size_t enabled = 0;
     try {
         for (std::size_t i = 0; i < prepared.size(); ++i) {
             if (i == fail_index) throw std::runtime_error("Injected activation failure (test)");
             auto& item = prepared[i];
             auto* site = base_ + item.range.start;
-            if (!executable(site, item.expected.size()) || std::memcmp(site, item.expected.data(), item.expected.size()))
+            if (!readable_span(site, item.expected.size(), item.hook ? nullptr : base_) ||
+                std::memcmp(site, item.expected.data(), item.expected.size()))
                 throw std::runtime_error("Live bytes changed before hook activation: " + binary_name_ + "/" + item.range.site);
-            const auto span = decode_span(item.expected);
-            if (!std::visit([](auto& h) { return static_cast<bool>(h.enable()); }, item.hook))
+            const bool activated = item.hook
+                ? std::visit([](auto& h) { return static_cast<bool>(h.enable()); }, *item.hook)
+                : write_bytes(item, item.patch);
+            if (!activated)
                 throw std::runtime_error("Hook activation failed: " + item.range.site);
             ++enabled;
-            std::array<std::uint8_t, 19> found{};
-            std::copy_n(site, span.displaced, found.begin());
-            std::visit([&](const auto& hook) {
-                verify_patch(std::span(found).first(span.displaced), site, span.relocated, hook);
-            }, item.hook);
-            if (!item.patch_owned) {
-                item.patch = found;
-                item.patch_owned = true;
+            if (item.hook) {
+                const auto span = decode_span(item.expected);
+                std::copy_n(site, span.displaced, item.observed.begin());
+                std::visit([&](const auto& hook) {
+                    verify_patch(item.observed, site, span.relocated, hook);
+                }, *item.hook);
+                if (!item.patch_owned) {
+                    std::ranges::copy(item.observed, item.patch.begin());
+                    item.patch_owned = true;
+                }
             }
             if (!intact(item)) throw std::runtime_error("Patch bytes changed after hook activation: " + item.range.site);
-            if (!FlushInstructionCache(GetCurrentProcess(), site, span.displaced))
+            if (!FlushInstructionCache(GetCurrentProcess(), site, item.range.displaced))
                 throw std::runtime_error("Hook activation cache flush failed: " + item.range.site);
         }
     } catch (...) {
@@ -264,7 +329,7 @@ void HookManager::activate(std::size_t fail_index) {
                 runtime_event("ERROR: cannot verify hook ownership for rollback");
                 std::terminate();
             }
-            if (!std::visit([](auto& h) { return static_cast<bool>(h.disable()); }, item.hook)) std::terminate();
+            if (!restore(item)) std::terminate();
             if (std::memcmp(base_ + item.range.start, item.expected.data(), item.range.displaced)) std::terminate();
         }
         if (!FlushInstructionCache(GetCurrentProcess(), nullptr, 0)) std::terminate();
@@ -276,6 +341,11 @@ void HookManager::activate(std::size_t fail_index) {
 
 void HookManager::install(std::string_view module, std::span<const HookRequest> requests) {
     prepare(module, requests);
+    activate();
+}
+
+void HookManager::install_additional(std::string_view module, std::span<const HookRequest> requests) {
+    prepare(module, requests, true);
     activate();
 }
 
@@ -298,19 +368,19 @@ std::vector<HookRange> HookManager::overlapping(std::uint32_t rva, std::uint32_t
 }
 
 bool HookManager::intact(Installed& item) noexcept {
-    const auto expected = std::span(item.patch).first(item.range.displaced);
-    std::array<std::uint8_t, 19> found{};
+    const auto& expected = item.patch;
+    auto& found = item.observed;
     SIZE_T count{};
     const bool readable = ReadProcessMemory(GetCurrentProcess(), base_ + item.range.start,
         found.data(), expected.size(), &count) && count == expected.size();
-    if (readable && std::ranges::equal(expected, std::span(found).first(count))) {
+    if (readable && expected == found) {
         item.foreign_seen = false;
         return true;
     }
     if (!item.foreign_seen || item.foreign_readable != readable || (readable && item.last_foreign != found)) {
         item.foreign_seen = true;
         item.foreign_readable = readable;
-        item.last_foreign = found;
+        if (readable) std::ranges::copy(found, item.last_foreign.begin());
         try {
             SYSTEMTIME now{};
             GetLocalTime(&now);
@@ -337,7 +407,7 @@ bool HookManager::remove(std::string_view module) {
     if (!safe) return false;
     for (auto it = installed_.rbegin(); it != installed_.rend(); ++it) if (it->range.module == module) {
         if (!intact(*it)) return false;
-        if (!std::visit([](auto& h) { return static_cast<bool>(h.disable()); }, it->hook))
+        if (!restore(*it))
             throw std::runtime_error("Hook rollback failed");
         if (std::memcmp(base_ + it->range.start, it->expected.data(), it->range.displaced))
             throw std::runtime_error("Restored code mismatch");

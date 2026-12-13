@@ -38,7 +38,7 @@ For `RF_HOOK_MID`, supply a Win32 callback compatible with `safetyhook::MidHookF
 4. Keep per-attempt state within the relevant fix, scoped by SetupWin instance and nested call. Unverified vanilla behavior requires a feature-specific audit.
 5. Check reproduction, corrected behavior, repeated use, and rollback. Where fixes share a hook site, verify their combined installation. Document the reproducible test and its limits in the module folder or a guide in this repository.
 
-The camera step under [RoNFixes camera plugin](https://github.com/Serpens66/RoNFixes/blob/main/src/fixes/farther_zoom/) is a small example of an independent EXE fix with its own eligibility check and hook plan.
+The [shared camera service](Camera_Zoom.md#english) provides one host-owned patch for compatible main-camera zoom-out requests.
 
 The test DLL `RoNFixesProbe.dll` is a separate build target with a marker-controlled test adapter. Only the probe recognizes that marker. Production still requires the approved game baseline.
 
@@ -69,6 +69,12 @@ In RONModBase, `local_mod_startup`, `multiplayer_mod_acquisition` and `additive_
 ## Engine mod events
 
 The [optional observation feature](Mod_Observation.md) provides a versioned polling API for local game-context, mod-file and artifact events. Native plugins can also subscribe to [Pre/Post context callbacks](Mod_Observation.md#win32-context-callbacks). The same context adapter owns the hooks for both services.
+
+## Renderer module lifecycle
+
+A native add-on can export the undecorated `RoNModBaseGetRendererModuleCallbackV1` described in [renderer_module.h](../include/RoNFixes/renderer_module.h). RONModBase asks for the callback before plugin preparation. It installs one shared pair of graphics loader hooks when at least one add-on subscribes.
+
+The callback runs on the native graphics loader thread. It receives the renderer handle before the game resolves the renderer factory, and again after native renderer shutdown before the game releases its library reference. The event also reports whether the DLL matches the supported June 2024 renderer. A subscriber can install and remove its own late hook group at these boundaries using the context and functions provided during plugin preparation. The host calls subscribers in plugin priority order on load and in reverse order on close. Subscribers must inspect `supported` before using build-specific addresses and must leave the loader lifecycle to the game. Renderer notification is local. Each consumer declares the network mode of the behavior it installs.
 
 ## Shared UI services
 
@@ -117,7 +123,7 @@ Der Host aktiviert Start-Hooks beim Bootstrap. Für eine später geladene DLL da
 4. Pro-Ladeversuch-Zustände gehören zum jeweiligen Fix, getrennt nach SetupWin-Instanz und verschachteltem Aufruf. Die Core-Laufzeit stellt keinen globalen Ersatz für unbekannte Vanilla-Verträge bereit.
 5. Reproduktion, korrigierten Ablauf, Wiederholung und Rücknahme prüfen. Bei gemeinsam genutzten Stellen die kombinierte Installation prüfen. Dokumentiere den reproduzierbaren Test und seine Grenzen im Modulordner oder in einem Leitfaden dieses Repositories.
 
-Die Kamerastufe unter [RoNFixes camera plugin](https://github.com/Serpens66/RoNFixes/blob/main/src/fixes/farther_zoom/) ist ein kleines Beispiel für einen eigenständigen EXE-Fix mit eigener Zulässigkeitsprüfung und eigenem Hookplan.
+Der [gemeinsame Kameradienst](Camera_Zoom.md#deutsch) verwaltet eine Patchstelle für kompatible Anforderungen zum Herauszoomen der Hauptkamera.
 
 Die Test-DLL `RoNFixesProbe.dll` ist ein separates Buildziel mit einem Marker-gesteuerten Testadapter. Diese Zulassung existiert nicht in `RONModBase.dll`; sie kann keine Spielbaseline autorisieren.
 
@@ -146,5 +152,7 @@ Der Host verwendet den gemeldeten Feature-Zustand nach der Vorbereitung. Direkt 
 In RONModBase gelten `local_mod_startup`, `multiplayer_mod_acquisition` und `additive_mods` bei Aktivierung als Pflicht. Solo-Skriptpfad, Spielneustart, Workshop-Einstellungseditor und Beobachtung sind lokal. `multiplayer_fingerprint` stellt das Prüfprotokoll bereit und nimmt über die versionierte Lobby-Vereinbarung teil.
 
 ## Beobachtete Spielkontexte
+
+Für gemeinsam genutzte Lade- und Schließereignisse der Grafik-DLL siehe den [Renderer-Vertrag](#renderer-module-lifecycle).
 
 Die optionale [Mod-Beobachtung](Mod_Observation.md) bietet eine versionierte Ereignisabfrage für Spielkontexte, Moddateien und Artefakte. Native Plugins können zusätzlich [Pre/Post-Callbacks](Mod_Observation.md#kontext-callbacks) abonnieren. Beide Wege verwenden die vorhandenen Kontext-Hooks desselben Besitzers.

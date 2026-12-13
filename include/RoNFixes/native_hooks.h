@@ -18,7 +18,12 @@ enum RONModBaseNativeHookResult {
 
 enum RONModBaseNativeHookFlags {
     RONMODBASE_HOOK_LATE = 1,
-    RONMODBASE_HOOK_TEXT_TRUNCATED = 2
+    RONMODBASE_HOOK_TEXT_TRUNCATED = 2,
+    RONMODBASE_HOOK_PLANNED = 4
+};
+
+enum RONModBaseNativePatchKind {
+    RONMODBASE_HOOK_BYTES = 3
 };
 
 typedef struct RONModBaseNativeHookV1 {
@@ -26,7 +31,7 @@ typedef struct RONModBaseNativeHookV1 {
     uint32_t rva;
     uint32_t validated_length;
     uint32_t displaced_length;
-    uint32_t kind; /* RF_HOOK_INLINE or RF_HOOK_MID in plugins.h */
+    uint32_t kind; /* RF_HOOK_INLINE, RF_HOOK_MID, or RONMODBASE_HOOK_BYTES */
     uint32_t flags;
     char module[260];
     char owner[64];

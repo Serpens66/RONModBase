@@ -27,3 +27,7 @@
 - Verwende für optionale Tests mit installierten Spielbinärdateien oder extrahierten Testdaten einen ausdrücklich angegebenen Ordner. Committe keine Spielbinärdateien, extrahierten Funktionskörper, Testprotokolle oder rechnerspezifischen Pfade.
 - Verwende C++23 mit dem vorhandenen Win32-Preset. Erhalte die bestehende Kodierung und verwende CRLF für bearbeitete Textdateien.
 - Nenne bei übernommenem Code, Assets und verwendeten Kompatibilitätsbefunden das Ursprungsprojekt, die Urheber und ihren konkreten Beitrag in der README oder Komponentendokumentation. Halte den Quellstand fest und erhalte die zugehörigen Urheber- und Lizenzhinweise bei Übernahmen.
+
+## Lokale gemeinsame Werkzeuge und Richtlinien
+
+Bei Bedarf die allgemeinen Richtlinien, Programmhinweise und bereits vorhandenen Werkzeuge unter [AI Agent Tools](<D:/CDesktopLink/Unterlagen/AI Agent Tools/AGENTS.md>) nutzen. Dieser optionale Hinweis gilt nur bei lokalem Zugriff auf den Ordner; er ist keine Voraussetzung für Cloud-/GitHub-Chats. Die projektspezifischen Vorgaben dieser Datei bleiben bestehen.

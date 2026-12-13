@@ -4,11 +4,16 @@
 #include "platform.hpp"
 #include "plugins.hpp"
 #include "workshop_plan.hpp"
+#include "game/ee2024/camera_zoom.hpp"
+#include "game/ee2024/command_uid.hpp"
+#include "game/ee2024/mining_cache.hpp"
 #include "mods/game_language.hpp"
 #include "hooks/context_dispatch.hpp"
 #include <RoNFixes/camera_zoom.h>
+#include <RoNFixes/hook_groups.h>
 #include <RoNFixes/mod_events.h>
 #include <RoNFixes/settings_ui.h>
+#include <RoNFixes/shared_fixes.h>
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -20,6 +25,23 @@ std::atomic<bool> initialized{false};
 rf::FeatureSnapshot published_features;
 rf::NativePlugins* active_plugins{};
 RoNFixesReadModEventV1Fn read_mod_event{};
+std::uint32_t camera_zoom_level{};
+struct SharedFixRequests;
+thread_local SharedFixRequests* pending_fixes{};
+
+struct SharedFixRequests {
+    rf::NativePlugins& plugins;
+    HMODULE image;
+    std::uint32_t& level;
+    bool unsigned_command_uid{};
+    bool mining_nearest_geography{};
+
+    SharedFixRequests(rf::NativePlugins& owner, HMODULE host, std::uint32_t& result) noexcept
+        : plugins(owner), image(host), level(result) { pending_fixes = this; }
+    ~SharedFixRequests() { pending_fixes = nullptr; }
+    SharedFixRequests(const SharedFixRequests&) = delete;
+    SharedFixRequests& operator=(const SharedFixRequests&) = delete;
+};
 void* __stdcall begin_context(const char* mode) noexcept {
     if (!initialized.load(std::memory_order_acquire)) return nullptr;
     return active_plugins->begin_context(mode);
@@ -51,6 +73,51 @@ extern "C" std::uint32_t WINAPI RoNFixesRequestCameraZoomV1(std::uint32_t extra_
     if (extra_steps != 1) return RF_FEATURE_INVALID_ARGUMENT;
     constexpr std::string_view camera_feature = "farther_zoom";
     return RoNFixesQueryFeatureV1(camera_feature.data(), static_cast<std::uint32_t>(camera_feature.size()));
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestCameraZoomOutLimitV1(std::uint32_t level) noexcept {
+    if (level != 2 && level != 3) return RONMODBASE_CAMERA_ZOOM_INVALID_ARGUMENT;
+    if (!pending_fixes || !pending_fixes->plugins.preparing_plugin()) return RONMODBASE_CAMERA_ZOOM_NOT_READY;
+    auto& request = *pending_fixes;
+    if (request.level && level >= request.level) return RONMODBASE_CAMERA_ZOOM_OK;
+    try {
+        const auto result = request.plugins.try_queue_shared(request.image, rf::camera_zoom::plan(level),
+                                                             request.level != 0);
+        if (result == RONMODBASE_HOOK_GROUP_CONFLICT) return RONMODBASE_CAMERA_ZOOM_CONFLICT;
+        if (result != RONMODBASE_HOOK_GROUP_OK) return RONMODBASE_CAMERA_ZOOM_REFUSED;
+        request.level = level;
+        return RONMODBASE_CAMERA_ZOOM_OK;
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_CAMERA_ZOOM_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestSharedFixV1(std::uint32_t fix) noexcept {
+    const bool command_uid = fix == RONMODBASE_FIX_UNSIGNED_COMMAND_UID;
+    if (!command_uid && fix != RONMODBASE_FIX_MINING_NEAREST_GEOGRAPHY) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes || !pending_fixes->plugins.preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& request = *pending_fixes;
+    auto& queued = command_uid ? request.unsigned_command_uid : request.mining_nearest_geography;
+    if (queued) return RONMODBASE_HOOK_GROUP_OK;
+    try {
+        auto plans = command_uid ? rf::command_uid::plans(reinterpret_cast<std::uintptr_t>(request.image))
+                                 : rf::mining_cache::plans();
+        const auto status = request.plugins.try_queue_shared_group(request.image, plans);
+        queued = status == RONMODBASE_HOOK_GROUP_OK;
+        if (queued) rf::runtime_event(command_uid ? "Shared fix planned: unsigned_command_uid"
+                                                : "Shared fix planned: mining_nearest_geography");
+        return status;
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseQueryCameraZoomOutLimitV1(std::uint32_t* level) noexcept {
+    if (!level) return RONMODBASE_CAMERA_ZOOM_INVALID_ARGUMENT;
+    if (!initialized.load(std::memory_order_acquire)) return RONMODBASE_CAMERA_ZOOM_NOT_READY;
+    if (!camera_zoom_level) return RONMODBASE_CAMERA_ZOOM_OFF;
+    *level = camera_zoom_level;
+    return RONMODBASE_CAMERA_ZOOM_OK;
 }
 
 extern "C" std::uint32_t WINAPI RoNFixesReadModEventV1(std::uint64_t after, RoNFixesModEventV1* event,
@@ -158,7 +225,17 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             log.write("Cannot map approved Workshop plugin plan");
             return static_cast<DWORD>(rf::Status::invalid_request);
         }
-        try { plugins->prepare(config, features, log, fixture, workshop.get()); }
+        std::uint32_t requested_camera_zoom{};
+        try {
+            if constexpr (fixture) {
+                plugins->prepare(config, features, log, fixture, workshop.get());
+            } else {
+                const SharedFixRequests requests(*plugins, host, requested_camera_zoom);
+                plugins->prepare(config, features, log, fixture, workshop.get());
+                if (requested_camera_zoom)
+                    log.write("Camera zoom-out limit requested: " + std::to_string(requested_camera_zoom));
+            }
+        }
         catch (const std::exception& ex) {
             log.write(std::string("Plugin preflight rejected: ") + ex.what());
             return static_cast<DWORD>(rf::Status::plugin_error);
@@ -189,6 +266,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         plugins->retain();
         active_plugins = plugins.release();
         published_features = std::move(features);
+        camera_zoom_level = requested_camera_zoom;
         initialized.store(true, std::memory_order_release);
         return static_cast<DWORD>(rf::Status::ok);
     } catch(const std::exception& ex) {

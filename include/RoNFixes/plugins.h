@@ -31,7 +31,7 @@ typedef struct RoNFixesNetworkedPluginV1 {
     const char* id;
     const char* version;
     const wchar_t* path;
-    const char* configuration; /* Sorted required feature IDs and setting values, separated by LF. */
+    const char* configuration; /* Required feature IDs, setting values and effective order, separated by LF. */
 } RoNFixesNetworkedPluginV1;
 
 /* The host and strings are valid during each stage. Mapping handles are borrowed.

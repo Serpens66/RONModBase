@@ -84,7 +84,7 @@ Both stages return zero for success. When bootstrap fails, the host rolls back i
 
 Use `feature_enabled` during a stage to read a Boolean option from `[fixes]`. A plugin with several features lists their IDs in the descriptor's null-terminated `features` array and supplies a `feature_status` callback. Use globally unique feature IDs. The descriptor supplies the default network mode. Export `RoNFixesGetPluginNetworkModeV1` to declare individual feature modes. The fingerprint includes the DLL digest and effective required features, including features supplied by a bundle. See the [extension contract](Architecture.md#feature-status-api-v1) for the export and the native settings contract. Peer compatibility can be checked offline by comparing snapshots.
 
-Set `required_feature` if the plugin needs a feature that is already active when its preparation begins. An optional `exclusive_capability` reserves a service such as `extra_nation` for one provider. RONModBase rejects competing claims. A shared hook site needs one adapter that owns the site and defines the order of its callbacks. Use `submit_hook` so RONModBase can include your hook in overlap checks.
+Set `required_feature` if the plugin needs a feature that is already active when its preparation begins. An optional `exclusive_capability` reserves a service such as `extra_nation` for one provider. RONModBase rejects competing claims. A shared hook site needs one adapter that owns the site and defines the order of its callbacks. For mutually exclusive changes, submit optional groups and configure `[plugin_priority]` in the profile. [Plugin priority and hook groups](Native_Hooks.md#priority-and-optional-hook-groups)
 
 [Configure XML, BHS and native startup settings](Mod_Settings.md).
 
@@ -133,7 +133,7 @@ Bei vollständig teilnehmenden Clients stimmt die Lobby vor dem Start über den 
 
 Für die lokale Installation enthält ein Archiv das Profil und die DLLs unter `plugins/`. Für die Verteilung per Abo gilt das [native Workshop-Format](Workshop.md#native-pakete-erstellen). [RoNFixes](https://github.com/Serpens66/RoNFixes) zeigt den Aufbau eines eigenständigen Projekts mit dem RONModBase-SDK.
 
-Eine vertrauenswürdige Win32-DLL kann über `[plugins]` im Profil für den Spielstart und „Assets neu laden“ aktiviert werden. Bei `example=true` lädt RONModBase die Datei `plugins/example.dll` relativ zur verwendeten INI. Ein Plugin kann über `exclusive_capability` einen Dienst wie `extra_nation` für einen einzigen Anbieter reservieren. [V1-Header](../include/RoNFixes/plugins.h) · [Ablauf und Profilbeispiel](#start-a-native-plugin)
+Eine vertrauenswürdige Win32-DLL kann über `[plugins]` im Profil für den Spielstart und „Assets neu laden“ aktiviert werden. Bei `example=true` lädt RONModBase die Datei `plugins/example.dll` relativ zur verwendeten INI. Ein Plugin kann über `exclusive_capability` einen Dienst wie `extra_nation` für einen einzigen Anbieter reservieren. [V1-Header](../include/RoNFixes/plugins.h) · [Ablauf und Profilbeispiel](#start-a-native-plugin) · [Priorität und optionale Hook-Gruppen](Native_Hooks.md#priorität-und-optionale-hook-gruppen)
 
 Beim Vorbereiten prüft das Plugin seinen Zielbuild und reicht seine Start-Hooks über `submit_hook` ein. Der Host prüft alle Pläne gemeinsam auf Byteabweichungen und Überschneidungen. Dann installiert er die Hooks und ruft `start` auf. Bei einem Fehler nimmt der Host die Hooks vor dem optionalen Aufräumaufruf `abort` zurück. Erst nach erfolgreichem Bootstrap gibt der Launcher das Spiel frei.
 

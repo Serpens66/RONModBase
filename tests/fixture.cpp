@@ -7,6 +7,7 @@
 #include "RoNFixes/native_hooks.h"
 #include "RoNFixes/setting_widgets.h"
 #include "RoNFixes/settings_ui.h"
+#include "RoNFixes/shared_fixes.h"
 #include <iostream>
 #include <atomic>
 #include <string_view>
@@ -77,6 +78,12 @@ static int before_bootstrap(const wchar_t* probe_path) {
         GetProcAddress(probe, RONFIXES_READ_MOD_EVENT_V1_EXPORT));
     const auto camera = reinterpret_cast<RoNFixesRequestCameraZoomV1Fn>(
         GetProcAddress(probe, RONFIXES_REQUEST_CAMERA_ZOOM_V1_EXPORT));
+    const auto camera_request = reinterpret_cast<RoNModBaseRequestCameraZoomOutLimitV1Fn>(
+        GetProcAddress(probe, RONMODBASE_REQUEST_CAMERA_ZOOM_OUT_LIMIT_V1_EXPORT));
+    const auto camera_query = reinterpret_cast<RoNModBaseQueryCameraZoomOutLimitV1Fn>(
+        GetProcAddress(probe, RONMODBASE_QUERY_CAMERA_ZOOM_OUT_LIMIT_V1_EXPORT));
+    const auto shared_fix = reinterpret_cast<RONModBaseRequestSharedFixV1Fn>(
+        GetProcAddress(probe, RONMODBASE_REQUEST_SHARED_FIX_V1_EXPORT));
     const auto game_language = reinterpret_cast<RoNModBaseGetGameLanguageV1Fn>(
         GetProcAddress(probe, RONMODBASE_GET_GAME_LANGUAGE_V1_EXPORT));
     const auto theme = reinterpret_cast<RONModBaseGetDialogStyleV1Fn>(
@@ -108,6 +115,12 @@ static int before_bootstrap(const wchar_t* probe_path) {
         && check_hooks && check_hooks(&untouched) == RONMODBASE_HOOK_NOT_READY && untouched == 99
         && expect_status(query, "farther_zoom", RF_FEATURE_NOT_READY)
         && camera && camera(1) == RF_FEATURE_NOT_READY && camera(0) == RF_FEATURE_INVALID_ARGUMENT
+        && camera_request && camera_request(2) == RONMODBASE_CAMERA_ZOOM_NOT_READY
+        && camera_request(0) == RONMODBASE_CAMERA_ZOOM_INVALID_ARGUMENT
+        && camera_query && camera_query(&untouched) == RONMODBASE_CAMERA_ZOOM_NOT_READY && untouched == 99
+        && camera_query(nullptr) == RONMODBASE_CAMERA_ZOOM_INVALID_ARGUMENT
+        && shared_fix && shared_fix(RONMODBASE_FIX_UNSIGNED_COMMAND_UID) == RONMODBASE_HOOK_GROUP_UNAVAILABLE
+        && shared_fix(0) == RONMODBASE_HOOK_GROUP_REFUSED
         && !RoNFixesExample_HasFartherZoom(probe)
         && initialized && initialized(nullptr) == 10
         && expect_status(query, "farther_zoom", RF_FEATURE_NOT_READY);

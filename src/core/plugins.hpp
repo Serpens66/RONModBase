@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <filesystem>
 #include <memory>
+#include <span>
 
 namespace rf {
 class Log;
@@ -21,7 +22,10 @@ public:
                   const std::filesystem::path& builtins, const std::filesystem::path& log,
                   std::uintptr_t restart_mapping, std::uintptr_t artifact_mapping);
     ~NativePlugins();
+    bool preparing_plugin() const noexcept;
     void queue(void* image, HookRequest hook);
+    std::uint32_t try_queue_shared_group(void* image, std::span<HookRequest> hooks);
+    std::uint32_t try_queue_shared(void* image, HookRequest hook, bool replace);
     void prepare(Config& config, FeatureSnapshot& features, Log& log, bool fixture, const WorkshopPlan* workshop);
     void start(Log& log);
     void retain() noexcept;

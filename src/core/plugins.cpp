@@ -3,9 +3,11 @@
 #include "workshop_plan.hpp"
 #include "mods/mod_settings.hpp"
 #include "mods/mod_settings_paths.hpp"
+#include <RoNFixes/hook_groups.h>
 #include <RoNFixes/settings.h>
 #include "hooks/manager.hpp"
 #include "hooks/context_dispatch.hpp"
+#include "hooks/renderer_module.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <psapi.h>
 #include <atomic>
@@ -15,6 +17,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstring>
+#include <format>
 
 namespace rf {
 namespace {
@@ -28,6 +31,57 @@ HookRequest copy_hook(const RoNFixesHookV1& hook, std::string_view owner) {
         kind, hook.destination, hook.original_out,
         hook.feature_id && *hook.feature_id
             ? std::string(hook.feature_id) : std::string(owner), std::string(owner)};
+}
+
+struct GroupEntry {
+    void* image;
+    HookRequest request;
+};
+
+std::vector<GroupEntry> copy_group(const RONModBaseHookGroupV1* group, std::string_view owner) {
+    if (!group || group->size != sizeof(*group) ||
+        (!group->hook_count && !group->patch_count) ||
+        (group->hook_count && !group->hooks) || (group->patch_count && !group->patches) ||
+        group->hook_count > UINT32_MAX - group->patch_count)
+        throw std::runtime_error(std::string(owner) + ": invalid native group descriptor");
+    std::vector<GroupEntry> entries;
+    entries.reserve(group->hook_count + group->patch_count);
+    for (const auto& hook : std::span(group->hooks, group->hook_count))
+        entries.push_back({hook.image, copy_hook(hook, owner)});
+    for (const auto& patch : std::span(group->patches, group->patch_count)) {
+        if (patch.size != sizeof(patch) || !patch.image || !patch.name || !*patch.name ||
+            !patch.expected || !patch.replacement || !patch.byte_count)
+            throw std::runtime_error(std::string(owner) + ": invalid byte patch descriptor");
+        entries.push_back({patch.image, {patch.name, patch.rva,
+            {patch.expected, patch.expected + patch.byte_count}, HookKind::bytes, nullptr, nullptr,
+            patch.feature_id && *patch.feature_id ? std::string(patch.feature_id) : std::string(owner),
+            std::string(owner), {patch.replacement, patch.replacement + patch.byte_count}}});
+    }
+    return entries;
+}
+
+RONModBaseNativeHookV1 hook_record(const HookManager& manager, void* image, const HookRange& range,
+                                    std::uint32_t flags) {
+    RONModBaseNativeHookV1 entry{};
+    entry.image = reinterpret_cast<std::uintptr_t>(image);
+    entry.rva = range.start;
+    entry.validated_length = range.length;
+    entry.displaced_length = range.displaced;
+    switch (range.kind) {
+    case HookKind::inline_hook: entry.kind = RF_HOOK_INLINE; break;
+    case HookKind::mid_hook: entry.kind = RF_HOOK_MID; break;
+    case HookKind::bytes: entry.kind = RONMODBASE_HOOK_BYTES; break;
+    }
+    entry.flags = flags;
+    const auto copy = [&](auto& buffer, std::string_view value) {
+        if (value.size() >= sizeof(buffer)) entry.flags |= RONMODBASE_HOOK_TEXT_TRUNCATED;
+        std::memcpy(buffer, value.data(), std::min(value.size(), sizeof(buffer) - 1));
+    };
+    copy(entry.module, manager.binary_name());
+    copy(entry.owner, range.owner);
+    copy(entry.feature, range.feature_id);
+    copy(entry.site, range.site);
+    return entry;
 }
 
 struct ReleaseModule {
@@ -87,6 +141,7 @@ struct NativePlugins::State {
     std::vector<Image> images;
     std::mutex late_mutex;
     ContextDispatch contexts;
+    RendererModuleDispatch renderer_modules;
     std::atomic<bool> running{};
 
     ~State() {
@@ -134,33 +189,126 @@ struct NativePlugins::State {
         return 1;
     }
 
-    static std::uint32_t __stdcall install_late(void* context, const RoNFixesHookV1* hooks,
-                                               std::uint32_t count) noexcept {
+    static std::uint32_t report_conflict(const Image& image, const HookRange& range,
+                                         const HookRequest& request, std::uint32_t index,
+                                         RONModBaseHookConflictV1* conflict, std::uint32_t flags) {
+        if (conflict) *conflict = {index, hook_record(*image.manager, image.base, range, flags)};
+        try {
+            runtime_event(std::format("Hook group refused: {} / {} / {} overlaps {} / {} / {} in {} at RVA 0x{:X}",
+                request.owner, request.feature_id, request.name, range.owner, range.feature_id, range.site,
+                image.manager->binary_name(), std::max(request.rva, range.start)));
+        } catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+
+    static std::uint32_t __stdcall try_submit_group(void* context, const RONModBaseHookGroupV1* group,
+        RONModBaseHookConflictV1* conflict) noexcept {
         auto& plugin = *static_cast<Loaded*>(context);
         auto& state = plugin.owner;
-        if (!state.running.load(std::memory_order_acquire) || !hooks || !count) return 1;
+        if (!plugin.submitting) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+        struct ImageDiscovery {
+            std::vector<Image>& images;
+            std::size_t before;
+            bool committed{};
+            ~ImageDiscovery() {
+                if (!committed) while (images.size() > before) images.pop_back();
+            }
+        } discovery{state.images, state.images.size()};
         try {
+            auto entries = copy_group(group, plugin.id);
+            // Complete image discovery first so vector growth cannot invalidate the targets.
+            for (const auto& entry : entries) state.image_for(entry.image);
+            std::map<Image*, std::vector<HookRequest>> pending;
+            std::set<void**> slots;
+            for (const auto& image : state.images)
+                for (const auto& plan : image.plans)
+                    if (plan.original_out) slots.insert(plan.original_out);
+            for (std::uint32_t i = 0; i < entries.size(); ++i) {
+                auto& image = state.image_for(entries[i].image);
+                auto& request = entries[i].request;
+                for (const auto& plan : image.plans) {
+                    if (!ranges_overlap(request.rva, request.expected.size(), plan.rva, plan.expected.size()))
+                        continue;
+                    const HookRange range{"", plan.rva, static_cast<std::uint32_t>(plan.expected.size()),
+                        plan.name, plan.feature_id, plan.owner, plan.kind, 0};
+                    return report_conflict(image, range, request, i, conflict, RONMODBASE_HOOK_PLANNED);
+                }
+                if (request.original_out && !slots.insert(request.original_out).second)
+                    throw std::runtime_error(plugin.id + ": original trampoline receiver used twice");
+                pending[&image].push_back(std::move(request));
+            }
+            // Validate and reserve every destination before publishing any group's claims.
+            for (auto& [image, plans] : pending) {
+                image->manager->validate(plans);
+                image->plans.reserve(image->plans.size() + plans.size());
+            }
+            for (auto& [image, plans] : pending)
+                for (auto& plan : plans) image->plans.push_back(std::move(plan));
+            discovery.committed = true;
+            return RONMODBASE_HOOK_GROUP_OK;
+        } catch (const std::exception& e) { runtime_event(e.what()); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    }
+
+    static std::uint32_t install_late_group(void* context, const RONModBaseHookGroupV1* group,
+        RONModBaseHookConflictV1* conflict, bool report) noexcept {
+        auto& plugin = *static_cast<Loaded*>(context);
+        auto& state = plugin.owner;
+        if (!state.running.load(std::memory_order_acquire)) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+        try {
+            auto entries = copy_group(group, plugin.id);
+            const auto base = entries.front().image;
             std::vector<HookRequest> plans;
-            plans.reserve(count);
-            for (std::uint32_t i = 0; i < count; ++i) {
-                if (hooks[i].image != hooks[0].image) throw std::runtime_error("Late group must use one image");
-                plans.push_back(copy_hook(hooks[i], plugin.id));
+            plans.reserve(entries.size());
+            for (auto& entry : entries) {
+                if (entry.image != base) throw std::runtime_error("Late group must use one image");
+                plans.push_back(std::move(entry.request));
             }
             std::scoped_lock lock(state.late_mutex);
-            const auto base = hooks[0].image;
             const bool new_image = std::ranges::find(state.images, base, &Image::base) == state.images.end();
             auto& target = state.image_for(base);
             try {
-                target.manager->install(plugin.id, plans);
+                if (report) {
+                    for (std::uint32_t i = 0; i < plans.size(); ++i) {
+                        const auto& plan = plans[i];
+                        const auto overlaps = target.manager->overlapping(plan.rva,
+                            static_cast<std::uint32_t>(plan.expected.size()));
+                        if (overlaps.empty()) continue;
+                        const auto& range = overlaps.front();
+                        const auto flags = range.module == "startup plugins" ? 0u : unsigned(RONMODBASE_HOOK_LATE);
+                        return report_conflict(target, range, plan, i, conflict, flags);
+                    }
+                }
+                if (report) target.manager->install_additional(plugin.id, plans);
+                else target.manager->install(plugin.id, plans);
+                if (report) {
+                    try {
+                        for (const auto& plan : plans)
+                            runtime_event(std::format("Late patch active: {} / {} / {} in {} at RVA 0x{:X}",
+                                plan.owner, plan.feature_id, plan.name, target.manager->binary_name(), plan.rva));
+                    } catch (...) {}
+                }
             } catch (...) {
                 if (new_image && !target.manager->count())
                     std::erase_if(state.images, [base](const auto& image) { return image.base == base; });
                 throw;
             }
-            return 0;
+            return RONMODBASE_HOOK_GROUP_OK;
         } catch (const std::exception& e) { runtime_event(e.what()); }
         catch (...) {}
-        return 1;
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    }
+
+    static std::uint32_t __stdcall install_late(void* context, const RoNFixesHookV1* hooks,
+        std::uint32_t count) noexcept {
+        const RONModBaseHookGroupV1 group{sizeof(group), hooks, count, nullptr, 0};
+        return install_late_group(context, &group, nullptr, false) != RONMODBASE_HOOK_GROUP_OK;
+    }
+
+    static std::uint32_t __stdcall try_install_late_group(void* context, const RONModBaseHookGroupV1* group,
+        RONModBaseHookConflictV1* conflict) noexcept {
+        return install_late_group(context, group, conflict, true);
     }
 
     static std::uint32_t __stdcall remove_late(void* context, void* base) noexcept {
@@ -220,6 +368,19 @@ struct NativePlugins::State {
             plugin.networked = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED ||
                 !plugin.configuration.empty();
         }
+        // Compare with a canonical ID order, independent of discovery and profile settings.
+        std::string_view previous;
+        bool reordered = false;
+        for (const auto& plugin : plugins) {
+            if (!plugin->networked) continue;
+            reordered |= plugin->id < previous;
+            previous = plugin->id;
+        }
+        if (!reordered) return;
+        std::size_t rank = 0;
+        for (const auto& plugin : plugins)
+            if (plugin->networked)
+                plugin->configuration.append("load-order:" + std::to_string(++rank) + "\n");
     }
 
     static std::uint32_t __stdcall networked_plugin(void* context, std::uint32_t index,
@@ -257,6 +418,50 @@ NativePlugins::~NativePlugins() = default;
 void NativePlugins::queue(void* image, HookRequest hook) {
     if (hook.owner.empty()) hook.owner = "ronmodbase";
     state_->image_for(image).plans.push_back(std::move(hook));
+}
+
+bool NativePlugins::preparing_plugin() const noexcept {
+    return std::ranges::any_of(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+}
+
+std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookRequest> hooks) {
+    auto& target = state_->image_for(image);
+    for (std::size_t index = 0; index < hooks.size(); ++index) {
+        const auto& hook = hooks[index];
+        for (const auto& plan : target.plans) {
+            if (!ranges_overlap(plan.rva, plan.expected.size(), hook.rva, hook.expected.size())) continue;
+            const HookRange range{"", plan.rva, static_cast<std::uint32_t>(plan.expected.size()),
+                                  plan.name, plan.feature_id, plan.owner, plan.kind, 0};
+            return State::report_conflict(target, range, hook, static_cast<std::uint32_t>(index),
+                                          nullptr, RONMODBASE_HOOK_PLANNED);
+        }
+    }
+    target.manager->validate(hooks);
+    target.plans.reserve(target.plans.size() + hooks.size());
+    for (auto& hook : hooks) target.plans.push_back(std::move(hook));
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::try_queue_shared(void* image, HookRequest hook, bool replace) {
+    auto& target = state_->image_for(image);
+    hook.owner = "ronmodbase";
+    for (auto& plan : target.plans) {
+        if (!ranges_overlap(plan.rva, plan.expected.size(), hook.rva, hook.expected.size())) continue;
+        if (replace && plan.kind == HookKind::bytes && hook.kind == HookKind::bytes &&
+            plan.owner == hook.owner && plan.feature_id == hook.feature_id &&
+            plan.name == hook.name && plan.rva == hook.rva && plan.expected == hook.expected &&
+            hook.replacement.size() == plan.replacement.size()) {
+            plan.replacement = std::move(hook.replacement);
+            return RONMODBASE_HOOK_GROUP_OK;
+        }
+        const HookRange range{"", plan.rva, static_cast<std::uint32_t>(plan.expected.size()),
+                              plan.name, plan.feature_id, plan.owner, plan.kind, 0};
+        return State::report_conflict(target, range, hook, 0, nullptr, RONMODBASE_HOOK_PLANNED);
+    }
+    if (replace) return RONMODBASE_HOOK_GROUP_REFUSED;
+    target.manager->validate(std::span<const HookRequest>(&hook, 1));
+    target.plans.push_back(std::move(hook));
+    return RONMODBASE_HOOK_GROUP_OK;
 }
 
 void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log, bool fixture,
@@ -310,6 +515,10 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         for (const auto& plugin : std::span(workshop->plugins).first(workshop->plugin_count))
             load(plugin.id, plugin.directory, false, plugin.package);
     }
+
+    std::ranges::stable_sort(state_->plugins, [&](const auto& left, const auto& right) {
+        return config.priority(left->id) > config.priority(right->id);
+    });
 
     for (auto& entry : state_->plugins) {
         auto& plugin = *entry;
@@ -389,6 +598,19 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
     }
 
     state_->update_network_inventory();
+    if (!fixture) {
+        for (const auto& entry : state_->plugins) {
+            const auto describe = reinterpret_cast<RONModBaseGetRendererModuleCallbackV1Fn>(
+                GetProcAddress(entry->library, RONMODBASE_GET_RENDERER_MODULE_CALLBACK_V1_EXPORT));
+            if (const auto callback = describe ? describe() : nullptr)
+                state_->renderer_modules.subscribe(callback);
+        }
+        if (state_->renderer_modules.attach()) {
+            const auto image = GetModuleHandleW(nullptr);
+            for (auto& hook : state_->renderer_modules.requests(reinterpret_cast<std::uintptr_t>(image)))
+                queue(image, std::move(hook));
+        }
+    }
     std::set<std::string_view> claims;
     for (auto& entry : state_->plugins) {
         auto& plugin = *entry;
@@ -409,7 +631,11 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         const auto host = state_->host(plugin);
         plugin.prepared = true;
         plugin.submitting = true;
-        const auto result = descriptor.prepare(&host);
+        const auto grouped = reinterpret_cast<RONModBasePrepareHookGroupsV1Fn>(
+            GetProcAddress(plugin.library, RONMODBASE_PREPARE_HOOK_GROUPS_V1_EXPORT));
+        const RONModBaseHookGroupHostV1 groups{sizeof(groups), &plugin,
+            State::try_submit_group, State::try_install_late_group};
+        const auto result = grouped ? grouped(&host, &groups) : descriptor.prepare(&host);
         plugin.submitting = false;
         if (result || plugin.rejected)
             throw std::runtime_error(plugin.id + ": prepare refused (status " + std::to_string(result) + ")");
@@ -509,22 +735,8 @@ std::uint32_t NativePlugins::query_hooks(std::uintptr_t image, std::uint32_t rva
     std::ranges::sort(matches, {}, &HookRange::start);
     for (std::size_t i = 0; i < matches.size(); ++i) {
         const auto& range = matches[i];
-        auto& entry = entries[i];
-        entry = {};
-        entry.image = image;
-        entry.rva = range.start;
-        entry.validated_length = range.length;
-        entry.displaced_length = range.displaced;
-        entry.kind = range.kind == HookKind::inline_hook ? RF_HOOK_INLINE : RF_HOOK_MID;
-        if (range.module != "startup plugins") entry.flags |= RONMODBASE_HOOK_LATE;
-        const auto copy = [&](auto& buffer, std::string_view value) {
-            if (value.size() >= sizeof(buffer)) entry.flags |= RONMODBASE_HOOK_TEXT_TRUNCATED;
-            std::memcpy(buffer, value.data(), std::min(value.size(), sizeof(buffer) - 1));
-        };
-        copy(entry.module, target->manager->binary_name());
-        copy(entry.owner, range.owner);
-        copy(entry.feature, range.feature_id);
-        copy(entry.site, range.site);
+        const auto flags = range.module == "startup plugins" ? 0u : unsigned(RONMODBASE_HOOK_LATE);
+        entries[i] = hook_record(*target->manager, target->base, range, flags);
     }
     return RONMODBASE_HOOK_OK;
 }

@@ -26,6 +26,12 @@ int wmain(int argc,wchar_t** argv) {
         rejects([] { rf::parse_config("[fixes]\ninvalid-id=true"); }, "Reject invalid setting key");
         rejects([] { rf::parse_config("[fixes]\nexample=true\nexample=false"); }, "Reject duplicate setting");
         rejects([] { rf::parse_config("[plugins]\nexample=true\nexample=false"); }, "Reject duplicate plugin");
+        const auto priorities = rf::parse_config("[plugin_priority]\nfirst=32\nsecond=-4\n");
+        check(priorities.priority("first") == 32 && priorities.priority("second") == -4 &&
+              priorities.priority("unknown") == 0, "Parse signed plugin priorities");
+        rejects([] { rf::parse_config("[plugin_priority]\nexample="); }, "Reject missing plugin priority");
+        rejects([] { rf::parse_config("[plugin_priority]\nexample=2147483648"); }, "Reject overflowing plugin priority");
+        rejects([] { rf::parse_config("[plugin_priority]\nexample=1\nexample=2"); }, "Reject duplicate plugin priority");
         for(auto arg:{L"",L"a b",L"x\"y",L"trailing\\",L"\\\\\"",L"Grüße"}) {
             int count{}; auto command=L"fixture "+rf::quote_argument(arg);
             auto parsed=CommandLineToArgvW(command.c_str(),&count);
@@ -39,7 +45,10 @@ int wmain(int argc,wchar_t** argv) {
         for(auto which:{0,1,2}) { auto bad=known; if(which==0) bad.sha256[0]='0'; if(which==1) bad.guid[0]='0'; if(which==2) bad.age=2; check(!rf::is_ee2024(bad),"Hash/GUID/age mismatch rejected"); }
         rejects([&]{rf::inspect_pe(std::span(own).first(20));},"Truncated PE rejected");
         auto corrupted=own; corrupted[0]=0; rejects([&]{rf::inspect_pe(corrupted);},"Malformed header rejected");
-        auto code=static_cast<std::uint8_t*>(VirtualAlloc(nullptr,4096,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE));
+        SYSTEM_INFO system{};
+        GetSystemInfo(&system);
+        const auto page_size = static_cast<std::uint32_t>(system.dwPageSize);
+        auto code=static_cast<std::uint8_t*>(VirtualAlloc(nullptr,2 * page_size,MEM_COMMIT|MEM_RESERVE,PAGE_EXECUTE_READWRITE));
         check(code!=nullptr,"Allocate fixture code");
         struct Free { void* p; ~Free(){VirtualFree(p,0,MEM_RELEASE);} } release{code};
         const std::vector<std::uint8_t> first{0xb8,7,0,0,0,0xc3}, second{0xb8,11,0,0,0,0xc3};
@@ -47,7 +56,7 @@ int wmain(int argc,wchar_t** argv) {
         const std::array<std::uint8_t,11> third{0xb8,7,0,0,0,0x90,0x90,0x90,0x90,0x90,0xc3};
         std::copy(third.begin(),third.end(),code+128); check(FlushInstructionCache(GetCurrentProcess(),code,4096)!=FALSE,"Flush fixture");
         auto call=[&](int offset) { return reinterpret_cast<DWORD(WINAPI*)()>(code+offset)(); };
-        rf::HookManager manager(code,4096,"fixture.exe");
+        rf::HookManager manager(code,2 * page_size,"fixture.exe");
         rf::HookRequest one{"one",0,first,rf::HookKind::inline_hook,reinterpret_cast<void*>(replacement)};
         rf::HookRequest two{"two",64,second,rf::HookKind::inline_hook,reinterpret_cast<void*>(replacement)};
         one.feature_id="feature_one";
@@ -113,6 +122,43 @@ int wmain(int argc,wchar_t** argv) {
         rf::HookRequest middle{"middle",133,{0x90,0x90,0x90,0x90,0x90,0xc3},rf::HookKind::mid_hook,reinterpret_cast<void*>(mid)};
         manager.install("mid",std::span(&middle,1)); check(call(128)==41,"Real MidHook register edit");
         manager.remove("mid"); check(call(128)==7,"MidHook restore");
+        const rf::HookRequest raw{"operand", 65, {11}, rf::HookKind::bytes, nullptr,
+                                  nullptr, "fixture_operand", "fixture", {37}};
+        const std::array mixed{raw, one};
+        rejects([&]{ manager.install_test_failure("mixed", mixed, 1); }, "Rollback a byte patch when a later hook fails");
+        check(manager.count() == 0 && !original && call(64) == 11, "Mixed rollback restores the operand");
+        manager.install("mixed", mixed);
+        check(call(0) == 99 && call(64) == 37, "A named byte patch and detour can share one group");
+        const auto raw_range = manager.overlapping(65, 1);
+        check(raw_range.size() == 1 && raw_range[0].kind == rf::HookKind::bytes &&
+              raw_range[0].owner == "fixture" && raw_range[0].length == 1, "Byte patches own their exact span");
+        rejects([&]{ manager.install("conflicting_hook", std::span(&two, 1)); },
+                "Registered byte patch conflicts with an overlapping detour");
+        code[65] = 38;
+        check(manager.recheck() == 1 && !manager.remove("mixed") && call(0) == 99 && call(64) == 38,
+              "Foreign edit prevents rollback of the whole byte-patch group");
+        code[65] = 37;
+        check(manager.remove("mixed") && !original && call(0) == 7 && call(64) == 11,
+              "Mixed removal restores both sites");
+        manager.install_additional("late_owner", std::span(&raw, 1));
+        manager.install_additional("late_owner", std::span(&one, 1));
+        check(manager.remove("late_owner") && !original && call(0) == 7 && call(64) == 11,
+              "Removal includes all separately installed groups owned by the plugin");
+
+        DWORD old_protection{};
+        check(VirtualProtect(code + page_size, page_size, PAGE_READONLY, &old_protection) != FALSE,
+              "Set the fixture's second page to read-only");
+        const rf::HookRequest across_pages{"across_pages", page_size - 1, {0, 0}, rf::HookKind::bytes,
+                                           nullptr, nullptr, {}, {}, {12, 34}};
+        manager.install("pages", std::span(&across_pages, 1));
+        check(code[page_size - 1] == 12 && code[page_size] == 34, "Byte writes can cross a protection boundary");
+        MEMORY_BASIC_INFORMATION first_page{}, second_page{};
+        check(VirtualQuery(code, &first_page, sizeof(first_page)) &&
+              VirtualQuery(code + page_size, &second_page, sizeof(second_page)) &&
+              first_page.Protect == PAGE_EXECUTE_READWRITE && second_page.Protect == PAGE_READONLY,
+              "Byte patches restore the original protection of each page");
+        check(manager.remove("pages") && code[page_size - 1] == 0 && code[page_size] == 0,
+              "Byte patch removal restores bytes across both pages");
         check(rf::ranges_overlap(0xfffffff0,32,0xfffffffc,8),"Overlap arithmetic does not wrap");
         if(argc==2) {
             auto game=rf::inspect_binary(argv[1]); check(rf::is_ee2024(game),"Actual 2024 file identity");
