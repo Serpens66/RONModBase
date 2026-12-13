@@ -5,6 +5,10 @@
 #include <RoNFixes/native_hooks.h>
 #include <RoNFixes/settings_ui.h>
 #include <RoNFixes/xml_paths.h>
+#include <RoNFixes/city_capture.h>
+#include <RoNFixes/buildings.h>
+#include <RoNFixes/economy.h>
+#include <RoNFixes/simulation.h>
 #include <windows.h>
 #include <filesystem>
 #include <memory>
@@ -18,6 +22,7 @@ struct WorkshopPlan;
 class NativePlugins {
     struct State;
     std::unique_ptr<State> state_;
+    std::uint32_t try_queue_xml_path(void* image, bool exact);
 public:
     NativePlugins(const std::filesystem::path& game, const std::filesystem::path& profile,
                   const std::filesystem::path& builtins, const std::filesystem::path& log,
@@ -26,8 +31,19 @@ public:
     bool preparing_plugin() const noexcept;
     std::uint32_t request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted);
     std::uint32_t subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve);
+    std::uint32_t claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
+                                  RONModBaseXmlPathConflictV1* conflict);
+    std::uint32_t subscribe_city_capture(void* image, const RONModBaseCityCaptureSubscriberV1& subscription);
+    std::uint32_t subscribe_building_completed(void* image, RONModBaseOnBuildingCompletedV1Fn completed);
+    std::uint32_t subscribe_construction_check(void* image, const RONModBaseConstructionSubscriberV1& subscription);
+    std::uint32_t subscribe_construction_work(void* image, const RONModBaseConstructionWorkSubscriberV1& subscription);
+    std::uint32_t subscribe_economy(void* image, const RONModBaseEconomySubscriberV1& subscription);
+    std::uint32_t subscribe_simulation_frame(void* image, RONModBaseOnSimulationFrameV1Fn callback);
+    std::uint32_t subscribe_simulation_rules(void* image, const RONModBaseSimulationRulesV1& rules,
+                                             RONModBaseHookConflictV1* conflict);
     void queue(void* image, HookRequest hook);
-    std::uint32_t try_queue_shared_group(void* image, std::span<HookRequest> hooks);
+    std::uint32_t try_queue_shared_group(void* image, std::span<HookRequest> hooks,
+                                         RONModBaseHookConflictV1* conflict = nullptr);
     std::uint32_t try_queue_shared(void* image, HookRequest hook, bool replace);
     void prepare(Config& config, FeatureSnapshot& features, Log& log, bool fixture, const WorkshopPlan* workshop);
     void start(Log& log);

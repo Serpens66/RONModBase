@@ -137,6 +137,41 @@ void verify_xml_path_resolution() {
         dispatch.resolve(L"other.xml", L"stock").empty(), "XML fallback or pass-through was lost");
 }
 
+void verify_xml_path_claims(const fs::path& root) {
+    rf::XmlPathDispatch dispatch;
+    const auto source = root / L"map-source.xml";
+    write(source, "<ROOT><MAP/></ROOT>");
+    write(root / L"map-source.xml.7", "locally substituted XML");
+    const auto digest = rf::file_sha256(source);
+    int reserves{};
+    const auto reserve = [&] { ++reserves; return RONMODBASE_HOOK_GROUP_OK; };
+    const RONModBaseXmlPathClaimV1 core{L".\\mapstyles\\default.xml", source.c_str(), digest.c_str()};
+    check(dispatch.claim("first", std::span(&core, 1), nullptr, reserve) == RONMODBASE_HOOK_GROUP_OK,
+        "Exact XML claim with a language sibling was refused");
+    const std::array pair{
+        RONModBaseXmlPathClaimV1{L"Data\\tilesets.xml", source.c_str(), nullptr},
+        RONModBaseXmlPathClaimV1{L"./MAPSTYLES/default.XML", source.c_str(), nullptr},
+    };
+    RONModBaseXmlPathConflictV1 conflict{};
+    check(dispatch.claim("second", pair, &conflict, reserve) == RONMODBASE_HOOK_GROUP_CONFLICT &&
+        conflict.candidate_index == 1 && std::string_view(conflict.owner) == "first" && reserves == 1 &&
+        dispatch.resolve(L"data/tilesets.xml", L"stock").empty(), "Failed claim partially reserved a file");
+    check(dispatch.resolve(core.logical_path, L"stock") == source.wstring() &&
+        dispatch.resolve(L"mapstyles/default.xml", L"stock").empty() && dispatch.exact_source(source.wstring()),
+        "Exact claim swallowed a different native logical path");
+    check(dispatch.fingerprint("first") == "xml-route:./mapstyles/default.xml=" + digest + "\n" &&
+        dispatch.fingerprint("second").empty(), "XML fingerprints did not bind the exact logical name and content");
+    const RONModBaseXmlPathClaimV1 mismatched{L"rules.xml", source.c_str(), "mismatch"};
+    check(dispatch.claim("third", std::span(&mismatched, 1), nullptr, reserve) == RONMODBASE_HOOK_GROUP_REFUSED &&
+        reserves == 1, "An unexpected digest reserved a native hook");
+    const auto refuse = [] { return RONMODBASE_HOOK_GROUP_CONFLICT; };
+    check(dispatch.claim("third", std::span(pair).first(1), nullptr, refuse) == RONMODBASE_HOOK_GROUP_CONFLICT &&
+        dispatch.fingerprint("third").empty(), "Uninstallable native hook left an XML claim");
+    rf::Handle writer(CreateFileW(source.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    check(!writer, "Claimed bytes could be opened for writing");
+}
+
 }
 
 int wmain(int argc, wchar_t** argv) try {
@@ -208,6 +243,7 @@ int wmain(int argc, wchar_t** argv) try {
     verify_section_merging(fixture.root / L"section-game", fixture.root / L"section-a", fixture.root / L"section-b");
     verify_building_support_merging(fixture.root / L"build-game", fixture.root / L"build-a", fixture.root / L"build-b");
     verify_xml_path_resolution();
+    verify_xml_path_claims(fixture.root);
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

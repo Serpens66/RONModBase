@@ -1,4 +1,5 @@
 #include "package_set.hpp"
+#include "core/features.hpp"
 #include "core/platform.hpp"
 
 #include <algorithm>
@@ -39,6 +40,32 @@ bool is_manifest(std::string_view path) {
         const auto lower = left >= 'A' && left <= 'Z' ? left - 'A' + 'a' : left;
         return lower == right;
     });
+}
+
+bool native_workshop_delivery(std::span<const PackageFile> files) {
+    constexpr std::string_view plugins = "plugins/";
+    constexpr std::string_view dll = ".dll";
+    bool has_manifest = false;
+    bool has_plugin = false;
+    for (const auto& file : files) {
+        std::string_view path = file.relative_path;
+        if (path == "ronmodbase-workshop.ini") {
+            has_manifest = true;
+            continue;
+        }
+        if (path.starts_with(plugins) && path.ends_with(dll) &&
+            valid_feature_id(path.substr(plugins.size(), path.size() - plugins.size() - dll.size()))) {
+            has_plugin = true;
+            continue;
+        }
+        if (path.starts_with("licenses/")) {
+            path.remove_prefix(9);
+            if (!path.contains('/') && (path.ends_with("-LICENSE") || path.ends_with("-LICENSE.txt")))
+                continue;
+        }
+        return false;
+    }
+    return has_manifest && has_plugin;
 }
 
 void append_field(std::string& data, std::string_view value) {
@@ -282,11 +309,15 @@ std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
             dependencies = dependency_contract(package);
             payload = std::move(package.files);
         } else {
-            identity = active.workshop_id ? "workshop:" + std::to_string(active.workshop_id)
-                                          : "local:" + location(root.filename());
             payload = inventory(root);
             if (std::ranges::any_of(payload, [](const auto& file) { return is_manifest(file.relative_path); }))
                 throw std::runtime_error("Active package mode changed during inspection: " + location(root));
+            // A native-only Workshop delivery can also appear in the game's registry.
+            // The plugin fingerprint already covers its effective DLLs and settings.
+            // A mixed delivery still has an independent game-data fingerprint.
+            if (active.workshop_id && native_workshop_delivery(payload)) continue;
+            identity = active.workshop_id ? "workshop:" + std::to_string(active.workshop_id)
+                                          : "local:" + location(root.filename());
         }
         if (payload.empty() || !identities.insert(identity).second)
             throw std::runtime_error("Empty or duplicate active package: " + identity);

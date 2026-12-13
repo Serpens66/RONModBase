@@ -2,8 +2,10 @@
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/command_uid.hpp"
 #include "game/ee2024/mining_cache.hpp"
+#include "game/ee2024/region_lookup.hpp"
 #include "game/ee2024/territory_budget.hpp"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -12,6 +14,45 @@
 namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+template<class T>
+void write(void* address, std::size_t offset, T value) {
+    std::memcpy(static_cast<std::byte*>(address) + offset, &value, sizeof(value));
+}
+
+void verify_region_lookup(rf::HookManager& manager, std::uint8_t* image) {
+    std::array<std::byte, 0x13c> world{};
+    std::array<std::byte, 0x1c * 4> cells{};
+    std::array<std::byte, 2 * 64> tiles{};
+    write(world.data(), 0, 2);
+    write(world.data(), 0x18, 8);
+    write(world.data(), 0x1c, 8);
+    write(world.data(), 0x134, cells.data());
+    write(world.data(), 0x138, tiles.data());
+    for (int i = 0; i < 4; ++i) write(cells.data(), 0x1c * i + 4, std::int16_t(2 + i));
+    write(cells.data(), 0x1c * 3, std::uint16_t{0x100});
+    write(cells.data(), 0x1c * 3 + 6, std::int16_t{-12});
+    write(tiles.data(), 2 * 63, std::uint8_t{0x20});
+
+    const auto plan = rf::region_lookup::plan();
+    using NativeLookup = int(__thiscall*)(const void*, const int*, const int*);
+    const auto lookup = reinterpret_cast<NativeLookup>(image + plan.rva);
+    const int first = 0, last = 7, previous = 6, below = -25, above = 263;
+    require(lookup(world.data(), &last, &last) == -12, "Fixture native split tile is incorrect");
+    manager.install("shared region lookup", std::span(&plan, 1));
+    require(manager.count() == 1 && manager.recheck() == 0, "Region hook bytes are not installed intact");
+    require(lookup(world.data(), &last, &last) == -12 && lookup(world.data(), &previous, &last) == 5,
+            "Native secondary region or primary region handling changed");
+    require(lookup(world.data(), &below, &below) == 2 && lookup(world.data(), &above, &above) == -12 &&
+            lookup(world.data(), &above, &first) == 3 && lookup(world.data(), &below, &above) == 4,
+            "Region clamp chose incorrect horizontal or vertical boundary");
+    require(below == -25 && above == 263, "Region lookup mutated its caller's inputs");
+    write(world.data(), 0x18, 0);
+    require(lookup(world.data(), &above, &above) == 0, "Uninitialized region lookup must return unassigned");
+    require(manager.remove("shared region lookup") && !rf::region_lookup::original &&
+            std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva),
+            "Rollback must remove the region hook and clear its trampoline");
 }
 }
 
@@ -95,7 +136,8 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto& plan : territory)
             require(std::equal(plan.expected.begin(), plan.expected.end(), image.get() + plan.rva),
                     "Rollback must restore both territory instructions");
-        std::cout << "PASS: command UID, mining and territory groups, relocated guard, and rollback\n";
+        verify_region_lookup(manager, image.get());
+        std::cout << "PASS: command UID, mining, territory and region groups, relocated guard, and rollback\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

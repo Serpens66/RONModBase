@@ -7,9 +7,13 @@
 
 namespace rf::workshop {
 inline constexpr wchar_t manifest_name[] = L"ronmodbase-workshop.ini";
+inline constexpr wchar_t local_manifest_name[] = L"ronmodbase-mod.ini";
 
 struct Package {
     std::string item_id, id, version, digest;
+    std::string name, github, homepage;
+    std::vector<std::string> requires_ids, conflicts;
+    bool local{};
     std::filesystem::path source;
     std::uint32_t game_build{}, sdk_abi{};
     std::map<std::string, bool, std::less<>> plugins, fixes;
@@ -36,6 +40,7 @@ public:
 
 // These operations parse and hash files, but never execute package code.
 std::optional<Package> inspect(const std::string& item_id, const std::filesystem::path& item_root);
+std::optional<Package> inspect_local(const std::filesystem::path& root);
 bool is_approved(const Package& package, const std::filesystem::path& state_root);
 void approve(const Package& package, const std::filesystem::path& state_root);
 void revoke(std::string_view item_id, const std::filesystem::path& state_root);

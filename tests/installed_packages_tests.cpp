@@ -118,6 +118,36 @@ int main() try {
     rejects([&] { active_packages_fingerprint(std::array{selected[1], selected[1]}); }, "duplicate active package");
     rejects([&] { active_packages_fingerprint(std::array{ActivePackage{mods / L"unknown"}}); }, "Cannot inspect");
 
+    const auto native_workshop = workshop / L"432";
+    write(native_workshop / L"ronmodbase-workshop.ini",
+          "[package]\nformat=1\nid=demo.native\nversion=1.0.0\ngame_build=14787288\nsdk_abi=1\n"
+          "[plugins]\ndemo_plugin=true\n");
+    const ActivePackage native_delivery{native_workshop, 432};
+    const auto no_game_data = active_packages_fingerprint({});
+    check(active_packages_fingerprint(std::array{native_delivery}) != no_game_data,
+          "A native manifest alone does not identify a plugin delivery");
+    write(native_workshop / L"plugins" / L"demo_plugin.dll", "test plugin bytes");
+    write(native_workshop / L"licenses" / L"Demo-LICENSE.txt", "test license");
+    write(native_workshop / L"licenses" / L"Dependency-LICENSE", "test dependency license");
+    std::vector<PackageFingerprintItem> details;
+    check(active_packages_fingerprint(std::array{native_delivery}, &details) == no_game_data && details.empty(),
+          "A Workshop delivery with only plugin files must not add a source-specific game-data fingerprint");
+    check(active_packages_fingerprint(std::array{ActivePackage{native_workshop}}) != no_game_data,
+          "Legacy local packages must retain their conservative fingerprint");
+
+    const auto mixed = native_workshop / L"Data" / L"rules.xml";
+    write(mixed, "first rules");
+    const auto hybrid = active_packages_fingerprint(std::array{native_delivery}, &details);
+    check(hybrid != no_game_data && details.size() == 1 && details.front().id == "workshop:432",
+          "A native manifest does not suppress additional gameplay data");
+    write(mixed, "different rules");
+    check(active_packages_fingerprint(std::array{native_delivery}) != hybrid,
+          "A gameplay change in a hybrid package must change its fingerprint");
+    fs::remove(mixed);
+    write(native_workshop / L"licenses" / L"rules.xml", "unrecognized file in a delivery folder");
+    check(active_packages_fingerprint(std::array{native_delivery}) != no_game_data,
+          "Unrecognized files must keep a Workshop package in the game-data fingerprint");
+
     const auto steamapps = workspace.directory / L"alternate" / L"steamapps";
     const auto discovered = steam_workshop_roots(steamapps / L"common" / L"Rise of Nations");
     check(!discovered.empty() && discovered.front() == (steamapps / L"workshop" / L"content" / L"287450"),

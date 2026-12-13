@@ -3,11 +3,12 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "mods/artifact_sidecar.hpp"
-#include "workshop.hpp"
+#include "manager_ui.hpp"
 #include <tlhelp32.h>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -148,7 +149,20 @@ void copy_path(wchar_t (&destination)[1024],const std::filesystem::path& path) {
 struct GameResult {
     DWORD exit;
     std::wstring restart_command;
+    bool bootstrap_failed{};
 };
+
+std::wstring bootstrap_diagnostic(const std::filesystem::path& log, std::uintmax_t offset, DWORD status) {
+    std::ifstream input(log, std::ios::binary);
+    input.seekg(static_cast<std::streamoff>(offset));
+    std::string line, reason;
+    while (std::getline(input, line)) {
+        if (line.starts_with("Plugin preflight rejected:") || line.starts_with("Plugin startup rejected:") ||
+            line.starts_with("Configuration rejected:")) reason = line;
+    }
+    if (!reason.empty()) return rf::manager::wide(reason);
+    return L"RONModBase: " + std::to_wstring(status);
+}
 
 GameResult run_game(const std::filesystem::path& game, const std::filesystem::path& dll,
                     const std::filesystem::path& config, const std::filesystem::path& log,
@@ -216,7 +230,7 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
     RemoteBuffer remote_request(child.info.hProcess,&request,sizeof(request));
     auto status=run_remote(child,reinterpret_cast<void*>(remote_base+offset),remote_request.pointer);
     logger.write("INITIALIZATION_STATUS="+std::to_string(status));
-    if(status!=static_cast<DWORD>(rf::Status::ok)) { std::cerr<<"RONModBase refused initialization (status "<<status<<"). See "<<rf::utf8(log.wstring())<<"\n"; return {status,{}}; }
+    if(status!=static_cast<DWORD>(rf::Status::ok)) { std::cerr<<"RONModBase refused initialization (status "<<status<<"). See "<<rf::utf8(log.wstring())<<"\n"; return {status,{},true}; }
     require(DebugActiveProcessStop(child.info.dwProcessId)!=FALSE,"Detach bootstrap debugger"); child.detached=true;
     require(ResumeThread(child.info.hThread)!=static_cast<DWORD>(-1),"Resume application");
     logger.write("APPLICATION_RELEASED");
@@ -242,9 +256,11 @@ int wmain(int argc,wchar_t** argv) {
         std::filesystem::path game,dll=root/L"RONModBase.dll",config=root/L"RONModBase.ini",log=root/L"logs"/L"RONModBase.log";
         std::vector<std::wstring> arguments;
         rf::WorkshopRequest workshop_request;
+        bool managed = false;
         for(int i=1;i<argc;++i) {
             std::wstring_view arg=argv[i];
             if(arg==L"--") { for(++i;i<argc;++i) arguments.emplace_back(argv[i]); break; }
+            if (arg == L"--manage-mods") { managed = true; continue; }
             if (arg == L"--no-workshop" || arg == L"--workshop-status" ||
                 arg == L"--workshop-approve" || arg == L"--workshop-revoke") {
                 if (workshop_request.action != rf::WorkshopAction::start)
@@ -268,9 +284,13 @@ int wmain(int argc,wchar_t** argv) {
         game=std::filesystem::absolute(game); dll=std::filesystem::absolute(dll);
         auto identity=rf::inspect_binary(game); auto dll_identity=rf::inspect_binary(dll);
         if(dll_identity.machine!=IMAGE_FILE_MACHINE_I386) throw std::runtime_error("DLL must be x86");
-        rf::Log logger(log); logger.write("Launcher 0.2.0; "+rf::environment_description()+"; game="+rf::utf8(game.wstring()));
+        rf::Log logger(log); logger.write("Launcher " RONMODBASE_RELEASE_VERSION "; "+rf::environment_description()+"; game="+rf::utf8(game.wstring()));
         rf::WorkshopSession workshop;
-        if (rf::is_ee2024(identity) && workshop_request.action != rf::WorkshopAction::disabled) {
+        std::optional<rf::Config> managed_profile;
+        if (managed && rf::is_ee2024(identity) &&
+            (workshop_request.action == rf::WorkshopAction::start || workshop_request.action == rf::WorkshopAction::disabled)) {
+            managed_profile = rf::load_config(config);
+        } else if (rf::is_ee2024(identity) && workshop_request.action != rf::WorkshopAction::disabled) {
             std::optional<rf::Config> profile;
             try { profile = rf::load_config(config); }
             catch (const std::exception&) {
@@ -285,10 +305,22 @@ int wmain(int argc,wchar_t** argv) {
                    workshop_request.action != rf::WorkshopAction::disabled) {
             throw std::runtime_error("Workshop discovery requires the supported game build");
         }
-        std::wstring command=rf::quote_argument(game.wstring());
-        for(const auto& argument:arguments) command+=L" "+rf::quote_argument(argument);
+        std::wstring original_command=rf::quote_argument(game.wstring());
+        for(const auto& argument:arguments) original_command+=L" "+rf::quote_argument(argument);
+        auto command = original_command;
         bool restarted = false;
+        rf::Handle managed_guard;
+        std::wstring managed_failure;
+        bool choose_mods = managed_profile.has_value();
         for (;;) {
+            if (choose_mods) {
+                if (!rf::manage_mods(std::filesystem::absolute(config).parent_path(), game, log, *managed_profile,
+                    logger, workshop_request.action == rf::WorkshopAction::disabled, managed_failure, managed_guard, workshop)) {
+                    logger.write("MOD_MANAGER_CANCELLED");
+                    return 0;
+                }
+                choose_mods = false;
+            }
             bool observe_artifacts = false;
             if (rf::is_ee2024(identity)) {
                 try { observe_artifacts = rf::load_config(config).enabled("mod_observation"); }
@@ -297,7 +329,17 @@ int wmain(int argc,wchar_t** argv) {
                 }
             }
             if (observe_artifacts) rf::configure_runtime_log(log);
+            std::error_code log_error;
+            const auto offset = managed_profile ? std::filesystem::file_size(log, log_error) : 0;
             auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping());
+            if (result.bootstrap_failed && managed_profile) {
+                managed_failure = bootstrap_diagnostic(log, log_error ? 0 : offset, result.exit);
+                workshop = {};
+                command = original_command;
+                restarted = false;
+                choose_mods = true;
+                continue;
+            }
             if (result.restart_command.empty()) return static_cast<int>(result.exit);
             // CreateProcessW receives the exact native line and explicit
             // application path, including the original WinMain argument tail.

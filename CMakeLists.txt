@@ -31,7 +31,9 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
   src/core/dialog_ui.cpp src/mods/game_language.cpp
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/hooks/renderer_module.cpp
-  src/hooks/xml_path.cpp src/fixes/additive_mods/rules.cpp
+  src/hooks/xml_path.cpp src/hooks/city_capture.cpp src/hooks/buildings.cpp src/hooks/economy.cpp src/hooks/simulation.cpp
+  src/hooks/simulation_state.cpp
+  src/fixes/additive_mods/rules.cpp
   src/fixes/additive_mods/xml_combination.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
@@ -103,8 +105,11 @@ add_dependencies(RONModBase ${ronmodbase_plugin_targets})
 add_library(ronmodbase_workshop STATIC
   src/mods/workshop_discovery.cpp src/mods/workshop_packages.cpp)
 target_link_libraries(ronmodbase_workshop PUBLIC RONModBase::SDK)
-add_executable(RONModBaseLauncher src/launcher/main.cpp src/launcher/workshop.cpp)
-target_link_libraries(RONModBaseLauncher PRIVATE ronmodbase_workshop shell32)
+add_executable(RONModBaseLauncher
+  src/launcher/main.cpp src/launcher/workshop.cpp src/launcher/manager.cpp
+  src/launcher/manager_ui.cpp src/launcher/manager.rc src/launcher/updates.cpp)
+target_compile_definitions(RONModBaseLauncher PRIVATE RONMODBASE_RELEASE_VERSION="${PROJECT_VERSION}")
+target_link_libraries(RONModBaseLauncher PRIVATE ronmodbase_workshop shell32 winhttp)
 add_executable(RONModBaseMods src/mods/main.cpp)
 target_link_libraries(RONModBaseMods PRIVATE RONModBase::SDK)
 add_custom_command(TARGET RONModBase POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -128,6 +133,13 @@ if(BUILD_TESTING)
   add_executable(WorkshopPackageTests tests/workshop_packages_tests.cpp)
   target_link_libraries(WorkshopPackageTests PRIVATE ronmodbase_workshop)
   add_test(NAME workshop_packages COMMAND WorkshopPackageTests)
+  add_executable(LauncherUpdateTests tests/launcher_update_tests.cpp src/launcher/updates.cpp)
+  target_link_libraries(LauncherUpdateTests PRIVATE RONModBase::SDK winhttp)
+  add_test(NAME launcher_updates COMMAND LauncherUpdateTests)
+  add_executable(LauncherManagerTests
+    tests/launcher_manager_tests.cpp src/launcher/manager.cpp src/launcher/workshop.cpp)
+  target_link_libraries(LauncherManagerTests PRIVATE ronmodbase_workshop shell32)
+  add_test(NAME launcher_manager COMMAND LauncherManagerTests)
   add_executable(RoNFixesAdditiveModsTests tests/additive_mods_tests.cpp)
   target_link_libraries(RoNFixesAdditiveModsTests PRIVATE RONModBase::SDK)
   add_test(NAME additive_mods COMMAND RoNFixesAdditiveModsTests)
@@ -187,6 +199,12 @@ if(BUILD_TESTING)
   add_executable(RendererModuleDispatchTests tests/renderer_module_dispatch_tests.cpp)
   target_link_libraries(RendererModuleDispatchTests PRIVATE RONModBase::SDK)
   add_test(NAME renderer_module_dispatch COMMAND RendererModuleDispatchTests)
+  add_executable(CityCaptureTests tests/city_capture_tests.cpp)
+  target_link_libraries(CityCaptureTests PRIVATE RONModBase::SDK)
+  add_test(NAME city_capture_dispatch COMMAND CityCaptureTests)
+  add_executable(BuildingDispatchTests tests/building_dispatch_tests.cpp)
+  target_link_libraries(BuildingDispatchTests PRIVATE RONModBase::SDK)
+  add_test(NAME building_dispatch COMMAND BuildingDispatchTests)
   add_library(ContextCallbacksExample SHARED examples/context_callbacks.cpp)
   target_include_directories(ContextCallbacksExample PRIVATE include)
   set_target_properties(ContextCallbacksExample PROPERTIES OUTPUT_NAME context_example)

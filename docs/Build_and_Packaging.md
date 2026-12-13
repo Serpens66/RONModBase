@@ -4,7 +4,7 @@
 
 # Build and package RONModBase
 
-Install MSVC with the x86 C++ tools and Windows SDK, CMake 3.28 or newer, Git and Python. From the repository directory, configure, build, test and stage the Win32 runtime. CMake fetches the [pinned dependencies](../third_party/Versions.md). Use a clean staging directory when packaging.
+Install MSVC with the x86 C++ tools and Windows SDK, CMake 3.28 or newer, Git and Python. From the repository directory, configure, build, test and stage the Win32 runtime. CMake fetches the [pinned dependencies](../third_party/Versions.md). Use a clean staging directory when packaging. For a release, use the same version in CMake, the packaging command and the GitHub release tag.
 
 ~~~powershell
 cmake --preset windows-x86
@@ -32,7 +32,7 @@ The launcher takes `--game` with the full path to the matching game executable. 
 
 # RONModBase bauen und paketieren
 
-Installiere MSVC mit x86-C++-Werkzeugen und Windows SDK sowie CMake ab 3.28, Git und Python. Konfiguriere, baue und teste die Win32-Basis vom Repository-Ordner aus. CMake holt die [festgeschriebenen Abhängigkeiten](../third_party/Versions.md#deutsch). Verwende zum Verpacken ein frisches Ausgabeverzeichnis.
+Installiere MSVC mit x86-C++-Werkzeugen und Windows SDK sowie CMake ab 3.28, Git und Python. Konfiguriere, baue und teste die Win32-Basis vom Repository-Ordner aus. CMake holt die [festgeschriebenen Abhängigkeiten](../third_party/Versions.md#deutsch). Verwende zum Verpacken ein frisches Ausgabeverzeichnis. Nutze für einen Release dieselbe Version in CMake, beim Verpacken und im GitHub-Release-Tag.
 
 ~~~powershell
 cmake --preset windows-x86

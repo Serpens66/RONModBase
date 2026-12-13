@@ -8,14 +8,15 @@
 
 enum RONModBaseSharedFix {
     RONMODBASE_FIX_UNSIGNED_COMMAND_UID = 1,
-    RONMODBASE_FIX_MINING_NEAREST_GEOGRAPHY = 2
+    RONMODBASE_FIX_MINING_NEAREST_GEOGRAPHY = 2,
+    RONMODBASE_FIX_CLAMPED_REGION_LOOKUP = 3
 };
 
 /* Call during prepare on the bootstrap thread. Return values are defined by
    RONModBaseHookGroupResult. Multiple successful requests for one fix share
    the same patch. OK accepts the whole fix for startup; bytes are still intact.
-   The command UID and mining fixes change deterministic gameplay. A requesting
-   plugin must publish each accepted fix as a network-required feature. */
+   A requesting plugin must publish each accepted fix as a network-required
+   feature. The region fix clamps tile coordinates before the native lookup. */
 typedef uint32_t (__stdcall *RONModBaseRequestSharedFixV1Fn)(uint32_t fix);
 
 /* During prepare, request 1 to 2147483646 blocks per territory update.

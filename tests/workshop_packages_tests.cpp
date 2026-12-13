@@ -149,12 +149,66 @@ void validate_invalid_packages() {
     rejects([&] { workshop::inspect(item, temporary.path); }, "Concurrent writer accepted");
     rejects([&] { workshop::inspect("../123", temporary.path); }, "Invalid item ID accepted");
 }
+
+void validate_local_package_and_metadata() {
+    TestRoot temporary;
+    const auto root = temporary.path / L"patch-mods" / L"example.test";
+    const auto image = root / L"plugins" / L"pilot.dll";
+    const auto local_manifest = root / workshop::local_manifest_name;
+    const auto workshop_manifest = root / workshop::manifest_name;
+    const auto state = temporary.path / L"state";
+    fs::create_directories(image.parent_path());
+    sample_dll(image, 'a');
+
+    const auto with_options = [](std::string_view options) {
+        auto text = std::string(manifest);
+        text.insert(text.find("[plugins]"), options);
+        return text;
+    };
+    const auto text = with_options("name=Testaufkl\xc3\xa4rung\r\n"
+                                   "requires=example.base, example.assets\r\nconflicts=example.other\r\n"
+                                   "github=Example/Native-Mod\r\nhomepage=https://www.moddb.com/mods/example\r\n");
+    write(local_manifest, text);
+    const auto local = workshop::inspect_local(root).value();
+    expect(local.local && local.item_id.empty() && local.id == "example.test", "Wrong local package identity");
+    expect(local.name == "Testaufkl\xc3\xa4rung" && local.github == "Example/Native-Mod" &&
+           local.homepage == "https://www.moddb.com/mods/example", "Local presentation metadata missing");
+    expect(local.requires_ids == std::vector<std::string>{"example.base", "example.assets"} &&
+           local.conflicts == std::vector<std::string>{"example.other"}, "Package relationships missing");
+    expect(!workshop::is_approved(local, state), "New local package inherited approval");
+    workshop::approve(local, state);
+    const auto staged = workshop::stage(local, state);
+    expect(rf::file_sha256(staged.plugins / image.filename()) == rf::file_sha256(image),
+           "Local staging changed DLL bytes");
+
+    write(workshop_manifest, text);
+    rejects([&] { workshop::inspect(item, root); }, "Legacy Workshop manifest accepted extended metadata");
+    auto extended = text;
+    extended.replace(extended.find("format=1"), sizeof("format=1") - 1, "format=2");
+    write(workshop_manifest, extended);
+    const auto workshop_copy = workshop::inspect(item, root).value();
+    expect(!workshop_copy.local && workshop_copy.id == local.id && workshop_copy.name == local.name &&
+           !workshop::is_approved(workshop_copy, state), "Workshop copy inherited the local package approval");
+
+    sample_dll(image, 'b');
+    const auto changed = workshop::inspect_local(root).value();
+    expect(changed.digest != local.digest && !workshop::is_approved(changed, state),
+           "New local DLL inherited approval");
+    rejects([&] { workshop::stage(local, state); }, "Local staging accepted changed source");
+    for (const auto invalid : {"requires=example.test\n", "requires=example.other,\n",
+                               "conflicts=example.other,example.other\n", "github=Example/../redirect\n",
+                               "homepage=https://www.moddb.com@other.example/mods/foo\n"}) {
+        write(local_manifest, with_options(invalid));
+        rejects([&] { workshop::inspect_local(root); }, "Invalid local metadata accepted");
+    }
+}
 }
 
 int main() {
     try {
         validate_package_lifecycle();
         validate_invalid_packages();
+        validate_local_package_and_metadata();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

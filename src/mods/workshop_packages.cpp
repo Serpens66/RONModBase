@@ -67,7 +67,7 @@ void require_regular(HANDLE file, const fs::path& path, bool directory) {
     const auto flags = info.FileAttributes;
     if ((flags & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE)) ||
         ((flags & FILE_ATTRIBUTE_DIRECTORY) != 0) != directory || GetFileType(file) != FILE_TYPE_DISK)
-        throw std::runtime_error("Expected a regular Workshop path: " + utf8(path.wstring()));
+        throw std::runtime_error("Expected a regular package path: " + utf8(path.wstring()));
 }
 
 Handle open_regular(const fs::path& path, bool directory, bool optional = false) {
@@ -131,7 +131,7 @@ void write_exact(HANDLE file, const void* buffer, DWORD size, const fs::path& pa
 
 std::string read_text(HANDLE file, const fs::path& path, std::size_t limit) {
     const auto size = size_of(file, path);
-    if (size > limit) throw std::runtime_error("Workshop metadata is too large: " + utf8(path.wstring()));
+    if (size > limit) throw std::runtime_error("Package metadata is too large: " + utf8(path.wstring()));
     std::string result(static_cast<std::size_t>(size), '\0');
     if (!result.empty()) read_exact(file, result.data(), static_cast<DWORD>(result.size()), path);
     return result;
@@ -141,14 +141,72 @@ std::string text_digest(std::string_view text) {
     return sha256({reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
 }
 
-Package parse_manifest(const std::string& item_id, const fs::path& root, std::string_view text) {
+bool ascii(std::string_view text) {
+    return std::ranges::all_of(text, [](unsigned char ch) {
+        return (ch >= 32 && ch <= 126) || ch == '\t' || ch == '\r' || ch == '\n';
+    });
+}
+
+bool package_id(std::string_view id) {
+    return id.size() <= 80 && additive_mods::valid_mod_id(id);
+}
+
+std::vector<std::string> package_ids(std::string_view value, std::string_view self) {
+    std::vector<std::string> result;
+    for (;;) {
+        const auto comma = value.find(',');
+        const auto id = trim(value.substr(0, comma));
+        if (!package_id(id) || id == self || std::ranges::find(result, id) != result.end() ||
+            result.size() == 32)
+            throw std::runtime_error("Invalid or repeated package dependency or conflict ID");
+        result.emplace_back(id);
+        if (comma == value.npos) return result;
+        value.remove_prefix(comma + 1);
+    }
+}
+
+bool alphanum(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+}
+
+bool github_repository(std::string_view value) {
+    const auto slash = value.find('/');
+    if (slash == value.npos) return false;
+    const auto owner = value.substr(0, slash);
+    const auto repo = value.substr(slash + 1);
+    if (owner.empty() || owner.size() > 39 || !alphanum(owner.front()) ||
+        !alphanum(owner.back()) || repo.empty() || repo.size() > 100 ||
+        repo == "." || repo == "..") return false;
+    return std::ranges::all_of(owner, [](char ch) { return alphanum(ch) || ch == '-'; }) &&
+           std::ranges::all_of(repo, [](char ch) {
+               return alphanum(ch) || ch == '-' || ch == '_' || ch == '.';
+           });
+}
+
+bool supported_homepage(std::string_view value) {
+    constexpr std::string_view hosts[] = {
+        "https://www.nexusmods.com/", "https://nexusmods.com/",
+        "https://www.moddb.com/", "https://moddb.com/"
+    };
+    return value.size() <= 512 &&
+           std::ranges::any_of(hosts, [&](auto host) { return value.starts_with(host) && value.size() > host.size(); }) &&
+           std::ranges::all_of(value, [](char ch) {
+               return alphanum(ch) || std::string_view("/:-._~?&=%+#").contains(ch);
+           });
+}
+
+Package parse_manifest(const std::string& item_id, const fs::path& root, std::string_view text, bool local) {
     if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
-    if (!std::ranges::all_of(text, [](unsigned char c) {
-            return (c >= 32 && c <= 126) || c == '\t' || c == '\r' || c == '\n';
-        })) throw std::runtime_error("Only ASCII keys and values are allowed in the Workshop manifest");
+    const auto input = text;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
+                            nullptr, 0) <= 0 ||
+        std::ranges::any_of(text, [](unsigned char ch) {
+            return (ch < 32 && ch != '\t' && ch != '\r' && ch != '\n') || ch == 127;
+        })) throw std::runtime_error("Native package manifest must contain valid UTF-8 text");
 
     Package package;
     package.item_id = item_id;
+    package.local = local;
     package.source = root;
     std::string_view section;
     std::set<std::string_view> sections;
@@ -162,42 +220,63 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
             section = line.substr(1, line.size() - 2);
             if ((section != "package" && section != "plugins" && section != "fixes") ||
                 !sections.insert(section).second)
-                throw std::runtime_error("Invalid or repeated Workshop manifest section");
+                throw std::runtime_error("Invalid or repeated native package manifest section");
             continue;
         }
         const auto split = line.find('=');
-        if (section.empty() || split == line.npos) throw std::runtime_error("Invalid Workshop manifest line");
+        if (section.empty() || split == line.npos) throw std::runtime_error("Invalid native package manifest line");
         const auto key = trim(line.substr(0, split));
         const auto value = trim(line.substr(split + 1));
         if (section == "package") {
             if ((key != "format" && key != "id" && key != "version" && key != "game_build" &&
-                 key != "sdk_abi") || !details.emplace(key, value).second)
-                throw std::runtime_error("Invalid or repeated Workshop package key");
+                 key != "sdk_abi" && key != "name" && key != "requires" && key != "conflicts" &&
+                 key != "github" && key != "homepage") || !details.emplace(key, value).second)
+                throw std::runtime_error("Invalid or repeated native package key");
             continue;
         }
         if (value != "true" && value != "false")
-            throw std::runtime_error("Expected a Boolean Workshop option");
+            throw std::runtime_error("Expected a Boolean native package option");
         const bool enabled = value == "true";
         if (section == "fixes") {
             if (!valid_feature_id(key) || std::ranges::find(features, key) != features.end() ||
                 is_fix_plugin(key) || !package.fixes.emplace(key, enabled).second)
-                throw std::runtime_error("Invalid, reserved or repeated Workshop fix option");
-            if (package.fixes.size() > 256) throw std::runtime_error("Too many Workshop fix options");
+                throw std::runtime_error("Invalid, reserved or repeated native package fix option");
+            if (package.fixes.size() > 256) throw std::runtime_error("Too many native package fix options");
             continue;
         }
         if (!dll_id(key) || !package.plugins.emplace(key, enabled).second)
-            throw std::runtime_error("Invalid, reserved or repeated Workshop DLL name");
-        if (package.plugins.size() > dll_limit) throw std::runtime_error("Too many DLLs in the Workshop package");
+            throw std::runtime_error("Invalid, reserved or repeated native package DLL name");
+        if (package.plugins.size() > dll_limit) throw std::runtime_error("Too many DLLs in the native package");
     }
-    if (details.size() != 5 || details.at("format") != "1" || details.at("id").size() > 80 ||
-        !additive_mods::valid_mod_id(details.at("id")) || details.at("version").size() > 80 ||
-        package.plugins.empty())
-        throw std::runtime_error("Invalid or incomplete Workshop package header");
+    for (const auto key : {"format", "id", "version", "game_build", "sdk_abi"})
+        if (!details.contains(key)) throw std::runtime_error("Incomplete native package header");
+    const auto format = details.at("format");
+    if ((format != "1" && format != "2") || !package_id(details.at("id")) ||
+        details.at("version").size() > 80 || package.plugins.empty() ||
+        (!local && format == "1" && (details.size() != 5 || !ascii(input))))
+        throw std::runtime_error("Invalid native package header");
     package.id = details.at("id");
     package.version = details.at("version");
     static_cast<void>(additive_mods::parse_mod_version(package.version));
     package.game_build = positive_decimal<std::uint32_t>(details.at("game_build"));
     package.sdk_abi = positive_decimal<std::uint32_t>(details.at("sdk_abi"));
+    if (const auto name = details.find("name"); name != details.end()) {
+        if (name->second.empty() || name->second.size() > 160 || name->second.find_first_of("\t\r") != text.npos)
+            throw std::runtime_error("Invalid native package display name");
+        package.name = name->second;
+    } else package.name = package.id;
+    if (const auto required = details.find("requires"); required != details.end())
+        package.requires_ids = package_ids(required->second, package.id);
+    if (const auto conflicts = details.find("conflicts"); conflicts != details.end())
+        package.conflicts = package_ids(conflicts->second, package.id);
+    if (const auto github = details.find("github"); github != details.end()) {
+        if (!github_repository(github->second)) throw std::runtime_error("Expected a GitHub owner/repository");
+        package.github = github->second;
+    }
+    if (const auto homepage = details.find("homepage"); homepage != details.end()) {
+        if (!supported_homepage(homepage->second)) throw std::runtime_error("Expected an HTTPS Nexus Mods or ModDB page");
+        package.homepage = homepage->second;
+    }
     for (const auto& entry : package.plugins) package.dlls.push_back(entry.first);
     return package;
 }
@@ -208,7 +287,7 @@ void check_pe(HANDLE file, std::uint64_t size, const fs::path& path) {
     constexpr auto header_size = sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
     if (dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < static_cast<LONG>(sizeof(dos)) ||
         static_cast<std::uint64_t>(dos.e_lfanew) + header_size > size)
-        throw std::runtime_error("Invalid Workshop DLL image: " + utf8(path.wstring()));
+        throw std::runtime_error("Invalid package DLL image: " + utf8(path.wstring()));
     seek(file, static_cast<std::uint64_t>(dos.e_lfanew), path);
     DWORD signature{};
     IMAGE_FILE_HEADER header{};
@@ -216,7 +295,7 @@ void check_pe(HANDLE file, std::uint64_t size, const fs::path& path) {
     read_exact(file, &header, sizeof(header), path);
     if (signature != IMAGE_NT_SIGNATURE || header.Machine != IMAGE_FILE_MACHINE_I386 ||
         !(header.Characteristics & IMAGE_FILE_DLL))
-        throw std::runtime_error("Workshop DLL must be a Win32 DLL: " + utf8(path.wstring()));
+        throw std::runtime_error("Package DLL must be a Win32 DLL: " + utf8(path.wstring()));
     seek(file, 0, path);
 }
 
@@ -232,17 +311,19 @@ struct Source {
     std::vector<Dll> dlls;
 };
 
-std::optional<Source> capture(const std::string& item_id, const fs::path& item_root) {
-    check_item(item_id);
+std::optional<Source> capture(const std::string& item_id, const fs::path& item_root, bool local = false) {
+    if (!local) check_item(item_id);
     const auto root = fs::absolute(item_root).lexically_normal();
     auto directories = lock_tree(root, false);
-    const auto manifest = root / manifest_name;
+    const auto manifest = root / (local ? local_manifest_name : manifest_name);
     auto manifest_file = open_regular(manifest, false, true);
     if (!manifest_file) return std::nullopt;
 
     const auto text = read_text(manifest_file.get(), manifest, manifest_limit);
-    Source source{parse_manifest(item_id, root, text), std::move(directories), {}};
-    std::string identity = "ronmodbase-workshop-v1\n" + text_digest(text) + '\n';
+    Source source{parse_manifest(item_id, root, text, local), std::move(directories), {}};
+    // Keep approval digests for existing Workshop items stable.
+    const std::string_view domain = local ? "ronmodbase-local-v1\n" : "ronmodbase-workshop-v1\n";
+    std::string identity = std::string(domain) + text_digest(text) + '\n';
     const auto plugins = root / L"plugins";
     source.directories.push_back(open_regular(plugins, true));
     std::set<std::wstring, std::less<>> expected;
@@ -251,16 +332,16 @@ std::optional<Source> capture(const std::string& item_id, const fs::path& item_r
     for (const auto& entry : fs::directory_iterator(plugins)) {
         const auto name = entry.path().filename().wstring();
         if (expected.erase(name) != 1)
-            throw std::runtime_error("Unexpected file in Workshop plugins folder: " + utf8(name));
+            throw std::runtime_error("Unexpected file in package plugins folder: " + utf8(name));
     }
-    if (!expected.empty()) throw std::runtime_error("Workshop plugin file is missing");
+    if (!expected.empty()) throw std::runtime_error("Package plugin file is missing");
     std::uint64_t total{};
     for (const auto& dll : source.package.dlls) {
         const auto path = plugins / (dll + ".dll");
         auto file = open_regular(path, false);
         const auto size = size_of(file.get(), path);
         if (size < sizeof(IMAGE_DOS_HEADER) || size > package_limit - total)
-            throw std::runtime_error("Invalid or oversized Workshop DLL: " + utf8(path.wstring()));
+            throw std::runtime_error("Invalid or oversized package DLL: " + utf8(path.wstring()));
         total += size;
         check_pe(file.get(), size, path);
         auto hash = file_handle_sha256(file.get());
@@ -276,13 +357,19 @@ fs::path marker(std::string_view id, const fs::path& state) {
     return fs::absolute(state).lexically_normal() / L"approvals" / (std::string(id) + ".txt");
 }
 
+fs::path marker(const Package& package, const fs::path& state) {
+    if (!package.local) return marker(package.item_id, state);
+    if (!package_id(package.id)) throw std::runtime_error("Invalid local package ID");
+    return fs::absolute(state).lexically_normal() / L"approvals" / ("local-" + package.id + ".txt");
+}
+
 void require_approval_marker(const fs::path& path) {
     const auto flags = GetFileAttributesW(path.c_str());
     if (flags == INVALID_FILE_ATTRIBUTES) {
         const auto error = GetLastError();
         if (!missing(error)) io_error("Cannot inspect the approval marker", path, error);
     } else if (flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
-        throw std::runtime_error("Expected a regular Workshop approval marker: " + utf8(path.wstring()));
+        throw std::runtime_error("Expected a regular package approval marker: " + utf8(path.wstring()));
     }
 }
 
@@ -290,7 +377,7 @@ std::wstring unique_name() {
     GUID guid{};
     wchar_t buffer[40]{};
     if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(guid, buffer, static_cast<int>(std::size(buffer))))
-        throw std::runtime_error("Cannot create a unique Workshop state name");
+        throw std::runtime_error("Cannot create a unique package state name");
     return buffer;
 }
 
@@ -331,9 +418,15 @@ std::optional<Package> inspect(const std::string& item_id, const fs::path& item_
     return std::move(source->package);
 }
 
+std::optional<Package> inspect_local(const fs::path& root) {
+    auto source = capture({}, root, true);
+    if (!source) return std::nullopt;
+    return std::move(source->package);
+}
+
 bool is_approved(const Package& package, const fs::path& state_root) {
     if (!package.compatible() || !digest_value(package.digest)) return false;
-    const auto path = marker(package.item_id, state_root);
+    const auto path = marker(package, state_root);
     if (GetFileAttributesW(path.parent_path().c_str()) == INVALID_FILE_ATTRIBUTES) {
         const auto error = GetLastError();
         if (missing(error)) return false;
@@ -347,8 +440,8 @@ bool is_approved(const Package& package, const fs::path& state_root) {
 
 void approve(const Package& package, const fs::path& state_root) {
     if (!package.compatible() || !digest_value(package.digest))
-        throw std::runtime_error("Cannot approve an incompatible or unidentified Workshop package");
-    const auto path = marker(package.item_id, state_root);
+        throw std::runtime_error("Cannot approve an incompatible or unidentified native package");
+    const auto path = marker(package, state_root);
     const auto locks = lock_tree(path.parent_path(), true);
     require_approval_marker(path);
     const auto temporary = path.parent_path() / (unique_name() + L".tmp");
@@ -386,10 +479,10 @@ void revoke(std::string_view item_id, const fs::path& state_root) {
 }
 
 StagedPackage stage(const Package& package, const fs::path& state_root) {
-    if (!is_approved(package, state_root)) throw std::runtime_error("Workshop package needs approval");
-    const auto source = capture(package.item_id, package.source);
+    if (!is_approved(package, state_root)) throw std::runtime_error("Native package needs approval");
+    const auto source = capture(package.item_id, package.source, package.local);
     if (!source || source->package.digest != package.digest)
-        throw std::runtime_error("Workshop package changed after inspection; review the new version");
+        throw std::runtime_error("Native package changed after inspection; review the new version");
 
     StagedPackage result;
     const auto sessions = fs::absolute(state_root).lexically_normal() / L"sessions";
@@ -422,7 +515,7 @@ StagedPackage stage(const Package& package, const fs::path& state_root) {
         }
         auto lock = open_regular(target, false);
         if (file_handle_sha256(lock.get()) != dll.hash)
-            throw std::runtime_error("Copied Workshop DLL differs from approved content");
+            throw std::runtime_error("Copied package DLL differs from approved content");
         result.files_.push_back(std::move(lock));
     }
     return result;

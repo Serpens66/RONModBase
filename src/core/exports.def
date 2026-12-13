@@ -8,6 +8,17 @@ EXPORTS
     RoNModBaseRequestSharedFixV1=_RoNModBaseRequestSharedFixV1@4
     RoNModBaseRequestTerritoryBudgetV1=_RoNModBaseRequestTerritoryBudgetV1@8
     RoNModBaseSubscribeXmlPathV1=_RoNModBaseSubscribeXmlPathV1@4
+    RoNModBaseClaimXmlPathsV1=_RoNModBaseClaimXmlPathsV1@12
+    RoNModBaseSubscribeCityCaptureV1=_RoNModBaseSubscribeCityCaptureV1@4
+    RoNModBaseQueryBuildingRoomV1=_RoNModBaseQueryBuildingRoomV1@4
+    RoNModBaseSubscribeBuildingCompletedV1=_RoNModBaseSubscribeBuildingCompletedV1@4
+    RoNModBaseSubscribeConstructionCheckV1=_RoNModBaseSubscribeConstructionCheckV1@4
+    RoNModBaseSubscribeConstructionWorkV1=_RoNModBaseSubscribeConstructionWorkV1@4
+    RoNModBaseQueryBuildingCityV1=_RoNModBaseQueryBuildingCityV1@12
+    RoNModBaseSubscribeEconomyV1=_RoNModBaseSubscribeEconomyV1@4
+    RoNModBaseSubscribeSimulationFrameV1=_RoNModBaseSubscribeSimulationFrameV1@4
+    RoNModBaseSubscribeSimulationRulesV1=_RoNModBaseSubscribeSimulationRulesV1@8
+    RoNModBaseReadTerritorySnapshotV1=_RoNModBaseReadTerritorySnapshotV1@24
     RoNFixesReadModEventV1=_RoNFixesReadModEventV1@16
     RoNModBaseGetGameLanguageV1=_RoNModBaseGetGameLanguageV1@0
     RoNModBaseGetDialogStyleV1=_RoNModBaseGetDialogStyleV1@0

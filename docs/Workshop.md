@@ -4,9 +4,9 @@
 
 # Native add-ons from Steam Workshop
 
-Install a Workshop-enabled RONModBase build, sign in to Steam and subscribe to the add-on. After Steam finishes the download, open **Start-RONModBase**. The starter shows a prompt for the package version and its content digest. Approve the version if you trust its publisher. The same approved files are used through **Reload Assets**. A new digest requires another approval.
+Install RONModBase, sign in to Steam and subscribe to the add-on. Once Steam finishes the download, open **Start-RONModBase**. The Mod Manager lists the Workshop package beside local ZIP add-ons. Enable the version you trust. **Reload Assets** uses the approved files from the same launch. A changed package digest requires approval again.
 
-Unsubscribe in Steam to remove the add-on from the next full launch. To start temporarily with Workshop DLLs disabled, pass `-NoWorkshop` to the Windows starter or `-no-workshop` to the Proton starter. A locally installed ZIP add-on continues to use its own profile. Select the base profile to use a Workshop edition of the same add-on. A duplicate active plugin ID is reported in the launcher log.
+Unsubscribe in Steam to remove the package from the next full launch. You can also disable it in the Mod Manager. If a local ZIP and Workshop subscription have the same package ID, select one source in the manager. For troubleshooting, use `-NoWorkshop` on Windows or `-no-workshop` on Proton to skip native Workshop add-ons for one launch.
 
 The starter checks current subscriptions through Steam. An unavailable Steam connection, incomplete download or incompatible game build or SDK excludes the affected Workshop package from startup. Regular XML and BHS Workshop content continues to use the game's Mod Manager.
 
@@ -30,6 +30,8 @@ Name the DLL `plugins/example_plugin.dll` and export the same ID in its V1 descr
 
 Optional `[fixes]` entries are Boolean defaults. Each entry must belong to a feature declared by an enabled plugin in the same package. Explicit settings in the player's local profile take precedence. RONModBase validates the declared plugin options and hook plan before starting the game. The existing network mode determines whether the loaded DLL hash and active options participate in the multiplayer fingerprint.
 
+ZIP and Workshop deliveries match in multiplayer when their required plugins and effective settings match. A Workshop folder containing only the native manifest, plugin DLLs and license files named `*-LICENSE` or `*-LICENSE.txt` directly under `licenses/` is represented by its effective plugins. For mixed packages the ordinary data-package rules also apply.
+
 For a new item, first publish with private visibility, subscribe and compare the downloaded files to the staged source. Exercise the consent prompt, game startup and a change to the package. The [Steamworks workshop guide](https://partner.steamgames.com/doc/features/workshop/implementation) documents the publishing and download flows.
 
 ### Launcher commands
@@ -42,9 +44,9 @@ Use `--workshop-status` to list completed native subscriptions and their status 
 
 # Native Zusatzpakete aus dem Steam Workshop
 
-Installiere eine Workshop-fähige RONModBase-Version, melde dich bei Steam an und abonniere das Zusatzpaket. Sobald Steam den Download abgeschlossen hat, öffne **Start-RONModBase**. Der Starter zeigt Paketversion und Inhaltsprüfsumme an. Gib die Version frei, wenn du dem Herausgeber vertraust. „Assets neu laden“ verwendet denselben freigegebenen Dateisatz. Bei einer geänderten Prüfsumme fragt der Starter erneut.
+Installiere RONModBase, melde dich bei Steam an und abonniere das Zusatzpaket. Sobald Steam den Download abgeschlossen hat, öffne **Start-RONModBase**. Im Mod-Manager steht das Workshop-Paket neben den lokal entpackten ZIP-Paketen. Aktiviere die Version, deren Herausgeber du vertraust. „Assets neu laden“ verwendet denselben freigegebenen Dateisatz. Eine geänderte Prüfsumme erfordert eine neue Freigabe.
 
-Wenn du das Paket in Steam abbestellst, entfällt es beim nächsten vollständigen Start. Mit `-NoWorkshop` unter Windows oder `-no-workshop` unter Proton kannst du die Workshop-DLLs für einen Start auslassen. Ein lokal installiertes ZIP-Zusatzpaket behält sein eigenes Profil. Verwende das Basisprofil, wenn du stattdessen dessen Workshop-Ausgabe starten willst. Der Starter meldet doppelt ausgewählte Plugin-IDs im Log.
+Wenn du das Paket in Steam abbestellst, entfällt es beim nächsten vollständigen Start. Du kannst es auch im Manager deaktivieren. Haben ein lokal entpacktes ZIP und ein Workshop-Abo dieselbe Paket-ID, wählst du eine Quelle im Manager aus. Zur Fehlersuche kannst du native Workshop-Zusatzpakete mit `-NoWorkshop` unter Windows oder `-no-workshop` unter Proton für einen Start auslassen.
 
 Der Starter fragt die aktuellen Abos bei Steam ab. Bei fehlender Verbindung, laufendem Download oder inkompatiblem Spielbuild beziehungsweise SDK wird das betroffene Workshop-Paket beim Start ausgelassen. Gewöhnliche XML- und BHS-Abos verwaltest du weiterhin im Mod Manager des Spiels.
 
@@ -53,6 +55,8 @@ Der Starter fragt die aktuellen Abos bei Steam ab. Bei fehlender Verbindung, lau
 Verwende das [Win32-Plugin-SDK](Mod_Packages.md#native-plugins). Das [Beispielmanifest](#author-a-native-package) zeigt Format, Paketkennung, Version, Spielbuild und SDK-ABI. Lege `ronmodbase-workshop.ini` neben `plugins/` im Paketstamm ab. Eine zusätzliche äußere Ordnerebene ist möglich. Liste jede Plugin-DLL unter `[plugins]` mit ihrer ID auf. `false` nimmt die DLL in die Inhaltsprüfung auf und lässt sie standardmäßig deaktiviert. Der Plugin-Ordner enthält bei Format 1 ausschließlich die deklarierten Win32-Plugin-DLLs.
 
 Unter `[fixes]` kann ein Paket Standardwerte für Optionen seiner eigenen aktiven Plugins angeben. Ein ausdrücklicher Wert im gewählten lokalen Profil hat Vorrang. RONModBase überprüft Deskriptoren und Hook-Pläne vor dem Spielstart. Für netzwerkrelevante Plugins fließen die geladenen DLL-Bytes und die aktiven Optionen in den Multiplayer-Abgleich ein.
+
+ZIP und Workshop stimmen im Mehrspieler überein, wenn Pflichtplugins und wirksame Einstellungen übereinstimmen. Enthält der Workshop-Ordner nur das native Manifest, die Plugin-DLLs und Dateien namens `*-LICENSE` oder `*-LICENSE.txt` direkt unter `licenses/`, erfassen die wirksamen Plugins das Paket vollständig. Bei gemischten Paketen gelten zusätzlich die üblichen Regeln für Spieldatenpakete.
 
 Teste einen neuen Workshop-Eintrag zunächst privat. Abonniere ihn selbst und vergleiche die heruntergeladenen Dateien mit deinem Paket. Prüfe danach Freigabe, Start und eine Paketaktualisierung. [Steamworks-Leitfaden](https://partner.steamgames.com/doc/features/workshop/implementation)
 

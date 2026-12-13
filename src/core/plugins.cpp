@@ -10,6 +10,11 @@
 #include "hooks/renderer_module.hpp"
 #include "game/ee2024/territory_budget.hpp"
 #include "hooks/xml_path.hpp"
+#include "hooks/city_capture.hpp"
+#include "hooks/buildings.hpp"
+#include "hooks/economy.hpp"
+#include "hooks/simulation.hpp"
+#include "hooks/simulation_state.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <psapi.h>
 #include <atomic>
@@ -121,6 +126,19 @@ struct NativePlugins::State {
         bool networked{};
         std::uint32_t workshop_package{};
         std::uint32_t territory_budget{};
+        bool city_capture_subscribed{};
+        bool city_capture_policy{};
+        bool observes_building_completed{};
+        bool construction_subscribed{};
+        bool construction_policy{};
+        bool construction_work_subscribed{};
+        bool construction_work_policy{};
+        bool economy_subscribed{};
+        bool income_policy{};
+        bool queue_policy{};
+        bool simulation_frame_subscribed{};
+        std::uint32_t simulation_state_version{};
+        std::uint32_t simulation_state_length{};
         HMODULE library{};
         const RoNFixesPluginV1* descriptor{};
         const RONModBaseSettingsEditorV1* settings_editor{};
@@ -147,6 +165,21 @@ struct NativePlugins::State {
     RendererModuleDispatch renderer_modules;
     XmlPathDispatch xml_paths;
     bool xml_path_queued{};
+    bool xml_exact_queued{};
+    CityCaptureDispatch city_capture;
+    bool city_capture_queued{};
+    bool city_capture_veto_queued{};
+    BuildingDispatch buildings;
+    bool building_completed_queued{};
+    bool construction_check_queued{};
+    bool construction_work_queued{};
+    EconomyDispatch economy;
+    bool income_queued{};
+    bool queue_work_queued{};
+    SimulationDispatch simulation;
+    bool simulation_frame_queued{};
+    SimulationStateDispatch simulation_state;
+    bool simulation_state_queued{};
     std::uint32_t territory_budget{};
     std::atomic<bool> running{};
 
@@ -371,6 +404,16 @@ struct NativePlugins::State {
                 plugin.configuration.push_back('\n');
             }
             plugin.configuration.append(plugin.settings_configuration);
+            plugin.configuration.append(xml_paths.fingerprint(plugin.id));
+            if (plugin.city_capture_policy) plugin.configuration.append("engine:city_capture_policy\n");
+            if (plugin.construction_policy) plugin.configuration.append("engine:construction_check_policy\n");
+            if (plugin.construction_work_policy) plugin.configuration.append("engine:construction_work_policy\n");
+            if (plugin.income_policy) plugin.configuration.append("engine:leader_income_policy\n");
+            if (plugin.queue_policy) plugin.configuration.append("engine:queue_work_policy\n");
+            if (plugin.simulation_state_version) {
+                plugin.configuration.append("engine:simulation_state=" + std::to_string(plugin.simulation_state_version) +
+                    "," + std::to_string(plugin.simulation_state_length) + "\n");
+            }
             if (plugin.territory_budget)
                 plugin.configuration.append("engine:territory_update_budget=" +
                     std::to_string(plugin.territory_budget) + "\n");
@@ -462,7 +505,8 @@ std::uint32_t NativePlugins::request_territory_budget(void* image, std::uint32_t
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
-std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookRequest> hooks) {
+std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookRequest> hooks,
+                                                   RONModBaseHookConflictV1* conflict) {
     auto& target = state_->image_for(image);
     for (std::size_t index = 0; index < hooks.size(); ++index) {
         const auto& hook = hooks[index];
@@ -471,7 +515,7 @@ std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookR
             const HookRange range{"", plan.rva, static_cast<std::uint32_t>(plan.expected.size()),
                                   plan.name, plan.feature_id, plan.owner, plan.kind, 0};
             return State::report_conflict(target, range, hook, static_cast<std::uint32_t>(index),
-                                          nullptr, RONMODBASE_HOOK_PLANNED);
+                                          conflict, RONMODBASE_HOOK_PLANNED);
         }
     }
     target.manager->validate(hooks);
@@ -480,18 +524,198 @@ std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookR
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
+std::uint32_t NativePlugins::try_queue_xml_path(void* image, bool exact) {
+    std::vector<HookRequest> plans;
+    if (!state_->xml_path_queued) plans.push_back(XmlPathDispatch::plan());
+    if (exact && !state_->xml_exact_queued) plans.push_back(XmlPathDispatch::exact_plan());
+    if (plans.empty()) return RONMODBASE_HOOK_GROUP_OK;
+    const auto result = try_queue_shared_group(image, plans);
+    if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+    state_->xml_path_queued = true;
+    state_->xml_exact_queued |= exact;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
 std::uint32_t NativePlugins::subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve) {
     if (!resolve) return RONMODBASE_HOOK_GROUP_REFUSED;
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
-    if (!state_->xml_path_queued) {
-        auto plan = XmlPathDispatch::plan();
-        const auto result = try_queue_shared_group(image, std::span(&plan, 1));
-        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
-        state_->xml_path_queued = true;
-    }
+    const auto result = try_queue_xml_path(image, false);
+    if (result != RONMODBASE_HOOK_GROUP_OK) return result;
     return state_->xml_paths.subscribe((*current)->id, resolve)
         ? RONMODBASE_HOOK_GROUP_OK : RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+std::uint32_t NativePlugins::claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
+                                           RONModBaseXmlPathConflictV1* conflict) {
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    return state_->xml_paths.claim((*current)->id, paths, conflict, [this, image] {
+        return try_queue_xml_path(image, true);
+    });
+}
+
+std::uint32_t NativePlugins::subscribe_city_capture(void* image, const RONModBaseCityCaptureSubscriberV1& subscription) {
+    if (subscription.size != sizeof(subscription) || (!subscription.check && !subscription.captured))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if ((*current)->city_capture_subscribed) return RONMODBASE_HOOK_GROUP_REFUSED;
+    std::vector<HookRequest> plans;
+    if (subscription.check && !state_->city_capture_veto_queued)
+        plans = CityCaptureDispatch::veto_plans(reinterpret_cast<std::uintptr_t>(image));
+    if (!state_->city_capture_queued) plans.push_back(state_->city_capture.plan());
+    if (!plans.empty()) {
+        const auto result = try_queue_shared_group(image, plans);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->city_capture_queued = true;
+        state_->city_capture_veto_queued |= subscription.check != nullptr;
+    }
+    if (!state_->city_capture.subscribe((*current)->id, subscription)) return RONMODBASE_HOOK_GROUP_REFUSED;
+    (*current)->city_capture_subscribed = true;
+    (*current)->city_capture_policy = subscription.check != nullptr;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::subscribe_building_completed(void* image, RONModBaseOnBuildingCompletedV1Fn completed) {
+    if (!completed) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if ((*current)->observes_building_completed) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!state_->building_completed_queued) {
+        auto plans = state_->buildings.completion_plans(reinterpret_cast<std::uintptr_t>(image));
+        const auto result = try_queue_shared_group(image, plans);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->building_completed_queued = true;
+    }
+    state_->buildings.subscribe_completed(completed);
+    (*current)->observes_building_completed = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::subscribe_construction_check(void* image, const RONModBaseConstructionSubscriberV1& subscription) {
+    if (subscription.size != sizeof(subscription) || (!subscription.choose && !subscription.checked))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if ((*current)->construction_subscribed) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!state_->construction_check_queued) {
+        auto plan = BuildingDispatch::check_plan(reinterpret_cast<std::uintptr_t>(image));
+        const auto result = try_queue_shared_group(image, std::span(&plan, 1));
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->construction_check_queued = true;
+    }
+    state_->buildings.subscribe_check((*current)->id, subscription);
+    (*current)->construction_subscribed = true;
+    (*current)->construction_policy = subscription.choose != nullptr;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::subscribe_construction_work(void* image, const RONModBaseConstructionWorkSubscriberV1& subscription) {
+    return subscribe_simulation_rules(image, {sizeof(RONModBaseSimulationRulesV1), nullptr, &subscription, nullptr, nullptr}, nullptr);
+}
+
+std::uint32_t NativePlugins::subscribe_economy(void* image, const RONModBaseEconomySubscriberV1& subscription) {
+    return subscribe_simulation_rules(image, {sizeof(RONModBaseSimulationRulesV1), nullptr, nullptr, &subscription, nullptr}, nullptr);
+}
+
+std::uint32_t NativePlugins::subscribe_simulation_frame(void* image, RONModBaseOnSimulationFrameV1Fn callback) {
+    return subscribe_simulation_rules(image, {sizeof(RONModBaseSimulationRulesV1), callback, nullptr, nullptr, nullptr}, nullptr);
+}
+
+std::uint32_t NativePlugins::subscribe_simulation_rules(void* image, const RONModBaseSimulationRulesV1& rules,
+                                                       RONModBaseHookConflictV1* conflict) {
+    if (rules.size != sizeof(rules)) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto* economy = rules.economy;
+    const auto* work = rules.construction;
+    const auto* saved = rules.state;
+    if ((!rules.frame && !economy && !work && !saved) ||
+        (economy && economy->size != sizeof(*economy)) ||
+        (work && (work->size != sizeof(*work) || (!work->choose && !work->observe))))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (saved && (saved->size != sizeof(*saved) || !saved->version || !saved->length || saved->length > 65536 ||
+                  !saved->write || !saved->validate || !saved->restore)) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const bool income = economy && (economy->choose_income || economy->observe_income);
+    const bool queue_work = economy && (economy->choose_queue || economy->observe_queue);
+    if (economy && !income && !queue_work) return RONMODBASE_HOOK_GROUP_REFUSED;
+
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& plugin = **current;
+    if ((work && plugin.construction_work_subscribed) || (economy && plugin.economy_subscribed) ||
+        (rules.frame && plugin.simulation_frame_subscribed) || (saved && plugin.simulation_state_version))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+
+    std::vector<HookRequest> plans;
+    if (income && !state_->income_queued)
+        plans = EconomyDispatch::income_plans(reinterpret_cast<std::uintptr_t>(image));
+    if (queue_work && !state_->queue_work_queued) plans.push_back(EconomyDispatch::queue_plan());
+    if (work && !state_->construction_work_queued) plans.push_back(BuildingDispatch::work_plan());
+    if (rules.frame && !state_->simulation_frame_queued) plans.push_back(SimulationDispatch::plan());
+    if (saved && !state_->simulation_state_queued) {
+        auto save_plans = state_->simulation_state.plans(reinterpret_cast<std::uintptr_t>(image));
+        for (auto& plan : save_plans) plans.push_back(std::move(plan));
+    }
+
+    // Until the native plan is accepted these are startup-only registrations and can be removed in reverse order.
+    bool registered_work = false, registered_economy = false, registered_frame = false, registered_state = false;
+    const auto rollback = [&] {
+        if (registered_state) state_->simulation_state.remove_last();
+        if (registered_frame) state_->simulation.remove_last();
+        if (registered_economy) state_->economy.remove_last();
+        if (registered_work) state_->buildings.remove_last_work();
+    };
+    try {
+        if (work) {
+            state_->buildings.subscribe_work(plugin.id, *work);
+            registered_work = true;
+        }
+        if (economy) {
+            state_->economy.subscribe(plugin.id, *economy);
+            registered_economy = true;
+        }
+        if (rules.frame) {
+            state_->simulation.subscribe(rules.frame);
+            registered_frame = true;
+        }
+        if (saved) {
+            state_->simulation_state.subscribe(plugin.id, *saved);
+            registered_state = true;
+        }
+        if (!plans.empty()) {
+            const auto result = try_queue_shared_group(image, plans, conflict);
+            if (result != RONMODBASE_HOOK_GROUP_OK) {
+                rollback();
+                return result;
+            }
+        }
+    } catch (...) {
+        rollback();
+        throw;
+    }
+
+    state_->income_queued |= income;
+    state_->queue_work_queued |= queue_work;
+    if (economy) {
+        plugin.economy_subscribed = true;
+        plugin.income_policy = economy->choose_income != nullptr;
+        plugin.queue_policy = economy->choose_queue != nullptr;
+    }
+    if (work) {
+        state_->construction_work_queued = true;
+        plugin.construction_work_subscribed = true;
+        plugin.construction_work_policy = work->choose != nullptr;
+    }
+    if (rules.frame) {
+        state_->simulation_frame_queued = true;
+        plugin.simulation_frame_subscribed = true;
+    }
+    if (saved) {
+        state_->simulation_state_queued = true;
+        plugin.simulation_state_version = saved->version;
+        plugin.simulation_state_length = saved->length;
+    }
+    return RONMODBASE_HOOK_GROUP_OK;
 }
 
 std::uint32_t NativePlugins::try_queue_shared(void* image, HookRequest hook, bool replace) {
@@ -722,6 +946,12 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
 
 void NativePlugins::start(Log& log) {
     state_->xml_paths.attach();
+    if (state_->city_capture_queued) state_->city_capture.attach();
+    if (state_->building_completed_queued || state_->construction_check_queued || state_->construction_work_queued)
+        state_->buildings.attach();
+    if (state_->income_queued || state_->queue_work_queued) state_->economy.attach();
+    if (state_->simulation_frame_queued) state_->simulation.attach();
+    if (state_->simulation_state_queued) state_->simulation_state.attach();
     for (auto& target : state_->images) target.manager->prepare("startup plugins", target.plans);
     for (auto& target : state_->images) {
         target.manager->activate();

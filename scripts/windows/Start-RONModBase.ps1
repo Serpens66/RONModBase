@@ -210,6 +210,11 @@ try {
         throw 'Close Rise of Nations before starting RONModBase.'
     }
 
+    if (!$workshopManagement -and !$PSBoundParameters.ContainsKey('Profile')) {
+        $workshopArguments += '--manage-mods'
+        [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'patch-mods'))
+    }
+
     $logDirectory = Join-Path $PSScriptRoot 'logs'
     [void][IO.Directory]::CreateDirectory($logDirectory)
     $logPath = Join-Path $logDirectory ("RONModBase-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))

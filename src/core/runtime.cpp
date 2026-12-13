@@ -7,14 +7,21 @@
 #include "game/ee2024/camera_zoom.hpp"
 #include "game/ee2024/command_uid.hpp"
 #include "game/ee2024/mining_cache.hpp"
+#include "game/ee2024/region_lookup.hpp"
 #include "mods/game_language.hpp"
 #include "hooks/context_dispatch.hpp"
+#include "hooks/city_capture.hpp"
+#include "hooks/buildings.hpp"
+#include "hooks/simulation.hpp"
+#include <RoNFixes/buildings.h>
 #include <RoNFixes/camera_zoom.h>
+#include <RoNFixes/economy.h>
 #include <RoNFixes/hook_groups.h>
 #include <RoNFixes/mod_events.h>
 #include <RoNFixes/settings_ui.h>
 #include <RoNFixes/shared_fixes.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -35,6 +42,7 @@ struct SharedFixRequests {
     std::uint32_t& level;
     bool unsigned_command_uid{};
     bool mining_nearest_geography{};
+    bool clamped_region_lookup{};
 
     SharedFixRequests(rf::NativePlugins& owner, HMODULE host, std::uint32_t& result) noexcept
         : plugins(owner), image(host), level(result) { pending_fixes = this; }
@@ -93,20 +101,30 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestCameraZoomOutLimitV1(std::uint3
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseRequestSharedFixV1(std::uint32_t fix) noexcept {
-    const bool command_uid = fix == RONMODBASE_FIX_UNSIGNED_COMMAND_UID;
-    if (!command_uid && fix != RONMODBASE_FIX_MINING_NEAREST_GEOGRAPHY) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (fix < RONMODBASE_FIX_UNSIGNED_COMMAND_UID || fix > RONMODBASE_FIX_CLAMPED_REGION_LOOKUP)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
     if (!pending_fixes || !pending_fixes->plugins.preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     auto& request = *pending_fixes;
-    auto& queued = command_uid ? request.unsigned_command_uid : request.mining_nearest_geography;
-    if (queued) return RONMODBASE_HOOK_GROUP_OK;
     try {
-        auto plans = command_uid ? rf::command_uid::plans(reinterpret_cast<std::uintptr_t>(request.image))
-                                 : rf::mining_cache::plans();
-        const auto status = request.plugins.try_queue_shared_group(request.image, plans);
-        queued = status == RONMODBASE_HOOK_GROUP_OK;
-        if (queued) rf::runtime_event(command_uid ? "Shared fix planned: unsigned_command_uid"
-                                                : "Shared fix planned: mining_nearest_geography");
-        return status;
+        const auto queue = [&](bool& queued, auto make_plans, const char* message) -> std::uint32_t {
+            if (queued) return RONMODBASE_HOOK_GROUP_OK;
+            auto plans = make_plans();
+            const auto status = request.plugins.try_queue_shared_group(request.image, plans);
+            queued = status == RONMODBASE_HOOK_GROUP_OK;
+            if (queued) rf::runtime_event(message);
+            return status;
+        };
+        switch (fix) {
+        case RONMODBASE_FIX_UNSIGNED_COMMAND_UID:
+            return queue(request.unsigned_command_uid, [&] {
+                return rf::command_uid::plans(reinterpret_cast<std::uintptr_t>(request.image));
+            }, "Shared fix planned: unsigned_command_uid");
+        case RONMODBASE_FIX_MINING_NEAREST_GEOGRAPHY:
+            return queue(request.mining_nearest_geography, rf::mining_cache::plans, "Shared fix planned: mining_nearest_geography");
+        case RONMODBASE_FIX_CLAMPED_REGION_LOOKUP:
+            return queue(request.clamped_region_lookup, [] { return std::array{rf::region_lookup::plan()}; },
+                         "Shared fix planned: clamped_region_lookup");
+        }
     } catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -127,6 +145,112 @@ extern "C" std::uint32_t WINAPI RoNModBaseSubscribeXmlPathV1(RONModBaseResolveXm
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseClaimXmlPathsV1(
+    const RONModBaseXmlPathClaimV1* paths, std::uint32_t count, RONModBaseXmlPathConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!paths || !count || count > 64) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.claim_xml_paths(pending_fixes->image, {paths, count}, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCityCaptureV1(
+    const RONModBaseCityCaptureSubscriberV1* subscription) noexcept {
+    if (!subscription) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_city_capture(pending_fixes->image, *subscription); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseQueryBuildingRoomV1(std::int32_t player) noexcept {
+#ifdef RONFIXES_TEST_HOST
+    static_cast<void>(player);
+    return RONMODBASE_BUILDING_ROOM_UNKNOWN;
+#else
+    if (!initialized.load(std::memory_order_acquire)) return RONMODBASE_BUILDING_ROOM_UNKNOWN;
+    return rf::building_room(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)), player);
+#endif
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeBuildingCompletedV1(RONModBaseOnBuildingCompletedV1Fn completed) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_building_completed(pending_fixes->image, completed); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeConstructionCheckV1(
+    const RONModBaseConstructionSubscriberV1* subscription) noexcept {
+    if (!subscription) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_construction_check(pending_fixes->image, *subscription); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeConstructionWorkV1(
+    const RONModBaseConstructionWorkSubscriberV1* subscription) noexcept {
+    if (!subscription) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_construction_work(pending_fixes->image, *subscription); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::int32_t WINAPI RoNModBaseQueryBuildingCityV1(
+    std::int32_t owner, std::int32_t object_slot, std::uint32_t object_uid) noexcept {
+#ifdef RONFIXES_TEST_HOST
+    static_cast<void>(owner);
+    static_cast<void>(object_slot);
+    static_cast<void>(object_uid);
+    return -1;
+#else
+    if (!initialized.load(std::memory_order_acquire)) return -1;
+    return rf::building_city(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)), owner, object_slot, object_uid);
+#endif
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeEconomyV1(
+    const RONModBaseEconomySubscriberV1* subscription) noexcept {
+    if (!subscription) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_economy(pending_fixes->image, *subscription); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeSimulationFrameV1(RONModBaseOnSimulationFrameV1Fn callback) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_simulation_frame(pending_fixes->image, callback); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeSimulationRulesV1(const RONModBaseSimulationRulesV1* rules,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!rules) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_simulation_rules(pending_fixes->image, *rules, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadTerritorySnapshotV1(RONModBaseTerritoryCellV1* cells,
+    std::uint32_t cell_capacity, std::uint32_t* cell_count, RONModBaseTerritoryCityV1* cities,
+    std::uint32_t city_capacity, std::uint32_t* city_count) noexcept {
+    return rf::SimulationDispatch::read_territory(cells, cell_capacity, cell_count, cities, city_capacity, city_count);
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseQueryCameraZoomOutLimitV1(std::uint32_t* level) noexcept {

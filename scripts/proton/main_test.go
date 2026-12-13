@@ -178,6 +178,15 @@ func TestProtonArgumentsAndEnvironment(t *testing.T) {
 	if args[0] != filepath.Join("Runtime", "_v2-entry-point") || args[5] != filepath.Join(plan.packageDir, launcher) || args[11] != plan.profile || args[len(args)-1] != "-example" {
 		t.Fatalf("launch args: %#v", args)
 	}
+	if slices.Contains(args, "--manage-mods") {
+		t.Fatalf("legacy profile unexpectedly uses manager: %q", args)
+	}
+	plan.managed = true
+	plan.workshopArgs = []string{"--no-workshop"}
+	args = launchArguments(plan, "game", "log", []string{"-example"})
+	if !slices.Equal(args[len(args)-4:], []string{"--no-workshop", "--manage-mods", "--", "-example"}) {
+		t.Fatalf("manager mode and Workshop override must precede the game tail: %q", args)
+	}
 	env := launchEnv(plan, "game", []string{"WINEPREFIX=legacy", "STEAM_COMPAT_DATA_PATH=vanilla", "DISPLAY=:0"})
 	for _, value := range []string{"SteamAppId=" + appID, "STEAM_COMPAT_DATA_PATH=" + filepath.Join("state", "compatdata"), "DISPLAY=:0"} {
 		if !slices.Contains(env, value) {
@@ -279,11 +288,22 @@ func TestWorkshopFoldersAcrossLibraries(t *testing.T) {
 func TestWorkshopExitRequiresCommandEvidence(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "launcher.log")
 	fixture(t, log, "WORKSHOP pending_approval\r\nAPPLICATION_EXIT=0\r\n")
-	if reportedWorkshopSuccess(0, log) {
+	if reportedLauncherMarker(0, log, "WORKSHOP_COMMAND_STATUS=0") {
 		t.Fatal("game exit should not confirm a management command")
 	}
 	fixture(t, log, "WORKSHOP approved\r\nWORKSHOP_COMMAND_STATUS=0\r\n")
-	if !reportedWorkshopSuccess(0, log) || reportedWorkshopSuccess(125, log) {
+	if !reportedLauncherMarker(0, log, "WORKSHOP_COMMAND_STATUS=0") || reportedLauncherMarker(125, log, "WORKSHOP_COMMAND_STATUS=0") {
 		t.Fatal("the Workshop command requires exit code zero and its own marker")
+	}
+}
+
+func TestManagerCancellationRequiresLauncherEvidence(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "launcher.log")
+	if reportedLauncherMarker(0, log, "MOD_MANAGER_CANCELLED") {
+		t.Fatal("accepted cancellation without launcher evidence")
+	}
+	fixture(t, log, "MOD_MANAGER_CANCELLED\r\n")
+	if !reportedLauncherMarker(0, log, "MOD_MANAGER_CANCELLED") || reportedLauncherMarker(125, log, "MOD_MANAGER_CANCELLED") {
+		t.Fatal("launcher cancellation must exit successfully")
 	}
 }

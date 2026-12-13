@@ -8,11 +8,11 @@ RONModBase is the mod host for **Rise of Nations: Extended Edition**, Steam buil
 
 ## Install and start
 
-1. Download the [RONModBase release package](https://github.com/Serpens66/RONModBase/releases) named **RONModBase-Portable.zip** or [build the package from source](docs/Build_and_Packaging.md) if a binary release is unavailable. Extract the package to a writable folder of your choice. Keep this folder outside the Steam game installation.
-2. Start Steam and sign in. On Windows, double-click **Start-RONModBase.cmd**. On Linux, run **Start-RONModBase** from the Proton package. Both look for the supported game build. [Linux requirements and troubleshooting](docs/Linux_Steam_Proton.md).
-3. To add the optional [RoNFixes bug fixes](https://github.com/Serpens66/RoNFixes), extract the corresponding add-on archive into the same folder and run **Start-RoNFixes.cmd** on Windows or **Start-RoNFixes** on Linux. Each shortcut selects its own profile.
+1. Download the Windows ZIP or Linux Steam Proton archive from [RONModBase Releases](https://github.com/Serpens66/RONModBase/releases). Extract it into a writable folder outside the Steam game installation. You can also [build it from source](docs/Build_and_Packaging.md).
+2. Open Steam and sign in. Double-click **Start-RONModBase.cmd** on Windows or **Start-RONModBase** on Linux. Click **Play** in the Mod Manager. [Linux requirements and troubleshooting](docs/Linux_Steam_Proton.md).
+3. For optional [RoNFixes](https://github.com/Serpens66/RoNFixes/releases), use **Open patch mods folder** in the manager. Extract the RoNFixes ZIP there, refresh the list and enable RoNFixes.
 
-The regular Steam **Play** button starts the unmodified game. The Windows starter accepts `-Game "D:\Games\Rise of Nations\riseofnations.exe"` to specify a separate matching game path. To choose another INI in the RONModBase folder, use `-Profile filename.ini` on Windows or `-profile filename.ini` on Linux. [Profiles and logs](docs/Portable_Release.md).
+Steam's regular **Play** button starts the unmodified game. See the [portable guide](docs/Portable_Release.md) for quick start, updates, older profiles and logs.
 
 ### Steam Workshop
 
@@ -40,11 +40,11 @@ RONModBase ist die Mod-Basis für **Rise of Nations: Extended Edition**, Steam-B
 
 ## Installieren und starten
 
-1. Lade das [RONModBase-Release](https://github.com/Serpens66/RONModBase/releases) **RONModBase-Portable.zip** herunter. Falls noch kein Binärpaket verfügbar ist, [baue es aus dem Quellcode](docs/Build_and_Packaging.md#deutsch). Entpacke das Paket in einen eigenen beschreibbaren Ordner außerhalb der Steam-Spielinstallation.
-2. Öffne Steam und melde dich an. Öffne unter Windows **Start-RONModBase.cmd**, unter Linux **Start-RONModBase** aus dem Proton-Paket. Beide Starter suchen den unterstützten Spielbuild. [Linux-Voraussetzungen und Fehlerbehebung](docs/Linux_Steam_Proton.md#deutsch).
-3. Für die optionalen [RoNFixes-Spielfixes](https://github.com/Serpens66/RoNFixes) entpacke das passende Zusatzpaket in denselben Ordner. Öffne unter Windows **Start-RoNFixes.cmd**, unter Linux **Start-RoNFixes**. Jeder Starter wählt sein Profil.
+1. Lade das Windows-ZIP oder das Linux-Archiv für Steam und Proton aus den [RONModBase-Releases](https://github.com/Serpens66/RONModBase/releases) herunter. Entpacke es in einen beschreibbaren Ordner außerhalb der Steam-Spielinstallation. Du kannst RONModBase auch [aus dem Quellcode bauen](docs/Build_and_Packaging.md#deutsch).
+2. Öffne Steam und melde dich an. Doppelklicke unter Windows auf **Start-RONModBase.cmd** oder unter Linux auf **Start-RONModBase**. Klicke im Mod-Manager auf **Spielen**. [Linux-Voraussetzungen und Fehlerbehebung](docs/Linux_Steam_Proton.md#deutsch).
+3. Für [RoNFixes](https://github.com/Serpens66/RoNFixes/releases) klicke im Manager auf **Patch-Mods-Ordner öffnen**. Entpacke das RoNFixes-ZIP dort, aktualisiere die Liste und aktiviere RoNFixes.
 
-Die normale Steam-Schaltfläche **Spielen** startet das Originalspiel. Mit `-Game "D:\Spiele\Rise of Nations\riseofnations.exe"` kannst du dem Windows-Starter eine andere passende Spiel-EXE übergeben. Wähle eine andere INI im RONModBase-Ordner mit `-Profile datei.ini` unter Windows oder `-profile datei.ini` unter Linux. [Profile und Logs](docs/Portable_Release.md#deutsch).
+Steams reguläre Schaltfläche **Spielen** startet das Originalspiel. Der [Leitfaden](docs/Portable_Release.md#deutsch) beschreibt den Schnellstart, Updates, ältere Profile und Protokolle.
 
 ### Steam Workshop
 

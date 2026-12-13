@@ -14,7 +14,7 @@ The launcher includes its own runtime. It finds Proton and the matching Steam Li
 
 On first launch, the launcher creates a separate copy of the game. It uses a dedicated Proton prefix and stores logs under `$XDG_STATE_HOME/ronmodbase/14787288` or `~/.local/state/ronmodbase/14787288`. To start the unpatched game, close RONModBase and click **Play** in Steam.
 
-Use `Start-RoNFixes` if you have installed the RoNFixes add-on into the same folder. The launcher logic passed offline tests. The full sequence from double-clicking the launcher to reaching the multiplayer lobby on Linux with Steam and Proton remains untested. This launcher supports native Steam. Flatpak and Snap installations are outside its supported configuration.
+Use the same RONModBase starter for add-ons. The [portable guide](Portable_Release.md) shows how to install and enable them. The launcher logic passed offline tests. The full sequence from double-clicking the launcher to reaching the multiplayer lobby on Linux with Steam and Proton remains untested. This launcher supports native Steam. Flatpak and Snap installations are outside its supported configuration.
 
 ---
 
@@ -32,4 +32,4 @@ Der Starter enthält seine eigene Laufzeit. Er findet Proton und die passende St
 
 Beim ersten Start wird eine private Kopie des Spiels angelegt. Der Starter verwendet einen eigenen Proton-Prefix und speichert Protokolle unter `$XDG_STATE_HOME/ronmodbase/14787288` beziehungsweise `~/.local/state/ronmodbase/14787288`. Für den normalen ungepatchten Start beende RONModBase und klicke in Steam auf **Spielen**.
 
-Wenn du das Zusatzpaket RoNFixes in denselben Ordner entpackt hast, verwende für dieses Profil `Start-RoNFixes`. Die Startlogik wurde offline geprüft. Der vollständige Ablauf vom Doppelklick bis zur Multiplayer-Lobby auf einem Linux-Rechner mit Steam und Proton steht noch aus. Steam als Flatpak oder Snap ist für diesen Starter nicht freigegeben.
+Verwende für Zusatzpakete denselben RONModBase-Starter. Der [Leitfaden](Portable_Release.md#deutsch) beschreibt die Installation und Auswahl. Die Startlogik wurde offline geprüft. Der vollständige Ablauf vom Doppelklick bis zur Multiplayer-Lobby auf einem Linux-Rechner mit Steam und Proton steht noch aus. Steam als Flatpak oder Snap ist für diesen Starter nicht freigegeben.

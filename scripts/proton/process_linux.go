@@ -123,7 +123,7 @@ func launch(plan launchPlan, args []string) error {
 		if err := command.Run(); err != nil {
 			return fmt.Errorf("Workshop-Befehl fehlgeschlagen: %w\nProton: %s\nLauncher: %s", err, output.Name(), log)
 		}
-		if !reportedWorkshopSuccess(0, log) {
+		if !reportedLauncherMarker(0, log, "WORKSHOP_COMMAND_STATUS=0") {
 			return fmt.Errorf("der RONModBase-Launcher hat den Workshop-Befehl nicht bestätigt\nProton: %s\nLauncher: %s", output.Name(), log)
 		}
 		return nil
@@ -135,6 +135,9 @@ func launch(plan launchPlan, args []string) error {
 			return nil
 		}
 		return fmt.Errorf("Proton-Start fehlgeschlagen: %w\nProton: %s\nLauncher: %s", err, output.Name(), log)
+	}
+	if plan.managed && reportedLauncherMarker(0, log, "MOD_MANAGER_CANCELLED") {
+		return nil
 	}
 	if !reportedSuccess(0, log) {
 		return fmt.Errorf("der RONModBase-Launcher hat keinen vollständigen Spieldurchlauf bestätigt\nProton: %s\nLauncher: %s", output.Name(), log)

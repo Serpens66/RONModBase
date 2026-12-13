@@ -1,0 +1,158 @@
+#include "hooks/city_capture.hpp"
+
+#include <array>
+#include <cstring>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using Bytes = std::array<std::byte, 0x1c * 8>;
+using City = std::array<std::byte, 0xc0>;
+
+void check(bool passed, const char* message) {
+    if (!passed) throw std::runtime_error(message);
+}
+
+template<class T>
+void write(void* address, std::size_t offset, T value) {
+    std::memcpy(static_cast<std::byte*>(address) + offset, &value, sizeof(value));
+}
+
+City city_for(std::int16_t id, std::int16_t center, std::int8_t owner) {
+    City data{};
+    write(data.data(), 4, std::uint16_t{1});
+    write(data.data(), 6, id);
+    write(data.data(), 8, center);
+    write(data.data(), 0xc, 4137);
+    write(data.data(), 0x10, 9821);
+    write(data.data(), 0x5e, owner);
+    return data;
+}
+
+void register_cities(Bytes& cities, std::int32_t player, std::span<void*> slots) {
+    auto* list = cities.data() + player * 0x1c;
+    write(list, 4, static_cast<std::int32_t>(slots.size()));
+    write(list, 8, static_cast<std::int32_t>(slots.size()));
+    write(list, 0x10, slots.data());
+}
+
+std::vector<int> calls;
+RONModBaseCityCaptureRequestV1 previous_request{};
+RONModBaseCityCaptureEventV1 last_event{};
+City* old_city{};
+bool deny{};
+bool fail_native{};
+
+std::uint32_t __stdcall pre_check(const RONModBaseCityCaptureRequestV1* request) {
+    calls.push_back(1);
+    previous_request = *request;
+    return deny ? RONMODBASE_CITY_CAPTURE_DENY : RONMODBASE_CITY_CAPTURE_ALLOW;
+}
+
+std::uint32_t __stdcall lower_check(const RONModBaseCityCaptureRequestV1*) {
+    calls.push_back(2);
+    return RONMODBASE_CITY_CAPTURE_ALLOW;
+}
+
+int __fastcall native_transfer(void*, void*, int receiver, int index, int owner) {
+    calls.push_back(3);
+    check(receiver == 1 && index == 0 && owner == 0, "Incorrect original transfer argument order");
+    if (fail_native) return -1;
+    write(old_city->data(), 4, std::uint16_t{0});
+    return 1;
+}
+
+void __stdcall record_capture(const RONModBaseCityCaptureEventV1* event) {
+    calls.push_back(4);
+    last_event = *event;
+}
+
+void verify_building_room() {
+    std::vector<std::byte> image(0x80619c);
+    auto* bytes = image.data();
+    const auto base = reinterpret_cast<std::uintptr_t>(bytes);
+    std::array<std::byte, 0x338> objects{};
+    std::array<std::byte, 0x40> active{}, inactive{};
+    std::vector<const void*> slots(3000, active.data());
+    const std::array starts{0, 2000}, ends{2000, 3000};
+    write(bytes, 0x25d1a3, std::array<std::uint8_t, 10>{0x68, 0xb8, 0x0b, 0, 0, 0x68, 0xd0, 0x07, 0, 0});
+    write(bytes, 0x25ad60, std::array<std::uint8_t, 6>{0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68});
+    write(bytes, 0x25adbc, std::array<std::uint8_t, 26>{
+        0xf6, 0x41, 0x08, 0x01, 0x75, 0x2c, 0x66, 0x83, 0x79, 0x32, 0x00, 0x75, 0x25,
+        0x8b, 0x01, 0xff, 0x50, 0x18, 0x85, 0xc0, 0x0f, 0x84, 0xa6, 0, 0, 0});
+    write(bytes, 0x25adf9, std::array<std::uint8_t, 11>{0x8b, 0x07, 0x3b, 0x45, 0x10, 0x0f, 0x8d, 0xc9, 0x01, 0, 0});
+    write(bytes, 0x1bff0, std::array<std::uint8_t, 3>{0x33, 0xc0, 0xc3});
+    write(bytes, 0x80618c, objects.data());
+    write(bytes, 0x806198, starts.data());
+    write(bytes, 0x806190, ends.data());
+    write(bytes, 0x742174 + 0x18, base + 0x1bff0);
+    write(active.data(), 8, std::uint8_t{1});
+    write(inactive.data(), 0, base + 0x742174);
+    write(objects.data(), 0x1f4, 1);
+    write(objects.data(), 0x08, 3000);
+    write(objects.data(), 0x0c, 3000);
+    write(objects.data(), 0x14, slots.data());
+    write(objects.data(), 0x184, 3000);
+    const auto room = [&] { return rf::building_room(base, 0); };
+    check(room() == RONMODBASE_BUILDING_ROOM_FULL, "Full building range escaped the guard");
+    slots.back() = inactive.data();
+    write(inactive.data(), 0x32, std::uint16_t{1});
+    check(room() == RONMODBASE_BUILDING_ROOM_FULL, "Temporarily held slot was reusable");
+    write(inactive.data(), 0x32, std::uint16_t{0});
+    check(room() == RONMODBASE_BUILDING_ROOM_AVAILABLE, "Idle stock building slot was missed");
+    write(inactive.data(), 0, std::uintptr_t{0});
+    check(room() == RONMODBASE_BUILDING_ROOM_UNKNOWN, "Unknown object kind was classified as full");
+    write(objects.data(), 0x184, 2999);
+    check(room() == RONMODBASE_BUILDING_ROOM_AVAILABLE, "Available stock range could not grow");
+    bytes[0x25d1a3] = std::byte{0x90};
+    check(room() == RONMODBASE_BUILDING_ROOM_UNKNOWN, "Modified stock limit passed the guard");
+}
+}
+
+int main() try {
+    Bytes cities{};
+    auto old = city_for(0, 2044, 0);
+    auto replacement = city_for(1, 2100, 1);
+    old_city = &old;
+    std::array<void*, 1> source{old.data()};
+    std::array<void*, 2> destination{nullptr, replacement.data()};
+    register_cities(cities, 0, source);
+    register_cities(cities, 1, destination);
+    rf::CityCaptureDispatch dispatch;
+    const RONModBaseCityCaptureSubscriberV1 first{sizeof(first), pre_check, record_capture};
+    const RONModBaseCityCaptureSubscriberV1 second{sizeof(second), lower_check, nullptr};
+    check(dispatch.subscribe("first", first) && dispatch.subscribe("second", second) &&
+          !dispatch.subscribe("first", second), "Unexpected subscription result");
+    *dispatch.plan().original_out = reinterpret_cast<void*>(native_transfer);
+    RONModBaseCityCaptureRequestV1 request{sizeof(request), RONMODBASE_CITY_CAPTURE_COMBAT, {0, 0, -1, 0, 0}, 1};
+    deny = true;
+    check(dispatch.transfer(cities.data(), request) == -1 && calls == std::vector<int>{1},
+          "Veto did not short-circuit original and later checks");
+    check(previous_request.previous.center_slot == 2044 && previous_request.previous.coord_x == 4137 &&
+          previous_request.previous.coord_y == 9821, "Missing source city snapshot");
+    deny = false;
+    fail_native = true;
+    calls.clear();
+    check(dispatch.transfer(cities.data(), request) == -1 && calls == std::vector<int>{1, 2, 3},
+          "Native failure produced an event");
+    fail_native = false;
+    calls.clear();
+    check(dispatch.transfer(cities.data(), request) == 1 && calls == std::vector<int>{1, 2, 3, 4},
+          "Accepted combat transfer did not publish once");
+    check(last_event.previous.center_slot == 2044 && last_event.current.center_slot == 2100 &&
+          last_event.current.city_index == 1 && last_event.current.player == 1,
+          "Success event reused the invalidated city or misinterpreted the new index");
+    for (auto source_kind : {RONMODBASE_CITY_CAPTURE_UNKNOWN, RONMODBASE_CITY_CAPTURE_BRIBE,
+                            RONMODBASE_CITY_CAPTURE_ASSIMILATE}) {
+        old = city_for(0, 2044, 0);
+        calls.clear();
+        request.source = source_kind;
+        check(dispatch.transfer(cities.data(), request) == 1 && calls == std::vector<int>{3, 4},
+              "Unknown or already checked transfer received a second veto");
+    }
+    verify_building_room();
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

@@ -65,7 +65,9 @@ The host publishes a proposal for the current challenge, roster and session fing
 
 ### Start a native plugin
 
-For local distribution, use an archive with a profile and the DLLs under `plugins/`. For subscription distribution, use the [native Workshop format](Workshop.md#author-a-native-package). [RoNFixes](https://github.com/Serpens66/RoNFixes) is an example of a separate project built against the RONModBase SDK.
+For local distribution, put one top-level folder named after the stable package ID in the ZIP. Put `ronmodbase-mod.ini` and the `plugins/` folder in it. The player extracts the ZIP into `patch-mods/` and enables it in the launcher. Start with the [native Workshop example](Workshop.md#author-a-native-package), rename the manifest for local distribution, and keep the same package ID across both sources. [RoNFixes](https://github.com/Serpens66/RoNFixes) is a working packaging example.
+
+Optional keys in `[package]` include `name` for the display name and `requires` or `conflicts` for comma-separated package IDs. These declarations apply to package selection. Use the SDK's feature requirements and profile priority for plugin preparation order. For a local ZIP, set `github=OWNER/REPO` for version checks against stable SemVer tags such as `v1.2.3`. Set `homepage` to an HTTPS Nexus Mods or ModDB project page to offer a browser link. Workshop format 1 accepts its original keys. Use format 2 for optional display and compatibility data. Workshop updates come from Steam, and subscriptions declaring package requirements or conflicts must start through the Mod Manager.
 
 A trusted, installed Win32 DLL can opt into the launcher's startup and managed reload. For a profile named `RONModBase.ini`, place `example.dll` in the `plugins` directory next to that INI and add the following section to the profile.
 
@@ -131,7 +133,9 @@ Bei vollständig teilnehmenden Clients stimmt die Lobby vor dem Start über den 
 
 ## Native Plugins
 
-Für die lokale Installation enthält ein Archiv das Profil und die DLLs unter `plugins/`. Für die Verteilung per Abo gilt das [native Workshop-Format](Workshop.md#native-pakete-erstellen). [RoNFixes](https://github.com/Serpens66/RoNFixes) zeigt den Aufbau eines eigenständigen Projekts mit dem RONModBase-SDK.
+Lege zur lokalen Verteilung einen Ordner mit der stabilen Paket-ID ins ZIP. Der Ordner enthält `ronmodbase-mod.ini` und `plugins/`. Spieler entpacken das ZIP nach `patch-mods/` und aktivieren es im Starter. Verwende das [Workshop-Beispiel](Workshop.md#native-pakete-erstellen) als Vorlage und benenne das lokale Manifest entsprechend. Beide Quellen desselben Mods verwenden dieselbe Paket-ID. [RoNFixes](https://github.com/Serpens66/RoNFixes) zeigt die Paketierung in einem eigenständigen Projekt.
+
+Unter `[package]` stehen optional `name` für den Anzeigenamen und `requires` oder `conflicts` für kommagetrennte Paket-IDs. Diese Angaben gelten für die Paketauswahl. Für die Vorbereitungsreihenfolge der Plugins gelten die Voraussetzungen im SDK und die Priorität im Profil. In einem lokalen ZIP ermöglicht `github=OWNER/REPO` die Versionsprüfung anhand stabiler SemVer-Tags wie `v1.2.3`. Unter `homepage` kannst du die HTTPS-Adresse einer Seite auf Nexus Mods oder ModDB angeben. Workshop-Format 1 akzeptiert seine bisherigen Felder. Workshop-Manifeste mit optionalen Anzeige- und Kompatibilitätsangaben verwenden Format 2. Steam liefert Workshop-Updates. Abos mit Paketabhängigkeiten oder Konfliktangaben werden über den Mod-Manager gestartet.
 
 Eine vertrauenswürdige Win32-DLL kann über `[plugins]` im Profil für den Spielstart und „Assets neu laden“ aktiviert werden. Bei `example=true` lädt RONModBase die Datei `plugins/example.dll` relativ zur verwendeten INI. Ein Plugin kann über `exclusive_capability` einen Dienst wie `extra_nation` für einen einzigen Anbieter reservieren. [V1-Header](../include/RoNFixes/plugins.h) · [Ablauf und Profilbeispiel](#start-a-native-plugin) · [Priorität und optionale Hook-Gruppen](Native_Hooks.md#priorität-und-optionale-hook-gruppen)
 

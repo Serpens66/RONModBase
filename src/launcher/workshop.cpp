@@ -11,6 +11,7 @@
 namespace rf {
 namespace {
 namespace fs = std::filesystem;
+}
 
 fs::path workshop_state() {
     PWSTR local{};
@@ -20,6 +21,7 @@ fs::path workshop_state() {
     return fs::path(path.get()) / L"RONModBase" / L"Workshop";
 }
 
+namespace {
 std::optional<workshop::Package> inspect_item(const workshop::InstalledItem& item) {
     if (auto package = workshop::inspect(item.id, item.folder)) return package;
     // Some RoN authors publish an outer delivery folder around the mod.
@@ -60,6 +62,66 @@ void copy_text(T (&target)[N], std::basic_string_view<T> text) {
 }
 }
 
+std::vector<workshop::Package> discover_native_workshop(const fs::path& game, Log& log,
+    std::vector<std::pair<std::string, std::string>>* rejected) {
+    std::vector<workshop::Package> packages;
+    for (const auto& item : workshop::discover(game, log)) {
+        try {
+            if (auto package = inspect_item(item)) packages.push_back(std::move(*package));
+        } catch (const std::exception& error) {
+            report(log, "rejected item=" + item.id + " reason=" + error.what());
+            if (rejected) rejected->emplace_back(item.id, error.what());
+        }
+    }
+    return packages;
+}
+
+void WorkshopSession::add(const workshop::Package& package, const fs::path& state) {
+    if (!plan_) plan_ = std::make_unique<WorkshopPlan>();
+    auto& plan = *plan_;
+    const auto enabled = [](const auto& entry) { return entry.second; };
+    const auto enabled_count = std::ranges::count_if(package.plugins, enabled);
+    if (!enabled_count) return;
+    if (static_cast<std::size_t>(enabled_count) > plan.plugins.size() - plan.plugin_count ||
+        package.fixes.size() > plan.options.size() - plan.option_count)
+        throw std::runtime_error("Native add-on selection exceeds the plugin or setting limit");
+
+    auto staged = workshop::stage(package, state);
+    const auto directory = staged.plugins.wstring();
+    const auto number = static_cast<std::uint32_t>(packages_.size() + 1);
+    auto plugin_index = plan.plugin_count;
+    auto option_index = plan.option_count;
+    for (const auto& entry : package.plugins) {
+        if (!enabled(entry)) continue;
+        auto& plugin = plan.plugins[plugin_index++];
+        plugin = {};
+        copy_text(plugin.id, std::string_view(entry.first));
+        copy_text(plugin.directory, std::wstring_view(directory));
+        plugin.package = number;
+    }
+    for (const auto& [id, value] : package.fixes) {
+        auto& option = plan.options[option_index++];
+        option = {};
+        copy_text(option.id, std::string_view(id));
+        option.package = number;
+        option.enabled = value;
+    }
+    packages_.push_back(std::move(staged));
+    plan.plugin_count = plugin_index;
+    plan.option_count = option_index;
+}
+
+void WorkshopSession::publish() {
+    if (!plan_ || !plan_->plugin_count) return;
+    mapping_ = Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(WorkshopPlan), nullptr));
+    if (!mapping_) throw std::runtime_error("Cannot create approved native add-on mapping");
+    std::unique_ptr<WorkshopPlan, decltype(&UnmapViewOfFile)> view(
+        static_cast<WorkshopPlan*>(MapViewOfFile(mapping_.get(), FILE_MAP_WRITE, 0, 0, sizeof(WorkshopPlan))),
+        &UnmapViewOfFile);
+    if (!view) throw std::runtime_error("Cannot populate approved native add-on mapping");
+    *view = *plan_;
+}
+
 bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& game, const Config& config, Log& log) {
     if (request.action == WorkshopAction::disabled) return true;
     const auto selection = utf8(request.selection);
@@ -69,10 +131,10 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
         return false;
     }
 
-    std::vector<workshop::InstalledItem> installed;
+    std::vector<workshop::Package> installed;
     fs::path state;
     try {
-        installed = workshop::discover(game, log);
+        installed = discover_native_workshop(game, log);
         state = workshop_state();
     } catch (const std::exception& error) {
         if (request.action != WorkshopAction::start) throw;
@@ -85,14 +147,12 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
         bool approved;
     };
     std::vector<Candidate> candidates;
-    for (const auto& item : installed) {
+    for (auto& package : installed) {
         try {
-            if (auto package = inspect_item(item)) {
-                const bool approved = workshop::is_approved(*package, state);
-                candidates.push_back({std::move(*package), approved});
-            }
+            const bool approved = workshop::is_approved(package, state);
+            candidates.push_back({std::move(package), approved});
         } catch (const std::exception& error) {
-            report(log, "rejected item=" + item.id + " reason=" + error.what());
+            report(log, "rejected item=" + package.item_id + " reason=" + error.what());
         }
     }
 
@@ -109,12 +169,14 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
             if (enabled) ++plugin_ids[id];
         for (const auto& option : package.fixes) ++option_ids[option.first];
     };
+    const auto needs_manager = [&](const workshop::Package& package) {
+        return request.action == WorkshopAction::start && (!package.requires_ids.empty() || !package.conflicts.empty());
+    };
     for (const auto& candidate : candidates)
-        if (candidate.approved) claim(candidate.package);
+        if (candidate.approved && !needs_manager(candidate.package)) claim(candidate.package);
 
     // An unsolicited second copy cannot displace an already approved package.
     std::ranges::stable_sort(candidates, std::greater<>{}, &Candidate::approved);
-    auto plan = std::make_unique<WorkshopPlan>();
     bool approved_request = false;
     for (const auto& candidate : candidates) {
         const auto& package = candidate.package;
@@ -126,6 +188,10 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
             continue;
         }
         const unsigned own_claim = candidate.approved ? 1u : 0u;
+        if (needs_manager(package)) {
+            report(log, "requires_mod_manager" + description);
+            continue;
+        }
         const bool plugin_conflict = std::ranges::any_of(package.plugins, [&](const auto& plugin) {
             return plugin.second && (local_plugins.contains(plugin.first) || plugin_ids[plugin.first] > own_claim);
         });
@@ -151,37 +217,7 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
                 claim(package);
             }
 
-            const auto enabled_plugins = std::ranges::count_if(package.plugins, [](const auto& entry) {
-                return entry.second;
-            });
-            if (static_cast<std::size_t>(enabled_plugins) > plan->plugins.size() - plan->plugin_count ||
-                package.fixes.size() > plan->options.size() - plan->option_count)
-                throw std::runtime_error("Workshop session exceeds plugin or setting limit");
-
-            auto staged = workshop::stage(package, state);
-            const auto directory = staged.plugins.wstring();
-            // The unmapped plan is shared only after all of its entries are complete.
-            const auto number = static_cast<std::uint32_t>(packages_.size() + 1);
-            auto plugin_index = plan->plugin_count;
-            auto option_index = plan->option_count;
-            for (const auto& [id, enabled] : package.plugins) {
-                if (!enabled) continue;
-                auto& plugin = plan->plugins[plugin_index++];
-                plugin = {};
-                copy_text(plugin.id, std::string_view(id));
-                copy_text(plugin.directory, std::wstring_view(directory));
-                plugin.package = number;
-            }
-            for (const auto& [id, enabled] : package.fixes) {
-                auto& option = plan->options[option_index++];
-                option = {};
-                copy_text(option.id, std::string_view(id));
-                option.package = number;
-                option.enabled = enabled;
-            }
-            packages_.push_back(std::move(staged));
-            plan->plugin_count = plugin_index;
-            plan->option_count = option_index;
+            add(package, state);
             report(log, "selected" + description);
         } catch (const std::exception& error) {
             report(log, "rejected" + description + " reason=" + error.what());
@@ -190,15 +226,7 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
     if (request.action == WorkshopAction::approve && !approved_request)
         throw std::runtime_error("Workshop approval requires the current compatible item ID and exact digest");
     if (request.action != WorkshopAction::start) return false;
-    if (!plan->plugin_count) return true;
-
-    mapping_ = Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(WorkshopPlan), nullptr));
-    if (!mapping_) throw std::runtime_error("Cannot create approved Workshop selection mapping");
-    std::unique_ptr<WorkshopPlan, decltype(&UnmapViewOfFile)> view(
-        static_cast<WorkshopPlan*>(MapViewOfFile(mapping_.get(), FILE_MAP_WRITE, 0, 0, sizeof(WorkshopPlan))),
-        &UnmapViewOfFile);
-    if (!view) throw std::runtime_error("Cannot populate approved Workshop selection mapping");
-    *view = *plan;
+    publish();
     return true;
 }
 }

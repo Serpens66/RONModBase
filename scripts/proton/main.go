@@ -36,6 +36,7 @@ type launchPlan struct {
 	packageDir, steam, game, state, profile string
 	tools                                   toolPair
 	workshopArgs, workshopFolders           []string
+	managed                                 bool
 }
 
 func (plan launchPlan) workshopManagement() bool {
@@ -212,6 +213,9 @@ func launchArguments(plan launchPlan, game, log string, extra []string) []string
 		"--game", filepath.Join(game, gameEXE), "--dll", filepath.Join(plan.packageDir, dll),
 		"--config", plan.profile, "--log", log}
 	args = append(args, plan.workshopArgs...)
+	if plan.managed {
+		args = append(args, "--manage-mods")
+	}
 	return append(append(args, "--"), extra...)
 }
 
@@ -344,12 +348,12 @@ func reportedSuccess(code int, log string) bool {
 		(code == 0 && slices.Contains(lines, "APPLICATION_EXIT=0"))
 }
 
-func reportedWorkshopSuccess(code int, log string) bool {
+func reportedLauncherMarker(code int, log string, marker string) bool {
 	if code != 0 {
 		return false
 	}
 	data, err := os.ReadFile(log)
-	return err == nil && slices.Contains(strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"), "WORKSHOP_COMMAND_STATUS=0")
+	return err == nil && slices.Contains(strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"), marker)
 }
 
 func openSteamURI(uri string) error {
@@ -434,6 +438,12 @@ func run() error {
 		return err
 	}
 	plan := launchPlan{packageDir: filepath.Dir(self), workshopArgs: workshopArgs}
+	plan.managed = !plan.workshopManagement()
+	flag.Visit(func(option *flag.Flag) {
+		if option.Name == "profile" {
+			plan.managed = false
+		}
+	})
 	if plan.workshopManagement() && len(flag.Args()) != 0 {
 		return errors.New("Workshop-Befehle akzeptieren keine Spielargumente")
 	}
@@ -495,6 +505,12 @@ func run() error {
 			if strings.Contains(folder, ":") {
 				return fmt.Errorf("Proton-Workshop-Pfad mit Doppelpunkt wird nicht unterstützt: %s", folder)
 			}
+		}
+	}
+	if plan.managed {
+		// The package directory is mounted read-only inside the Proton container.
+		if err := os.Mkdir(filepath.Join(plan.packageDir, "patch-mods"), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("Patch-Mods-Ordner konnte nicht angelegt werden: %w", err)
 		}
 	}
 	return launch(plan, flag.Args())
