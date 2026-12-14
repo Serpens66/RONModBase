@@ -1,0 +1,21 @@
+#pragma once
+
+#include "host_commands.hpp"
+#include "object_lifetimes.hpp"
+#include "selection_spell_command.hpp"
+
+namespace rf::selection_spell_receive {
+
+// Admission comes from the synchronized spell policy for the negotiated schema.
+using AdmitSpell = bool (*)(std::uintptr_t base, const selection_spell_command::NamedCast&) noexcept;
+
+// Reserve with the command decoder before registering this handler. These guards write no bytes.
+std::array<HookRequest, 4> guards();
+
+// A stale, denied or unusable command is consumed without an effect. Only bad framing returns false.
+// Call on the simulation thread after framing, padding and schema admission.
+bool receive(std::uintptr_t base, const host_commands::Context& context,
+             std::span<const std::uint8_t> body, AdmitSpell admits,
+             const object_lifetimes::State& lifetimes = object_lifetimes::live_state()) noexcept;
+
+}

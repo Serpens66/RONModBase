@@ -3,28 +3,52 @@
 #include "hooks/manager.hpp"
 #include <RoNFixes/simulation.h>
 
+#include <array>
+
 namespace rf {
 
+namespace object_lifetimes { class State; }
+
 class SimulationStateDispatch {
+public:
+    enum class LifetimeCheckpoints { optional, required };
+    enum class CheckpointRequirement { optional, required_for_recovery };
+    enum class LoadKind { regular, recovery };
+
+private:
     struct Subscriber {
         std::string owner;
         RONModBaseSimulationStateV1 state;
+        CheckpointRequirement requirement;
     };
     std::vector<Subscriber> subscribers_;
+    object_lifetimes::State* object_lifetimes_{};
+    LifetimeCheckpoints lifetime_checkpoints_{LifetimeCheckpoints::optional};
+    std::uintptr_t ground_image_{};
+    std::uintptr_t image_{};
     bool attached_{};
     void* original_save_{};
+    [[nodiscard]] std::vector<std::uint8_t> encode_plugins() const;
 public:
     ~SimulationStateDispatch();
-    void attach();
-    void subscribe(std::string_view owner, const RONModBaseSimulationStateV1& state);
+    void attach(std::uintptr_t image);
+    [[nodiscard]] std::uintptr_t image() const noexcept { return image_; }
+    void subscribe(std::string_view owner, const RONModBaseSimulationStateV1& state,
+                   CheckpointRequirement requirement = CheckpointRequirement::optional);
+    // Legacy loads may leave the tracker inactive. A present block must always validate.
+    void enable_object_lifetimes(object_lifetimes::State& state, LifetimeCheckpoints checkpoints);
+    void enable_ground_checkpoint(std::uintptr_t image) noexcept { ground_image_ = image; }
     void remove_last() noexcept;
     std::vector<HookRequest> plans(std::uintptr_t base);
+    // Install with the shared save and load plan before using recovery-only requirements.
+    static std::array<HookRequest, 5> recovery_plans(std::uintptr_t base);
     [[nodiscard]] std::vector<std::uint8_t> encode() const;
-    bool decode(std::span<const std::uint8_t> payload) const;
+    bool decode(std::span<const std::uint8_t> payload, LoadKind kind = LoadKind::regular) const;
     std::uint32_t checksum() const noexcept;
     void reset() const noexcept;
     int save(void* native_save, void* stream, std::uintptr_t base) const noexcept;
-    int load(void* native_load, void* stream, std::uintptr_t base) const noexcept;
+    int load(void* native_load, void* stream, std::uintptr_t base,
+             LoadKind kind = LoadKind::regular) const noexcept;
 };
 
 }

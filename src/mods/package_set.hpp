@@ -65,4 +65,8 @@ std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
                                         std::vector<PackageFingerprintItem>* items = nullptr,
                                         const ActiveXmlLoader* loader = nullptr);
 
+// A package explicitly selected in a replay can affect gameplay even if its
+// metadata marks its ordinary use as client-side.
+std::string selected_package_fingerprint(const ActivePackage& package, const ActiveXmlLoader& loader);
+
 }

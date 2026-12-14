@@ -31,16 +31,37 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
   src/core/dialog_ui.cpp src/mods/game_language.cpp src/mods/tooltip_game.cpp src/mods/tooltip_values.cpp
   src/mods/tooltip_bindings.cpp src/mods/tooltip_rule_values.cpp
+  src/mods/tooltip_city_help.cpp src/mods/tooltip_nation.cpp
   src/game/ee2024/build.cpp src/hooks/manager.cpp src/hooks/context_dispatch.cpp src/hooks/renderer_module.cpp
   src/hooks/xml_path.cpp src/hooks/city_capture.cpp src/hooks/buildings.cpp src/hooks/economy.cpp src/hooks/simulation.cpp
+  src/hooks/command_packages.cpp
+  src/game/ee2024/placement_checks.cpp src/game/ee2024/mountain_site.cpp
   src/hooks/simulation_state.cpp
   src/hooks/river_search.cpp
   src/game/ee2024/minimap_mountains.cpp src/game/ee2024/minimap_drag.cpp
   src/game/ee2024/minimap_projection.cpp
   src/game/ee2024/minimap_zoom.cpp src/game/ee2024/minimap_zoom_uv.cpp
+  src/game/ee2024/minimap_blip_filter.cpp
+  src/game/ee2024/minimap_lifecycle.cpp src/game/ee2024/minimap_selection.cpp
+  src/game/ee2024/minimap_selection_candidates.cpp
+  src/game/ee2024/selection_render.cpp
+  src/game/ee2024/selection_overflow.cpp
+  src/game/ee2024/selection_order_capture.cpp src/game/ee2024/selection_orders.cpp
+  src/game/ee2024/selection_build_capture.cpp
+  src/game/ee2024/selection_orders_service.cpp src/game/ee2024/selection_spell.cpp
+  src/game/ee2024/host_commands.cpp
+  src/game/ee2024/command_framing.cpp src/game/ee2024/random_ranges.cpp
+  src/game/ee2024/replay_recording.cpp src/game/ee2024/replay_header.cpp
+  src/game/ee2024/replay_selection.cpp
+  src/game/ee2024/replay_playback.cpp
+  src/game/ee2024/selection_spell_command.cpp
+  src/game/ee2024/selection_spell_receive.cpp
+  src/game/ee2024/object_lifetimes.cpp
   src/game/ee2024/mountain_placement.cpp src/game/ee2024/terrain_transition_budget.cpp
-  src/game/ee2024/terrain_surface.cpp src/game/ee2024/terrain_picking.cpp
-  src/game/ee2024/world_coordinates.cpp src/game/ee2024/path_search_budget.cpp
+  src/game/ee2024/terrain_surface.cpp src/game/ee2024/terrain_picking.cpp src/game/ee2024/smoke_underlay.cpp
+  src/game/ee2024/terrain_blends.cpp src/game/ee2024/world_layout.cpp src/game/ee2024/world_generation.cpp src/game/ee2024/world_ground.cpp
+  src/game/ee2024/world_coordinates.cpp src/game/ee2024/path_search_budget.cpp src/game/ee2024/caravan_search_budget.cpp src/game/ee2024/caravan_search_resume.cpp src/game/ee2024/boat_collision.cpp
+  src/game/ee2024/tree_data.cpp src/game/ee2024/tree_visuals.cpp
   src/game/ee2024/path_tree_cache.cpp
   src/game/ee2024/border_morph.cpp src/game/ee2024/border_morph_producers.cpp
   src/game/ee2024/border_cache.cpp
@@ -52,7 +73,10 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/fixes/additive_mods/generic_xml_patch.cpp
   src/mods/tooltip_xml.cpp
   src/mods/package_set.cpp src/mods/installed_packages.cpp src/mods/session_snapshot.cpp
+  src/mods/gameplay_inventory.cpp
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
+  src/fixes/multiplayer_fingerprint/native_lobby.cpp
+  src/mods/replay_archive.cpp
   src/mods/lobby_mod_diagnostics.cpp
   src/mods/mod_settings.cpp src/mods/mod_settings_widget.cpp
   src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp)
@@ -114,7 +138,7 @@ ronmodbase_plugin(game_restart src/fixes/game_restart/plugin.cpp)
 ronmodbase_plugin(mod_content src/fixes/mod_content/plugin.cpp)
 ronmodbase_plugin(multiplayer_fingerprint src/fixes/multiplayer_fingerprint/plugin.cpp)
 target_sources(ronmodbase_plugin_multiplayer_fingerprint PRIVATE
-  src/fixes/multiplayer_fingerprint/module.cpp src/fixes/multiplayer_fingerprint/native_lobby.cpp)
+  src/fixes/multiplayer_fingerprint/module.cpp)
 
 get_property(ronmodbase_plugin_targets GLOBAL PROPERTY RONMODBASE_PLUGIN_TARGETS)
 add_dependencies(RONModBase ${ronmodbase_plugin_targets})
@@ -191,6 +215,10 @@ if(BUILD_TESTING)
   target_link_libraries(RoNFixesModArtifactSidecarTests PRIVATE RONModBase::SDK)
   add_test(NAME mod_artifact_sidecar COMMAND RoNFixesModArtifactSidecarTests)
 
+  add_executable(MinimapSelectionCandidatesTests tests/minimap_selection_candidates_tests.cpp)
+  target_link_libraries(MinimapSelectionCandidatesTests PRIVATE RONModBase::SDK)
+  add_test(NAME minimap_selection_candidates COMMAND MinimapSelectionCandidatesTests)
+
   if(RONMODBASE_GAME_DIR)
     file(SHA256 "${RONMODBASE_GAME_DIR}/riseofnations.exe" game_hash)
     if(NOT game_hash STREQUAL "30478a44b577cb11ebcbbbf53d3e93ba02fd2aacf3bdefa6552c9b6449625079")
@@ -226,6 +254,33 @@ if(BUILD_TESTING)
     target_link_libraries(MinimapZoomTests PRIVATE RONModBase::SDK)
     add_test(NAME minimap_zoom_native COMMAND MinimapZoomTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
     set_tests_properties(minimap_zoom_native PROPERTIES LABELS "game")
+    add_executable(MinimapSelectionTests tests/minimap_selection_tests.cpp)
+    target_link_libraries(MinimapSelectionTests PRIVATE RONModBase::SDK)
+    add_test(NAME minimap_selection_native COMMAND MinimapSelectionTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(minimap_selection_native PROPERTIES LABELS "game")
+    add_executable(SelectionRenderTests tests/selection_render_tests.cpp)
+    target_link_libraries(SelectionRenderTests PRIVATE RONModBase::SDK)
+    add_test(NAME selection_render_native COMMAND SelectionRenderTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(selection_render_native PROPERTIES LABELS "game")
+    add_executable(SelectionOverflowTests tests/selection_overflow_tests.cpp)
+    target_link_libraries(SelectionOverflowTests PRIVATE RONModBase::SDK)
+    add_test(NAME selection_overflow_native COMMAND SelectionOverflowTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(selection_overflow_native PROPERTIES LABELS "game")
+    add_executable(SelectionOrderCaptureTests tests/selection_order_capture_tests.cpp)
+    target_link_libraries(SelectionOrderCaptureTests PRIVATE RONModBase::SDK)
+    add_test(NAME selection_order_capture_native COMMAND SelectionOrderCaptureTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(selection_order_capture_native PROPERTIES LABELS "game")
+    add_executable(SelectionBuildCaptureTests tests/selection_build_capture_tests.cpp)
+    target_link_libraries(SelectionBuildCaptureTests PRIVATE RONModBase::SDK)
+    add_test(NAME selection_build_capture_native COMMAND SelectionBuildCaptureTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(selection_build_capture_native PROPERTIES LABELS "game")
+    add_executable(HostCommandsTests tests/host_commands_tests.cpp)
+    target_link_libraries(HostCommandsTests PRIVATE ronmodbase_components)
+    add_test(NAME host_commands_native COMMAND HostCommandsTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(host_commands_native PROPERTIES LABELS "game")
+    add_executable(SelectionOrdersTests tests/selection_orders_tests.cpp)
+    target_link_libraries(SelectionOrdersTests PRIVATE RONModBase::SDK)
+    add_test(NAME selection_orders_queue COMMAND SelectionOrdersTests)
     add_executable(PathSearchBudgetTests tests/path_search_budget_tests.cpp)
     target_link_libraries(PathSearchBudgetTests PRIVATE RONModBase::SDK)
     add_test(NAME path_search_budget_native COMMAND PathSearchBudgetTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")

@@ -10,6 +10,8 @@
 
 namespace rf {
 
+inline constexpr std::size_t tooltip_slot_count = 10;
+
 class TooltipValues {
     struct Provider {
         std::string owner;
@@ -18,8 +20,8 @@ class TooltipValues {
     };
 
     struct Providers {
-        std::array<Provider, 3> numbers;
-        std::array<Provider, 3> strings;
+        std::array<Provider, tooltip_slot_count> numbers;
+        std::array<Provider, tooltip_slot_count> strings;
     };
 
     struct KeyLess {
@@ -31,10 +33,10 @@ class TooltipValues {
 
 public:
     struct Values {
-        std::array<bool, 3> number_present{};
-        std::array<bool, 3> string_present{};
-        std::array<std::int32_t, 3> numbers{};
-        std::array<std::array<wchar_t, RONMODBASE_TOOLTIP_VALUE_MAX_TEXT + 1>, 3> strings{};
+        std::array<bool, tooltip_slot_count> number_present{};
+        std::array<bool, tooltip_slot_count> string_present{};
+        std::array<std::int32_t, tooltip_slot_count> numbers{};
+        std::array<std::array<wchar_t, RONMODBASE_TOOLTIP_VALUE_MAX_TEXT + 1>, tooltip_slot_count> strings{};
     };
 
     // The host serializes registration before making the table available to the game.

@@ -330,9 +330,11 @@ void append_xml_loader_contract(std::string& contract, const std::vector<Package
 }
 }
 
-std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
-                                        std::vector<PackageFingerprintItem>* items,
-                                        const ActiveXmlLoader* loader) {
+namespace {
+
+std::string fingerprint_packages(std::span<const ActivePackage> packages,
+                                 std::vector<PackageFingerprintItem>* items,
+                                 const ActiveXmlLoader* loader, bool explicit_selection) {
     std::set<std::string, std::less<>> identities;
     std::string fingerprint = "RONModBase active packages v1\n";
     for (const auto& active : packages) {
@@ -351,9 +353,10 @@ std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
         if (attributes != INVALID_FILE_ATTRIBUTES) {
             if (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
                 throw std::runtime_error("Invalid active package manifest: " + location(manifest));
-            if (additive_mods::load_mod_metadata(manifest).network_mode == NetworkMode::clientside) continue;
+            const auto mode = additive_mods::load_mod_metadata(manifest).network_mode;
+            if (!explicit_selection && mode == NetworkMode::clientside) continue;
             auto package = inspect_package(root);
-            if (!networked(package))
+            if (package.metadata.network_mode != mode)
                 throw std::runtime_error("Active package mode changed during inspection: " + location(root));
             identity = "declared:" + package.metadata.id;
             version = rf::utf8(package.metadata.version);
@@ -366,7 +369,7 @@ std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
             // A native-only Workshop delivery can also appear in the game's registry.
             // The plugin fingerprint already covers its effective DLLs and settings.
             // A mixed delivery still has an independent game-data fingerprint.
-            if (active.workshop_id && native_workshop_delivery(payload)) continue;
+            if (!explicit_selection && active.workshop_id && native_workshop_delivery(payload)) continue;
             identity = active.workshop_id ? "workshop:" + std::to_string(active.workshop_id)
                                           : "local:" + location(root.filename());
         }
@@ -390,6 +393,18 @@ std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
         if (items) items->push_back({std::move(identity), digest(contract)});
     }
     return digest(fingerprint);
+}
+
+}
+
+std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
+                                        std::vector<PackageFingerprintItem>* items,
+                                        const ActiveXmlLoader* loader) {
+    return fingerprint_packages(packages, items, loader, false);
+}
+
+std::string selected_package_fingerprint(const ActivePackage& package, const ActiveXmlLoader& loader) {
+    return fingerprint_packages(std::span(&package, 1), nullptr, &loader, true);
 }
 
 PackageSet inspect_package_set(std::span<const std::filesystem::path> roots) {

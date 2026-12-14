@@ -18,6 +18,30 @@ struct Result {
     std::optional<std::string> vote;
 };
 
+// The old wire exchange is preserved for ordinary games. An extended replay
+// binds its entire manifest to the effective simulation fingerprint.
+std::optional<std::string> replay_fingerprint(std::string_view simulation, std::string_view manifest);
+
+class ReplayStartPermit {
+    std::string manifest_;
+public:
+    void grant(std::string_view manifest);
+    bool consume(std::string_view manifest) noexcept;
+    void reset() noexcept { manifest_.clear(); }
+};
+
+// The simulation digest comes from the successful check at the native game
+// entry. It outlives the one-use replay permit and any in-game lobby changes.
+class ReplaySimulationScope {
+    std::uintptr_t game_{};
+    std::uint32_t thread_{};
+    std::string digest_;
+public:
+    void bind(std::uintptr_t game, std::uint32_t thread, std::string digest) noexcept;
+    std::string_view read(std::uintptr_t game, std::uint32_t thread) const noexcept;
+    void reset() noexcept;
+};
+
 class Agreement {
     std::string lobby_;
     std::string owner_;

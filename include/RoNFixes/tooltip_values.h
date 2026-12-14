@@ -63,8 +63,10 @@ typedef struct RONModBaseTooltipValueResultV1 {
 } RONModBaseTooltipValueResultV1;
 
 /* Register synchronously during plugin prepare. The host infers the owner and
-   copies the key. Use an exact BUILDINGS/ key parsed by the game, or
-   UNITS/THECEO, UNITS/THESENATOR or UNITS/THEMONARCH, and index 7, 8 or 9.
+   copies the key. Use an exact BUILDINGS/, UNITS/, TRIBES/TRIBE<n>[CTW],
+   or MODS/ key on a supported help path, and a free index from 0 to 9.
+   A native-owned or unsupported slot returns INVALID_ARGUMENT even with force.
+   MODS/ is for an unparsed key loaded into a fresh native Scene help list.
    ASCII case is ignored. NUMBER and STRING indices are independent.
    An SDK provider takes precedence over a mod's XML binding for its slot.
    Send force=0 to detect a conflict and force=1 to replace the current owner.

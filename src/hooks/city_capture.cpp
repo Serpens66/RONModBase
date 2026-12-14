@@ -1,5 +1,6 @@
 #include "hooks/city_capture.hpp"
 #include "core/platform.hpp"
+#include "game/ee2024/local_game_message.hpp"
 #include "hooks/preserve_thread_state.hpp"
 
 #include <algorithm>
@@ -14,6 +15,7 @@ std::atomic<CityCaptureDispatch*> dispatcher{};
 constexpr std::uintptr_t cities_rva = 0x809960;
 constexpr std::size_t player_stride = 0x1c;
 constexpr std::int32_t player_count = 8;
+std::uintptr_t spell_name_image{};
 
 template<class T>
 T read(const void* address, std::size_t offset) noexcept {
@@ -24,19 +26,34 @@ T read(const void* address, std::size_t offset) noexcept {
 
 bool valid_player(std::int32_t player) noexcept { return player >= 0 && player < player_count; }
 
-bool city_snapshot(const void* cities, std::int32_t player, std::int32_t index, RONModBaseCityV1& result) noexcept {
-    if (!cities || !valid_player(player) || index < 0) return false;
+const void* active_city(const void* cities, std::int32_t player, std::int32_t index) noexcept {
+    if (!cities || !valid_player(player) || index < 0) return nullptr;
     const auto list = static_cast<const std::byte*>(cities) + player * player_stride;
     const auto length = read<std::int32_t>(list, 4);
-    if (index >= length || length > read<std::int32_t>(list, 8)) return false;
+    if (index >= length || length > read<std::int32_t>(list, 8)) return nullptr;
     const auto entries = read<const void* const*>(list, 0x10);
     const auto city = entries ? entries[index] : nullptr;
     if (!city || !(read<std::uint16_t>(city, 4) & 1) || read<std::int16_t>(city, 6) != index ||
-        read<std::int8_t>(city, 0x5e) != player) return false;
+        read<std::int8_t>(city, 0x5e) != player) return nullptr;
+    return city;
+}
+
+bool city_snapshot(const void* cities, std::int32_t player, std::int32_t index, RONModBaseCityV1& result) noexcept {
+    const auto city = active_city(cities, player, index);
+    if (!city) return false;
     const auto center = read<std::int16_t>(city, 8);
     if (center < 0) return false;
     result = {player, index, center, read<std::int32_t>(city, 0xc), read<std::int32_t>(city, 0x10)};
     return true;
+}
+
+template<std::uint32_t Resume, std::uint32_t SkipMessage>
+void resolve_spell_city(safetyhook::Context& context) noexcept {
+    // ECX is still the target player's city index. ESI also serves the caster lookup after formatting.
+    const auto city = active_city(reinterpret_cast<const void*>(spell_name_image + cities_rva),
+                                  static_cast<std::int32_t>(context.edi), static_cast<std::int32_t>(context.ecx));
+    if (city) context.eax = reinterpret_cast<std::uintptr_t>(city);
+    context.eip = spell_name_image + (city ? Resume : SkipMessage);
 }
 
 std::uint32_t capture_source(std::uintptr_t caller) noexcept {
@@ -55,9 +72,10 @@ std::uintptr_t game_base() noexcept { return reinterpret_cast<std::uintptr_t>(Ge
 
 int __fastcall capture_city(void* cities, void*, int receiver, int city_index, int owner) {
     const auto current = dispatcher.load(std::memory_order_acquire);
-    const auto source = capture_source(reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - game_base());
+    const auto base = game_base();
+    const auto source = capture_source(reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - base);
     const RONModBaseCityCaptureRequestV1 request{sizeof(request), source, {owner, city_index, -1, 0, 0}, receiver};
-    return current->transfer(cities, request);
+    return current->transfer(cities, request, base);
 }
 
 template<std::uint32_t Failure>
@@ -75,7 +93,7 @@ void check_spell_capture(safetyhook::Context& context) noexcept {
     if (valid_player(request.receiving_player) &&
         city_snapshot(reinterpret_cast<const void*>(base + cities_rva),
                       static_cast<std::int32_t>(context.edi), static_cast<std::int32_t>(context.eax),
-                      request.previous) && !current->allowed(request)) {
+                      request.previous) && !current->allowed(request, base)) {
         context.eip = base + Failure;
     }
 }
@@ -93,6 +111,10 @@ bool CityCaptureDispatch::subscribe(std::string_view owner, const RONModBaseCity
     return true;
 }
 
+void CityCaptureDispatch::subscribe_refusal(RONModBaseOnCityCaptureRefusedV1Fn callback) {
+    refusal_observers_.push_back(callback);
+}
+
 void CityCaptureDispatch::attach() {
     CityCaptureDispatch* previous{};
     if (!dispatcher.compare_exchange_strong(previous, this, std::memory_order_release))
@@ -100,11 +122,33 @@ void CityCaptureDispatch::attach() {
     attached_ = true;
 }
 
-bool CityCaptureDispatch::allowed(const RONModBaseCityCaptureRequestV1& request) const noexcept {
+void CityCaptureDispatch::refused(const RONModBaseCityCaptureRequestV1& request, const char* owner,
+                                  std::uintptr_t base) const noexcept {
+    if (refusal_observers_.empty()) return;
+    const auto console = base ? read<const void*>(reinterpret_cast<const void*>(base), 0x806210) : nullptr;
+    const bool local = console && read<int>(console, 0x298) == request.receiving_player;
+    const RONModBaseCityCaptureRefusalV1 event{sizeof(event), request, owner, local};
+    std::array<char, game_message_capacity> first{};
+    for (const auto observe : refusal_observers_) {
+        std::array<char, game_message_capacity> text{};
+        try { observe(&event, text.data(), static_cast<std::uint32_t>(text.size())); }
+        catch (...) {
+            runtime_event("city_capture: refusal observer failed");
+            continue;
+        }
+        if (local && !first.front() && text.front() && std::memchr(text.data(), '\0', text.size())) first = text;
+    }
+    if (first.front()) show_local_game_message(base, first.data());
+}
+
+bool CityCaptureDispatch::allowed(const RONModBaseCityCaptureRequestV1& request, std::uintptr_t base) const noexcept {
     for (const auto& subscriber : subscribers_) {
         if (!subscriber.callbacks.check) continue;
         try {
-            if (subscriber.callbacks.check(&request) == RONMODBASE_CITY_CAPTURE_DENY) return false;
+            if (subscriber.callbacks.check(&request) == RONMODBASE_CITY_CAPTURE_DENY) {
+                refused(request, subscriber.owner.c_str(), base);
+                return false;
+            }
         } catch (...) { runtime_event("city_capture: plugin check failed"); }
     }
     return true;
@@ -118,7 +162,7 @@ void CityCaptureDispatch::captured(const RONModBaseCityCaptureEventV1& event) co
     }
 }
 
-int CityCaptureDispatch::transfer(void* cities, const RONModBaseCityCaptureRequestV1& input) const {
+int CityCaptureDispatch::transfer(void* cities, const RONModBaseCityCaptureRequestV1& input, std::uintptr_t base) const {
     using NativeTransfer = int(__thiscall*)(void*, int, int, int);
     const auto original = reinterpret_cast<NativeTransfer>(original_);
     if (subscribers_.empty()) return original(cities, input.receiving_player, input.previous.city_index, input.previous.player);
@@ -128,7 +172,7 @@ int CityCaptureDispatch::transfer(void* cities, const RONModBaseCityCaptureReque
     if (known && request.source != RONMODBASE_CITY_CAPTURE_UNKNOWN &&
         request.source != RONMODBASE_CITY_CAPTURE_ASSIMILATE && request.source != RONMODBASE_CITY_CAPTURE_BRIBE) {
         const PreserveThreadState preserve;
-        if (!allowed(request)) return -1;
+        if (!allowed(request, base)) return -1;
     }
     const auto result = original(cities, input.receiving_player, input.previous.city_index, input.previous.player);
     RONModBaseCityCaptureEventV1 event{sizeof(event), request.source, request.previous, {}};
@@ -164,6 +208,19 @@ std::vector<HookRequest> CityCaptureDispatch::veto_plans(std::uintptr_t base) {
         {"city_capture_bribe_preflight", 0x2735da, std::move(spell), HookKind::mid_hook,
          reinterpret_cast<void*>(check_spell_capture<RONMODBASE_CITY_CAPTURE_BRIBE, 0x272e2a>),
          nullptr, "city_capture", "ronmodbase"},
+    };
+}
+
+std::vector<HookRequest> city_capture_spell_name_plans(std::uintptr_t base) {
+    spell_name_image = base;
+    std::vector<std::uint8_t> expected{0x8b, 0x04, 0xb5, 0, 0, 0, 0, 0x8b, 0x04, 0x88};
+    const auto city_table = base + cities_rva + 0x10;
+    std::memcpy(expected.data() + 3, &city_table, sizeof(city_table));
+    return {
+        {"assimilate_target_city_name", 0x271b63, expected, HookKind::mid_hook,
+         reinterpret_cast<void*>(resolve_spell_city<0x271b6d, 0x271bfc>), nullptr, "city_capture_spell_names", "ronmodbase"},
+        {"bribe_target_city_name", 0x273613, std::move(expected), HookKind::mid_hook,
+         reinterpret_cast<void*>(resolve_spell_city<0x27361d, 0x273693>), nullptr, "city_capture_spell_names", "ronmodbase"},
     };
 }
 

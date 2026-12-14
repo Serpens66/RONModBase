@@ -1,0 +1,57 @@
+#pragma once
+
+#include "hooks/manager.hpp"
+#include <RoNFixes/replay_commands.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace rf::host_commands {
+
+inline constexpr std::uint8_t opcode = 0x52;
+inline constexpr int header_size = 5;
+
+struct Context {
+    std::uint32_t stamp;
+    int seat;
+};
+
+// Execution runs synchronously in the native game or replay. Return false for a malformed body.
+// A valid command with an obsolete target returns true without applying an effect.
+using Handler = bool (*)(const Context&, std::span<const std::uint8_t>) noexcept;
+using BodyValidator = bool (*)(std::span<const std::uint8_t>) noexcept;
+
+struct Schema {
+    std::uint8_t kind;
+    std::uint8_t version;
+};
+
+struct Registration {
+    std::uint8_t kind;
+    std::uint8_t version;
+    Handler handler;
+    BodyValidator validate_body{};
+    RONModBaseReplayCommandV1 replay{};
+
+    bool has_handler() const noexcept;
+    bool has_validator() const noexcept;
+    bool validates(std::span<const std::uint8_t> body) const noexcept;
+    bool execute(const Context& context, std::span<const std::uint8_t> body) const noexcept;
+};
+
+std::size_t encode(std::uint8_t kind, std::uint8_t version, std::span<const std::uint8_t> body,
+                   std::span<std::uint8_t> output) noexcept;
+
+// Set on the simulation thread after opening a replay. An empty list denotes a
+// stock replay, which can run stock commands but has no host command schemas.
+void begin_replay(std::span<const Schema> required) noexcept;
+void end_replay() noexcept;
+
+// Prepare once through the host with all registered versions. Activation requires
+// multiplayer and replay agreement for any command that can be emitted.
+void configure(std::span<const Registration> handlers);
+std::array<HookRequest, 4> plans(std::uintptr_t base, std::span<const Registration> handlers);
+
+}

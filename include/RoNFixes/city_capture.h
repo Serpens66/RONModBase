@@ -4,6 +4,8 @@
 #include <RoNFixes/hook_groups.h>
 
 #define RONMODBASE_SUBSCRIBE_CITY_CAPTURE_V1_EXPORT "RoNModBaseSubscribeCityCaptureV1"
+#define RONMODBASE_SUBSCRIBE_CITY_CAPTURE_REFUSAL_V1_EXPORT "RoNModBaseSubscribeCityCaptureRefusalV1"
+#define RONMODBASE_REQUEST_CITY_CAPTURE_SPELL_NAMES_V1_EXPORT "RoNModBaseRequestCityCaptureSpellNamesV1"
 #define RONMODBASE_QUERY_BUILDING_ROOM_V1_EXPORT "RoNModBaseQueryBuildingRoomV1"
 
 enum RONModBaseCityCaptureSource {
@@ -61,6 +63,31 @@ typedef struct RONModBaseCityCaptureSubscriberV1 {
    after the new owner has an active city entry. A check automatically makes
    the provider network-required. Return values use RONModBaseHookGroupResult. */
 typedef uint32_t (__stdcall *RONModBaseSubscribeCityCaptureV1Fn)(const RONModBaseCityCaptureSubscriberV1*);
+
+typedef struct RONModBaseCityCaptureRefusalV1 {
+    uint32_t size;
+    RONModBaseCityCaptureRequestV1 request;
+    const char* owner; /* Plugin ID of the policy that blocked the capture. */
+    uint32_t local_receiver;
+} RONModBaseCityCaptureRefusalV1;
+
+/* Observes the selected veto, including spell preflight. Native failures and
+   unknown callers do not produce this event. It shares the existing adapter
+   and can be registered before any policy. Callbacks run in plugin priority
+   order on the engine thread. Event, owner and buffer are borrowed. For a
+   local receiver, optionally place a short NUL-terminated message in the
+   supplied buffer. The host displays the first valid message. A passive
+   observer has no multiplayer footprint and may run with local settings. */
+typedef void (__stdcall *RONModBaseOnCityCaptureRefusedV1Fn)(
+    const RONModBaseCityCaptureRefusalV1* event, char* message, uint32_t capacity);
+typedef uint32_t (__stdcall *RONModBaseSubscribeCityCaptureRefusalV1Fn)(
+    RONModBaseOnCityCaptureRefusedV1Fn callback);
+
+/* During prepare, request corrected local city names for Assimilate and
+   Bribe. The host resolves the spell's target city before capture. The two
+   name sites are reserved together and equal requests share the adapter.
+   Optional conflict information applies to the whole request. Local only. */
+typedef uint32_t (__stdcall *RONModBaseRequestCityCaptureSpellNamesV1Fn)(RONModBaseHookConflictV1* conflict);
 
 enum RONModBaseBuildingRoom {
     RONMODBASE_BUILDING_ROOM_UNKNOWN = 0,

@@ -1,8 +1,9 @@
 #include "artifact.hpp"
 #include "context.hpp"
-#include "core/module.hpp"
+#include "module.hpp"
 #include "hooks/preserve_thread_state.hpp"
 #include "mods/runtime_observation.hpp"
+#include <atomic>
 #include <cstddef>
 #include <iterator>
 #include <string_view>
@@ -14,6 +15,7 @@ constexpr std::uint32_t xml_loaded = 0x627e08;
 constexpr std::uint32_t bhs_read = 0x5bbfe0;
 constexpr std::uint32_t tga_decoded = 0x112d3f;
 constexpr std::uint32_t scenario_read = 0x5b1622;
+std::atomic<mods::ObserveGameplayInput> observe_gameplay_input;
 
 // Read by the game's own string routines at both source paths. An owned
 // string's first pointer addresses StringGuts; its first field is the text.
@@ -45,14 +47,24 @@ void record_xml(safetyhook::Context& context) noexcept {
     mods::observe_opened_file(path, RF_MOD_XML_PARSED);
 }
 
-void record_bhs(safetyhook::Context& context) noexcept {
-    // Disk fread uses size=1, count=EBX. The in-memory lexer uses a separate
-    // branch. Ignore partial/empty reads and observe before closing FILE.
-    if (!context.eax || context.eax != context.ebx) return;
-    const auto path = native_filename(*reinterpret_cast<const NativeString*>(context.esi));
-    if (path.empty()) return;
+void record_gameplay_read(RoNFixesModFileSource source, std::wstring_view path, const std::uint8_t* bytes,
+                          std::uint32_t count) noexcept {
+    const auto observe = observe_gameplay_input.load(std::memory_order_acquire);
+    if (!observe && (path.empty() || !bytes)) return;
     PreserveThreadState native_state;
-    mods::observe_opened_file(path, RF_MOD_BHS_READ);
+    if (observe) observe(source, bytes, count);
+    if (bytes && !path.empty()) mods::observe_opened_file(path, source);
+}
+
+void record_bhs(safetyhook::Context& context) noexcept {
+    // Only the disk branch reaches this site. EDI still holds the fread buffer.
+    if (!context.eax && !context.ebx) return;
+    if (context.eax != context.ebx) {
+        record_gameplay_read(RF_MOD_BHS_READ, {}, nullptr, 0);
+        return;
+    }
+    const auto path = native_filename(*reinterpret_cast<const NativeString*>(context.esi));
+    record_gameplay_read(RF_MOD_BHS_READ, path, reinterpret_cast<const std::uint8_t*>(context.edi), context.eax);
 }
 
 void record_tga(safetyhook::Context& context) noexcept {
@@ -70,12 +82,18 @@ void record_scenario(safetyhook::Context& context) noexcept {
     // CloudFile::read has just returned; the requested chunk length is in
     // the frame. Use File::name, which reflects its own final path resolution.
     const auto length = *reinterpret_cast<const std::int32_t*>(context.ebp - 0x68);
-    if (length <= 0 || context.eax != static_cast<std::uint32_t>(length)) return;
+    if (length <= 0 || context.eax != static_cast<std::uint32_t>(length)) {
+        record_gameplay_read(RF_MOD_SCENARIO_READ, {}, nullptr, 0);
+        return;
+    }
     const auto path = native_filename(*reinterpret_cast<const NativeString*>(context.ebp - 0x150));
-    if (path.empty()) return;
-    PreserveThreadState native_state;
-    mods::observe_opened_file(path, RF_MOD_SCENARIO_READ);
+    // ESI is the allocation passed both to CloudFile::read and ChunkRead::init.
+    record_gameplay_read(RF_MOD_SCENARIO_READ, path, reinterpret_cast<const std::uint8_t*>(context.esi), context.eax);
 }
+}
+
+void bind_gameplay_input(mods::ObserveGameplayInput observe) noexcept {
+    observe_gameplay_input.store(observe, std::memory_order_release);
 }
 
 ModuleCheck check(const BuildIdentity& identity) {

@@ -1,5 +1,7 @@
 #include "mods/artifact_sidecar.hpp"
+#include "mods/replay_archive.hpp"
 #include "core/platform.hpp"
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -49,6 +51,245 @@ ArtifactSidecarJob job(const fs::path& path, RoNFixesModEventKind kind) {
     const auto revision = artifact_revision(path);
     check(revision.has_value(), "Could not read stable fixture identity");
     return {path, *revision, {}, kind, "solo", {{RF_MOD_ORIGIN_LOCAL, RF_MOD_BHS_READ, "fixture", "script.bhs"}}};
+}
+
+rf::Handle new_file(const fs::path& path) {
+    rf::Handle handle(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
+    check(static_cast<bool>(handle), "Could not create unpublished replay fixture");
+    return handle;
+}
+
+void verify_replay_admission(const fs::path& directory) {
+    namespace replay = rf::replay_archive;
+    const std::string executable(64, 'a'), simulation(64, 'b'), other(64, 'c');
+    const replay::Session recorded{executable, simulation};
+    using rf::command_framing::Encoding;
+    using rf::command_framing::Padding;
+    constexpr rf::command_framing::PacketFormat format{Encoding::network_recording, Padding::mixed_multiply_high,
+                                                       0x12345678};
+    const auto recording = directory / L"Source.rcx";
+    const auto archive = directory / L"Archive.ronreplay";
+    const auto copied = directory / L"Staged.rcx";
+    const auto damaged = directory / L"Damaged.ronreplay";
+    std::string native_bytes(100000, '\0');
+    for (std::size_t i = 0; i < native_bytes.size(); ++i)
+        native_bytes[i] = static_cast<char>(i % 251);
+    write(recording, native_bytes);
+    const auto handler = +[](const rf::host_commands::Context&, std::span<const std::uint8_t>) noexcept { return true; };
+    const auto validate = +[](std::span<const std::uint8_t>) noexcept { return true; };
+    const std::array installed{rf::host_commands::Registration{1, 1, handler, validate},
+                               rf::host_commands::Registration{1, 2, handler, validate},
+                               rf::host_commands::Registration{2, 1, handler, validate}};
+    const std::array required{replay::Schema{2, 1}, replay::Schema{1, 2}};
+    check(replay::admit(recording, recorded, installed) == std::unexpected(replay::Rejection::not_archive),
+          "A native replay was classified as a RONModBase archive");
+    {
+        const auto output = new_file(archive);
+        replay::write(recording, output.get(), recorded, required, format);
+    }
+    const auto renamed = directory / L"Renamed.rcx";
+    fs::copy_file(archive, renamed);
+
+    check(replay::admit(renamed, {other, simulation}, installed) == std::unexpected(replay::Rejection::different_executable) &&
+          replay::admit(renamed, {executable, other}, installed) == std::unexpected(replay::Rejection::different_simulation),
+          "Replay compatibility fields must still apply after a rename");
+    auto missing = installed;
+    missing[1].handler = nullptr;
+    check(replay::admit(renamed, recorded, missing) == std::unexpected(replay::Rejection::unsupported_command),
+          "A version entry with no registered handler admitted an extended replay");
+    missing = installed;
+    missing[1].validate_body = nullptr;
+    check(replay::admit(renamed, recorded, missing) == std::unexpected(replay::Rejection::unsupported_command),
+          "An extended replay was admitted without a pure body validator");
+    auto playback = replay::admit(renamed, recorded, installed);
+    check(playback.has_value() && playback->required_schemas().size() == 2 &&
+          playback->required_schemas().front().kind == 1 && playback->required_schemas().front().version == 2,
+          "Replay archive did not publish its canonical required schema list");
+    check(playback->packet_format() == format && playback->manifest_sha256().size() == 64,
+          "The recorded packet format did not round-trip");
+    const auto other_format = directory / L"OtherFormat.ronreplay";
+    {
+        const auto output = new_file(other_format);
+        replay::write(recording, output.get(), recorded, required, {Encoding::network_recording, Padding::vanilla, format.seed});
+    }
+    const auto other_playback = replay::admit(other_format, recorded, installed);
+    check(other_playback && other_playback->manifest_sha256() != playback->manifest_sha256(),
+          "Changing the packet format did not change replay agreement identity");
+    const auto bound_archive = directory / L"SelectedPackages.ronreplay";
+    {
+        const auto output = new_file(bound_archive);
+        replay::write(recording, output.get(), {executable, simulation, other}, required, format);
+    }
+    {
+        const auto bound = replay::admit(bound_archive, recorded, installed);
+        check(bound && bound->selected_packages_sha256() == other &&
+              bound->manifest_sha256() != playback->manifest_sha256() && playback->selected_packages_sha256().empty(),
+              "An explicit package digest did not round-trip or bind the replay manifest");
+    }
+    {
+        auto changed = rf::read_file(bound_archive);
+        changed[218] ^= 1; // First byte of the v3 package digest.
+        write(damaged, {reinterpret_cast<const char*>(changed.data()), changed.size()});
+        check(replay::admit(damaged, recorded, installed) == std::unexpected(replay::Rejection::invalid_archive),
+              "Changed package binding passed archive admission");
+    }
+    const auto inputs_archive = directory / L"ObservedInputs.ronreplay";
+    const std::array expected_inputs{replay::ObservedInput{RF_MOD_SCENARIO_READ, 120, 0, std::string(64, 'd')},
+                                     replay::ObservedInput{RF_MOD_BHS_READ, 54, 0, std::string(64, 'e')},
+                                     replay::ObservedInput{RF_MOD_BHS_READ, 20, 7, std::string(64, 'f')}};
+    {
+        const auto output = new_file(inputs_archive);
+        replay::write(recording, output.get(), {executable, simulation, other, expected_inputs}, required, format);
+    }
+    const auto requires_inputs = replay::admit(inputs_archive, recorded, installed);
+    check(requires_inputs == std::unexpected(replay::Rejection::unchecked_gameplay_inputs),
+          "An archive with mandatory input checks admitted a caller without one");
+    auto available_inputs = expected_inputs;
+    const replay::GameplayInputCheck compare_inputs{&available_inputs,
+        [](void* context, std::span<const replay::ObservedInput> recorded_inputs) {
+            return std::ranges::equal(*static_cast<decltype(available_inputs)*>(context), recorded_inputs);
+        }};
+    const auto checked = replay::admit(inputs_archive, recorded, installed, {}, compare_inputs);
+    check(checked && std::ranges::equal(checked->required_inputs(), expected_inputs) &&
+          checked->selected_packages_sha256() == other && checked->manifest_sha256() != playback->manifest_sha256(),
+          "Replay input source, order, packet boundary and checksum did not round-trip");
+    const auto inputs_stage = directory / L"InputsStaged.rcx";
+    {
+        const auto pinned = checked->stage(inputs_stage);
+        check(pinned && rf::stable_file_sha256(inputs_stage) == rf::stable_file_sha256(recording),
+              "Input manifest bytes leaked into the staged native replay");
+    }
+    std::swap(available_inputs[0], available_inputs[1]);
+    check(replay::admit(inputs_archive, recorded, installed, {}, compare_inputs) ==
+              std::unexpected(replay::Rejection::unchecked_gameplay_inputs),
+          "Changed read order passed the input check");
+    available_inputs = expected_inputs;
+    ++available_inputs[2].after_packets;
+    check(replay::admit(inputs_archive, recorded, installed, {}, compare_inputs) ==
+              std::unexpected(replay::Rejection::unchecked_gameplay_inputs),
+          "A shifted read boundary passed the input check");
+
+    auto bad_inputs = rf::read_file(inputs_archive);
+    constexpr std::size_t first_input = 218 + 64 + 2 + 2 * required.size();
+    constexpr std::size_t record_bytes = 1 + 4 + 4 + 64;
+    const auto seal_manifest = [&] {
+        const auto bytes = first_input + expected_inputs.size() * record_bytes;
+        const auto digest = rf::sha256(std::span(bad_inputs).first(bytes));
+        std::ranges::copy(digest, bad_inputs.begin() + bytes);
+        write(damaged, {reinterpret_cast<const char*>(bad_inputs.data()), bad_inputs.size()});
+    };
+    bad_inputs[first_input] = RF_MOD_XML_PARSED;
+    seal_manifest();
+    check(replay::admit(damaged, recorded, installed, {}, compare_inputs) ==
+              std::unexpected(replay::Rejection::invalid_archive),
+          "A manifest with an unsupported replay input source was accepted");
+    bad_inputs[first_input] = RF_MOD_SCENARIO_READ;
+    bad_inputs[first_input + 5] = 1;
+    seal_manifest();
+    check(replay::admit(damaged, recorded, installed, {}, compare_inputs) ==
+              std::unexpected(replay::Rejection::invalid_archive),
+          "A backwards packet boundary passed a valid manifest hash");
+    bad_inputs[218 + 64] = 0xff;
+    bad_inputs[218 + 64 + 1] = 0xff;
+    seal_manifest();
+    check(replay::admit(damaged, recorded, installed, {}, compare_inputs) ==
+              std::unexpected(replay::Rejection::invalid_archive),
+          "An oversized input count passed its header bound");
+
+    {
+        const rf::Handle changed(CreateFileW(renamed.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        check(!changed && GetLastError() == ERROR_SHARING_VIOLATION, "Admitted source was no longer pinned read-only");
+        const auto pinned = playback->stage(copied);
+        const rf::Handle changed_stage(CreateFileW(copied.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        check(pinned && !changed_stage && GetLastError() == ERROR_SHARING_VIOLATION,
+              "The staged revision was writable before native playback");
+        std::unique_ptr<FILE, decltype(&fclose)> native(_wfsopen(copied.c_str(), L"rb", _SH_DENYNO), fclose);
+        check(native && fgetc(native.get()) == 0 && fgetc(native.get()) == 1,
+              "A native-style read-only CRT open could not access the pinned payload");
+    }
+    check(rf::stable_file_sha256(copied) == rf::stable_file_sha256(recording),
+          "The staged replay differs from the native bytes of the admitted revision");
+
+    const auto data = rf::read_file(archive);
+    auto changed = data;
+    changed.back() ^= 1;
+    write(damaged, {reinterpret_cast<const char*>(changed.data()), changed.size()});
+    check(replay::admit(damaged, recorded, installed) == std::unexpected(replay::Rejection::invalid_archive),
+          "Replay payload corruption passed admission");
+    changed = data;
+    changed[20] ^= 1; // First byte of the recorded executable digest.
+    write(damaged, {reinterpret_cast<const char*>(changed.data()), changed.size()});
+    check(replay::admit(damaged, recorded, installed) == std::unexpected(replay::Rejection::invalid_archive),
+          "Changed compatibility metadata passed the manifest integrity check");
+    changed = data;
+    changed[214] ^= 1; // First byte of the packet seed.
+    write(damaged, {reinterpret_cast<const char*>(changed.data()), changed.size()});
+    check(replay::admit(damaged, recorded, installed) == std::unexpected(replay::Rejection::invalid_archive),
+          "Changed packet seed passed the manifest integrity check");
+    changed = data;
+    changed[8] = 1;
+    write(damaged, {reinterpret_cast<const char*>(changed.data()), 12});
+    check(replay::admit(damaged, recorded, installed) == std::unexpected(replay::Rejection::unsupported_version),
+          "A previous archive without a packet format was not rejected by version");
+    write(damaged, {reinterpret_cast<const char*>(data.data()), data.size() - 1});
+    check(replay::admit(damaged, recorded, installed) == std::unexpected(replay::Rejection::invalid_archive),
+          "Truncated archive passed admission");
+
+    const auto invalid_output = directory / L"Unpublished.ronreplay";
+    {
+        const auto output = new_file(invalid_output);
+        const std::array duplicates{required.front(), required.front()};
+        bool refused = false;
+        try { replay::write(recording, output.get(), recorded, duplicates, format); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "Writer accepted duplicate command versions");
+        refused = false;
+        try { replay::write(recording, output.get(), recorded, required, {Encoding::network_words, Padding::none, 0}); }
+        catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "Writer accepted a packet format unavailable to native recordings");
+    }
+    check(fs::file_size(invalid_output) == 0, "Writer emitted data before compatibility validation finished");
+
+    constexpr char gzip[] = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03"
+                            "\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+    const auto finished = directory / L"Finished.rcx";
+    const auto finished_archive = directory / L"Finished.ronreplay";
+    write(finished, {gzip, sizeof(gzip) - 1});
+    const auto finished_revision = artifact_revision(finished);
+    check(finished_revision.has_value(), "Could not read promoted revision");
+    const auto closed_digest = rf::stable_file_sha256(finished);
+    check(!replay::publish(finished, *finished_revision, {1, 0}, closed_digest, recorded, required, format),
+          "Publication accepted a different native gzip footer");
+    check(!replay::publish(finished, *finished_revision, {0, 0}, other, recorded, required, format),
+          "Publication accepted a different compressed digest");
+    check(!replay::publish(finished, *artifact_revision(recording), {0, 0}, closed_digest, recorded, required, format),
+          "Publication accepted a different source revision");
+    check(!fs::exists(finished_archive), "Failed validation left a published archive");
+    check(replay::publish(finished, *finished_revision, {0, 0}, closed_digest, recorded, required, format),
+          "Could not atomically publish the archive");
+    check(!replay::publish(finished, *finished_revision, {0, 0}, closed_digest, recorded, required, format),
+          "A repeated promotion overwrote the published archive");
+    const auto completed = replay::admit(finished_archive, recorded, installed);
+    check(completed && completed->required_schemas().size() == 2 && completed->packet_format() == format &&
+          rf::stable_file_sha256(finished) == closed_digest,
+          "Publication altered the source or lost the captured requirements");
+    const auto normal = directory / L"Stock restored.rcx";
+    check(replay::publish(finished, *finished_revision, {0, 0}, closed_digest, recorded, {}, format, normal) &&
+          rf::stable_file_sha256(normal) == closed_digest,
+          "The verified stock recording was not restored to its native name");
+    check(!replay::publish(finished, *finished_revision, {0, 0}, closed_digest, recorded, {}, format, normal),
+          "Stock publication overwrote an existing native replay");
+    const auto hidden_original = directory / L"Extended original.rcx";
+    auto extended = hidden_original;
+    extended.replace_extension(L".ronreplay");
+    check(replay::publish(finished, *finished_revision, {0, 0}, closed_digest, recorded, required, format, hidden_original) &&
+          fs::exists(extended) && !fs::exists(hidden_original),
+          "The extended recording appeared under the native replay name");
+    check(std::ranges::none_of(fs::directory_iterator(directory), [](const auto& entry) {
+              return entry.path().filename().wstring().starts_with(L"Finished.ronreplay.tmp-");
+          }), "Publication left an unpublished temporary file");
 }
 
 }
@@ -141,7 +382,8 @@ int main() try {
     check(fs::exists(queued_sidecar), "Launcher did not publish the committed report");
     check(process_artifact_sidecar(queued_job) == ArtifactSidecarResult::present, "Outbox changed the report");
 
-    std::cout << "Artifact sidecar identity and association passed\n";
+    verify_replay_admission(fixture.directory);
+    std::cout << "Artifact sidecar identity and replay archive admission passed\n";
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

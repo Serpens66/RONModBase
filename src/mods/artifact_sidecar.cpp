@@ -268,6 +268,10 @@ std::optional<ArtifactFileRevision> artifact_revision(const fs::path& path) noex
     } catch (...) { return {}; }
 }
 
+bool artifact_has_gzip_trailer(HANDLE file, std::int64_t size, ArtifactGzipTrailer expected) noexcept {
+    return check_trailer(file, size, expected);
+}
+
 ArtifactSidecarResult process_artifact_sidecar(const ArtifactSidecarJob& job) {
     // Called after the launcher has waited for this game to exit. Open a
     // stable handle or skip rather than hash while an editor/writer is active.
@@ -276,7 +280,7 @@ ArtifactSidecarResult process_artifact_sidecar(const ArtifactSidecarJob& job) {
     Handle file(CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
     if (!file || job.revision.bytes == 0 || artifact_revision(file.get()) != job.revision ||
-        (job.gzip && !check_trailer(file.get(), job.revision.bytes, *job.gzip)) ||
+        (job.gzip && !artifact_has_gzip_trailer(file.get(), job.revision.bytes, *job.gzip)) ||
         !SetFilePointerEx(file.get(), LARGE_INTEGER{}, nullptr, FILE_BEGIN))
         return ArtifactSidecarResult::skipped;
 

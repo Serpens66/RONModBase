@@ -1,6 +1,7 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/path_search_budget.hpp"
+#include "hooks/simulation_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -246,6 +247,75 @@ const std::array probes{
                     rf::HookKind::mid_hook, reinterpret_cast<void*>(observe<Stop::second_limit>)},
 };
 
+std::int32_t admitted_frame = -1;
+
+std::int32_t fixture_admitted_frame() noexcept { return admitted_frame; }
+
+void check_frame_quota(SearchFixture& fixture, std::uint8_t* image) {
+    using namespace rf::path_search_budget;
+    constexpr unsigned game_rva = 0x8061ec;
+    alignas(4) std::array<std::uint8_t, 0x554> game{};
+    const auto previous_game = read<void*>(image, game_rva);
+    write_mapped(image, game_rva, game.data());
+    put(game.data(), 0x550, std::int32_t{11});
+    FrameQuota quota{4, fixture_admitted_frame};
+    attach(250, 250, &quota);
+    rf::SimulationStateDispatch saved_state;
+    saved_state.subscribe(quota_state_id, quota_state);
+    fixture.check_thresholds(block_step, stock_multiplier);
+
+    admitted_frame = 11;
+    fixture.check_thresholds(block_step, 250);
+    fixture.check_thresholds(tile_step, 250);
+    fixture.check_thresholds(unit_step, unit_multiplier);
+    fixture.check_thresholds(unknown_step, stock_multiplier);
+    const auto mid_frame = quota.checkpoint(11);
+    require(mid_frame.frame == 11 && mid_frame.spent == 3,
+            "Block, tile and Unit starts must share the quota; unknown starts cannot charge it");
+    const auto saved = saved_state.encode();
+    const auto saved_checksum = saved_state.checksum();
+
+    // A render or load callback cannot debit or reset the remaining grant for frame 11.
+    admitted_frame = -1;
+    fixture.check_thresholds(tile_step, stock_multiplier);
+    fixture.check_thresholds(unit_step, unit_multiplier);
+    admitted_frame = 11;
+    fixture.check_thresholds(tile_step, 250);
+    fixture.check_thresholds(block_step, stock_multiplier);
+    require(quota.checkpoint(11).spent == 4 && quota.checkpoint(12).spent == 0,
+            "The save records the spent quota only for its actual native frame");
+
+    require(saved_state.checksum() != saved_checksum, "Spending another grant did not affect the checksum");
+    auto corrupted = saved;
+    corrupted.back() = 1;
+    require(!saved_state.decode(corrupted) && quota.checkpoint(11).spent == 4,
+            "An invalid checkpoint overwrote the running state");
+    put(game.data(), 0x550, std::int32_t{12});
+    require(!saved_state.decode(saved), "A quota checkpoint was accepted for a different native frame");
+    const auto next_frame = saved_state.encode();
+    put(game.data(), 0x550, std::int32_t{11});
+    saved_state.reset();
+    require(quota.checkpoint(11).spent == 0, "A new world reused the previous world's allowance");
+    require(saved_state.decode(saved) && saved_state.checksum() == saved_checksum,
+            "Could not rebind the saved allowance and checksum to the restored native frame");
+    fixture.check_thresholds(block_step, 250);
+    fixture.check_thresholds(tile_step, stock_multiplier);
+    admitted_frame = 10;
+    fixture.check_thresholds(tile_step, stock_multiplier);
+    admitted_frame = 12;
+    put(game.data(), 0x550, std::int32_t{12});
+    fixture.check_thresholds(block_step, 250);
+    require(quota.checkpoint(12).spent == 1, "A fresh native frame did not reset the shared allowance");
+    require(saved_state.decode(next_frame) && quota.checkpoint(12).spent == 0,
+            "Saving after the native increment must start the next frame with an unused allowance");
+    fixture.check_thresholds(tile_step, 250);
+    require(saved_state.decode({}) && quota.checkpoint(12).spent == 0,
+            "A legacy save retained a stale allowance from another world");
+    admitted_frame = -1;
+    attach(block_multiplier, tile_multiplier);
+    write_mapped(image, game_rva, previous_game);
+}
+
 void check_rejected_guards(rf::HookManager& manager, std::uint8_t* image, std::span<const rf::HookRequest> plans) {
     for (const auto& plan : plans) {
         require(!plan.expected.empty(), "A path budget plan is missing its original guard");
@@ -312,6 +382,7 @@ int wmain(int argc, wchar_t** argv) {
         rf::path_search_budget::attach(block_multiplier, 0);
         fixture.check_thresholds(block_step, block_multiplier);
         fixture.check_thresholds(tile_step, stock_multiplier);
+        check_frame_quota(fixture, image.get());
 
         require(manager.remove("shared fixed A* work budgets"), "A* work budget rollback failed");
         for (const auto& plan : plans)
@@ -322,7 +393,7 @@ int wmain(int argc, wchar_t** argv) {
         fixture.check_thresholds(unit_step, unit_multiplier);
         fixture.check_thresholds(unknown_step, stock_multiplier);
         require(manager.remove("A* flow probes") && manager.count() == 0, "A* fixture probe rollback failed");
-        std::cout << "PASS native A* budget init, two threshold branches, class isolation, guarded rollback\n";
+        std::cout << "PASS native A* budget init, two threshold branches, class isolation, shared frame quota, checkpoint restore, guarded rollback\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

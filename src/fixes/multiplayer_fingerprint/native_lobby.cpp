@@ -1,5 +1,6 @@
 #include "native_lobby.hpp"
 #include "core/module.hpp"
+#include "core/platform.hpp"
 
 #include <windows.h>
 #include <intrin.h>
@@ -172,8 +173,7 @@ bool is_dropdown(std::uint32_t package, bool additive_mods) {
         has_asset(package, data, L"rules.patch.xml");
 }
 
-std::wstring package_root(std::uint32_t package, std::uint32_t storage, const fs::path& game) {
-    if (storage != 0 && storage != 7) return {};
+std::wstring install_directory(std::uint32_t package) {
     const auto directory = read_native<SkyString>(package, 0x124);
     if (!directory.length) return {};
     if (directory.length >= 32767)
@@ -182,11 +182,69 @@ std::wstring package_root(std::uint32_t package, std::uint32_t storage, const fs
     read_native(directory.data, path.data(), path.size() * sizeof(wchar_t));
     if (path.find(L'\0') != std::wstring::npos)
         throw std::runtime_error("Invalid native mod directory");
-    const fs::path folder(path);
+    return path;
+}
+
+constexpr std::uint32_t local_storage = 7;
+
+std::wstring package_root(const std::wstring& directory, std::uint32_t storage, const fs::path& game) {
+    if (directory.empty()) return {};
+    const fs::path folder(directory);
     if (storage == 0 && folder.is_absolute()) return normal_path(folder);
-    if (storage == 7 && !folder.has_root_path() && !folder.has_parent_path() &&
+    if (storage == local_storage && !folder.has_root_path() && !folder.has_parent_path() &&
         folder != L"." && folder != L"..") return normal_path(game / L"mods" / folder);
     return {};
+}
+
+struct NativePackage {
+    std::uint32_t address;
+    std::uint32_t storage;
+    bool enabled;
+    bool active;
+    bool dropdown;
+    std::uint64_t workshop;
+    std::uint64_t native_workshop;
+    std::wstring directory;
+    std::wstring root;
+};
+
+fs::path game_directory(const fs::path& game) {
+    return same_path(game.extension().wstring(), L".exe") ? game.parent_path() : game;
+}
+
+std::vector<NativePackage> read_packages(std::uint32_t rise, const fs::path& game_root,
+                                         bool additive_mods, bool inspect_install_names) {
+    constexpr std::uint32_t registry = 0xad6760;
+    const auto list = read_native<PackageList>(rise, registry);
+    if (!list.head || list.count > 65536) throw std::runtime_error("Invalid native mod registry");
+    const auto head = read_native<PackageNode>(list.head);
+    auto previous = list.head;
+    auto node = head.next;
+    std::vector<NativePackage> packages;
+    packages.reserve(list.count);
+    for (std::uint32_t i = 0; i < list.count; ++i) {
+        if (!node || node == list.head) throw std::runtime_error("Incomplete native mod registry");
+        const auto entry = read_native<PackageNode>(node);
+        if (!entry.package || entry.prev != previous) throw std::runtime_error("Invalid native mod registry link");
+        previous = node;
+        node = entry.next;
+        const auto enabled = read_native<std::uint8_t>(entry.package, 0x150);
+        const auto active = read_native<std::uint8_t>(entry.package, 0x151);
+        if (enabled > 1 || active > 1) throw std::runtime_error("Invalid native mod eligibility");
+        const auto storage = read_native<std::uint32_t>(entry.package, 0x140);
+        // Both native Workshop lookups exclude MYMODS when selecting by ID.
+        const auto native_workshop = read_native<std::uint64_t>(entry.package, 8);
+        const auto workshop = storage == local_storage ? 0 : native_workshop;
+        const bool resolve_root = storage == 0 || storage == local_storage;
+        auto directory = (inspect_install_names || resolve_root) ? install_directory(entry.package) : std::wstring{};
+        auto root = resolve_root ? package_root(directory, storage, game_root) : std::wstring{};
+        packages.push_back({entry.package, storage, enabled != 0, active != 0, is_dropdown(entry.package, additive_mods),
+                            workshop, native_workshop, std::move(directory), std::move(root)});
+    }
+    const auto current = read_native<PackageList>(rise, registry);
+    if (node != list.head || previous != head.prev || current.head != list.head || current.count != list.count)
+        throw std::runtime_error("Native mod registry changed during inspection");
+    return packages;
 }
 
 struct Registration {
@@ -272,10 +330,11 @@ void set_quickmatch_notice(std::wstring text, std::wstring_view log_path) {
     notice.lines = std::move(lines);
 }
 
-PackageProjection project_packages(std::uint32_t rise, const fs::path& game,
-                                   std::span<const DeclaredPackage> packages, std::uint64_t game_mod,
-                                   std::uint64_t scenario_mod, bool additive_mods) {
-    const auto game_root = same_path(game.extension().wstring(), L".exe") ? game.parent_path() : game;
+namespace {
+
+PackageProjection project_registered_packages(std::span<const NativePackage> registered,
+                                              std::span<const DeclaredPackage> packages,
+                                              std::uint64_t game_mod, std::uint64_t scenario_mod) {
     std::vector<Registration> registrations;
     registrations.reserve(packages.size());
     for (const auto& package : packages) {
@@ -288,34 +347,17 @@ PackageProjection project_packages(std::uint32_t rise, const fs::path& game,
         registrations.push_back({package.id, std::move(path)});
     }
 
-    constexpr std::uint32_t registry = 0xad6760;
-    const auto list = read_native<PackageList>(rise, registry);
-    // Limit traversal if the native list metadata is corrupt.
-    if (!list.head || list.count > 65536) throw std::runtime_error("Invalid native mod registry");
-    const auto head = read_native<PackageNode>(list.head);
-    auto previous = list.head;
-    auto node = head.next;
     PackageProjection result;
     unsigned game_matches{}, scenario_matches{};
-    for (std::uint32_t i = 0; i < list.count; ++i) {
-        if (!node || node == list.head) throw std::runtime_error("Incomplete native mod registry");
-        const auto entry = read_native<PackageNode>(node);
-        if (!entry.package || entry.prev != previous) throw std::runtime_error("Invalid native mod registry link");
-        previous = node;
-        node = entry.next;
-
-        const auto enabled = read_native<std::uint8_t>(entry.package, 0x150);
-        const auto active = read_native<std::uint8_t>(entry.package, 0x151);
-        if (enabled > 1 || active > 1) throw std::runtime_error("Invalid native mod eligibility");
-        const auto storage = read_native<std::uint32_t>(entry.package, 0x140);
-        // SubscribeModNow excludes MYMODS when selecting by Workshop ID.
-        const auto workshop = storage == 7 ? 0 : read_native<std::uint64_t>(entry.package, 8);
+    for (const auto& entry : registered) {
+        const auto enabled = entry.enabled;
+        const auto dropdown = entry.dropdown;
+        const auto workshop = entry.workshop;
+        const auto& folder = entry.root;
         const bool requested_game = workshop && workshop == game_mod;
         const bool requested_scenario = workshop && workshop == scenario_mod;
-        const bool dropdown = is_dropdown(entry.package, additive_mods);
         const bool selected = requested_game || requested_scenario;
-        const bool eligible = enabled && (!dropdown || active || selected);
-        const auto folder = package_root(entry.package, storage, game_root);
+        const bool eligible = enabled && (!dropdown || entry.active || selected);
         if (selected && (!eligible || (requested_game && !dropdown)))
             throw std::runtime_error("Selected Workshop package is disabled or has the wrong type: " + std::to_string(workshop));
         if (eligible) {
@@ -323,7 +365,7 @@ PackageProjection project_packages(std::uint32_t rise, const fs::path& game,
                     return same_path(package.root.native(), folder);
                 })) throw std::runtime_error("Unresolved or duplicate active native mod package");
             result.active.push_back({folder, workshop});
-            result.active_registrations.push_back(entry.package);
+            result.active_registrations.push_back(entry.address);
         }
         game_matches += requested_game;
         scenario_matches += requested_scenario;
@@ -338,9 +380,6 @@ PackageProjection project_packages(std::uint32_t rise, const fs::path& game,
         else if (!dropdown) found->state = "overlay-eligible";
         else found->state = eligible ? "dropdown-active" : "dropdown-available";
     }
-    const auto current = read_native<PackageList>(rise, registry);
-    if (node != list.head || previous != head.prev || current.head != list.head || current.count != list.count)
-        throw std::runtime_error("Native mod registry changed during inspection");
     if ((game_mod && game_matches != 1) || (scenario_mod && scenario_matches != 1))
         throw std::runtime_error("Selected Workshop package is missing or ambiguous: " +
                                  std::to_string(game_matches != 1 && game_mod ? game_mod : scenario_mod));
@@ -355,4 +394,113 @@ PackageProjection project_packages(std::uint32_t rise, const fs::path& game,
     }
     return result;
 }
+
+NativePackage* resolve_replay_package(std::uint32_t rise, const fs::path& game_root,
+                                      std::span<NativePackage> packages,
+                                      const replay_header::PackageSelection& selection, bool game_mod) {
+    using CompareInstallName = int (__cdecl *)(const wchar_t*, const wchar_t*, std::size_t);
+    const bool local_game = game_mod && selection.id == replay_header::PackageSelection::local_id;
+    const auto compare_install_name = local_game ? read_native<CompareInstallName>(rise, 0x6c566c) : nullptr;
+    if (local_game && !compare_install_name)
+        throw std::runtime_error("Native replay install-name comparator unavailable");
+    if (!selection.id) return nullptr;
+    const bool local = selection.id == replay_header::PackageSelection::local_id;
+    if (local && selection.directory.empty())
+        throw std::runtime_error("A replay local package is missing its directory");
+    // GameInfo resolves a local game mod by its native installation name.
+    // For a local scenario it passes the saved directory to the file
+    // resolver. Here that path can only identify a registered local root.
+    std::wstring scenario_root;
+    if (local && !game_mod) {
+        const fs::path path(selection.directory);
+        if (path.has_root_path() && !path.is_absolute())
+            throw std::runtime_error("The replay scenario has an unresolved rooted directory");
+        scenario_root = normal_path(game_root / path);
+    }
+    NativePackage* match{};
+    const auto matches = [&](const NativePackage& entry) {
+        if (!local) return entry.workshop == selection.id;
+        if (game_mod)
+            return selection.directory.size() == entry.directory.size() &&
+                   compare_install_name(selection.directory.c_str(), entry.directory.c_str(),
+                                        entry.directory.size()) == 0;
+        return entry.storage == local_storage && same_path(scenario_root, entry.root);
+    };
+    for (auto& entry : packages) {
+        if (!matches(entry)) continue;
+        if (match) throw std::runtime_error("Replay package matches multiple native registrations");
+        match = &entry;
+    }
+    if (!match || !match->enabled || match->root.empty() || (local && match->storage != local_storage) ||
+        (game_mod && !match->dropdown))
+        throw std::runtime_error("Replay package is missing, disabled or has the wrong type");
+    return match;
+}
+
+std::optional<mods::ActivePackage> active_package(const NativePackage* entry) {
+    if (!entry) return std::nullopt;
+    return mods::ActivePackage{entry->root, entry->workshop};
+}
+
+}
+
+PackageProjection project_packages(std::uint32_t rise, const fs::path& game,
+                                   std::span<const DeclaredPackage> packages, std::uint64_t game_mod,
+                                   std::uint64_t scenario_mod, bool additive_mods) {
+    return project_registered_packages(read_packages(rise, game_directory(game), additive_mods, false),
+                                       packages, game_mod, scenario_mod);
+}
+
+std::string current_gameplay_fingerprint(std::uint32_t rise, const mods::GameplayInventory& inventory,
+                                         const mods::ActiveXmlLoader& loader, bool additive_mods) {
+    const auto projection = project_packages(rise, loader.game_root, inventory.packages, 0, 0, additive_mods);
+    const auto active = mods::active_packages_fingerprint(projection.active, nullptr, &loader);
+    return mods::effective_gameplay_fingerprint(inventory, projection.registration, active);
+}
+
+ReplayPackages resolve_replay_packages(std::uint32_t rise, const fs::path& game,
+                                       const replay_header::Selection& recorded, bool additive_mods) {
+    if (!recorded.game.id && !recorded.scenario.id) return {};
+    const auto root = game_directory(game);
+    auto registered = read_packages(rise, root, additive_mods,
+                                    recorded.game.id == replay_header::PackageSelection::local_id);
+    return {active_package(resolve_replay_package(rise, root, registered, recorded.game, true)),
+            active_package(resolve_replay_package(rise, root, registered, recorded.scenario, false))};
+}
+
+ReplayPackageProjection project_replay_packages(std::uint32_t rise, const fs::path& game,
+                                               std::span<const DeclaredPackage> packages,
+                                               const replay_header::Selection& recorded, bool additive_mods) {
+    const auto root = game_directory(game);
+    auto registered = read_packages(rise, root, additive_mods,
+                                    recorded.game.id == replay_header::PackageSelection::local_id);
+    const auto selected = resolve_replay_package(rise, root, registered, recorded.game, true);
+    const auto scenario = resolve_replay_package(rise, root, registered, recorded.scenario, false);
+    const auto previous = std::ranges::find_if(registered, [](const auto& entry) {
+        return entry.dropdown && entry.active;
+    });
+    // The native header compares the raw Workshop fields, including MYMODS.
+    // Unload checks live state before it clears the first active dropdown.
+    if (previous != registered.end() && (!selected || previous->native_workshop != selected->native_workshop)) {
+        const auto live_game = read_native<std::uint32_t>(rise, 0x8061ec);
+        constexpr unsigned unload_flags = 0x823;
+        constexpr unsigned xml_mod_path_length = 0xab4aac + 8;
+        if (!(read_native<std::uint8_t>(live_game, unload_flags) & 0x10) &&
+            read_native<std::uint16_t>(rise, xml_mod_path_length))
+            previous->active = false;
+    }
+    if (selected) selected->active = true;
+    return {{active_package(selected), active_package(scenario)},
+            project_registered_packages(registered, packages, 0, 0)};
+}
+
+std::string replay_packages_fingerprint(const ReplayPackages& packages, const mods::ActiveXmlLoader& loader) {
+    std::string material = "RONModBase replay selected packages v1\n";
+    for (const auto* package : {&packages.game, &packages.scenario}) {
+        if (*package) material += mods::selected_package_fingerprint(**package, loader);
+        material += '\n';
+    }
+    return rf::sha256({reinterpret_cast<const std::uint8_t*>(material.data()), material.size()});
+}
+
 }

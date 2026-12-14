@@ -1,0 +1,60 @@
+#pragma once
+
+#include "package_set.hpp"
+#include <filesystem>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace rf::mods {
+
+struct NativeGameplayPlugin {
+    std::string id;
+    std::string version;
+    std::filesystem::path path;
+    std::string configuration;
+};
+
+struct DeclaredGameplayPackage {
+    std::string id;
+    std::filesystem::path root;
+};
+
+struct GameplayInventory {
+    std::string installed;
+    std::string supplement;
+    std::vector<DeclaredGameplayPackage> packages;
+};
+
+struct NativeGameplayDigest {
+    std::string id;
+    std::string version;
+    std::string file_sha256;
+    std::string contract_sha256;
+};
+
+struct GameplayInventoryDetails {
+    PackageSet declared;
+    std::vector<NativeGameplayDigest> natives;
+};
+
+// Reads the declared installation and the supplemental snapshot beside the active profile.
+// The native plugin records must come from the host after effective feature selection.
+GameplayInventory inspect_gameplay_inventory(const std::filesystem::path& game_root,
+                                              const std::filesystem::path& profile,
+                                              std::span<const std::filesystem::path> workshop_roots,
+                                              std::span<const NativeGameplayPlugin> plugins,
+                                              GameplayInventoryDetails* details = nullptr);
+
+// Precedence for native callbacks is carried by the accepted configuration
+// supplied by the host. Discovery order and absolute install paths are local.
+std::string gameplay_installation_fingerprint(std::string_view declared_packages_sha256,
+                                               std::span<const NativeGameplayPlugin> plugins,
+                                               std::vector<NativeGameplayDigest>* details = nullptr);
+
+std::string effective_gameplay_fingerprint(const GameplayInventory& inventory,
+                                           std::string_view package_registration,
+                                           std::string_view active_packages_sha256);
+
+}

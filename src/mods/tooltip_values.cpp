@@ -7,8 +7,6 @@
 namespace rf {
 namespace {
 
-constexpr std::uint32_t first_index = 7;
-
 wchar_t uppercase_ascii(wchar_t character) noexcept {
     return character >= L'a' && character <= L'z' ? static_cast<wchar_t>(character - (L'a' - L'A')) : character;
 }
@@ -27,12 +25,13 @@ std::uint32_t TooltipValues::register_value(std::string_view owner,
         registration->size != sizeof(*registration) || !registration->help_key ||
         registration->help_key_length > UINT16_MAX ||
         registration->kind > RONMODBASE_TOOLTIP_VALUE_STRING ||
-        registration->index < first_index || registration->index > 9 ||
         registration->force > 1 || !registration->callback)
         return RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT;
 
     const std::wstring_view key(registration->help_key, registration->help_key_length);
-    if (!tooltip_bindings::accepts_key(key)) return RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT;
+    if (!tooltip_bindings::accepts_slot(key, registration->kind == RONMODBASE_TOOLTIP_VALUE_NUMBER,
+                                       registration->index))
+        return RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT;
 
     auto key_entry = providers_.find(key);
     if (key_entry == providers_.end()) {
@@ -40,12 +39,12 @@ std::uint32_t TooltipValues::register_value(std::string_view owner,
         key_entry = providers_.try_emplace(std::wstring(key)).first;
         auto& slots = registration->kind == RONMODBASE_TOOLTIP_VALUE_NUMBER ? key_entry->second.numbers
                                                                             : key_entry->second.strings;
-        slots[registration->index - first_index] = std::move(incoming);
+        slots[registration->index] = std::move(incoming);
         return RONMODBASE_TOOLTIP_VALUE_REGISTERED;
     }
     auto& providers = key_entry->second;
     auto& current = (registration->kind == RONMODBASE_TOOLTIP_VALUE_NUMBER ? providers.numbers : providers.strings)
-        [registration->index - first_index];
+        [registration->index];
 
     if (!current.callback) {
         current = Provider{std::string(owner), registration->callback, registration->context};
@@ -74,7 +73,7 @@ std::optional<TooltipValues::Values> TooltipValues::resolve(std::wstring_view ke
     const auto resolve_slot = [&](const Provider& provider, std::uint32_t kind, std::uint32_t index) {
         RONModBaseTooltipValueOutputV1 output{};
         const RONModBaseTooltipValueEventV1 event{sizeof(RONModBaseTooltipValueEventV1), key.data(),
-            static_cast<std::uint32_t>(key.size()), language ? language : "en", kind, first_index + index};
+            static_cast<std::uint32_t>(key.size()), language ? language : "en", kind, index};
         try {
             if (provider.callback(provider.context, &event, &output)) return output;
         } catch (...) {

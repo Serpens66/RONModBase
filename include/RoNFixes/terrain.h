@@ -2,6 +2,7 @@
 #define RONMODBASE_TERRAIN_H
 
 #include <RoNFixes/hook_groups.h>
+#include <stddef.h>
 
 #define RONMODBASE_REQUEST_FAST_MOUNTAIN_PLACEMENT_V1_EXPORT "RoNModBaseRequestFastMountainPlacementV1"
 #define RONMODBASE_REQUEST_WIDE_MOUNTAIN_POINT_INDICES_V1_EXPORT "RoNModBaseRequestWideMountainPointIndicesV1"
@@ -9,6 +10,10 @@
 #define RONMODBASE_REQUEST_RECTANGULAR_TERRAIN_SURFACE_V1_EXPORT "RoNModBaseRequestRectangularTerrainSurfaceV1"
 #define RONMODBASE_REQUEST_TERRAIN_TRANSITION_BUDGET_V1_EXPORT "RoNModBaseRequestTerrainTransitionBudgetV1"
 #define RONMODBASE_TERRAIN_TRANSITION_BUDGET_UNKNOWN UINT32_MAX
+#define RONMODBASE_REQUEST_SMOKE_UNDERLAY_GUARD_V1_EXPORT "RoNModBaseRequestSmokeUnderlayGuardV1"
+#define RONMODBASE_REQUEST_TERRAIN_BLEND_RULE_V1_EXPORT "RoNModBaseRequestTerrainBlendRuleV1"
+#define RONMODBASE_TERRAIN_BLEND_COAST_ANY_FERTILE 1u
+#define RONMODBASE_REQUEST_TERRAIN_NEIGHBOR_BLEND_V1_EXPORT "RoNModBaseRequestTerrainNeighborBlendV1"
 
 /* During prepare, request the conservative mountain-placement shortcut.
    The native terrain check still decides placement. The host reserves the
@@ -48,5 +53,23 @@ typedef uint32_t (__stdcall *RONModBaseRequestRectangularTerrainSurfaceV1Fn)(RON
    leaves this group unapplied. The selected coordinates still use the native
    command format. This service does not change the supported generation sizes. */
 typedef uint32_t (__stdcall *RONModBaseRequestTerrainPickingV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* During prepare, request the local smoke-trail underlay guard. The native
+   renderer skips submitting an underlay batch above 8,000 vertices. All
+   consumers share this guard. On overlap, the result names the earlier owner. */
+typedef uint32_t (__stdcall *RONModBaseRequestSmokeUnderlayGuardV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* During prepare, request an engine terrain blend rule. COAST_ANY_FERTILE
+   allows a coast to blend with any fertile subtype in either order. The
+   rule also affects terrain validation and is required in multiplayer.
+   Equal requests share one hook group. On overlap the result names the earlier owner. */
+typedef uint32_t (__stdcall *RONModBaseRequestTerrainBlendRuleV1Fn)(uint32_t rule, RONModBaseHookConflictV1* conflict);
+
+/* During prepare, register the exact tileset name (1 to 63 UTF-16 code units).
+   This admits distant subtypes in the same category and selects a fertile
+   overlay from nearby tiles. Rules for distinct names share one hook group.
+   The host records accepted names in the multiplayer fingerprint. */
+typedef uint32_t (__stdcall *RONModBaseRequestTerrainNeighborBlendV1Fn)(const wchar_t* name,
+    uint32_t length, RONModBaseHookConflictV1* conflict);
 
 #endif

@@ -10,18 +10,22 @@ class CityCaptureDispatch {
         RONModBaseCityCaptureSubscriberV1 callbacks;
     };
     std::vector<Subscriber> subscribers_;
+    std::vector<RONModBaseOnCityCaptureRefusedV1Fn> refusal_observers_;
+    void refused(const RONModBaseCityCaptureRequestV1& request, const char* owner, std::uintptr_t base) const noexcept;
     bool attached_{};
     void* original_{};
 public:
     ~CityCaptureDispatch();
     bool subscribe(std::string_view owner, const RONModBaseCityCaptureSubscriberV1& callbacks);
+    void subscribe_refusal(RONModBaseOnCityCaptureRefusedV1Fn callback);
     void attach();
     HookRequest plan();
     static std::vector<HookRequest> veto_plans(std::uintptr_t base);
-    bool allowed(const RONModBaseCityCaptureRequestV1& request) const noexcept;
+    bool allowed(const RONModBaseCityCaptureRequestV1& request, std::uintptr_t base = 0) const noexcept;
     void captured(const RONModBaseCityCaptureEventV1& event) const noexcept;
-    int transfer(void* cities, const RONModBaseCityCaptureRequestV1& request) const;
+    int transfer(void* cities, const RONModBaseCityCaptureRequestV1& request, std::uintptr_t base = 0) const;
 };
 
+std::vector<HookRequest> city_capture_spell_name_plans(std::uintptr_t base);
 std::uint32_t building_room(std::uintptr_t base, std::int32_t player) noexcept;
 }

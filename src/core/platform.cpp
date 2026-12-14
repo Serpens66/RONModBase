@@ -69,60 +69,51 @@ std::string utf8(std::wstring_view value) {
     if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), length, nullptr, nullptr)) throw std::runtime_error("UTF-8 conversion failed");
     return result;
 }
-namespace {
-class Sha256 {
-    std::vector<UCHAR> hash_object_;
-    BCRYPT_ALG_HANDLE provider_{};
-    BCRYPT_HASH_HANDLE hash_{};
+void Sha256::close() noexcept {
+    if (hash_) BCryptDestroyHash(hash_);
+    if (provider_) BCryptCloseAlgorithmProvider(provider_, 0);
+}
 
-    void close() noexcept {
-        if (hash_) BCryptDestroyHash(hash_);
-        if (provider_) BCryptCloseAlgorithmProvider(provider_, 0);
+Sha256::Sha256() {
+    try {
+        if (BCryptOpenAlgorithmProvider(&provider_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+            throw std::runtime_error("SHA256 provider failed");
+        DWORD length{}, returned{};
+        if (BCryptGetProperty(provider_, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&length),
+                              sizeof(length), &returned, 0) < 0)
+            throw std::runtime_error("SHA256 property failed");
+        hash_object_.resize(length);
+        if (BCryptCreateHash(provider_, &hash_, hash_object_.data(), length, nullptr, 0, 0) < 0)
+            throw std::runtime_error("SHA256 create failed");
+    } catch (...) {
+        close();
+        throw;
     }
-public:
-    Sha256() {
-        try {
-            if (BCryptOpenAlgorithmProvider(&provider_, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
-                throw std::runtime_error("SHA256 provider failed");
-            DWORD length{}, returned{};
-            if (BCryptGetProperty(provider_, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&length),
-                                  sizeof(length), &returned, 0) < 0)
-                throw std::runtime_error("SHA256 property failed");
-            hash_object_.resize(length);
-            if (BCryptCreateHash(provider_, &hash_, hash_object_.data(), length, nullptr, 0, 0) < 0)
-                throw std::runtime_error("SHA256 create failed");
-        } catch (...) {
-            close();
-            throw;
-        }
-    }
+}
 
-    ~Sha256() { close(); }
-    Sha256(const Sha256&) = delete;
-    Sha256& operator=(const Sha256&) = delete;
+Sha256::~Sha256() { close(); }
 
-    void update(std::span<const std::uint8_t> bytes) {
-        while (!bytes.empty()) {
-            const auto count = static_cast<ULONG>((std::min)(bytes.size(), std::size_t{1 << 20}));
-            if (BCryptHashData(hash_, const_cast<PUCHAR>(bytes.data()), count, 0) < 0)
-                throw std::runtime_error("SHA256 update failed");
-            bytes = bytes.subspan(count);
-        }
+void Sha256::update(std::span<const std::uint8_t> bytes) {
+    while (!bytes.empty()) {
+        const auto count = static_cast<ULONG>((std::min)(bytes.size(), std::size_t{1 << 20}));
+        if (BCryptHashData(hash_, const_cast<PUCHAR>(bytes.data()), count, 0) < 0)
+            throw std::runtime_error("SHA256 update failed");
+        bytes = bytes.subspan(count);
     }
+}
 
-    std::string finish() {
-        std::array<UCHAR, 32> digest{};
-        if (BCryptFinishHash(hash_, digest.data(), static_cast<ULONG>(digest.size()), 0) < 0)
-            throw std::runtime_error("SHA256 finish failed");
-        constexpr char hex[] = "0123456789abcdef";
-        std::string result;
-        for (auto value : digest) {
-            result += hex[value >> 4];
-            result += hex[value & 15];
-        }
-        return result;
+std::string Sha256::finish() {
+    std::array<UCHAR, 32> digest{};
+    if (BCryptFinishHash(hash_, digest.data(), static_cast<ULONG>(digest.size()), 0) < 0)
+        throw std::runtime_error("SHA256 finish failed");
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(digest.size() * 2);
+    for (auto value : digest) {
+        result += hex[value >> 4];
+        result += hex[value & 15];
     }
-};
+    return result;
 }
 
 std::string sha256(std::span<const std::uint8_t> bytes) {

@@ -9,8 +9,10 @@
 #include "game/ee2024/command_uid.hpp"
 #include "game/ee2024/mining_cache.hpp"
 #include "game/ee2024/region_lookup.hpp"
+#include "game/ee2024/replay_recording.hpp"
 #include "game/ee2024/world_coordinates.hpp"
 #include "mods/game_language.hpp"
+#include "mods/installed_packages.hpp"
 #include "mods/tooltip_game.hpp"
 #include "hooks/context_dispatch.hpp"
 #include "hooks/xml_path.hpp"
@@ -38,6 +40,17 @@ rf::FeatureSnapshot published_features;
 rf::NativePlugins* active_plugins{};
 RoNFixesReadModEventV1Fn read_mod_event{};
 std::uint32_t camera_zoom_level{};
+std::string replay_executable_digest;
+
+rf::replay_archive::Session local_replay_session() noexcept {
+    return {replay_executable_digest, {}};
+}
+
+void __stdcall observe_replay_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes,
+                                             std::uint32_t count) noexcept {
+    rf::replay_recording::observe_gameplay_input(source, bytes, count);
+    rf::replay_playback::observe_gameplay_input(source, bytes, count);
+}
 struct SharedFixRequests;
 thread_local SharedFixRequests* pending_fixes{};
 
@@ -48,6 +61,7 @@ struct SharedFixRequests {
     bool unsigned_command_uid{};
     bool mining_nearest_geography{};
     bool clamped_region_lookup{};
+    bool city_capture_spell_names{};
 
     SharedFixRequests(rf::NativePlugins& owner, HMODULE host, std::uint32_t& result) noexcept
         : plugins(owner), image(host), level(result) { pending_fixes = this; }
@@ -135,6 +149,69 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestSharedFixV1(std::uint32_t fix) 
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestEmbarkSearchRadiusV1(
+    std::uint32_t cells, RONModBaseEmbarkSearchRadiusClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_embark_search_radius(pending_fixes->image, cells, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestEmbarkRetryV1(
+    std::uint32_t frames, RONModBaseEmbarkRetryClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_embark_retry(pending_fixes->image, frames, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestUnitExitPlacementV1(
+    std::uint32_t radius, RONModBaseUnitExitPlacementClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_unit_exit_placement(pending_fixes->image, radius, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestBoatCollisionRuleV1(std::uint32_t type, std::uint32_t behavior,
+    RONModBaseBoatCollisionClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_boat_collision_rule(pending_fixes->image, type, behavior, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestUnitSoftCollisionV1(
+    std::uint32_t relationship, RONModBaseUnitSoftCollisionClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_unit_soft_collision(pending_fixes->image, relationship, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestCommerceRateCeilingV1(
+    std::uint32_t ceiling, RONModBaseCommerceRateCeilingClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_commerce_rate_ceiling(pending_fixes->image, ceiling, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAiSpyProductionRatioV1(
+    std::uint32_t combat_per_spy, RONModBaseAiSpyProductionRatioClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_ai_spy_production_ratio(pending_fixes->image, combat_per_spy, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRequestTerritoryBudgetV1(
     std::uint32_t blocks, std::uint32_t* accepted) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
@@ -163,6 +240,17 @@ extern "C" std::uint32_t WINAPI RoNModBaseClaimXmlPathsV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterReplayCommandV1(
+    const RONModBaseReplayCommandV1* command, RONModBaseReplayCommandConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    try {
+        return pending_fixes->plugins.register_replay_command(pending_fixes->image, local_replay_session, command, conflict);
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRegisterTooltipValueV1(
     const RONModBaseTooltipValueRegistrationV1* registration, RONModBaseTooltipValueResultV1* result) noexcept {
     if (result) *result = {};
@@ -183,6 +271,30 @@ extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCityCaptureV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCityCaptureRefusalV1(
+    RONModBaseOnCityCaptureRefusedV1Fn callback) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_city_capture_refusal(callback); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestCityCaptureSpellNamesV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes || !pending_fixes->plugins.preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& request = *pending_fixes;
+    if (request.city_capture_spell_names) return RONMODBASE_HOOK_GROUP_OK;
+    try {
+        auto plans = rf::city_capture_spell_name_plans(reinterpret_cast<std::uintptr_t>(request.image));
+        const auto result = request.plugins.try_queue_shared_group(request.image, plans, conflict);
+        request.city_capture_spell_names = result == RONMODBASE_HOOK_GROUP_OK;
+        return result;
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseQueryBuildingRoomV1(std::int32_t player) noexcept {
 #ifdef RONFIXES_TEST_HOST
     static_cast<void>(player);
@@ -196,6 +308,33 @@ extern "C" std::uint32_t WINAPI RoNModBaseQueryBuildingRoomV1(std::int32_t playe
 extern "C" std::uint32_t WINAPI RoNModBaseSubscribeBuildingCompletedV1(RONModBaseOnBuildingCompletedV1Fn completed) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.subscribe_building_completed(pending_fixes->image, completed); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribePlacementCheckV1(
+    std::uint32_t source, RONModBaseOnPlacementCheckV1Fn callback, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_placement_check(pending_fixes->image, source, callback, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeUnitTrainingV1(
+    RONModBaseOnUnitTrainingV1Fn callback, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_unit_training(pending_fixes->image, callback, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeConstructionDiagnosticV1(
+    RONModBaseOnConstructionDiagnosticV1Fn callback, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_construction_diagnostic(pending_fixes->image, callback, conflict); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -244,6 +383,17 @@ extern "C" std::uint32_t WINAPI RoNModBaseSubscribeEconomyV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCommandPackagesV1(
+    const RONModBaseCommandPackageSubscriberV1* subscription, RONModBaseHookConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!subscription) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_command_packages(pending_fixes->image, *subscription, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseSubscribeSimulationFrameV1(RONModBaseOnSimulationFrameV1Fn callback) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.subscribe_simulation_frame(pending_fixes->image, callback); }
@@ -262,10 +412,27 @@ extern "C" std::uint32_t WINAPI RoNModBaseSubscribeSimulationRulesV1(const RONMo
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseQueueSimulationMessageV1(
+    std::int32_t player, const char* message, std::uint32_t length) noexcept {
+    return rf::SimulationDispatch::queue_message(player, message, length);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadTerritorySnapshotV1(RONModBaseTerritoryCellV1* cells,
     std::uint32_t cell_capacity, std::uint32_t* cell_count, RONModBaseTerritoryCityV1* cities,
     std::uint32_t city_capacity, std::uint32_t* city_count) noexcept {
     return rf::SimulationDispatch::read_territory(cells, cell_capacity, cell_count, cities, city_capacity, city_count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadSimulationUnitsV1(std::uint32_t flags,
+    RONModBaseSimulationUnitV1* units, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_units(flags, units, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadRegionClampDiagnosticsV1(
+    RONModBaseRegionClampDiagnosticsV1* snapshot, std::uint32_t size) noexcept {
+    if (!snapshot || size != sizeof(*snapshot)) return 0;
+    rf::region_lookup::read_diagnostics(*snapshot);
+    return 1;
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseRequestPathTreeCacheV1(RONModBaseHookConflictV1* conflict) noexcept {
@@ -285,6 +452,34 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestPathSearchBudgetV1(std::uint32_
                                                                     RONModBasePathSearchBudgetClaimV1* claim) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.request_path_search_budget(pending_fixes->image, block, tile, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestCaravanSearchResumesV1(std::uint32_t attempts,
+    std::uint32_t capacity, std::uint32_t idle, RONModBaseCaravanSearchResumesClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try {
+        return pending_fixes->plugins.request_caravan_search_resumes(pending_fixes->image, attempts, capacity, idle, claim);
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestCaravanSearchBudgetV1(std::uint32_t allowance,
+    std::uint32_t minimum, RONModBaseCaravanSearchBudgetClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_caravan_search_budget(pending_fixes->image, allowance, minimum, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestPathSearchQuotaV1(std::uint32_t multiplier, std::uint32_t grants,
+    RONModBasePathSearchQuotaClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_path_search_quota(pending_fixes->image, multiplier, grants, claim); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -378,6 +573,41 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapDragCenterV1(RONModBaseH
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapBoxSelectionV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_minimap_box_selection(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterMinimapControlV1(const RONModBaseMinimapControlV1* control,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.register_minimap_control(pending_fixes->image, control, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterMinimapBlipFilterV1(const RONModBaseMinimapBlipFilterV1* filter,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.register_minimap_blip_filter(pending_fixes->image, filter, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapBlipBudgetV1(std::uint32_t vertices,
+    RONModBaseMinimapBlipBudgetClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_minimap_blip_budget(pending_fixes->image, vertices, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapZoomV1(std::uint32_t maximum_zoom,
                                                                  RONModBaseMinimapZoomClaimV1* claim) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
@@ -431,6 +661,93 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestTerrainPickingV1(RONModBaseHook
 extern "C" std::uint32_t WINAPI RoNModBaseRequestRectangularTerrainSurfaceV1(RONModBaseHookConflictV1* conflict) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.request_rectangular_terrain_surface(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestTerrainBlendRuleV1(std::uint32_t rule,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_terrain_blend_rule(pending_fixes->image, rule, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestGatherEdgeRefreshV1(std::uint32_t interval,
+    RONModBaseGatherEdgeRefreshClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_gather_edge_refresh(pending_fixes->image, interval, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestGeneratedGroundV1(std::uint32_t rule,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_generated_ground(pending_fixes->image, rule, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterTreeVariantsV1(const wchar_t* name, std::uint32_t length,
+    const RONModBaseTreeVariantV1* variants, std::uint32_t count, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!name || !length || length > 63) return RONMODBASE_HOOK_GROUP_REFUSED;
+    try { return pending_fixes->plugins.register_tree_variants(pending_fixes->image, {name, length}, variants, count, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterGeneratedOilPolicyV1(const wchar_t* name, std::uint32_t length,
+    const RONModBaseGeneratedOilPolicyV1* policy, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!name || !length || length > 63) return RONMODBASE_HOOK_GROUP_REFUSED;
+    try { return pending_fixes->plugins.register_generated_oil_policy({name, length}, policy, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestGeneratedForestFilterV1(const wchar_t* name, std::uint32_t length,
+    const std::uint8_t* mask, std::uint32_t bytes, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!name || !length || length > 63) return RONMODBASE_HOOK_GROUP_REFUSED;
+    try {
+        return pending_fixes->plugins.request_generated_forest_filter(pending_fixes->image, {name, length},
+                                                                      mask, bytes, conflict);
+    }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterWorldGeneratorV1(const RONModBaseWorldGeneratorV1* generator,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.register_world_generator(pending_fixes->image, generator, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestTerrainNeighborBlendV1(const wchar_t* name, std::uint32_t length,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!name || !length || length > 63) return RONMODBASE_HOOK_GROUP_REFUSED;
+    try { return pending_fixes->plugins.request_terrain_neighbor_blend(pending_fixes->image, {name, length}, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestSmokeUnderlayGuardV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_smoke_underlay_guard(pending_fixes->image, conflict); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -587,6 +904,27 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 log.write(std::string("XML patches unavailable: ") + error.what());
             }
         }
+        if constexpr (!fixture) {
+            features.set(rf::replay_archive_feature, RF_FEATURE_OFF);
+            const auto registrations = plugins->replay_commands();
+            if (!registrations.empty()) {
+                features.set(rf::replay_archive_feature, RF_FEATURE_UNAVAILABLE);
+                try {
+                    const auto game = path.parent_path();
+                    const auto inventory = std::make_shared<const rf::mods::GameplayInventory>(
+                        rf::mods::inspect_gameplay_inventory(game, request.config_path,
+                                                            rf::mods::steam_workshop_roots(game), plugins->gameplay_plugins()));
+                    rf::replay_playback::configure(registrations, {path, features.status("additive_mods") == RF_FEATURE_ACTIVE,
+                        features.status("xml_patches") == RF_FEATURE_ACTIVE, inventory});
+                    rf::host_commands::configure(registrations);
+                    replay_executable_digest = identity.sha256;
+                    features.set(rf::replay_archive_feature, RF_FEATURE_ACTIVE);
+                } catch (const std::exception& error) {
+                    replay_executable_digest.clear();
+                    log.write(std::string("Extended replay unavailable: ") + error.what());
+                }
+            }
+        }
         try { plugins->start(log); }
         catch (const std::exception& ex) {
             log.write(std::string("Plugin startup rejected: ") + ex.what());
@@ -604,6 +942,16 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 plugins->start_context_callbacks(log);
                 bind(begin_context, end_context);
             }
+            const auto bind_replay = reinterpret_cast<rf::mods::BindReplayArtifact>(
+                plugins->find_export("mod_content", rf::mods::bind_replay_artifact_export));
+            if (bind_replay)
+                bind_replay(rf::replay_recording::wants_promotion, rf::replay_recording::finish_promotion);
+            const auto bind_gameplay_input = reinterpret_cast<rf::mods::BindGameplayInput>(
+                plugins->find_export("mod_content", rf::mods::bind_gameplay_input_export));
+            if (bind_gameplay_input) {
+                bind_gameplay_input(observe_replay_gameplay_input);
+                rf::replay_playback::enable_gameplay_input_observation(true);
+            }
         }
         HMODULE pinned{};
         if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -612,7 +960,12 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             plugins->find_export("mod_content", "RoNFixesPluginReadModEventV1"));
         plugins->retain();
         active_plugins = plugins.release();
-        if constexpr (!fixture) rf::tooltip_game::publish(active_plugins->tooltip_values());
+        if constexpr (!fixture) {
+            rf::replay_recording::bind_network_simulation(
+                reinterpret_cast<rf::multiplayer_fingerprint::ReadReplaySimulation>(active_plugins->find_export(
+                    "multiplayer_fingerprint", rf::multiplayer_fingerprint::read_replay_simulation_export)));
+            rf::tooltip_game::publish(active_plugins->tooltip_values());
+        }
         published_features = std::move(features);
         camera_zoom_level = requested_camera_zoom;
         initialized.store(true, std::memory_order_release);

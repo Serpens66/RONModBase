@@ -83,7 +83,7 @@ void verify_tooltip_migration(const fs::path& data, const fs::path& package) {
                 return number && number->rule == rule && number->entry == index;
             });
             check(found != slots->numbers.end(), "Migrated entry is missing its rule");
-            const auto token = "$NUMBER" + std::to_string(7 + (found - slots->numbers.begin()));
+            const auto token = "$NUMBER" + std::to_string(found - slots->numbers.begin());
             check(entries(help, entry_name).contains(token), "Migrated language did not use its bound rule");
         };
         expect_rule(L"UNITS/THECEO", "THECEO", L"THECEO_UNIT_RANGE");
@@ -92,14 +92,37 @@ void verify_tooltip_migration(const fs::path& data, const fs::path& package) {
         if (has_city_bindings) {
             for (const std::wstring_view city : {L"VILLAGE", L"CITY", L"METROPOLIS"}) {
                 const auto key = std::wstring(L"BUILDINGS/") + std::wstring(city);
-                for (auto index : std::array<std::size_t, 3>{2, 3, 4}) {
+                for (auto index : std::array<std::size_t, 4>{2, 3, 4, 5}) {
                     expect_rule(key, rf::utf8(city), L"CITY_GATHER", index);
                 }
             }
+            expect_rule(L"BUILDINGS/CITYBUILD", "CITYBUILD", L"CITY_BUILDINGS");
+            expect_rule(L"BUILDINGS/METROPOLISBUILD", "METROPOLISBUILD", L"METRO_BUILDINGS");
+            expect_rule(L"TRIBES/TRIBE18", "TRIBE18", L"IROQUOIS_FOOD");
+            const auto america = bindings.find(L"TRIBES/TRIBE20");
+            check(america && america->strings[9] &&
+                  america->strings[9]->if_rule == L"AMERICANS_FREE_SCIENCE" &&
+                  america->strings[9]->translations.size() == 5 && entries(help, "TRIBE20").contains("$STRING9"),
+                  "Serp must render free science only when the rule is active");
         } else {
             expect_rule(L"UNITS/THESENATOR", "THESENATOR", L"THESENATOR_BUILD_ARMOR");
             expect_rule(L"UNITS/THEMONARCH", "THEMONARCH", L"THEMONARCH_CAV_ARMOR");
+            expect_rule(L"UNITS/THEMONARCH", "THEMONARCH", L"THEMONARCH_CAV_ATTACK");
+            expect_rule(L"TRIBES/TRIBE2", "TRIBE2", L"INCA_WEALTH_PER_MINER");
+            expect_rule(L"UNITS/ALEXANDER", "ALEXANDER", L"ALEXANDER_ATTACK");
+            expect_rule(L"UNITS/ALEXANDER", "ALEXANDER", L"ALEXANDER_HEAVY_INF_ATTACK");
+            expect_rule(L"UNITS/ALEXANDER", "ALEXANDER", L"HERO_FORCED_MARCH_SPEED_BONUS_PERCENT");
+            expect_rule(L"UNITS/ALEXANDER", "ALEXANDER", L"ALEXANDER_MAX_CRAFT_PERCENT");
+            expect_rule(L"UNITS/NAPOLEON", "NAPOLEON", L"NAPOLEON_SIEGE_ATTACK");
+            expect_rule(L"UNITS/NAPOLEON", "NAPOLEON", L"NAPOLEON_SIEGE_RANGE");
+            expect_rule(L"UNITS/NAPOLEON", "NAPOLEON", L"HERO_FORCED_MARCH_SPEED_BONUS_PERCENT");
+            expect_rule(L"UNITS/NAPOLEON", "NAPOLEON", L"NAPOLEON_MAX_CRAFT_PERCENT");
+            expect_rule(L"UNITS/NAPOLEON", "NAPOLEON", L"NAPOLEON_SIEGE_SPEED");
+            expect_rule(L"UNITS/NAPOLEON", "NAPOLEON", L"NAPOLEON_PACK");
+            expect_rule(L"UNITS/MARINERIFLEMEN", "MARINERIFLEMEN", L"AMERICANS_MARINE_ENTRENCH_SECONDS");
         }
+        expect_rule(L"TRIBES/TRIBE20", "TRIBE20", L"AMERICANS_BARRACKS_GATHER");
+        expect_rule(L"TRIBES/TRIBE20CTW", "TRIBE20CTW", L"AMERICANS_BARRACKS_GATHER");
 
         const auto rules = prepare(Kind::rules_lookup);
         const auto category = rules.find("<CAT hash=\"3630095\"");

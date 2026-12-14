@@ -1,5 +1,7 @@
 #include "hooks/buildings.hpp"
 #include "core/platform.hpp"
+#include "game/ee2024/local_game_message.hpp"
+#include "game/ee2024/mountain_site.hpp"
 #include "hooks/preserve_thread_state.hpp"
 
 #include <atomic>
@@ -57,6 +59,29 @@ bool is_concrete_building(std::uintptr_t base, const void* object) noexcept {
     return object && read<std::uintptr_t>(object, 0) == base + 0x742174 && (read<std::uint8_t>(object, 8) & 1);
 }
 
+class TrainingFrame {
+    int* previous_;
+public:
+    static thread_local int* current;
+    explicit TrainingFrame(int& discard_slot) noexcept
+        : previous_(current) { current = &discard_slot; }
+    ~TrainingFrame() { current = previous_; }
+    TrainingFrame(const TrainingFrame&) = delete;
+    TrainingFrame& operator=(const TrainingFrame&) = delete;
+};
+
+thread_local int* TrainingFrame::current{};
+
+int __fastcall train_hook(void* building, void*, int type) {
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    return dispatcher.load(std::memory_order_acquire)->train(base, building, type);
+}
+
+void training_discard_hook(safetyhook::Context& context) noexcept {
+    if (auto* slot = TrainingFrame::current)
+        *slot = read<int>(reinterpret_cast<const void*>(context.ebp - 0x18), 0);
+}
+
 template<bool Wall>
 void __fastcall activate_hook(void* building, void*, int transfer, int start_effects, int construction) {
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
@@ -66,10 +91,10 @@ void __fastcall activate_hook(void* building, void*, int transfer, int start_eff
         transfer, start_effects, construction);
 }
 
-int __fastcall check_hook(void* type, void*, int x, int y, int owner, int slot, int* gather_capacity) {
-    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+__declspec(noinline) int __fastcall check_hook(void* type, void*, int x, int y, int owner, int slot, int* gather_capacity) {
+    const auto base = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - 0x24354e;
     return dispatcher.load(std::memory_order_acquire)->check_site(
-        base + 0x236a50, type, x, y, owner, slot, gather_capacity);
+        base + 0x236a50, type, x, y, owner, slot, gather_capacity, base);
 }
 
 void work_hook(safetyhook::Context& context) noexcept {
@@ -106,6 +131,61 @@ BuildingDispatch::~BuildingDispatch() {
     if (attached_) dispatcher.store(nullptr, std::memory_order_release);
 }
 
+void BuildingDispatch::subscribe_training(RONModBaseOnUnitTrainingV1Fn observer) {
+    if (attached_ || !observer) throw std::invalid_argument("Invalid unit training subscription");
+    training_.push_back(observer);
+}
+
+void BuildingDispatch::remove_last_training() noexcept { training_.pop_back(); }
+
+std::array<HookRequest, 2> BuildingDispatch::training_plans() {
+    return {{
+        {"building_unit_training", 0x22f9b0, {0x55,0x8b,0xec,0x6a,0xff}, HookKind::inline_hook,
+         reinterpret_cast<void*>(train_hook), &original_train_, "unit_training", "ronmodbase"},
+        {"discard_unit_after_failed_exit", 0x22ff08, {0x8b,0x0c,0x07,0x51,0xc7,0x04,0x24,0,0,0,0},
+         HookKind::mid_hook, reinterpret_cast<void*>(training_discard_hook), nullptr, "unit_training", "ronmodbase"}
+    }};
+}
+
+int BuildingDispatch::train(std::uintptr_t base, void* building, int type) const {
+    using Train = int(__thiscall*)(void*, int);
+    const auto original = reinterpret_cast<Train>(original_train_);
+    const auto id = identity(building);
+    const auto* building_type = read<const void*>(building, 0x18);
+    RONModBaseUnitTrainingV1 event{sizeof(event), RONMODBASE_UNIT_TRAINING_FAILED, id.owner, id.slot, id.uid,
+        building_type ? read<int>(building_type, 4) : -1, coord(building, 0x10), coord(building, 0x14),
+        type, -1, 0, 0};
+    int discard_slot{-1};
+    {
+        const TrainingFrame frame(discard_slot);
+        event.native_result = original(building, type);
+    }
+    if (event.native_result >= 0) {
+        event.outcome = RONMODBASE_UNIT_TRAINING_CREATED;
+        event.unit_slot = event.native_result;
+    } else if (discard_slot >= 0) {
+        event.outcome = RONMODBASE_UNIT_TRAINING_EXIT_DISCARDED;
+        event.unit_slot = discard_slot;
+    }
+
+    const auto* console = *reinterpret_cast<const void* const*>(base + 0x806210);
+    event.local_player = console && read<int>(console, 0x298) == event.owner;
+    const PreserveThreadState preserve;
+    std::array<char, game_message_capacity> first{};
+    for (const auto observer : training_) {
+        std::array<char, game_message_capacity> message{};
+        try { observer(&event, message.data(), static_cast<std::uint32_t>(message.size())); }
+        catch (...) {
+            runtime_event("unit_training: observer failed");
+            continue;
+        }
+        if (!first.front() && message.front() && strnlen(message.data(), message.size()) < message.size())
+            first = message;
+    }
+    if (event.local_player && first.front()) show_local_game_message(base, first.data());
+    return event.native_result;
+}
+
 void BuildingDispatch::subscribe_completed(RONModBaseOnBuildingCompletedV1Fn completed) {
     if (attached_ || !completed) throw std::invalid_argument("Invalid building completion subscription");
     completed_.push_back(completed);
@@ -116,6 +196,13 @@ void BuildingDispatch::subscribe_check(std::string_view owner, const RONModBaseC
         throw std::invalid_argument("Invalid construction check subscription");
     policies_.push_back({std::string(owner), subscription});
 }
+
+void BuildingDispatch::subscribe_diagnostic(RONModBaseOnConstructionDiagnosticV1Fn observer) {
+    if (attached_ || !observer) throw std::invalid_argument("Invalid construction diagnostic subscription");
+    diagnostics_.push_back(observer);
+}
+
+void BuildingDispatch::remove_last_diagnostic() noexcept { diagnostics_.pop_back(); }
 
 void BuildingDispatch::subscribe_work(std::string_view owner, const RONModBaseConstructionWorkSubscriberV1& subscription) {
     if (attached_ || subscription.size != sizeof(subscription) || (!subscription.choose && !subscription.observe))
@@ -190,11 +277,11 @@ int BuildingDispatch::construction_work(const void* building, const void* worker
 }
 
 int BuildingDispatch::check_site(std::uintptr_t original, void* type, int x, int y, int owner, int slot,
-                                 int* gather_capacity) const {
+                                 int* gather_capacity, std::uintptr_t base) const {
     using NativeCheck = int(__thiscall*)(void*, int, int, int, int, int*);
     const auto native = reinterpret_cast<NativeCheck>(original);
     const auto reason = native(type, x, y, owner, slot, gather_capacity);
-    if (policies_.empty()) return reason;
+    if (policies_.empty() && diagnostics_.empty()) return reason;
     RONModBaseConstructionOutcomeV1 result{sizeof(result),
         {sizeof(result.check), owner, slot, read<std::int32_t>(type, 4), x, y, reason, nullptr}, -1, reason};
     if (reason >= 9 && reason <= 13 && slot >= 0 && !gather_capacity) {
@@ -217,7 +304,43 @@ int BuildingDispatch::check_site(std::uintptr_t original, void* type, int x, int
         try { policy.callbacks.checked(&result); }
         catch (...) { runtime_event("construction_check: plugin observer failed"); }
     }
+    if (base && !diagnostics_.empty() && reason && (reason < 0x27 || reason > 0x2b))
+        report_diagnostic(base, type, result);
     return result.effective_reason;
+}
+
+void BuildingDispatch::report_diagnostic(std::uintptr_t base, const void* type,
+                                         const RONModBaseConstructionOutcomeV1& outcome) const {
+    RONModBaseConstructionDiagnosticV1 event{};
+    event.size = sizeof(event);
+    event.outcome = outcome;
+    event.mountain.range_index = event.mountain.distance = event.mountain.list_entries =
+        event.mountain.first_excluding_owner = -1;
+    const auto console = *reinterpret_cast<const void* const*>(base + 0x806210);
+    const auto& check = outcome.check;
+    event.local_player = console && check.owner >= 0 && read<int>(console, 0x298) == check.owner;
+    if (event.local_player && check.type_index == 0x1a3) {
+        const auto objects = *reinterpret_cast<const void* const*>(base + objects_global);
+        const auto building = at_slot(objects, {check.owner, check.object_slot, 0});
+        const bool same_foundation = is_concrete_building(base, building) &&
+            identity(building).owner == check.owner && identity(building).slot == check.object_slot &&
+            read<const void*>(building, 0x18) == type;
+        const auto* list = same_foundation ? static_cast<const std::byte*>(building) + 0x98 : nullptr;
+        event.mountain = inspect_mountain_site(base, check.coord_x, check.coord_y, check.owner, list);
+    }
+
+    std::array<char, game_message_capacity> first{};
+    for (const auto observer : diagnostics_) {
+        std::array<char, game_message_capacity> message{};
+        try { observer(&event, message.data(), static_cast<std::uint32_t>(message.size())); }
+        catch (...) {
+            runtime_event("construction_check: diagnostic observer failed");
+            continue;
+        }
+        if (!first.front() && message.front() && strnlen(message.data(), message.size()) < message.size())
+            first = message;
+    }
+    if (event.local_player && first.front()) show_local_game_message(base, first.data());
 }
 
 void BuildingDispatch::activate(bool wall, void* building, const void* const* objects, std::uintptr_t caller,

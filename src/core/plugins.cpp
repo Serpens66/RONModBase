@@ -10,6 +10,13 @@
 #include "hooks/context_dispatch.hpp"
 #include "hooks/renderer_module.hpp"
 #include "game/ee2024/territory_budget.hpp"
+#include "game/ee2024/ai_spy_production.hpp"
+#include "game/ee2024/commerce_rate_ceiling.hpp"
+#include "game/ee2024/embark_search.hpp"
+#include "game/ee2024/unit_soft_collision.hpp"
+#include "game/ee2024/boat_collision.hpp"
+#include "game/ee2024/unit_exit_placement.hpp"
+#include "game/ee2024/placement_checks.hpp"
 #include "game/ee2024/territory_border.hpp"
 #include "game/ee2024/border_cache.hpp"
 #include "game/ee2024/border_cleanup.hpp"
@@ -18,14 +25,26 @@
 #include "game/ee2024/border_morph_producers.hpp"
 #include "game/ee2024/random_ranges.hpp"
 #include "game/ee2024/path_search_budget.hpp"
+#include "game/ee2024/caravan_search_budget.hpp"
+#include "game/ee2024/caravan_search_resume.hpp"
+#include "game/ee2024/simulation_work.hpp"
 #include "game/ee2024/path_tree_cache.hpp"
 #include "game/ee2024/minimap_mountains.hpp"
 #include "game/ee2024/minimap_drag.hpp"
 #include "game/ee2024/minimap_projection.hpp"
 #include "game/ee2024/minimap_zoom.hpp"
+#include "game/ee2024/minimap_blip_filter.hpp"
+#include "game/ee2024/minimap_lifecycle.hpp"
+#include "game/ee2024/minimap_selection.hpp"
 #include "game/ee2024/mountain_placement.hpp"
 #include "game/ee2024/mountain_point_indices.hpp"
 #include "game/ee2024/terrain_picking.hpp"
+#include "game/ee2024/terrain_blends.hpp"
+#include "game/ee2024/world_generation.hpp"
+#include "game/ee2024/tree_visuals.hpp"
+#include "game/ee2024/world_ground.hpp"
+#include "game/ee2024/gather_edge_refresh.hpp"
+#include "game/ee2024/smoke_underlay.hpp"
 #include "game/ee2024/terrain_surface.hpp"
 #include "game/ee2024/world_coordinates.hpp"
 #include <RoNFixes/world_coordinates.h>
@@ -35,6 +54,7 @@
 #include "hooks/buildings.hpp"
 #include "hooks/economy.hpp"
 #include "hooks/simulation.hpp"
+#include "hooks/command_packages.hpp"
 #include "hooks/simulation_state.hpp"
 #include "hooks/river_search.hpp"
 #include "fixes/additive_mods/rules.hpp"
@@ -151,16 +171,37 @@ struct NativePlugins::State {
         std::uint32_t workshop_package{};
         bool world_coordinate_capacity{};
         std::uint32_t territory_budget{};
+        std::uint32_t ai_spy_ratio{};
+        std::uint32_t commerce_ceiling{};
+        std::uint32_t embark_radius{};
+        std::uint32_t embark_retry{};
+        std::uint32_t unit_soft_collision{};
+        std::vector<std::uint32_t> boat_collision_types;
+        bool unit_exit_placement{};
         std::uint32_t river_search_budget{};
         bool path_tree_cache{};
         std::uint32_t block_search_budget{};
         std::uint32_t tile_search_budget{};
+        bool path_search_quota{};
+        bool caravan_search_budget{};
+        bool caravan_search_resumes{};
         std::uint32_t integer_random_mapping{};
         bool fast_mountain_placement{};
+        bool coast_any_fertile{};
+        bool world_generator{};
+        std::uint32_t generated_ground{};
+        bool gather_edge_refresh{};
+        std::map<std::string, world_generation::ForestFilter> forest_filters;
+        std::set<std::string> oil_policy_names;
+        std::set<std::string> terrain_neighbor_tilesets;
         bool city_capture_subscribed{};
+        bool city_capture_refusal_subscribed{};
         bool city_capture_policy{};
         bool observes_building_completed{};
         bool construction_subscribed{};
+        bool unit_training_subscribed{};
+        bool construction_diagnostic_subscribed{};
+        std::uint32_t placement_sources{};
         bool construction_policy{};
         bool construction_work_subscribed{};
         bool construction_work_policy{};
@@ -168,6 +209,7 @@ struct NativePlugins::State {
         bool income_policy{};
         bool queue_policy{};
         bool simulation_frame_subscribed{};
+        bool command_packages_subscribed{};
         std::uint32_t simulation_state_version{};
         std::uint32_t simulation_state_length{};
         HMODULE library{};
@@ -196,24 +238,48 @@ struct NativePlugins::State {
     RendererModuleDispatch renderer_modules;
     XmlPathDispatch xml_paths;
     TooltipValues tooltip_values;
+    std::array<Loaded*, 256> replay_command_owners{};
+    std::vector<host_commands::Registration> replay_commands;
     bool xml_path_queued{};
     bool xml_exact_queued{};
     CityCaptureDispatch city_capture;
     bool city_capture_queued{};
     bool city_capture_veto_queued{};
     BuildingDispatch buildings;
+    bool unit_training_queued{};
     bool building_completed_queued{};
     bool construction_check_queued{};
+    std::uint32_t placement_sources{};
+    PlacementChecks placement_checks;
     bool construction_work_queued{};
     EconomyDispatch economy;
     bool income_queued{};
     bool queue_work_queued{};
+    CommandPackageDispatch command_packages;
+    void* command_package_image{};
     SimulationDispatch simulation;
     bool simulation_frame_queued{};
+    std::uint32_t gather_edge_interval{};
+    std::string_view gather_edge_owner;
     SimulationStateDispatch simulation_state;
     bool simulation_state_queued{};
+    bool simulation_budget_support_queued{};
     std::uint32_t world_coordinate_floor{};
     std::uint32_t territory_budget{};
+    std::uint32_t ai_spy_ratio{};
+    std::string_view ai_spy_ratio_owner;
+    std::uint32_t commerce_ceiling{};
+    std::string_view commerce_ceiling_owner;
+    std::uint32_t embark_radius{};
+    std::string_view embark_radius_owner;
+    std::uint32_t embark_retry{};
+    std::string_view embark_retry_owner;
+    void* embark_image{};
+    std::uint32_t unit_soft_collision{};
+    std::string_view unit_soft_collision_owner;
+    std::vector<boat_collision::Rule> boat_collision_rules;
+    std::string_view unit_exit_placement_owner;
+    unit_exit_placement::Placement unit_exit_placement;
     RiverSearch river_search;
     std::uint32_t river_search_budget{};
     std::string_view river_search_owner;
@@ -222,6 +288,14 @@ struct NativePlugins::State {
     bool path_tree_cache_queued{};
     SearchBudgetClaim block_search_budget;
     SearchBudgetClaim tile_search_budget;
+    SearchBudgetClaim quota_search_budget;
+    std::uint32_t quota_grants{};
+    std::optional<path_search_budget::FrameQuota> path_search_quota;
+    std::optional<caravan_search_budget::FrameBudget> caravan_search_budget;
+    std::uint32_t caravan_allowance{};
+    std::uint32_t caravan_minimum{};
+    std::string_view caravan_budget_owner;
+    RONModBaseCaravanSearchResumesClaimV1 caravan_search_resumes{};
     std::uint32_t integer_random_mapping{};
     std::optional<std::uint8_t> territory_border_opacity;
     std::string_view territory_border_owner;
@@ -230,14 +304,38 @@ struct NativePlugins::State {
     bool wide_border_morph{};
     bool wide_border_cache{};
     bool terrain_picking{};
+    bool smoke_underlay_guard{};
+    bool coast_any_fertile{};
     bool rectangular_terrain_surface{};
     bool flat_minimap_mountains{};
     bool minimap_drag_center{};
     bool minimap_zoom_projection{};
+    bool minimap_box_selection{};
+    bool minimap_lifecycle{};
     std::uint32_t minimap_zoom_limit{};
     std::string minimap_zoom_owner;
+    std::uint32_t minimap_blip_budget{};
+    std::string minimap_blip_budget_owner;
+    bool minimap_blip_filter{};
+    minimap_blip_filter::Dispatch minimap_categories;
+    void* minimap_categories_image{};
+    void* minimap_controls_image{};
     bool fast_mountain_placement{};
     TerrainTransitionBudget terrain_transition;
+    world_generation::Dispatch world_generation;
+    Loaded* world_generator_owner{};
+    RONModBaseWorldGeneratorV1 world_generator{};
+    void* world_generator_image{};
+    std::uint32_t generated_ground{};
+    world_generation::ForestFilters forest_filters;
+    bool forest_filter_queued{};
+    std::map<std::wstring, Loaded*, std::less<>> oil_policy_owners;
+    world_generation::OilPolicies oil_policies;
+    terrain_blends::NeighborBlend terrain_neighbor_blend;
+    tree_visuals::Dispatch tree_visuals;
+    std::map<std::wstring, Loaded*, std::less<>> tree_visual_owners;
+    void* tree_visual_image{};
+    void* terrain_neighbor_blend_image{};
     MountainPointIndices mountain_points;
     void* wide_mountain_point_image{};
     std::optional<std::uint32_t> terrain_transition_limit;
@@ -450,6 +548,16 @@ struct NativePlugins::State {
         }
     }
 
+    void report_fixed_search_budgets(RONModBasePathSearchBudgetClaimV1& claim) const {
+        claim = {};
+        claim.block_multiplier = block_search_budget.multiplier;
+        claim.tile_multiplier = tile_search_budget.multiplier;
+        if (block_search_budget.multiplier)
+            block_search_budget.owner.copy(claim.block_owner, sizeof(claim.block_owner) - 1);
+        if (tile_search_budget.multiplier)
+            tile_search_budget.owner.copy(claim.tile_owner, sizeof(claim.tile_owner) - 1);
+    }
+
     void update_network_inventory(const FeatureSnapshot* installed = nullptr) {
         for (auto& entry : plugins) {
             auto& plugin = *entry;
@@ -481,6 +589,25 @@ struct NativePlugins::State {
             if (plugin.territory_budget)
                 plugin.configuration.append("engine:territory_update_budget=" +
                     std::to_string(plugin.territory_budget) + "\n");
+            if (plugin.embark_radius)
+                plugin.configuration.append("engine:embark_search_radius=" + std::to_string(plugin.embark_radius) + "\n");
+            if (plugin.embark_retry)
+                plugin.configuration.append("engine:embark_retry_frames=" + std::to_string(plugin.embark_retry) + "\n");
+            if (plugin.unit_soft_collision)
+                plugin.configuration.append("engine:unit_soft_collision=" + std::to_string(plugin.unit_soft_collision) + "\n");
+            for (std::size_t index = 0; index < boat_collision_rules.size(); ++index) {
+                const auto& rule = boat_collision_rules[index];
+                if (std::ranges::contains(plugin.boat_collision_types, rule.type))
+                    plugin.configuration.append(std::format("engine:boat_collision_rule=v1/{}/{}/{}\n",
+                                                             index, rule.type, rule.behavior));
+            }
+            if (plugin.unit_exit_placement)
+                plugin.configuration.append("engine:unit_exit_placement_v1=" +
+                    std::to_string(unit_exit_placement.radius) + "\n");
+            if (plugin.commerce_ceiling)
+                plugin.configuration.append("engine:commerce_rate_ceiling=" + std::to_string(plugin.commerce_ceiling) + "\n");
+            if (plugin.ai_spy_ratio)
+                plugin.configuration.append("engine:ai_spy_production_ratio=" + std::to_string(plugin.ai_spy_ratio) + "\n");
             if (plugin.river_search_budget)
                 plugin.configuration.append("engine:river_search_budget=" +
                     std::to_string(plugin.river_search_budget) + "\n");
@@ -489,10 +616,53 @@ struct NativePlugins::State {
                 plugin.configuration.append("engine:block_search_budget=" + std::to_string(plugin.block_search_budget) + "\n");
             if (plugin.tile_search_budget)
                 plugin.configuration.append("engine:tile_search_budget=" + std::to_string(plugin.tile_search_budget) + "\n");
+            if (plugin.path_search_quota)
+                plugin.configuration.append("engine:path_search_quota=v1/" +
+                    std::to_string(quota_search_budget.multiplier) + "/" + std::to_string(quota_grants) + "\n");
+            if (plugin.caravan_search_budget)
+                plugin.configuration.append("engine:caravan_search_budget=v1/" +
+                    std::to_string(caravan_allowance) + "/" + std::to_string(caravan_minimum) + "\n");
+            if (plugin.caravan_search_resumes)
+                plugin.configuration.append("engine:caravan_search_resumes=v1/" +
+                    std::to_string(caravan_search_resumes.attempts_per_frame) + "/" +
+                    std::to_string(caravan_search_resumes.tracked_searches) + "/" +
+                    std::to_string(caravan_search_resumes.idle_frames) + "\n");
             if (plugin.integer_random_mapping)
                 plugin.configuration.append("engine:integer_random_mapping=" +
                     std::to_string(plugin.integer_random_mapping) + "\n");
             if (plugin.fast_mountain_placement) plugin.configuration.append("engine:fast_mountain_placement\n");
+            if (plugin.coast_any_fertile) plugin.configuration.append("engine:terrain_blend=coast_any_fertile\n");
+            if (plugin.world_generator) plugin.configuration.append("engine:world_generator=new_world/v1\n");
+            if (plugin.gather_edge_refresh)
+                plugin.configuration.append("engine:gather_edge_refresh=v1/" + std::to_string(gather_edge_interval) + "\n");
+            if (plugin.generated_ground & RONMODBASE_GENERATED_GROUND_COAST)
+                plugin.configuration.append("engine:generated_coast_ground\n");
+            if (plugin.generated_ground & RONMODBASE_GENERATED_GROUND_RIVER)
+                plugin.configuration.append("engine:generated_river_ground\n");
+            if (plugin.generated_ground & RONMODBASE_GENERATED_GROUND_PRESERVE_BEACH)
+                plugin.configuration.append("engine:preserve_generated_beach\n");
+            if (plugin.generated_ground & RONMODBASE_GENERATED_GROUND_PRESERVE_FOOTPRINT)
+                plugin.configuration.append("engine:preserve_generated_footprint\n");
+            if (plugin.generated_ground & RONMODBASE_GENERATED_GROUND_PERSIST)
+                plugin.configuration.append("engine:generated_ground_checkpoint=v1\n");
+            if (plugin.generated_ground & RONMODBASE_GENERATED_GROUND_CLEAR_HIDDEN_TREES)
+                plugin.configuration.append("engine:generated_hidden_tree_cleanup\n");
+            if (plugin.generated_ground & RONMODBASE_GENERATED_GROUND_CLEAR_ORPHANED_FOREST_BLOCKS)
+                plugin.configuration.append("engine:generated_orphaned_forest_cleanup\n");
+            for (const auto& [tileset, filter] : plugin.forest_filters) {
+                for (std::size_t subtype = 0; subtype < filter.size() * 8; ++subtype)
+                    if (filter[subtype >> 3] & (1u << (subtype & 7)))
+                        plugin.configuration.append("engine:generated_forest_exclude=" + std::to_string(subtype) +
+                                                    "/" + tileset + "\n");
+            }
+            for (const auto& tileset : plugin.oil_policy_names)
+                plugin.configuration.append("engine:generated_oil_policy=v1/" + tileset + "\n");
+            for (const auto& tileset : plugin.terrain_neighbor_tilesets)
+                plugin.configuration.append("engine:terrain_neighbor_blend=" + tileset + "\n");
+            for (const auto& command : replay_commands)
+                if (replay_command_owners[command.kind] == &plugin)
+                    plugin.configuration.append("replay-command:" + std::to_string(command.kind) + "/" +
+                        std::to_string(command.version) + "\n");
             plugin.networked = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED ||
                 !plugin.configuration.empty();
         }
@@ -511,13 +681,17 @@ struct NativePlugins::State {
                 plugin->configuration.append("load-order:" + std::to_string(++rank) + "\n");
     }
 
+    static RoNFixesNetworkedPluginV1 gameplay_plugin(const Loaded& plugin) noexcept {
+        return {plugin.descriptor->id, plugin.descriptor->version, plugin.path.c_str(), plugin.configuration.c_str()};
+    }
+
     static std::uint32_t __stdcall networked_plugin(void* context, std::uint32_t index,
                                                     RoNFixesNetworkedPluginV1* entry) noexcept {
         if (!entry) return 0;
         for (const auto& plugin : static_cast<Loaded*>(context)->owner.plugins) {
             if (!plugin->networked) continue;
             if (index-- != 0) continue;
-            *entry = {plugin->descriptor->id, plugin->descriptor->version, plugin->path.c_str(), plugin->configuration.c_str()};
+            *entry = gameplay_plugin(*plugin);
             return 1;
         }
         return 0;
@@ -550,6 +724,47 @@ void NativePlugins::queue(void* image, HookRequest hook) {
 
 bool NativePlugins::preparing_plugin() const noexcept {
     return std::ranges::any_of(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+}
+
+std::uint32_t NativePlugins::register_replay_command(void* image, replay_playback::CurrentSession session,
+                                                      const RONModBaseReplayCommandV1* command,
+                                                      RONModBaseReplayCommandConflictV1* conflict) {
+    if (!command || command->size != sizeof(*command) || !command->kind || command->kind > UINT8_MAX ||
+        !command->version || command->version > UINT8_MAX || !command->validate || !command->execute)
+        return RONMODBASE_REPLAY_COMMAND_INVALID_ARGUMENT;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    auto& owner = state_->replay_command_owners[command->kind];
+    auto& commands = state_->replay_commands;
+    if (owner && (owner != current->get() || std::ranges::any_of(commands, [&](const auto& entry) {
+            return entry.kind == command->kind && entry.version == command->version;
+        }))) {
+        if (conflict) owner->id.copy(conflict->owner, sizeof(conflict->owner) - 1);
+        return RONMODBASE_REPLAY_COMMAND_CONFLICT;
+    }
+    const bool first = commands.empty();
+    commands.reserve(commands.size() + 1);
+    if (first) {
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        auto plans = replay_playback::plans(base, session, {});
+        auto decoder = host_commands::plans(base, {});
+        std::ranges::move(decoder, std::back_inserter(plans));
+        RONModBaseHookConflictV1 blocked{};
+        const auto result = try_queue_shared_group(image, plans, &blocked);
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            if (result != RONMODBASE_HOOK_GROUP_CONFLICT) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+            if (conflict) std::string_view(blocked.owner.owner).copy(conflict->owner, sizeof(conflict->owner) - 1);
+            return RONMODBASE_REPLAY_COMMAND_CONFLICT;
+        }
+    }
+    commands.push_back({static_cast<std::uint8_t>(command->kind), static_cast<std::uint8_t>(command->version),
+                        nullptr, nullptr, *command});
+    owner = current->get();
+    return RONMODBASE_REPLAY_COMMAND_OK;
+}
+
+std::span<const host_commands::Registration> NativePlugins::replay_commands() const noexcept {
+    return state_->replay_commands;
 }
 
 std::uint32_t NativePlugins::register_tooltip_value(const RONModBaseTooltipValueRegistrationV1* registration,
@@ -592,6 +807,252 @@ std::uint32_t NativePlugins::request_world_coordinate_capacity(void* image, std:
     }
     floor = std::max(floor, minimum_entries_per_side);
     (*current)->world_coordinate_capacity = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_embark_search_radius(void* image, std::uint32_t cells,
+    RONModBaseEmbarkSearchRadiusClaimV1* claim) {
+    if (!cells || cells > embark_search::max_radius_cells) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& effective = state_->embark_radius;
+    if (!effective) {
+        if (!state_->embark_image) {
+            auto plans = embark_search::plans();
+            const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+            if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+            state_->embark_image = image;
+        }
+        effective = cells;
+        state_->embark_radius_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->minimum_path_cells = effective;
+        state_->embark_radius_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != cells) {
+        try { runtime_event(std::format("{} requested embark search radius {}; {} owns radius {}",
+                                        (*current)->id, cells, state_->embark_radius_owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->embark_radius = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_embark_retry(void* image, std::uint32_t frames,
+    RONModBaseEmbarkRetryClaimV1* claim) {
+    if (!frames || frames > embark_search::max_retry_frames) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& effective = state_->embark_retry;
+    if (!effective) {
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        std::vector<HookRequest> plans;
+        const auto append = [&](auto group) {
+            for (auto& plan : group) plans.push_back(std::move(plan));
+        };
+        if (!state_->embark_image) append(embark_search::plans());
+        append(object_lifetimes::plans());
+        append(object_lifetimes::world_start_plans(base));
+        if (!state_->simulation_state_queued) append(state_->simulation_state.plans(base));
+
+        state_->simulation_state.subscribe(embark_search::retry_state_id, embark_search::retry_state);
+        std::uint32_t result{};
+        try { result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr); }
+        catch (...) {
+            state_->simulation_state.remove_last();
+            throw;
+        }
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            state_->simulation_state.remove_last();
+            return result;
+        }
+        state_->simulation_state.enable_object_lifetimes(object_lifetimes::live_state(),
+            SimulationStateDispatch::LifetimeCheckpoints::optional);
+        state_->simulation_state_queued = true;
+        state_->embark_image = image;
+        effective = frames;
+        state_->embark_retry_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->retry_frames = effective;
+        state_->embark_retry_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != frames) {
+        try { runtime_event(std::format("{} requested embark retry {}; {} owns {} frames",
+                                        (*current)->id, frames, state_->embark_retry_owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->embark_retry = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_unit_exit_placement(void* image, std::uint32_t radius,
+    RONModBaseUnitExitPlacementClaimV1* claim) {
+    if (radius > unit_exit_placement::max_radius) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& effective = state_->unit_exit_placement;
+    auto& owner = state_->unit_exit_placement_owner;
+    if (!effective.image) {
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        auto plans = unit_exit_placement::plans(base, radius != 0);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = {base, static_cast<int>(radius)};
+        owner = (*current)->id;
+    }
+    if (claim) {
+        claim->radius_path_cells = static_cast<std::uint32_t>(effective.radius);
+        owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective.radius != static_cast<int>(radius)) {
+        try { runtime_event(std::format("{} requested unit exit radius {}; {} owns radius {}",
+                                        (*current)->id, radius, owner, effective.radius)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->unit_exit_placement = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_boat_collision_rule(void* image, std::uint32_t type,
+    std::uint32_t behavior, RONModBaseBoatCollisionClaimV1* claim) {
+    if (type > UINT16_MAX || (behavior != RONMODBASE_BOAT_COLLISION_NATIVE && behavior != RONMODBASE_BOAT_COLLISION_SKIP))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& plugin = **current;
+    auto& rules = state_->boat_collision_rules;
+    const auto effective = std::ranges::find(rules, type, &boat_collision::Rule::type);
+    if (effective != rules.end()) {
+        const auto owner = effective->owner;
+        if (claim) {
+            claim->type = type;
+            claim->behavior = effective->behavior;
+            owner.copy(claim->owner, sizeof(claim->owner) - 1);
+        }
+        if (effective->behavior != behavior) {
+            try { runtime_event(std::format("{} requested boat collision rule {} for {}; {} owns behavior {}",
+                plugin.id, behavior, type, owner, effective->behavior)); }
+            catch (...) {}
+            return RONMODBASE_HOOK_GROUP_CONFLICT;
+        }
+    } else {
+        plugin.boat_collision_types.reserve(plugin.boat_collision_types.size() + 1);
+        rules.reserve(rules.size() + 1);
+        if (rules.empty()) {
+            auto plans = boat_collision::plans(reinterpret_cast<std::uintptr_t>(image));
+            const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+            if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        }
+        rules.push_back({type, behavior, plugin.id});
+        if (claim) {
+            claim->type = type;
+            claim->behavior = behavior;
+            plugin.id.copy(claim->owner, sizeof(claim->owner) - 1);
+        }
+    }
+    if (!std::ranges::contains(plugin.boat_collision_types, type)) plugin.boat_collision_types.push_back(type);
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_unit_soft_collision(void* image, std::uint32_t relationship,
+    RONModBaseUnitSoftCollisionClaimV1* claim) {
+    if (relationship != RONMODBASE_UNIT_SOFT_COLLISION_SAME_GROUP &&
+        relationship != RONMODBASE_UNIT_SOFT_COLLISION_SAME_OWNER)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& effective = state_->unit_soft_collision;
+    if (!effective) {
+        auto plans = unit_soft_collision::plans(relationship);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = relationship;
+        state_->unit_soft_collision_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->relationship = effective;
+        state_->unit_soft_collision_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != relationship) {
+        try { runtime_event(std::format("{} requested unit soft collision {}; {} owns relationship {}",
+                                        (*current)->id, relationship, state_->unit_soft_collision_owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->unit_soft_collision = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_commerce_rate_ceiling(void* image, std::uint32_t ceiling,
+    RONModBaseCommerceRateCeilingClaimV1* claim) {
+    if (!ceiling || ceiling > commerce_rate_ceiling::maximum) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& effective = state_->commerce_ceiling;
+    if (!effective) {
+        auto plans = commerce_rate_ceiling::plans(ceiling);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = ceiling;
+        state_->commerce_ceiling_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->ceiling = effective;
+        state_->commerce_ceiling_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != ceiling) {
+        try { runtime_event(std::format("{} requested commerce rate ceiling {}; {} owns ceiling {}",
+                                        (*current)->id, ceiling, state_->commerce_ceiling_owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->commerce_ceiling = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_ai_spy_production_ratio(void* image, std::uint32_t combat_per_spy,
+    RONModBaseAiSpyProductionRatioClaimV1* claim) {
+    if (!combat_per_spy || combat_per_spy > ai_spy_production::max_ratio) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& ratio = state_->ai_spy_ratio;
+    if (!ratio) {
+        auto plans = ai_spy_production::plans(combat_per_spy);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        ratio = combat_per_spy;
+        state_->ai_spy_ratio_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->combat_per_spy = ratio;
+        state_->ai_spy_ratio_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (ratio != combat_per_spy) {
+        try { runtime_event(std::format("{} requested AI spy ratio {}; {} owns ratio {}",
+                                        (*current)->id, combat_per_spy, state_->ai_spy_ratio_owner, ratio)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->ai_spy_ratio = ratio;
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
@@ -686,12 +1147,18 @@ std::uint32_t NativePlugins::request_path_search_budget(void* image, std::uint32
     auto& tile_claim = state_->tile_search_budget;
     const auto report = [&] {
         if (!claim) return;
-        *claim = {};
-        claim->block_multiplier = block_claim.multiplier;
-        claim->tile_multiplier = tile_claim.multiplier;
-        if (block_claim.multiplier) block_claim.owner.copy(claim->block_owner, sizeof(claim->block_owner) - 1);
-        if (tile_claim.multiplier) tile_claim.owner.copy(claim->tile_owner, sizeof(claim->tile_owner) - 1);
+        state_->report_fixed_search_budgets(*claim);
     };
+    if (state_->path_search_quota) {
+        report();
+        const auto plans = path_search_budget::plans(reinterpret_cast<std::uintptr_t>(image));
+        auto request = plans.front();
+        request.owner = (*current)->id;
+        const HookRange range{"", request.rva, static_cast<std::uint32_t>(request.expected.size()),
+                              request.name, "path_search_quota", std::string(state_->quota_search_budget.owner), request.kind, 0};
+        return State::report_conflict(state_->image_for(image), range, request, 0,
+            claim ? &claim->hook_conflict : nullptr, RONMODBASE_HOOK_PLANNED);
+    }
     const bool block_conflict = block && block_claim.multiplier && block_claim.multiplier != block;
     const bool tile_conflict = tile && tile_claim.multiplier && tile_claim.multiplier != tile;
     if (block_conflict || tile_conflict) {
@@ -726,6 +1193,116 @@ std::uint32_t NativePlugins::request_path_search_budget(void* image, std::uint32
         plugin.tile_search_budget = tile;
     }
     report();
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_path_search_quota(void* image, std::uint32_t multiplier, std::uint32_t grants,
+                                                       RONModBasePathSearchQuotaClaimV1* claim) {
+    if (multiplier <= RONMODBASE_PATH_SEARCH_STOCK_MULTIPLIER ||
+        multiplier > RONMODBASE_PATH_SEARCH_MAX_MULTIPLIER || !grants)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    const auto report = [&] {
+        if (!claim) return;
+        *claim = {};
+        claim->increased_multiplier = state_->quota_search_budget.multiplier;
+        claim->grants_per_frame = state_->quota_grants;
+        if (state_->path_search_quota) state_->quota_search_budget.owner.copy(claim->owner, sizeof(claim->owner) - 1);
+        state_->report_fixed_search_budgets(claim->fixed);
+    };
+    const auto policy_conflict = [&](std::string_view owner) {
+        report();
+        try { runtime_event(std::format("{} requested path search quota {}/{}; {} already owns a path budget",
+                                      (*current)->id, multiplier, grants, owner)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    };
+    if (state_->block_search_budget.multiplier) return policy_conflict(state_->block_search_budget.owner);
+    if (state_->tile_search_budget.multiplier) return policy_conflict(state_->tile_search_budget.owner);
+    if (state_->path_search_quota) {
+        if (state_->quota_search_budget.multiplier != multiplier || state_->quota_grants != grants)
+            return policy_conflict(state_->quota_search_budget.owner);
+    } else {
+        auto plans = path_search_budget::plans(reinterpret_cast<std::uintptr_t>(image));
+        report();
+        const auto result = try_queue_simulation_budget(image, plans, path_search_budget::quota_state_id,
+            path_search_budget::quota_state, claim ? &claim->fixed.hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->quota_search_budget = {multiplier, (*current)->id};
+        state_->quota_grants = grants;
+        state_->path_search_quota.emplace(grants, simulation_work::admitted_frame);
+    }
+    (*current)->path_search_quota = true;
+    report();
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_caravan_search_resumes(void* image, std::uint32_t attempts,
+    std::uint32_t capacity, std::uint32_t idle, RONModBaseCaravanSearchResumesClaimV1* claim) {
+    if (!attempts || capacity > caravan_search_resume::max_tracked_searches || (!capacity && idle))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& effective = state_->caravan_search_resumes;
+    if (!effective.attempts_per_frame) {
+        auto plans = caravan_search_resume::plans(reinterpret_cast<std::uintptr_t>(image));
+        // Tracking alone needs to observe the native search cleanup.
+        const auto group = capacity ? std::span<HookRequest>(plans) : std::span<HookRequest>(plans).first(1);
+        const auto result = try_queue_simulation_budget(image, group, caravan_search_resume::state_id,
+            caravan_search_resume::save_state, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective.attempts_per_frame = attempts;
+        effective.tracked_searches = capacity;
+        effective.idle_frames = idle;
+        (*current)->id.copy(effective.owner, sizeof(effective.owner) - 1);
+    }
+    if (claim) *claim = effective;
+    if (attempts != effective.attempts_per_frame || capacity != effective.tracked_searches || idle != effective.idle_frames) {
+        try { runtime_event(std::format("{} requested caravan resume limits {}/{}/{}; {} owns {}/{}/{}",
+            (*current)->id, attempts, capacity, idle, effective.owner, effective.attempts_per_frame,
+            effective.tracked_searches, effective.idle_frames)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->caravan_search_resumes = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_caravan_search_budget(void* image, std::uint32_t allowance,
+    std::uint32_t minimum, RONModBaseCaravanSearchBudgetClaimV1* claim) {
+    if (!minimum || minimum > caravan_search_budget::native_limit || minimum > allowance)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    if (!state_->caravan_search_budget) {
+        auto plans = caravan_search_budget::plans(reinterpret_cast<std::uintptr_t>(image));
+        const auto result = try_queue_simulation_budget(image, plans, caravan_search_budget::state_id,
+            caravan_search_budget::save_state, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->caravan_search_budget.emplace(allowance, minimum);
+        state_->caravan_allowance = allowance;
+        state_->caravan_minimum = minimum;
+        state_->caravan_budget_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->allowance_per_frame = state_->caravan_allowance;
+        claim->minimum_slice = state_->caravan_minimum;
+        state_->caravan_budget_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (allowance != state_->caravan_allowance || minimum != state_->caravan_minimum) {
+        try { runtime_event(std::format("{} requested caravan search budget {}/{}; {} owns {}/{}",
+            (*current)->id, allowance, minimum, state_->caravan_budget_owner, state_->caravan_allowance,
+            state_->caravan_minimum)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->caravan_search_budget = true;
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
@@ -858,13 +1435,19 @@ std::uint32_t NativePlugins::request_minimap_zoom(void* image, std::uint32_t max
         auto zoom_plans = minimap_zoom::plans(base, maximum_zoom);
         std::vector<HookRequest> plans;
         plans.reserve(zoom_plans.size() + 2);
-        for (auto& plan : zoom_plans) plans.push_back(std::move(plan));
+        for (auto& plan : zoom_plans) {
+            if (state_->minimap_lifecycle && plan.rva == minimap_lifecycle::init_rva) continue;
+            if (state_->minimap_blip_filter && plan.rva == minimap_zoom::blip_rva) continue;
+            plans.push_back(std::move(plan));
+        }
         if (!state_->minimap_zoom_projection) {
             for (auto& plan : minimap_projection::plans(base)) plans.push_back(std::move(plan));
         }
         const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
         if (result != RONMODBASE_HOOK_GROUP_OK) return result;
         state_->minimap_zoom_projection = true;
+        state_->minimap_lifecycle = true;
+        state_->minimap_blip_filter = true;
         state_->minimap_zoom_limit = maximum_zoom;
         state_->minimap_zoom_owner = std::move(owner);
     }
@@ -873,6 +1456,117 @@ std::uint32_t NativePlugins::request_minimap_zoom(void* image, std::uint32_t max
         state_->minimap_zoom_owner.copy(claim->owner, sizeof(claim->owner) - 1);
     }
     return state_->minimap_zoom_limit == maximum_zoom ? RONMODBASE_HOOK_GROUP_OK : RONMODBASE_HOOK_GROUP_CONFLICT;
+}
+
+std::uint32_t NativePlugins::register_minimap_control(void* image, const RONModBaseMinimapControlV1* control,
+    RONModBaseHookConflictV1* conflict) {
+    if (!control || control->size != sizeof(*control) || !control->click || !control->name ||
+        !control->name_length || control->name_length > 63) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const std::wstring_view name(control->name, control->name_length);
+    if (std::ranges::any_of(name, [](wchar_t ch) { return ch < 0x20; })) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& dispatch = state_->minimap_categories;
+    if (const auto* owner = dispatch.button_owner(name)) {
+        if (conflict) {
+            *conflict = {};
+            owner->copy(conflict->owner.owner, sizeof(conflict->owner.owner) - 1);
+        }
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+
+    std::vector<HookRequest> plans;
+    if (!state_->minimap_controls_image) {
+        auto buttons = minimap_blip_filter::Dispatch::button_plans(reinterpret_cast<std::uintptr_t>(image));
+        for (auto& plan : buttons) plans.push_back(std::move(plan));
+    }
+    if (control->hide && !state_->minimap_categories_image) {
+        auto categories = minimap_blip_filter::Dispatch::plans();
+        for (auto& plan : categories) plans.push_back(std::move(plan));
+    }
+
+    dispatch.add_button(name, *control, (*current)->id);
+    bool added_filter{};
+    try {
+        if (control->hide) {
+            dispatch.add({sizeof(RONModBaseMinimapBlipFilterV1), control->context, control->hide});
+            added_filter = true;
+        }
+        const auto result = plans.empty() ? RONMODBASE_HOOK_GROUP_OK : try_queue_shared_group(image, plans, conflict);
+        if (result == RONMODBASE_HOOK_GROUP_OK) {
+            state_->minimap_controls_image = image;
+            if (added_filter) state_->minimap_categories_image = image;
+            return result;
+        }
+        if (added_filter) dispatch.remove_last();
+        dispatch.remove_button(name);
+        return result;
+    } catch (...) {
+        if (added_filter) dispatch.remove_last();
+        dispatch.remove_button(name);
+        throw;
+    }
+}
+
+std::uint32_t NativePlugins::register_minimap_blip_filter(void* image, const RONModBaseMinimapBlipFilterV1* filter,
+    RONModBaseHookConflictV1* conflict) {
+    if (!filter || filter->size != sizeof(*filter) || !filter->hide) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    state_->minimap_categories.add(*filter);
+    if (state_->minimap_categories_image) return RONMODBASE_HOOK_GROUP_OK;
+    try {
+        auto plans = minimap_blip_filter::Dispatch::plans();
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result == RONMODBASE_HOOK_GROUP_OK) state_->minimap_categories_image = image;
+        else state_->minimap_categories.remove_last();
+        return result;
+    } catch (...) {
+        state_->minimap_categories.remove_last();
+        throw;
+    }
+}
+
+std::uint32_t NativePlugins::request_minimap_blip_budget(void* image, std::uint32_t vertices,
+    RONModBaseMinimapBlipBudgetClaimV1* claim) {
+    if (vertices < 8 || vertices > 48000 || vertices % 4) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+    if (!state_->minimap_blip_budget) {
+        std::string owner = (*current)->id;
+        auto scan = minimap_zoom::raised_blip_scan_plans();
+        std::vector<HookRequest> plans;
+        plans.reserve(scan.size() + 1);
+        for (auto& plan : scan) plans.push_back(std::move(plan));
+        if (!state_->minimap_blip_filter) plans.push_back(minimap_zoom::blip_plan());
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->minimap_blip_budget = vertices;
+        state_->minimap_blip_budget_owner = std::move(owner);
+        state_->minimap_blip_filter = true;
+        minimap_zoom::set_blip_budget(reinterpret_cast<std::uintptr_t>(image), vertices);
+    }
+    if (claim) {
+        claim->vertices_per_layer = state_->minimap_blip_budget;
+        state_->minimap_blip_budget_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    return state_->minimap_blip_budget == vertices ? RONMODBASE_HOOK_GROUP_OK : RONMODBASE_HOOK_GROUP_CONFLICT;
+}
+
+std::uint32_t NativePlugins::request_minimap_box_selection(void* image, RONModBaseHookConflictV1* conflict) {
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->minimap_box_selection) return RONMODBASE_HOOK_GROUP_OK;
+    auto gesture_plans = minimap_selection::plans(reinterpret_cast<std::uintptr_t>(image));
+    std::vector<HookRequest> plans;
+    plans.reserve(gesture_plans.size() + 1);
+    for (auto& plan : gesture_plans) plans.push_back(std::move(plan));
+    if (!state_->minimap_lifecycle) plans.push_back(minimap_lifecycle::init_plan());
+    const auto result = try_queue_shared_group(image, plans, conflict);
+    if (result == RONMODBASE_HOOK_GROUP_OK) {
+        state_->minimap_lifecycle = true;
+        state_->minimap_box_selection = true;
+    }
+    return result;
 }
 
 std::uint32_t NativePlugins::request_minimap_zoom_projection(void* image, RONModBaseHookConflictV1* conflict) {
@@ -940,6 +1634,259 @@ std::uint32_t NativePlugins::request_rectangular_terrain_surface(void* image, RO
     return result;
 }
 
+std::uint32_t NativePlugins::register_world_generator(void* image, const RONModBaseWorldGeneratorV1* generator,
+                                                       RONModBaseHookConflictV1* conflict) {
+    if (!generator || generator->size != sizeof(*generator) || !generator->generate)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    if (const auto* owner = state_->world_generator_owner) {
+        if (conflict) {
+            *conflict = {};
+            owner->id.copy(conflict->owner.owner, sizeof(conflict->owner.owner) - 1);
+        }
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    auto plans = state_->world_generation.plans(reinterpret_cast<std::uintptr_t>(image));
+    const auto result = try_queue_shared_group(image, plans, conflict);
+    if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+    state_->world_generator_owner = current->get();
+    state_->world_generator_image = image;
+    state_->world_generator = *generator;
+    (*current)->world_generator = true;
+    return result;
+}
+
+std::uint32_t NativePlugins::request_gather_edge_refresh(void* image, std::uint32_t interval,
+    RONModBaseGatherEdgeRefreshClaimV1* claim) {
+    if (!interval) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    if (!state_->gather_edge_interval) {
+        std::vector<HookRequest> plans{gather_edge_refresh::plan()};
+        if (!state_->simulation_frame_queued) plans.push_back(SimulationDispatch::plan());
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->simulation_frame_queued = true;
+        state_->gather_edge_interval = interval;
+        state_->gather_edge_owner = (*current)->id;
+        state_->simulation.enable_gather_edge_refresh(interval);
+    }
+    if (claim) {
+        claim->interval_frames = state_->gather_edge_interval;
+        state_->gather_edge_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (interval != state_->gather_edge_interval) {
+        try { runtime_event(std::format("{} requested gather-edge refresh every {} frames; {} owns {} frames",
+             (*current)->id, interval, state_->gather_edge_owner, state_->gather_edge_interval)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->gather_edge_refresh = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_generated_ground(void* image, std::uint32_t rule,
+                                                      RONModBaseHookConflictV1* conflict) {
+    constexpr std::array single_sites{world_ground::river_plan, world_ground::beach_plan, world_ground::footprint_plan,
+                                      world_generation::hidden_tree_cleanup_plan};
+    constexpr std::array single_rules{RONMODBASE_GENERATED_GROUND_RIVER, RONMODBASE_GENERATED_GROUND_PRESERVE_BEACH,
+                                      RONMODBASE_GENERATED_GROUND_PRESERVE_FOOTPRINT,
+                                      RONMODBASE_GENERATED_GROUND_CLEAR_HIDDEN_TREES};
+    const auto single = std::ranges::find(single_rules, rule);
+    if (rule != RONMODBASE_GENERATED_GROUND_COAST && rule != RONMODBASE_GENERATED_GROUND_PERSIST &&
+        rule != RONMODBASE_GENERATED_GROUND_CLEAR_ORPHANED_FOREST_BLOCKS && single == single_rules.end())
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    if (!(state_->generated_ground & rule)) {
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        const auto queue = [&](auto plans) { return try_queue_shared_group(image, plans, conflict); };
+        if (rule == RONMODBASE_GENERATED_GROUND_PERSIST) {
+            if (!state_->simulation_state_queued) {
+                const auto result = queue(state_->simulation_state.plans(base));
+                if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+                state_->simulation_state_queued = true;
+            }
+            state_->simulation_state.enable_ground_checkpoint(base);
+        } else {
+            const auto result = rule == RONMODBASE_GENERATED_GROUND_COAST ? queue(world_ground::coast_plans(base))
+                : rule == RONMODBASE_GENERATED_GROUND_CLEAR_ORPHANED_FOREST_BLOCKS ? queue(world_generation::orphaned_forest_plans())
+                : queue(std::array{single_sites[single - single_rules.begin()](base)});
+            if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        }
+        state_->generated_ground |= rule;
+    }
+    (*current)->generated_ground |= rule;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::register_generated_oil_policy(std::wstring_view name,
+    const RONModBaseGeneratedOilPolicyV1* policy, RONModBaseHookConflictV1* conflict) {
+    if (!policy || policy->size != sizeof(*policy) || !policy->choose || name.empty() || name.size() > 63 ||
+        std::ranges::any_of(name, [](wchar_t ch) { return ch < 0x20; }))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    const auto existing = state_->oil_policy_owners.find(name);
+    if (existing != state_->oil_policy_owners.end()) {
+        if (conflict) {
+            *conflict = {};
+            existing->second->id.copy(conflict->owner.owner, sizeof(conflict->owner.owner) - 1);
+        }
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    const auto encoded = utf8(name);
+    if (encoded.empty()) return RONMODBASE_HOOK_GROUP_REFUSED;
+
+    const auto [owner, inserted] = state_->oil_policy_owners.emplace(name, current->get());
+    try {
+        const auto [entry, added] = state_->oil_policies.emplace(name, *policy);
+        try {
+            (*current)->oil_policy_names.insert(encoded);
+        } catch (...) {
+            state_->oil_policies.erase(entry);
+            throw;
+        }
+    } catch (...) {
+        state_->oil_policy_owners.erase(owner);
+        throw;
+    }
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_generated_forest_filter(void* image, std::wstring_view name,
+    const std::uint8_t* mask, std::uint32_t bytes, RONModBaseHookConflictV1* conflict) {
+    if (name.empty() || name.size() > 63 || std::ranges::any_of(name, [](wchar_t ch) { return ch < 0x20; }) ||
+        !mask || bytes != RONMODBASE_FOREST_FILTER_BYTES ||
+        std::ranges::none_of(std::span(mask, bytes), [](auto byte) { return byte != 0; }))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    const auto encoded = utf8(name);
+    if (encoded.empty()) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!state_->forest_filter_queued) {
+        std::array plans{world_generation::forest_filter_plan(reinterpret_cast<std::uintptr_t>(image))};
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->forest_filter_queued = true;
+    }
+    auto& combined = state_->forest_filters[std::wstring(name)];
+    auto& requested = (*current)->forest_filters[encoded];
+    for (std::size_t i = 0; i < combined.size(); ++i) {
+        combined[i] |= mask[i];
+        requested[i] |= mask[i];
+    }
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_terrain_blend_rule(void* image, std::uint32_t rule,
+                                                       RONModBaseHookConflictV1* conflict) {
+    if (rule != RONMODBASE_TERRAIN_BLEND_COAST_ANY_FERTILE) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!state_->coast_any_fertile) {
+        auto plans = terrain_blends::coast_any_fertile_plans();
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->coast_any_fertile = true;
+    }
+    (*current)->coast_any_fertile = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::register_tree_variants(void* image, std::wstring_view name,
+    const RONModBaseTreeVariantV1* variants, std::uint32_t count, RONModBaseHookConflictV1* conflict) {
+    if (!variants || !count || count > 32 || name.empty() || name.size() > 63 ||
+        std::ranges::any_of(name, [](wchar_t ch) { return ch < 0x20; }))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (const auto owner = state_->tree_visual_owners.find(name); owner != state_->tree_visual_owners.end()) {
+        if (conflict) {
+            *conflict = {};
+            owner->second->id.copy(conflict->owner.owner, sizeof(conflict->owner.owner) - 1);
+        }
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    tree_visuals::Profile profile{};
+    if (!tree_visuals::read_profile(profile, {variants, count})) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto owner = state_->tree_visual_owners.emplace(name, current->get()).first;
+    try {
+        const auto entry = state_->tree_visuals.profiles.emplace(name, std::move(profile)).first;
+        try {
+            if (state_->tree_visual_image) return RONMODBASE_HOOK_GROUP_OK;
+            auto plans = tree_visuals::Dispatch::plans(reinterpret_cast<std::uintptr_t>(image));
+            const auto result = try_queue_shared_group(image, plans, conflict);
+            if (result == RONMODBASE_HOOK_GROUP_OK) {
+                state_->tree_visual_image = image;
+                return result;
+            }
+            state_->tree_visuals.profiles.erase(entry);
+            state_->tree_visual_owners.erase(owner);
+            return result;
+        } catch (...) {
+            state_->tree_visuals.profiles.erase(entry);
+            throw;
+        }
+    } catch (...) {
+        state_->tree_visual_owners.erase(owner);
+        throw;
+    }
+}
+
+std::uint32_t NativePlugins::request_terrain_neighbor_blend(void* image, std::wstring_view name,
+                                                          RONModBaseHookConflictV1* conflict) {
+    if (name.empty() || name.size() > 63 || std::ranges::any_of(name, [](wchar_t ch) { return ch < 0x20; }))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    const auto encoded = utf8(name);
+    if (encoded.empty()) return RONMODBASE_HOOK_GROUP_REFUSED;
+    auto& names = (*current)->terrain_neighbor_tilesets;
+    const auto [plugin_entry, added] = names.insert(encoded);
+    if (!added) return RONMODBASE_HOOK_GROUP_OK;
+    auto& tilesets = state_->terrain_neighbor_blend.tilesets;
+    try {
+        const auto [entry, first_for_name] = tilesets.emplace(name);
+        if (!first_for_name || state_->terrain_neighbor_blend_image) return RONMODBASE_HOOK_GROUP_OK;
+
+        try {
+            auto plans = terrain_blends::NeighborBlend::plans(reinterpret_cast<std::uintptr_t>(image));
+            const auto result = try_queue_shared_group(image, plans, conflict);
+            if (result == RONMODBASE_HOOK_GROUP_OK) {
+                state_->terrain_neighbor_blend_image = image;
+                return result;
+            }
+            tilesets.erase(entry);
+            names.erase(plugin_entry);
+            return result;
+        } catch (...) {
+            tilesets.erase(entry);
+            throw;
+        }
+    } catch (...) {
+        names.erase(plugin_entry);
+        throw;
+    }
+}
+
+std::uint32_t NativePlugins::request_smoke_underlay_guard(void* image, RONModBaseHookConflictV1* conflict) {
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->smoke_underlay_guard) return RONMODBASE_HOOK_GROUP_OK;
+
+    auto plans = smoke_underlay::plans(reinterpret_cast<std::uintptr_t>(image));
+    const auto result = try_queue_shared_group(image, plans, conflict);
+    state_->smoke_underlay_guard = result == RONMODBASE_HOOK_GROUP_OK;
+    return result;
+}
+
 std::uint32_t NativePlugins::request_terrain_transition_budget(void* image, std::uint32_t limit,
                                                                RONModBaseTerrainTransitionBudgetClaimV1* claim) {
     if (limit > TerrainTransitionBudget::max_limit) return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -972,6 +1919,38 @@ std::uint32_t NativePlugins::request_terrain_transition_budget(void* image, std:
                                     (*current)->id, limit, state_->terrain_transition_owner, *accepted)); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_CONFLICT;
+}
+
+std::uint32_t NativePlugins::try_queue_simulation_budget(void* image, std::span<HookRequest> budget_hooks,
+    std::string_view state_id, const RONModBaseSimulationStateV1& checkpoint, RONModBaseHookConflictV1* conflict) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    std::vector<HookRequest> plans;
+    const auto append = [&](auto&& group) {
+        for (auto& plan : group) plans.push_back(std::move(plan));
+    };
+    append(budget_hooks);
+    if (!state_->command_package_image) plans.push_back(state_->command_packages.plan());
+    if (!state_->simulation_state_queued) append(state_->simulation_state.plans(base));
+    if (!state_->simulation_budget_support_queued) {
+        append(SimulationDispatch::work_plans(base));
+        append(SimulationDispatch::script_work_plans(base));
+        append(SimulationStateDispatch::recovery_plans(base));
+    }
+    state_->simulation_state.subscribe(state_id, checkpoint, SimulationStateDispatch::CheckpointRequirement::required_for_recovery);
+    std::uint32_t result{};
+    try { result = try_queue_shared_group(image, plans, conflict); }
+    catch (...) {
+        state_->simulation_state.remove_last();
+        throw;
+    }
+    if (result != RONMODBASE_HOOK_GROUP_OK) {
+        state_->simulation_state.remove_last();
+        return result;
+    }
+    state_->command_package_image = image;
+    state_->simulation_state_queued = true;
+    state_->simulation_budget_support_queued = true;
+    return RONMODBASE_HOOK_GROUP_OK;
 }
 
 std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookRequest> hooks,
@@ -1024,6 +2003,16 @@ std::uint32_t NativePlugins::claim_xml_paths(void* image, std::span<const RONMod
     });
 }
 
+std::uint32_t NativePlugins::subscribe_city_capture_refusal(RONModBaseOnCityCaptureRefusedV1Fn callback) {
+    if (!callback) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if ((*current)->city_capture_refusal_subscribed) return RONMODBASE_HOOK_GROUP_REFUSED;
+    state_->city_capture.subscribe_refusal(callback);
+    (*current)->city_capture_refusal_subscribed = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
 std::uint32_t NativePlugins::subscribe_city_capture(void* image, const RONModBaseCityCaptureSubscriberV1& subscription) {
     if (subscription.size != sizeof(subscription) || (!subscription.check && !subscription.captured))
         return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -1062,6 +2051,95 @@ std::uint32_t NativePlugins::subscribe_building_completed(void* image, RONModBas
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
+std::uint32_t NativePlugins::subscribe_placement_check(void* image, std::uint32_t source,
+    RONModBaseOnPlacementCheckV1Fn callback, RONModBaseHookConflictV1* conflict) {
+    if (!callback || (source != RONMODBASE_PLACEMENT_TILE && source != RONMODBASE_PLACEMENT_TERRITORY))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    const auto mask = 1u << (source - 1);
+    auto& plugin = **current;
+    if (plugin.placement_sources & mask) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (conflict) *conflict = {};
+
+    state_->placement_checks.subscribe(source, callback);
+    if (!(state_->placement_sources & mask)) {
+        std::uint32_t result{};
+        try {
+            auto plans = PlacementChecks::plans(reinterpret_cast<std::uintptr_t>(image), source);
+            result = try_queue_shared_group(image, plans, conflict);
+        } catch (...) {
+            state_->placement_checks.remove_last(source);
+            throw;
+        }
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            state_->placement_checks.remove_last(source);
+            return result;
+        }
+        state_->placement_sources |= mask;
+    }
+    plugin.placement_sources |= mask;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::subscribe_unit_training(void* image, RONModBaseOnUnitTrainingV1Fn callback,
+    RONModBaseHookConflictV1* conflict) {
+    if (!callback) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& plugin = **current;
+    if (plugin.unit_training_subscribed) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (conflict) *conflict = {};
+
+    state_->buildings.subscribe_training(callback);
+    if (!state_->unit_training_queued) {
+        std::uint32_t result{};
+        try {
+            auto plans = state_->buildings.training_plans();
+            result = try_queue_shared_group(image, plans, conflict);
+        } catch (...) {
+            state_->buildings.remove_last_training();
+            throw;
+        }
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            state_->buildings.remove_last_training();
+            return result;
+        }
+        state_->unit_training_queued = true;
+    }
+    plugin.unit_training_subscribed = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::subscribe_construction_diagnostic(void* image,
+    RONModBaseOnConstructionDiagnosticV1Fn callback, RONModBaseHookConflictV1* conflict) {
+    if (!callback) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& plugin = **current;
+    if (plugin.construction_diagnostic_subscribed) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (conflict) *conflict = {};
+
+    state_->buildings.subscribe_diagnostic(callback);
+    if (!state_->construction_check_queued) {
+        std::uint32_t result{};
+        try {
+            auto plan = BuildingDispatch::check_plan(reinterpret_cast<std::uintptr_t>(image));
+            result = try_queue_shared_group(image, std::span(&plan, 1), conflict);
+        } catch (...) {
+            state_->buildings.remove_last_diagnostic();
+            throw;
+        }
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            state_->buildings.remove_last_diagnostic();
+            return result;
+        }
+        state_->construction_check_queued = true;
+    }
+    plugin.construction_diagnostic_subscribed = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
 std::uint32_t NativePlugins::subscribe_construction_check(void* image, const RONModBaseConstructionSubscriberV1& subscription) {
     if (subscription.size != sizeof(subscription) || (!subscription.choose && !subscription.checked))
         return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -1086,6 +2164,48 @@ std::uint32_t NativePlugins::subscribe_construction_work(void* image, const RONM
 
 std::uint32_t NativePlugins::subscribe_economy(void* image, const RONModBaseEconomySubscriberV1& subscription) {
     return subscribe_simulation_rules(image, {sizeof(RONModBaseSimulationRulesV1), nullptr, nullptr, &subscription, nullptr}, nullptr);
+}
+
+std::uint32_t NativePlugins::subscribe_command_packages(void* image,
+    const RONModBaseCommandPackageSubscriberV1& subscription, RONModBaseHookConflictV1* conflict) {
+    if (subscription.size != sizeof(subscription) || (!subscription.before && !subscription.after) ||
+        subscription.companion_count > 64 || (subscription.companion_count && !subscription.companion_hooks))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& plugin = **current;
+    if (plugin.command_packages_subscribed) return RONMODBASE_HOOK_GROUP_REFUSED;
+
+    std::vector<HookRequest> plans;
+    plans.reserve(subscription.companion_count + 1);
+    std::set<void**> output_slots;
+    for (const auto& target : state_->images)
+        for (const auto& plan : target.plans)
+            if (plan.original_out) output_slots.insert(plan.original_out);
+    for (std::uint32_t i = 0; i < subscription.companion_count; ++i) {
+        const auto& hook = subscription.companion_hooks[i];
+        if (hook.image != image || (hook.original_out && !output_slots.insert(hook.original_out).second))
+            return RONMODBASE_HOOK_GROUP_REFUSED;
+        plans.push_back(copy_hook(hook, plugin.id));
+    }
+    if (!state_->command_package_image) plans.push_back(state_->command_packages.plan());
+
+    state_->command_packages.subscribe(subscription);
+    try {
+        if (!plans.empty()) {
+            const auto result = try_queue_shared_group(image, plans, conflict);
+            if (result != RONMODBASE_HOOK_GROUP_OK) {
+                state_->command_packages.remove_last();
+                return result;
+            }
+        }
+    } catch (...) {
+        state_->command_packages.remove_last();
+        throw;
+    }
+    state_->command_package_image = image;
+    plugin.command_packages_subscribed = true;
+    return RONMODBASE_HOOK_GROUP_OK;
 }
 
 std::uint32_t NativePlugins::subscribe_simulation_frame(void* image, RONModBaseOnSimulationFrameV1Fn callback) {
@@ -1269,7 +2389,7 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         auto& plugin = *entry;
         if (plugin.packaged) continue;
         const auto register_feature = [&](std::string_view id) {
-            if (!valid_feature_id(id) || std::ranges::find(features, id) != features.end() ||
+            if (!valid_feature_id(id) || id == replay_archive_feature || std::ranges::find(features, id) != features.end() ||
                 !state_->feature_owners.try_emplace(id, &plugin).second)
                 throw std::runtime_error(plugin.id + ": invalid or duplicate feature " + std::string(id));
         };
@@ -1367,7 +2487,8 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         if (const auto* required = descriptor.required_feature; required && !active(required))
             throw std::runtime_error(plugin.id + ": requires active RoNFixes feature " + required);
         if (const auto* claim = descriptor.exclusive_capability) {
-            if (!valid_feature_id(claim)) throw std::runtime_error(plugin.id + ": invalid exclusive capability");
+            if (!valid_feature_id(claim) || claim == replay_archive_feature)
+                throw std::runtime_error(plugin.id + ": invalid exclusive capability");
             const auto owner = state_->feature_owners.find(claim);
             if (active(claim) || (owner != state_->feature_owners.end() && owner->second != &plugin) ||
                 !claims.insert(claim).second)
@@ -1401,6 +2522,9 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         log.write("Plugin prepared: " + plugin.id);
     }
 
+    std::ranges::sort(state_->replay_commands, {}, [](const auto& command) {
+        return static_cast<unsigned>(command.kind) * 256 + command.version;
+    });
     state_->update_network_inventory(&snapshot);
 
     // Validate every image and every plugin before modifying any game bytes.
@@ -1415,17 +2539,43 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
 
 void NativePlugins::start(Log& log) {
     state_->xml_paths.attach();
+    boat_collision::attach(state_->boat_collision_rules);
+    unit_exit_placement::placement = state_->unit_exit_placement;
+    if (state_->placement_sources) state_->placement_checks.attach();
     if (state_->city_capture_queued) state_->city_capture.attach();
-    if (state_->building_completed_queued || state_->construction_check_queued || state_->construction_work_queued)
+    if (state_->building_completed_queued || state_->construction_check_queued || state_->construction_work_queued ||
+        state_->unit_training_queued)
         state_->buildings.attach();
     if (state_->income_queued || state_->queue_work_queued) state_->economy.attach();
+    if (state_->command_package_image) state_->command_packages.attach(reinterpret_cast<std::uintptr_t>(state_->command_package_image));
     if (state_->simulation_frame_queued) state_->simulation.attach();
-    if (state_->simulation_state_queued) state_->simulation_state.attach();
+    if (state_->simulation_state_queued) state_->simulation_state.attach(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
+    if (state_->embark_image)
+        embark_search::configure(reinterpret_cast<std::uintptr_t>(state_->embark_image),
+                                 state_->embark_radius, state_->embark_retry);
     if (state_->river_search_budget) state_->river_search.attach(state_->river_search_budget);
-    path_search_budget::attach(state_->block_search_budget.multiplier, state_->tile_search_budget.multiplier);
+    if (auto& quota = state_->path_search_quota; quota) {
+        const auto limit = state_->quota_search_budget.multiplier;
+        path_search_budget::attach(limit, limit, &*quota);
+    } else {
+        path_search_budget::attach(state_->block_search_budget.multiplier, state_->tile_search_budget.multiplier);
+    }
+    caravan_search_budget::attach(state_->caravan_search_budget ? &*state_->caravan_search_budget : nullptr);
+    const auto& resumes = state_->caravan_search_resumes;
+    caravan_search_resume::attach(resumes.attempts_per_frame, resumes.tracked_searches, resumes.idle_frames);
     if (state_->path_tree_cache_queued) state_->path_tree_cache.attach();
     if (state_->world_coordinate_floor) world_coordinates::attach(state_->world_coordinate_floor);
     if (state_->terrain_transition_limit) state_->terrain_transition.attach(*state_->terrain_transition_limit);
+    if (state_->world_generator_image)
+        state_->world_generation.attach(reinterpret_cast<std::uintptr_t>(state_->world_generator_image),
+                                        state_->world_generator, std::move(state_->forest_filters),
+                                        state_->generated_ground, std::move(state_->oil_policies));
+    if (state_->terrain_neighbor_blend_image)
+        state_->terrain_neighbor_blend.attach(reinterpret_cast<std::uintptr_t>(state_->terrain_neighbor_blend_image));
+    if (state_->tree_visual_image)
+        state_->tree_visuals.attach(reinterpret_cast<std::uintptr_t>(state_->tree_visual_image));
+    if (const auto image = state_->minimap_categories_image ? state_->minimap_categories_image : state_->minimap_controls_image)
+        state_->minimap_categories.attach(reinterpret_cast<std::uintptr_t>(image));
     if (state_->wide_mountain_point_image)
         state_->mountain_points.attach(reinterpret_cast<std::uintptr_t>(state_->wide_mountain_point_image));
     for (auto& target : state_->images) target.manager->prepare("startup plugins", target.plans);
@@ -1453,6 +2603,16 @@ void NativePlugins::start(Log& log) {
     if (std::ranges::none_of(state_->images, [](const auto& target) {
             return target.base == GetModuleHandleW(nullptr);
         })) log.write("READY hooks=0");
+}
+
+std::vector<mods::NativeGameplayPlugin> NativePlugins::gameplay_plugins() const {
+    std::vector<mods::NativeGameplayPlugin> result;
+    for (const auto& plugin : state_->plugins) {
+        if (!plugin->networked) continue;
+        const auto entry = State::gameplay_plugin(*plugin);
+        result.push_back({entry.id, entry.version, entry.path, entry.configuration});
+    }
+    return result;
 }
 
 void NativePlugins::start_context_callbacks(Log& log) {

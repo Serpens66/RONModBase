@@ -65,6 +65,46 @@ std::string roster_binding(const lobby_fingerprint::View& view, std::string_view
 }
 }
 
+std::optional<std::string> replay_fingerprint(std::string_view simulation, std::string_view manifest) {
+    if (!valid_hex(simulation, digest_size)) return std::nullopt;
+    if (manifest.empty()) return std::string(simulation);
+    if (!valid_hex(manifest, digest_size)) return std::nullopt;
+    std::string material = "RONModBase lobby replay manifest v1\n";
+    material.append(simulation);
+    material += '\n';
+    material.append(manifest);
+    return rf::sha256({reinterpret_cast<const std::uint8_t*>(material.data()), material.size()});
+}
+
+void ReplayStartPermit::grant(std::string_view manifest) {
+    reset();
+    if (valid_hex(manifest, digest_size)) manifest_ = manifest;
+}
+
+bool ReplayStartPermit::consume(std::string_view manifest) noexcept {
+    const bool match = !manifest_.empty() && manifest == manifest_;
+    reset();
+    return match;
+}
+
+void ReplaySimulationScope::bind(std::uintptr_t game, std::uint32_t thread, std::string digest) noexcept {
+    reset();
+    if (!game || !thread || !valid_hex(digest, digest_size)) return;
+    game_ = game;
+    thread_ = thread;
+    digest_ = std::move(digest);
+}
+
+std::string_view ReplaySimulationScope::read(std::uintptr_t game, std::uint32_t thread) const noexcept {
+    return game && thread && game == game_ && thread == thread_ ? std::string_view(digest_) : std::string_view{};
+}
+
+void ReplaySimulationScope::reset() noexcept {
+    game_ = 0;
+    thread_ = 0;
+    digest_.clear();
+}
+
 void Agreement::retire() {
     if (!authored_.empty()) retired_.insert(authored_);
     if (!observed_.empty()) retired_.insert(observed_);

@@ -59,6 +59,8 @@ struct GameCrt {
     int* (__cdecl* error_value)(){};
 };
 GameCrt crt;
+mods::WantsReplayArtifact wants_replay_artifact{};
+mods::ReplayArtifactFinished replay_artifact_finished{};
 
 bool bind_game_crt(const BuildIdentity& identity) noexcept {
     if (crt.base) return true;
@@ -113,11 +115,12 @@ struct PendingClose {
     std::optional<mods::ArtifactFileRevision> opened_file;
     std::optional<mods::ArtifactGzipTrailer> trailer;
     bool closed{};
+    std::string closed_digest;
 };
 thread_local PendingClose pending;
 
 void before_file_close(safetyhook::Context& context) noexcept {
-    if (!crt.base || !mods::artifact_outbox_enabled()) return;
+    if (!crt.base) return;
     // At File::close entry the sole stack word we need is its native return
     // address. Ignore all general engine file traffic before doing any I/O.
     const auto caller = *reinterpret_cast<const std::uintptr_t*>(context.esp) - crt.base;
@@ -129,6 +132,9 @@ void before_file_close(safetyhook::Context& context) noexcept {
     case 0x552cfa: kind = RF_MOD_REPLAY_PROMOTED; writer = true; break;
     default: return;
     }
+    if (!mods::artifact_outbox_enabled() &&
+        (kind != RF_MOD_REPLAY_PROMOTED || !wants_replay_artifact || !wants_replay_artifact(context.ecx)))
+        return;
     PreserveThreadState preserve;
     const auto stream = streams(context.ecx);
     // LoadGame closes the live ordinary save on its success path. The
@@ -137,8 +143,7 @@ void before_file_close(safetyhook::Context& context) noexcept {
     if (caller == 0x1a7664 && !stream.stdio && !stream.gzip &&
         pending.kind == kind && pending.frame == context.ebp && pending.file == context.ecx)
         return;
-    pending = PendingClose{kind, context.ebp, context.ecx, 0, {}, {}, false};
-    pending.gzip = stream.gzip;
+    pending = PendingClose{kind, context.ebp, context.ecx, stream.gzip, {}, {}, false, {}};
     pending.opened_file = revision(stream, writer);
 }
 
@@ -157,10 +162,47 @@ void after_gzip_flush(safetyhook::Context& context) noexcept {
         pending.trailer = trailer;
 }
 
+std::optional<std::wstring> native_path_at(std::uintptr_t native_string, std::uintptr_t argument_address = 0) {
+    NativeString string{};
+    if (!copy_native(native_string, &string, sizeof(string)) || !string.data ||
+        !string.length || string.length > 32767) return std::nullopt;
+    auto text = string.data;
+    if (!(string.flags & 1) && !copy_native(string.data, &text, sizeof(text))) return std::nullopt;
+    const auto displacement = static_cast<std::uintptr_t>(string.offset) * sizeof(wchar_t);
+    if (!text || text > (std::numeric_limits<std::uintptr_t>::max)() - displacement) return std::nullopt;
+    text += displacement;
+    if (argument_address) {
+        std::uintptr_t argument{};
+        if (!copy_native(argument_address, &argument, sizeof(argument)) || argument != text) return std::nullopt;
+    }
+
+    std::wstring path(static_cast<std::size_t>(string.length) + 1, L'\0');
+    if (!copy_native(text, path.data(), path.size() * sizeof(wchar_t)) || path.back() != L'\0') return std::nullopt;
+    path.pop_back();
+    if (path.find(L'\0') != path.npos) return std::nullopt;
+    return path;
+}
+
 void after_gzip_close(safetyhook::Context& context) noexcept {
-    if (pending.opened_file && pending.gzip == context.esi && pending.frame == context.ebp)
-        pending.closed = context.eax == 0 &&
-            (pending.kind == RF_MOD_SAVE_READER_FINISHED || pending.trailer.has_value());
+    if (!pending.opened_file || pending.gzip != context.esi || pending.frame != context.ebp) return;
+    pending.closed = context.eax == 0 &&
+        (pending.kind == RF_MOD_SAVE_READER_FINISHED || pending.trailer.has_value());
+    if (!pending.closed || pending.kind != RF_MOD_REPLAY_PROMOTED ||
+        !wants_replay_artifact || !wants_replay_artifact(pending.file))
+        return;
+
+    PreserveThreadState preserve;
+    try {
+        const auto temporary_path = native_path_at(pending.file + 8);
+        if (!temporary_path) return;
+        const Handle closed(CreateFileW(temporary_path->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        const auto revision = mods::artifact_revision(closed.get());
+        if (revision && pending.opened_file->same_file(*revision))
+            pending.closed_digest = file_handle_sha256(closed.get());
+    } catch (...) {
+        pending.closed_digest.clear();
+    }
 }
 
 PendingClose take_close(RoNFixesModEventKind kind, std::uintptr_t frame, std::uintptr_t file) noexcept {
@@ -172,24 +214,15 @@ void observe(RoNFixesModEventKind kind, std::uintptr_t native_string,
              std::uintptr_t native_argument_address = 0, const PendingClose& completion = {}) noexcept {
     PreserveThreadState preserve;
     try {
-        NativeString string{};
-        if (!copy_native(native_string, &string, sizeof(string)) || !string.data ||
-            !string.length || string.length > 32767) return;
-        auto text = string.data;
-        if (!(string.flags & 1) && !copy_native(string.data, &text, sizeof(text))) return;
-        const auto displacement = static_cast<std::uintptr_t>(string.offset) * sizeof(wchar_t);
-        if (!text || text > (std::numeric_limits<std::uintptr_t>::max)() - displacement) return;
-        text += displacement;
-        if (native_argument_address) {
-            std::uintptr_t argument{};
-            if (!copy_native(native_argument_address, &argument, sizeof(argument)) || argument != text) return;
-        }
-
-        std::wstring path(static_cast<std::size_t>(string.length) + 1, L'\0');
-        if (!copy_native(text, path.data(), path.size() * sizeof(wchar_t)) || path.back() != L'\0') return;
-        const std::wstring_view name(path.data(), string.length);
+        const auto name = native_path_at(native_string, native_argument_address);
+        if (!name) return;
         const auto* opened_file = completion.closed && completion.opened_file ? &*completion.opened_file : nullptr;
-        if (name.find(L'\0') == name.npos) mods::observe_artifact(kind, name, opened_file, completion.trailer);
+        mods::observe_artifact(kind, *name, opened_file, completion.trailer);
+        if (kind == RF_MOD_REPLAY_PROMOTED && completion.file && replay_artifact_finished) {
+            const mods::ReplayArtifactCompletion replay{completion.file, name->c_str(), opened_file,
+                completion.trailer ? &*completion.trailer : nullptr, completion.closed_digest.c_str()};
+            replay_artifact_finished(&replay);
+        }
     } catch (...) {
         // Observation cannot change a native save, load or replay operation.
     }
@@ -224,9 +257,14 @@ void observe_replay_header(safetyhook::Context& context) noexcept {
 
 }
 
+void bind_replay_artifact(mods::WantsReplayArtifact wants, mods::ReplayArtifactFinished finished) noexcept {
+    wants_replay_artifact = finished ? wants : nullptr;
+    replay_artifact_finished = wants ? finished : nullptr;
+}
+
 std::vector<HookRequest> artifact_hooks(const BuildIdentity& identity) {
     if (!is_ee2024(identity)) throw std::runtime_error("Unsupported save and replay observation build");
-    if (mods::artifact_outbox_enabled() && !bind_game_crt(identity))
+    if (!bind_game_crt(identity) && mods::artifact_outbox_enabled())
         runtime_event("MODARTIFACT native stream identity unavailable");
     // All spans contain only complete instructions and no image-base
     // relocations. HookManager validates the guarded bytes before activation.

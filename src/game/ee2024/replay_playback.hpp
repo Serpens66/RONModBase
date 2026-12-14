@@ -1,0 +1,50 @@
+#pragma once
+
+#include "mods/replay_archive.hpp"
+#include "mods/gameplay_inventory.hpp"
+#include "mods/gameplay_input_observation.hpp"
+#include <memory>
+#include "replay_header.hpp"
+#include "fixes/multiplayer_fingerprint/replay_lobby.hpp"
+
+namespace rf::replay_playback {
+
+// The provider returns the authoritative current session digests. Returned views
+// must remain valid while the replay opener runs on the game thread.
+using CurrentSession = replay_archive::Session (*)() noexcept;
+// For network forwarding, require the current agreement for this exact recording
+// manifest, which binds the payload, packet format and required command schemas.
+using NetworkAgreement = bool (*)(std::string_view manifest_sha256,
+                                   std::span<const host_commands::Schema> required) noexcept;
+
+// Bind after the hook group and fingerprint plugin have both started.
+bool bind_network_lobby(multiplayer_fingerprint::BindReplayLobby bind,
+                        multiplayer_fingerprint::ConsumeReplayLobby consume) noexcept;
+
+// The file-consumption owner must deliver exact buffers on the game thread.
+void enable_gameplay_input_observation(bool enabled) noexcept;
+void observe_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept;
+
+struct PackageEnvironment {
+    std::filesystem::path game_exe;
+    bool additive_mods{};
+    bool xml_patches{};
+    std::shared_ptr<const mods::GameplayInventory> gameplay_inventory;
+};
+
+// Resolve on the game thread using the same installed roots and XML-loader
+// configuration on both the recording and playback paths.
+std::string selected_packages_fingerprint(std::uintptr_t base, const PackageEnvironment& packages,
+                                          const replay_header::Selection& selection,
+                                          bool measure = true);
+
+// Measure the native package stack after the game has activated its selections.
+std::string current_gameplay_fingerprint(std::uintptr_t base, const PackageEnvironment& packages);
+
+void configure(std::span<const host_commands::Registration> installed, PackageEnvironment packages);
+
+std::vector<HookRequest> plans(std::uintptr_t base, CurrentSession session,
+                               std::span<const host_commands::Registration> installed,
+                               NetworkAgreement network_agreement = nullptr, PackageEnvironment packages = {});
+
+}

@@ -1,4 +1,5 @@
 #include "game/ee2024/minimap_zoom.hpp"
+#include "game/ee2024/minimap_lifecycle.hpp"
 #include "game/ee2024/minimap_zoom_uv.hpp"
 
 #include <algorithm>
@@ -33,6 +34,8 @@ struct ZoomState {
 
 std::uintptr_t image;
 unsigned maximum;
+std::uintptr_t blip_image;
+unsigned blip_budget;
 ZoomState zoom;
 
 template <class T = std::uintptr_t>
@@ -144,10 +147,6 @@ void before_camera_update(safetyhook::Context& context) noexcept {
     invalidate(camera);
 }
 
-void reset_zoom(safetyhook::Context& context) noexcept {
-    if (context.ebx == zoom.map) zoom = {};
-}
-
 void anchor_during_drag(std::uintptr_t map, unsigned next, int x, int y) noexcept {
     if (zoom.applied == 1 || next == 1 || !read<int>(map, dragging_offset) ||
         !std::in_range<short>(x) || !std::in_range<short>(y)) return;
@@ -191,16 +190,57 @@ void remap_overlay(safetyhook::Context& context) noexcept { remap_layer(context.
 
 __declspec(naked) void skip_blip() { __asm ret 0x24 }
 
-void filter_blip(safetyhook::Context& context) noexcept {
+bool outside_blip_view(const safetyhook::Context& context) noexcept {
     if (zoom.applied == 1 || context.ecx != zoom.map || zoom.world != read(image + current_world_rva) ||
-        context.ecx + camera_offset != read(image + active_camera_rva)) return;
+        context.ecx + camera_offset != read(image + active_camera_rva)) return false;
     const auto x = read<int>(context.esp, 4);
     const auto y = read<int>(context.esp, 8);
     const auto margin = 0.98f * coord_per_cell / (2 * zoom.applied);
-    if (std::abs(static_cast<float>(x) - zoom.center.x) > margin * zoom.width ||
-        std::abs(static_cast<float>(y) - zoom.center.y) > margin * zoom.height)
+    return std::abs(static_cast<float>(x) - zoom.center.x) > margin * zoom.width ||
+           std::abs(static_cast<float>(y) - zoom.center.y) > margin * zoom.height;
+}
+
+bool exceeds_blip_budget(const safetyhook::Context& context) noexcept {
+    if (!blip_budget || !context.ecx) return false;
+    const auto layer = read<unsigned>(context.esp, 0x20);
+    if (layer >= 5) return false;
+    const auto count = read<unsigned>(context.ecx, 0xbfc + layer * 0x1c);
+    const auto shape = read<int>(context.esp, 0x1c);
+    const auto outline = read<std::uint32_t>(context.esp, 0xc);
+    // Shape 6 emits two quads. Shape 1 emits one, regardless of its outline color.
+    const auto vertices = shape == 6 || (shape != 1 && outline == read<std::uint32_t>(blip_image + 0x88d260))
+        ? 8u : 4u;
+    return count > blip_budget - vertices;
+}
+
+void filter_blip(safetyhook::Context& context) noexcept {
+    if (outside_blip_view(context) || exceeds_blip_budget(context))
         context.eip = reinterpret_cast<std::uintptr_t>(skip_blip);
 }
+}
+
+HookRequest blip_plan() {
+    return {"minimap_blip_filter", blip_rva, {0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf0}, HookKind::mid_hook,
+            reinterpret_cast<void*>(filter_blip), nullptr, "minimap_blips", "ronmodbase"};
+}
+
+std::array<HookRequest, 3> raised_blip_scan_plans() {
+    const auto make = [](const char* name, std::uint32_t rva, std::uint8_t offset) {
+        return HookRequest{name, rva, {0x81, 0xba, offset, 0x0c, 0, 0, 0x88, 0x13, 0, 0}, HookKind::bytes,
+            nullptr, nullptr, "minimap_blips", "ronmodbase", {0x81, 0xba, offset, 0x0c, 0, 0, 0x60, 0xea, 0, 0}};
+    };
+    return {{make("minimap_unit_scan_limit", 0x4cd040, 0x50),
+             make("minimap_building_scan_limit", 0x4cd780, 0x34),
+             make("minimap_unit_overlay_scan_limit", 0x4ce090, 0x50)}};
+}
+
+void set_blip_budget(std::uintptr_t base, unsigned limit) noexcept {
+    blip_image = base;
+    blip_budget = limit;
+}
+
+void reset(std::uintptr_t map) noexcept {
+    if (map == zoom.map) zoom = {};
 }
 
 std::array<HookRequest, 7> plans(std::uintptr_t base, unsigned maximum_zoom) {
@@ -218,16 +258,14 @@ std::array<HookRequest, 7> plans(std::uintptr_t base, unsigned maximum_zoom) {
          feature, "ronmodbase", bytes(reinterpret_cast<std::uintptr_t>(wheel))},
         {"minimap_redraw_camera", 0x4c842a, {0xff, 0x50, 0x08, 0x8b, 0x07}, HookKind::mid_hook,
          reinterpret_cast<void*>(before_camera_update), nullptr, feature, "ronmodbase"},
-        {"minimap_reset_zoom", 0x4d35f2, {0xe8, 0xd9, 0x86, 0xff, 0xff}, HookKind::mid_hook,
-         reinterpret_cast<void*>(reset_zoom), nullptr, feature, "ronmodbase"},
+        minimap_lifecycle::init_plan(),
         {"minimap_background_uv", 0x4cb87b, {0x8d, 0x87, 0xb8, 0x0b, 0, 0}, HookKind::mid_hook,
          reinterpret_cast<void*>(remap_background), nullptr, feature, "ronmodbase"},
         {"minimap_fog_uv", 0x4cc446, {0x8d, 0x86, 0xb8, 0x0b, 0, 0}, HookKind::mid_hook,
          reinterpret_cast<void*>(remap_overlay), nullptr, feature, "ronmodbase"},
         {"minimap_borders_uv", 0x4cc6b1, {0x8d, 0x86, 0xb8, 0x0b, 0, 0}, HookKind::mid_hook,
          reinterpret_cast<void*>(remap_overlay), nullptr, feature, "ronmodbase"},
-        {"minimap_blip_view", 0x4ce500, {0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf0}, HookKind::mid_hook,
-         reinterpret_cast<void*>(filter_blip), nullptr, feature, "ronmodbase"},
+        blip_plan(),
     }};
 }
 }

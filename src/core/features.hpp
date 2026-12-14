@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 namespace rf {
+inline constexpr std::string_view replay_archive_feature = "replay_archive";
 inline constexpr std::array<std::string_view, 8> features{
     "additive_mods", "game_restart", "local_mod_scripts", "local_mod_startup",
     "mod_observation", "mod_settings", "multiplayer_fingerprint", "multiplayer_mod_acquisition"

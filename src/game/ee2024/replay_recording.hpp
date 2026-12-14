@@ -1,0 +1,39 @@
+#pragma once
+
+#include "replay_playback.hpp"
+#include "mods/replay_artifact.hpp"
+#include "mods/gameplay_input_observation.hpp"
+
+namespace rf::replay_recording {
+
+struct Capture {
+    std::string executable_sha256;
+    std::string simulation_sha256;
+    std::string selected_packages_sha256;
+    command_framing::PacketFormat format;
+    std::vector<host_commands::Schema> schemas;
+    std::filesystem::path private_path;
+    std::filesystem::path original_path;
+    std::vector<replay_archive::ObservedInput> observed_inputs;
+
+    replay_archive::Session session() const noexcept {
+        return {executable_sha256, simulation_sha256, selected_packages_sha256, observed_inputs};
+    }
+};
+
+// The caller must additionally prove that this native output closed and was
+// successfully promoted. The gzip trailer carries the verified raw byte count.
+std::optional<Capture> take_verified_capture(std::uintptr_t output, std::uint32_t raw_size) noexcept;
+std::uint32_t __stdcall wants_promotion(std::uintptr_t output) noexcept;
+void __stdcall finish_promotion(const mods::ReplayArtifactCompletion* completion) noexcept;
+
+void __stdcall observe_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes,
+                                      std::uint32_t count) noexcept;
+
+void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept;
+
+std::vector<HookRequest> plans(std::uintptr_t base, replay_playback::CurrentSession session,
+                              std::span<const host_commands::Registration> installed,
+                              replay_playback::PackageEnvironment packages = {});
+
+}

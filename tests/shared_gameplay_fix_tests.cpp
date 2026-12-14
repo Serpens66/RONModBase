@@ -1,11 +1,39 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
+#include "game/ee2024/ai_spy_production.hpp"
+#include "game/ee2024/command_framing.hpp"
+#include "game/ee2024/boat_collision.hpp"
+#include "game/ee2024/gather_edge_refresh.hpp"
+#include "game/ee2024/caravan_search_budget.hpp"
+#include "game/ee2024/caravan_search_resume.hpp"
+#include "game/ee2024/commerce_rate_ceiling.hpp"
+#include "game/ee2024/embark_search.hpp"
+#include "game/ee2024/unit_exit_placement.hpp"
+#include "game/ee2024/unit_soft_collision.hpp"
+#include "game/ee2024/placement_checks.hpp"
+#include "game/ee2024/mountain_site.hpp"
+#include "hooks/buildings.hpp"
+#include "hooks/city_capture.hpp"
+#include "hooks/command_packages.hpp"
+#include "game/ee2024/path_search_budget.hpp"
+#include "game/ee2024/selection_build_capture.hpp"
+#include "game/ee2024/selection_call.hpp"
+#include "game/ee2024/simulation_work.hpp"
 #include "game/ee2024/command_uid.hpp"
 #include "game/ee2024/minimap_mountains.hpp"
 #include "game/ee2024/mining_cache.hpp"
 #include "game/ee2024/mountain_placement.hpp"
 #include "game/ee2024/random_ranges.hpp"
 #include "game/ee2024/region_lookup.hpp"
+#include "game/ee2024/smoke_underlay.hpp"
+#include "game/ee2024/terrain_blends.hpp"
+#include "game/ee2024/world_layout.hpp"
+#include "game/ee2024/world_generation.hpp"
+#include "game/ee2024/world_ground.hpp"
+#include "game/ee2024/tree_data.hpp"
+#include "game/ee2024/tree_visuals.hpp"
+#include "hooks/simulation_state.hpp"
+#include "hooks/simulation.hpp"
 #include "game/ee2024/territory_border.hpp"
 #include "game/ee2024/territory_budget.hpp"
 #include "hooks/river_search.hpp"
@@ -49,12 +77,44 @@ void verify_integer_random_mapping(rf::HookManager& manager, std::uint8_t* image
     relocate_fixture_operand(image, 0x639d88, 0xc060a4);
     using Native = int(__thiscall*)(std::uint32_t*, int, int);
     const auto get = reinterpret_cast<Native>(image + 0x639d70);
+    namespace framing = rf::command_framing;
+    const auto verify_padding = [&](framing::Padding mapping) {
+        for (std::uint32_t pattern = 0; pattern < 1024; ++pattern) {
+            const auto initial = pattern * 0x9e3779b9u;
+            auto state = initial;
+            std::array<std::uint8_t, 128> packet{};
+            std::size_t offset = 0;
+            for (int record = 0; record < 64; ++record) {
+                packet[offset++] = 0x0c;
+                const auto pad = get(&state, 0, 2);
+                require(pad == 0 || pad == 1, "Native padding exceeded its documented range");
+                if (pad) packet[offset++] = 0xff;
+            }
+            require(framing::validate_packet(std::span{packet}.first(offset),
+                        {framing::Encoding::plaintext, mapping, initial}, {}, {}),
+                    "Replay validator's padding diverged from the game binary");
+        }
+    };
     std::uint32_t seed = 0;
     require(get(&seed, 0, 65535) == 62302 && seed == 0x3c6ef35f, "Unexpected original range result");
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    using rf::random_ranges::network_padding;
+    require(network_padding(base) == framing::Padding::vanilla, "Stock live padding was not recognized");
+    verify_padding(framing::Padding::vanilla);
 
     const auto plans = rf::random_ranges::mixed_multiply_high_plans();
+    manager.install("partial integer random mapping", std::span(plans).first<1>());
+    require(network_padding(base) == framing::Padding::none && manager.remove("partial integer random mapping"),
+            "A partial policy was classified as a supported live padding rule");
+    const rf::HookRequest foreign_sender{"foreign RNG bound", 0x54bb2e, {0x02}, rf::HookKind::bytes, nullptr,
+                                        nullptr, "foreign_fixture", "fixture", {0x03}};
+    manager.install("changed native padding call", std::span(&foreign_sender, 1));
+    require(network_padding(base) == framing::Padding::none && manager.remove("changed native padding call"),
+            "A changed padding argument was classified as compatible");
     manager.install("shared integer random mapping", plans);
     require(manager.count() == 2 && manager.recheck() == 0, "Both integer random guards must install intact");
+    require(network_padding(base) == framing::Padding::mixed_multiply_high, "The live z38 rule was not recognized");
+    verify_padding(framing::Padding::mixed_multiply_high);
     constexpr int min = std::numeric_limits<int>::min();
     constexpr int max = std::numeric_limits<int>::max();
     struct Vector { std::uint32_t seed; int a, b, result; std::uint32_t next; };
@@ -78,7 +138,8 @@ void verify_integer_random_mapping(rf::HookManager& manager, std::uint8_t* image
 
     require(manager.remove("shared integer random mapping") && manager.count() == 0, "RNG rollback failed");
     seed = 0;
-    require(get(&seed, 0, 65535) == 62302 && seed == 0x3c6ef35f, "Rollback changed the original range result");
+    require(network_padding(base) == framing::Padding::vanilla &&
+            get(&seed, 0, 65535) == 62302 && seed == 0x3c6ef35f, "Rollback changed the original range result");
 }
 
 void verify_territory_border_opacity(rf::HookManager& manager, std::uint8_t* image) {
@@ -103,6 +164,1979 @@ void verify_minimap_mountains(rf::HookManager& manager, std::uint8_t* image) {
             "The minimap must pass mountain feature zero and retain a native call return address");
     require(manager.remove("shared flat minimap mountains") &&
             std::equal(plan.expected.begin(), plan.expected.end(), site), "Minimap rollback changed native bytes");
+}
+
+std::uintptr_t underlay_loop_next;
+unsigned submitted_underlays;
+
+void count_underlay(safetyhook::Context& context) noexcept {
+    submitted_underlays |= 1u << context.edi;
+    context.eip = underlay_loop_next;
+}
+
+void verify_smoke_underlay_guard(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr unsigned draw = 0x4dd8d0;
+    constexpr unsigned render = 0x4dd925;
+    constexpr unsigned vertices = 0xad13cc;
+    constexpr unsigned faces = 0xad14ec;
+    constexpr unsigned tread = 28;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    underlay_loop_next = base + 0x4ddaf5;
+    relocate_fixture_operand(image, 0x4dd8dc, 0xaa0368);
+    relocate_fixture_operand(image, 0x4dd8ed, 0xcbe684);
+    relocate_fixture_operand(image, 0x4dd903, 0xaf3c7c);
+    relocate_fixture_operand(image, 0x4dd91a, 0xed14ec);
+    relocate_fixture_operand(image, 0x4dd928, 0xed13b0);
+    using Draw = int(__cdecl*)();
+    const auto native_draw = reinterpret_cast<Draw>(image + draw);
+    const rf::HookRequest render_probe{"observe underlay submission", render,
+        {image + render, image + render + 7}, rf::HookKind::mid_hook, reinterpret_cast<void*>(count_underlay)};
+    manager.install("observe native underlay submission", std::span(&render_probe, 1));
+    const auto render_treads = [&](int count, int indices) {
+        write(image, vertices + tread, count);
+        write(image, faces + tread, indices);
+        submitted_underlays = 0;
+        require(native_draw() == 0, "Smoke underlay guard changed the native result");
+        int after{};
+        std::memcpy(&after, image + faces + tread, sizeof(after));
+        require(after == indices, "The underlay guard changed the native face array");
+        return submitted_underlays;
+    };
+
+    require(render_treads(8001, 6) == 2, "Vanilla should submit a populated tread batch");
+    const auto hooks = rf::smoke_underlay::plans(base);
+    auto prior = hooks.front();
+    prior.kind = rf::HookKind::guard;
+    prior.destination = nullptr;
+    prior.owner = "higher_priority_renderer";
+    manager.install_additional("prior renderer reservation", std::span(&prior, 1));
+    bool refused = false;
+    try { manager.install_additional("smoke underlay guard", hooks); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && render_treads(8001, 6) == 2 && manager.remove("prior renderer reservation"),
+            "An earlier reservation must keep the original rendering path and reject the complete group");
+    manager.install_additional("smoke underlay guard", hooks);
+    require(manager.recheck() == 0 && render_treads(7999, 6) == 2 && render_treads(8000, 6) == 2 &&
+            render_treads(8001, 6) == 0 && render_treads(8001, 6) == 0 && render_treads(8000, 0) == 0,
+            "The guarded traversal must skip only empty or oversized underlays");
+    require(render_treads(8000, 6) == 2, "A later valid underlay must still render");
+    require(manager.remove("smoke underlay guard") && render_treads(8001, 6) == 2 &&
+            manager.remove("observe native underlay submission"), "Smoke underlay rollback failed");
+    for (const auto& hook : hooks)
+        require(std::equal(hook.expected.begin(), hook.expected.end(), image + hook.rva),
+                "Smoke underlay rollback did not restore the validated native bytes");
+}
+
+void verify_coast_blend(rf::HookManager& manager, std::uint8_t* image) {
+    std::array<std::byte, 0x24> tileset{};
+    std::array<std::byte, 0x630> active_tileset{};
+    const std::array counts{4, 4, 4, 4};
+    write(tileset.data(), 0x20, active_tileset.data());
+    write(active_tileset.data(), 0x218, counts.data());
+    write(active_tileset.data(), 0x62c, 2);
+    using Combo = int(__thiscall*)(void*, int, int, int, int);
+    const auto combo = reinterpret_cast<Combo>(image + 0x47abe0);
+    using Table = std::array<std::array<std::array<std::array<int, 4>, 4>, 4>, 4>;
+    const auto results = [&] {
+        Table result{};
+        for (int first = 0; first < 4; ++first)
+            for (int subtype_a = 0; subtype_a < 4; ++subtype_a)
+                for (int second = 0; second < 4; ++second)
+                    for (int subtype_b = 0; subtype_b < 4; ++subtype_b)
+                        result[first][subtype_a][second][subtype_b] =
+                            combo(tileset.data(), first, subtype_a, second, subtype_b);
+        return result;
+    };
+    const auto stock = results();
+    require(stock[0][1][1][0] == 0 && stock[1][0][0][1] == 0 &&
+            stock[0][2][1][0] == 1 && stock[1][0][0][2] == 2,
+            "The stock coast rule must use the active tileset's base subtype and preserve ordering");
+    auto expected = stock;
+    for (int a = 0; a < 4; ++a)
+        for (int b = 0; b < 4; ++b) {
+            expected[0][a][1][b] = 1;
+            expected[1][a][0][b] = 2;
+        }
+
+    const auto plans = rf::terrain_blends::coast_any_fertile_plans();
+    auto earlier = plans[3];
+    earlier.kind = rf::HookKind::guard;
+    earlier.replacement.clear();
+    earlier.owner = "earlier_terrain_plugin";
+    manager.install("earlier terrain rule", std::span(&earlier, 1));
+    bool refused = false;
+    try { manager.install_additional("coast transition rule", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && results() == stock && manager.remove("earlier terrain rule"),
+            "A conflict in the reversed blend must keep the original behavior in both directions");
+
+    manager.install("coast transition rule", plans);
+    require(manager.recheck() == 0 && results() == expected,
+            "The coast blend must allow both directions while preserving every unrelated decision");
+    require(manager.remove("coast transition rule") && results() == stock,
+            "Coast transition rollback did not restore the stock behavior");
+}
+
+std::uintptr_t terrain_overlay_entry;
+std::array<int, 3> terrain_overlay_result;
+
+__declspec(naked) void test_terrain_overlay(int, int, int, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x28
+        push ebx
+        mov ebx, [ebp + 8]
+        mov edx, [ebp + 0x0c]
+        mov [ebp - 0x28], edx
+        mov eax, [ebp + 0x10]
+        mov [ebp - 0x18], eax
+        mov eax, [ebp + 0x14]
+        mov [ebp - 0x20], eax
+        jmp dword ptr [terrain_overlay_entry]
+    }
+}
+
+__declspec(naked) void finish_terrain_overlay() {
+    __asm {
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+void inspect_terrain_overlay(safetyhook::Context& context) noexcept {
+    int recorded_subtype{};
+    std::memcpy(&recorded_subtype, reinterpret_cast<const void*>(context.ebp - 0x28), sizeof(recorded_subtype));
+    terrain_overlay_result = {static_cast<int>(context.ebx), static_cast<int>(context.edx), recorded_subtype};
+    context.eip = reinterpret_cast<std::uintptr_t>(finish_terrain_overlay);
+}
+
+void verify_neighbor_blend(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    std::array<std::byte, 0x24> tileset{};
+    std::array<std::byte, 0x630> active{};
+    const std::array counts{23, 2, 1};
+    write(tileset.data(), 0x20, active.data());
+    write(active.data(), 0x20c, 3);
+    write(active.data(), 0x218, counts.data());
+    write(active.data(), 0x62c, 12);
+    write(image, 0xa885f0, active.data());
+
+    const auto name = [&](const wchar_t* text, std::uint16_t size) {
+        write(active.data(), 0, text);
+        write(active.data(), 6, std::uint16_t{});
+        write(active.data(), 8, size);
+        write(active.data(), 10, std::uint8_t{1});
+    };
+    name(L"Dirty", 5);
+
+    std::array<std::byte, 0x138> world{};
+    constexpr int width = 4;
+    constexpr int height = 3;
+    std::array<std::byte, width * height * 28> tiles{};
+    tiles.fill(std::byte{0xff});
+    write(world.data(), 0, width);
+    write(world.data(), 4, height);
+    write(world.data(), 8, width * height);
+    write(world.data(), 0x134, tiles.data());
+    write(image, 0x8061d0, world.data());
+    const auto set_tile = [&](int x, int y, std::uint8_t category, std::uint8_t subtype) {
+        const auto offset = (y * width + x) * 28;
+        write(tiles.data(), offset + 2, category);
+        write(tiles.data(), offset + 3, subtype);
+    };
+    set_tile(0, 0, 0, 8);
+    set_tile(1, 0, 0, 5);
+    set_tile(0, 1, 0, 3);
+    set_tile(1, 1, 0, 99);
+    set_tile(2, 1, 0, 5);
+    set_tile(2, 2, 1, 1);
+
+    relocate_fixture_operand(image, 0x462fa4, 0xe885f0);
+    relocate_fixture_operand(image, 0x462fd8, 0xe885f4);
+    terrain_overlay_entry = base + 0x462fa2;
+    constexpr unsigned report = 0x462fd6;
+    const rf::HookRequest probe{"observe selected terrain overlay", report, {image + report, image + report + 7},
+        rf::HookKind::mid_hook, reinterpret_cast<void*>(inspect_terrain_overlay)};
+    manager.install("observe terrain overlay", std::span(&probe, 1));
+
+    rf::terrain_blends::NeighborBlend blend;
+    blend.tilesets.emplace(L"World");
+    blend.tilesets.emplace(L"Boreal");
+    blend.attach(base);
+    const auto plans = blend.plans(base);
+    const auto coast = rf::terrain_blends::coast_any_fertile_plans();
+    auto prior = plans[3];
+    prior.kind = rf::HookKind::guard;
+    prior.destination = nullptr;
+    prior.owner = "higher_priority_terrain";
+    manager.install_additional("prior overlay reservation", std::span(&prior, 1));
+    bool refused = false;
+    try { manager.install_additional("neighbor blend", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    const auto* combo_site = image + plans.front().rva;
+    require(refused && std::equal(plans.front().expected.begin(), plans.front().expected.end(), combo_site) &&
+            manager.remove("prior overlay reservation"), "An overlay conflict must also keep the original acceptance path");
+    manager.install_additional("neighbor blend", plans);
+    manager.install_additional("independent coast blend", coast);
+    using Combo = int(__thiscall*)(void*, int, int, int, int);
+    const auto combo = reinterpret_cast<Combo>(image + 0x47abe0);
+    const auto overlay_is = [](int category, int subtype, int x, int y, int output_category, int output_subtype) {
+        test_terrain_overlay(category, subtype, x, y);
+        return terrain_overlay_result == std::array{output_category, output_subtype, output_subtype};
+    };
+    require(combo(tileset.data(), 0, 3, 0, 8) == 0 && overlay_is(0, 8, 0, 0, 0, 7),
+            "An unregistered tileset must use the original category and overlay implementations");
+    name(L"World", 5);
+    require(combo(tileset.data(), 0, 3, 0, 8) == 1 && combo(tileset.data(), 0, 8, 0, 3) == 2 &&
+            combo(tileset.data(), 0, 3, 0, 99) == 0 && combo(tileset.data(), 0, 3, 1, 1) == 1,
+            "The named rule must preserve native ordering, reject bad indices and coexist with the coast rule");
+    require(overlay_is(0, 8, 0, 0, 0, 3) && overlay_is(1, 1, 0, 0, 0, 5) &&
+            overlay_is(1, 1, 3, 2, 0, 5) && overlay_is(0, 2, 3, 2, 0, 1),
+            "The overlay must respect rectangular bounds, radii, valid indices and lower-index ties");
+    const wchar_t* body = L"!Boreal";
+    write(active.data(), 0, &body);
+    write(active.data(), 6, std::uint16_t{1});
+    write(active.data(), 8, std::uint16_t{6});
+    write(active.data(), 10, std::uint8_t{0});
+    require(combo(tileset.data(), 0, 3, 0, 8) == 1, "Named selection must support the game's dynamic string storage");
+
+    world.fill(std::byte{});
+    require(overlay_is(1, 1, 0, 0, 0, 12), "A coast with no usable neighbors must use the configured coast base");
+    require(manager.recheck() == 0 && manager.remove("neighbor blend") &&
+            combo(tileset.data(), 0, 3, 0, 8) == 0 && combo(tileset.data(), 0, 3, 1, 1) == 1 &&
+            overlay_is(0, 8, 0, 0, 0, 7) && manager.remove("independent coast blend") &&
+            manager.remove("observe terrain overlay"), "Removing neighbor blending must preserve the separate coast rule");
+}
+
+struct LayoutCall {
+    char operation;
+    int region;
+    int x;
+    int y;
+    friend bool operator==(const LayoutCall&, const LayoutCall&) = default;
+};
+
+std::vector<LayoutCall> layout_calls;
+std::uintptr_t grow_check_site;
+void* layout_world;
+void* layout_map;
+int stock_grow_calls;
+
+__declspec(naked) int __fastcall invoke_point_grow_check(void*, void*, int, int, int) {
+    __asm {
+        push [esp+12]
+        push [esp+12]
+        push [esp+12]
+        jmp dword ptr [grow_check_site]
+    }
+}
+
+__declspec(naked) void finish_point_grow_check() { __asm ret 0x0c }
+
+int __fastcall original_grow_check(void*, void*, int, int, int) {
+    ++stock_grow_calls;
+    return 0;
+}
+
+int __fastcall observe_layout_start(void* world, void*, const int* x, const int* y) {
+    require(world == layout_world, "The native start writer saw the wrong world");
+    layout_calls.push_back({'s', 0, *x, *y});
+    return 0;
+}
+
+void __fastcall observe_layout_region(void* map, void*, int region, int x, int y, int count) {
+    require(map == layout_map && count == 0, "The native region writer saw invalid arguments");
+    layout_calls.push_back({'r', region, x, y});
+}
+
+int __fastcall observe_layout_point(void* map, void*, int region, int x, int y) {
+    require(map == layout_map && invoke_point_grow_check(map, nullptr, region, x, y) == 1,
+            "The native point writer could not place a preapproved tile");
+    if (region == 1)
+        require(invoke_point_grow_check(map, nullptr, region, x + 1, y) == 0,
+                "A nested check for a different tile must keep native validation");
+    layout_calls.push_back({'p', region, x, y});
+    return 1;
+}
+
+rf::HookRequest layout_probe(std::uint8_t* image, unsigned rva, std::size_t length, std::uintptr_t destination) {
+    std::vector<std::uint8_t> jump(length, 0x90);
+    jump[0] = 0xe9;
+    const auto relative = destination - reinterpret_cast<std::uintptr_t>(image + rva + 5);
+    std::memcpy(jump.data() + 1, &relative, sizeof(relative));
+    return {"probe world publication", rva, {image + rva, image + rva + length},
+            rf::HookKind::bytes, nullptr, nullptr, "world_layout_fixture", "fixture", std::move(jump)};
+}
+
+__declspec(naked) int invoke_ai_spy_decision(void*, void*, int) {
+    __asm {
+        push ebx
+        mov eax, [esp+8]
+        mov ebx, [esp+12]
+        mov edx, [esp+16]
+        jmp eax
+    }
+}
+
+__declspec(naked) void accept_ai_spy() {
+    __asm {
+        pop ebx
+        mov eax, 1
+        ret
+    }
+}
+
+__declspec(naked) void reject_ai_spy() {
+    __asm {
+        pop ebx
+        xor eax, eax
+        ret
+    }
+}
+
+void verify_ai_spy_production(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr auto build_candidate = 0x2c4cfc;
+    constexpr auto skip_candidate = 0x2c5020;
+    constexpr auto arithmetic = 0x2c55cf;
+    constexpr auto compare = 0x2c55d4;
+    alignas(4) std::array<std::uint8_t, 0x948> leader{};
+    const auto accepted = [&](int spies, int combat) {
+        write(leader.data(), 0x944, combat);
+        return invoke_ai_spy_decision(image + arithmetic - 2, leader.data(), spies) != 0;
+    };
+
+    const std::array probes{
+        layout_probe(image, build_candidate, 6, reinterpret_cast<std::uintptr_t>(accept_ai_spy)),
+        layout_probe(image, skip_candidate, 8, reinterpret_cast<std::uintptr_t>(reject_ai_spy)),
+    };
+    manager.install("AI spy decision probes", probes);
+    require(!accepted(1, 14) && accepted(1, 15) && accepted(1, 20),
+            "Native production must admit at fifteen combat units per spy, including equality");
+
+    const auto plans = rf::ai_spy_production::plans(31);
+    const rf::HookRequest competing{"AI compare reservation", compare, {0x3b, 0x83, 0x44, 0x09, 0, 0},
+        rf::HookKind::guard, nullptr, nullptr, "other_ai_policy", "fixture"};
+    manager.install_additional("earlier AI policy", std::span(&competing, 1));
+    bool conflicted{};
+    try {
+        manager.install_additional("shared AI spy ratio", plans);
+    } catch (const std::runtime_error&) {
+        conflicted = true;
+    }
+    require(conflicted && !manager.has_group("shared AI spy ratio") && accepted(1, 20) &&
+            manager.remove("earlier AI policy"), "A comparison overlap must leave the entire stock decision intact");
+
+    manager.install_additional("shared AI spy ratio", plans);
+    require(accepted(0, 20) && !accepted(1, 20) && !accepted(1, 30) && accepted(1, 31) &&
+            !accepted(2, 61) && accepted(2, 62), "The z38 coefficient must match the native signed threshold");
+    require(manager.recheck() == 0 && manager.remove("shared AI spy ratio") && accepted(1, 20),
+            "Rollback must restore the exact stock threshold");
+
+    const auto high_ratio = rf::ai_spy_production::plans(127);
+    manager.install_additional("alternative AI spy ratio", high_ratio);
+    require(!accepted(3, 380) && accepted(3, 381) && manager.remove("alternative AI spy ratio"),
+            "The maximum ratio must fit the positive signed immediate");
+    const auto stock = rf::ai_spy_production::plans(15);
+    manager.install_additional("reserved native AI spy ratio", stock);
+    require(stock.front().kind == rf::HookKind::guard && manager.recheck() == 0 && accepted(1, 20) &&
+            manager.remove("reserved native AI spy ratio") && manager.remove("AI spy decision probes"),
+            "An explicit stock request must guard the Vanilla bytes without patching them");
+}
+
+__declspec(naked) void invoke_commerce_clamp(void*, void*, int) {
+    __asm {
+        mov edx, [esp+4]
+        mov ecx, [esp+8]
+        mov eax, [esp+12]
+        jmp edx
+    }
+}
+
+__declspec(naked) int invoke_dutch_commerce_clamp(void*, int) {
+    __asm {
+        push esi
+        mov eax, [esp+8]
+        mov esi, [esp+12]
+        jmp eax
+    }
+}
+
+__declspec(naked) void finish_commerce_clamp() { __asm ret }
+
+__declspec(naked) void finish_dutch_commerce_clamp() {
+    __asm {
+        mov eax, esi
+        pop esi
+        ret
+    }
+}
+
+void verify_commerce_rate_ceiling(rf::HookManager& manager, std::uint8_t* image) {
+    std::array<std::uint8_t, 0x34> resources{};
+    const auto clamp = [&](int proposed) {
+        invoke_commerce_clamp(image + 0x2cee2f, resources.data(), proposed);
+        std::uint32_t encoded{};
+        std::memcpy(&encoded, resources.data() + 0x30, sizeof(encoded));
+        return encoded ^ 0x1281;
+    };
+    const auto dutch = [&](int proposed) { return invoke_dutch_commerce_clamp(image + 0x2ce706, proposed); };
+    const std::array probes{
+        layout_probe(image, 0x2cee48, 5, reinterpret_cast<std::uintptr_t>(finish_commerce_clamp)),
+        layout_probe(image, 0x2ce712, 9, reinterpret_cast<std::uintptr_t>(finish_dutch_commerce_clamp)),
+    };
+    manager.install("commerce ceiling probes", probes);
+    require(clamp(1000) == 999 && dutch(16000) == 999 * 16, "Stock commerce clamps were unexpected");
+
+    const auto plans = rf::commerce_rate_ceiling::plans(9999);
+    const rf::HookRequest competing{"earlier cap display", plans.back().rva, plans.back().expected,
+        rf::HookKind::guard, nullptr, nullptr, "other_cap_display", "fixture"};
+    manager.install_additional("earlier display rule", std::span(&competing, 1));
+    bool conflicted{};
+    try {
+        manager.install_additional("shared commerce ceiling", plans);
+    } catch (const std::runtime_error&) {
+        conflicted = true;
+    }
+    require(conflicted && !manager.has_group("shared commerce ceiling") && clamp(1000) == 999 &&
+            dutch(16000) == 999 * 16 && manager.remove("earlier display rule"),
+            "A display conflict must leave the entire native commerce rule intact");
+
+    manager.install_additional("shared commerce ceiling", plans);
+    require(clamp(0) == 0 && clamp(1000) == 1000 && clamp(9999) == 9999 && clamp(10000) == 9999 &&
+            dutch(9999 * 16 - 1) == 9999 * 16 - 1 && dutch(9999 * 16 + 1) == 9999 * 16,
+            "The native resource clamp and fixed-point interest limit must agree at the new ceiling");
+    constexpr std::array<std::uint32_t, 9> operands{159984, 159984, 9999 ^ 0x1281, 9999, 9999,
+                                                   9999 ^ 0x1281, 159984, 159984, 159984};
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+        const auto& plan = plans[i];
+        const auto prefix = plan.expected.size() - sizeof(std::uint32_t);
+        const auto* instruction = image + plan.rva;
+        std::uint32_t value{};
+        std::memcpy(&value, instruction + prefix, sizeof(value));
+        require(value == operands[i] && std::equal(plan.expected.begin(), plan.expected.begin() + prefix, instruction),
+                "A ceiling site changed an opcode or used the wrong numeric representation");
+    }
+    require(manager.recheck() == 0 && manager.remove("shared commerce ceiling") && clamp(1000) == 999 &&
+            dutch(16000) == 999 * 16, "Commerce ceiling rollback failed");
+    for (const auto& plan : plans)
+        require(std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva),
+                "Rollback failed to restore a stock commerce or presentation site");
+    require(manager.remove("commerce ceiling probes"), "Commerce ceiling probes did not roll back");
+}
+
+std::array<std::uint32_t, 16> embark_arguments{};
+const void* embark_type{};
+int embark_result{};
+unsigned embark_calls{};
+
+int __fastcall inspect_embark_search(const void* type, void*, std::uint32_t x, std::uint32_t y,
+    std::uint32_t out_x, std::uint32_t out_y, std::uint32_t minimum, std::uint32_t maximum,
+    std::uint32_t step, std::uint32_t angle, std::uint32_t filter, std::uint32_t excluded_slot,
+    std::uint32_t excluded_owner, std::uint32_t ignore_units, std::uint32_t formation,
+    std::uint32_t reference_slot, std::uint32_t reference_owner, std::uint32_t region) {
+    ++embark_calls;
+    embark_type = type;
+    embark_arguments = {x, y, out_x, out_y, minimum, maximum, step, angle, filter, excluded_slot,
+                        excluded_owner, ignore_units, formation, reference_slot, reference_owner, region};
+    write(reinterpret_cast<void*>(out_x), 0, x + 23);
+    write(reinterpret_cast<void*>(out_y), 0, y + 71);
+    return embark_result;
+}
+
+__declspec(naked) int invoke_embark_search(void*, const void*, const std::uint32_t*, const void*) {
+    __asm {
+        push esi
+        mov eax, [esp+8]
+        mov ecx, [esp+12]
+        mov edx, [esp+16]
+        mov esi, [esp+20]
+        push ebx
+        mov ebx, 16
+    copy_argument:
+        push dword ptr [edx+ebx*4-4]
+        dec ebx
+        jnz copy_argument
+        jmp eax
+    }
+}
+
+__declspec(naked) void finish_embark_search() {
+    __asm {
+        pop ebx
+        pop esi
+        ret
+    }
+}
+
+void verify_embark_search(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr auto call = 0x1ecccd;
+    const auto finish = reinterpret_cast<std::uintptr_t>(finish_embark_search);
+    const std::array probes{
+        layout_probe(image, 0x21de70, 6, reinterpret_cast<std::uintptr_t>(inspect_embark_search)),
+        layout_probe(image, 0x1eccde, 5, finish),
+        layout_probe(image, 0x1ece9d, 9, finish),
+    };
+    manager.install("embark room search probes", probes);
+    std::array<std::uint8_t, 0x34> unit{};
+    const auto invoke = [&](int radius, int expected, int result, bool skips = false) {
+        const int unit_type = 0;
+        std::uint32_t x{}, y{};
+        const std::array<std::uint32_t, 16> original{400, 900, reinterpret_cast<std::uintptr_t>(&x),
+            reinterpret_cast<std::uintptr_t>(&y), 0, static_cast<std::uint32_t>(radius),
+            0, 0x55555555, 3, ~0u, ~0u, 0, 0, ~0u, 0, ~0u};
+        auto arguments = original;
+        embark_result = result;
+        const auto calls = embark_calls;
+        const auto status = invoke_embark_search(image + call, &unit_type, arguments.data(), unit.data());
+        if (skips) {
+            require(status == 1 && embark_calls == calls && x == 0 && y == 0,
+                    "Cached failure must clean up the native arguments and take the failure continuation");
+            return;
+        }
+        require(status == result && embark_calls == calls + 1 &&
+                embark_type == &unit_type && x == 423 && y == 971,
+                "Embark search must preserve the native receiver, outputs, result and continuation");
+        arguments[5] = static_cast<std::uint32_t>(expected);
+        require(embark_arguments == arguments, "Only the native upper-radius argument may be raised");
+    };
+
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    rf::embark_search::configure(base, 8, 0);
+    const auto plans = rf::embark_search::plans();
+    invoke(576, 576, 0);
+    const rf::HookRequest competing{"earlier embark result", plans.back().rva, plans.back().expected, rf::HookKind::guard,
+        nullptr, nullptr, "other_embark", "fixture"};
+    manager.install_additional("earlier embark behavior", std::span(&competing, 1));
+    bool conflicted{};
+    try {
+        manager.install_additional("shared embark radius", plans);
+    } catch (const std::runtime_error&) {
+        conflicted = true;
+    }
+    require(conflicted && !manager.has_group("shared embark radius") && manager.remove("earlier embark behavior"),
+            "Overlapping the result path must refuse the entire radius request");
+    invoke(576, 576, 7);
+
+    manager.install_additional("shared embark radius", plans);
+    invoke(576, 1536, 0);
+    invoke(1536, 1536, 7);
+    invoke(1920, 1920, 0);
+    invoke(-1, 1536, 7);
+
+    rf::embark_search::configure(base, 8, 8);
+    auto& lifetimes = rf::object_lifetimes::live_state();
+    lifetimes.begin_new_world();
+    require(lifetimes.record(2, 45, 99), "Fixture could not record an embarked unit");
+    write(unit.data(), 9, std::uint8_t{2});
+    write(unit.data(), 0x0a, std::int16_t{45});
+    write(unit.data(), 0x30, std::uint16_t{99});
+    std::array<std::uint8_t, 0x848> game{};
+    std::uintptr_t previous_game{};
+    std::memcpy(&previous_game, image + 0x8061ec, sizeof(previous_game));
+    write(image, 0x8061ec, reinterpret_cast<std::uintptr_t>(game.data()));
+    const auto frame = [&](int value) { write(game.data(), 0x550, value); };
+    frame(100);
+    invoke(576, 1536, 7);
+    write(game.data(), 0x844, 100000);
+    invoke(576, 1536, 0, true);
+    frame(107);
+    invoke(576, 1536, 0, true);
+
+    rf::SimulationStateDispatch state;
+    state.enable_object_lifetimes(lifetimes, rf::SimulationStateDispatch::LifetimeCheckpoints::optional);
+    state.subscribe(rf::embark_search::retry_state_id, rf::embark_search::retry_state);
+    const auto snapshot = state.encode();
+    const auto checksum = state.checksum();
+    require(!snapshot.empty() && checksum, "Embark state must be saved and included in the simulation checksum");
+    state.reset();
+    invoke(576, 1536, 0);
+    require(state.decode(snapshot) && state.checksum() == checksum,
+            "The shared save dispatcher must restore embark failure and incarnation together");
+    invoke(576, 1536, 0, true);
+    frame(108);
+    invoke(576, 1536, 0);
+    frame(109);
+    invoke(576, 1536, 7);
+    require(lifetimes.record(2, 45, 99), "Fixture could not reuse the slot with the same UID");
+    invoke(576, 1536, 0);
+    invoke(576, 1536, 7);
+    lifetimes.begin_new_world();
+    require(lifetimes.record(2, 45, 99), "Fixture could not create the next world's unit");
+    invoke(576, 1536, 0);
+    require(state.decode({}), "Legacy checkpoint failed to load");
+    invoke(576, 1536, 7);
+    invoke(576, 1536, 0);
+    write(image, 0x8061ec, previous_game);
+    rf::embark_search::configure(base, 0, 0);
+
+    require(manager.recheck() == 0 && manager.remove("shared embark radius"),
+            "The embark search hooks must roll back together");
+    invoke(576, 576, 0);
+    require(manager.remove("embark room search probes"), "Embark search probes did not roll back");
+}
+
+__declspec(naked) int invoke_soft_collision(void*, void*, void*, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x30
+        push ebx
+        push esi
+        push edi
+        mov dword ptr [ebp-4], 0
+        mov dword ptr [ebp-8], -1
+        mov dword ptr [ebp-0xc], 3
+        mov dword ptr [ebp-0x28], 0
+        mov dword ptr [ebp-0x2c], 8
+        mov dword ptr [ebp-0x30], 42
+        mov edx, [ebp+0x14]
+        mov [ebp-0x20], edx
+        mov eax, [ebp+8]
+        mov ebx, [ebp+0xc]
+        mov ecx, [ebp+0x10]
+        jmp eax
+    }
+}
+
+__declspec(naked) void finish_soft_collision() {
+    __asm {
+        xor eax, eax
+        pop edi
+        pop esi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void finish_hard_collision() {
+    __asm {
+        mov eax, 1
+        pop edi
+        pop esi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+void verify_unit_soft_collision(rf::HookManager& manager, std::uint8_t* image) {
+    const std::array exits{
+        layout_probe(image, 0x2177fa, 10, reinterpret_cast<std::uintptr_t>(finish_soft_collision)),
+        layout_probe(image, 0x217898, 9, reinterpret_cast<std::uintptr_t>(finish_hard_collision)),
+    };
+    manager.install_additional("unit collision probes", exits);
+
+    std::array<std::uint8_t, 0x108> mover{}, blocker{};
+    const auto check = [&](int mover_group, int blocker_group, unsigned owner, bool attacking, bool open_path,
+                           bool soft) {
+        mover.fill(0);
+        blocker.fill(0);
+        write(mover.data(), 9, std::uint8_t{2});
+        write(blocker.data(), 9, static_cast<std::uint8_t>(owner));
+        write(mover.data(), 0x80, static_cast<std::int16_t>(mover_group));
+        write(blocker.data(), 0x80, static_cast<std::int16_t>(blocker_group));
+        write(blocker.data(), 0x104, static_cast<std::uintptr_t>(open_path));
+        const auto result = invoke_soft_collision(image + 0x217676, mover.data(), blocker.data(), attacking);
+        std::uint32_t movement_flags{};
+        std::uint16_t collision_slot{};
+        std::memcpy(&movement_flags, mover.data() + 0x68, sizeof(movement_flags));
+        std::memcpy(&collision_slot, mover.data() + 0x8a, sizeof(collision_slot));
+        require(result == (soft ? 0 : 1) && movement_flags == (soft ? 0x100000u : 0u) &&
+                collision_slot == (soft ? 0 : 42) && mover[0xb3] == (soft ? 0 : 3),
+                "Unit collision must preserve the native movement flag and hard-blocker identity");
+    };
+    check(12, 12, 2, false, false, true);
+    check(12, 13, 2, false, false, false);
+    check(-1, -1, 2, false, false, false);
+
+    const auto stock = rf::unit_soft_collision::plans(RONMODBASE_UNIT_SOFT_COLLISION_SAME_GROUP);
+    const auto same_owner = rf::unit_soft_collision::plans(RONMODBASE_UNIT_SOFT_COLLISION_SAME_OWNER);
+    require(stock.front().kind == rf::HookKind::guard, "Explicit same-group claims must keep native instructions");
+    manager.install_additional("resident unit collision rule", stock);
+    bool refused{};
+    try { manager.install_additional("same-owner unit collision", same_owner); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("same-owner unit collision"),
+            "The same-owner group must respect an earlier native relationship reservation");
+    check(12, 13, 2, false, false, false);
+    require(manager.remove("resident unit collision rule"), "Could not remove the same-group claim");
+
+    manager.install_additional("same-owner unit collision", same_owner);
+    check(12, 13, 2, false, false, true);
+    check(-1, -1, 2, false, false, true);
+    check(12, 12, 3, false, false, false);
+    check(12, 13, 2, true, false, false);
+    check(12, 13, 2, false, true, false);
+    require(manager.recheck() == 0 && manager.remove("same-owner unit collision"),
+            "The relationship instructions and guard reservations must roll back together");
+    check(12, 13, 2, false, false, false);
+    require(manager.remove("unit collision probes"), "Could not remove the native unit collision probes");
+}
+
+__declspec(naked) int invoke_placement_check(void*, void*, const int*, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push 1
+        push ebx
+        mov eax, [ebp+8]
+        mov ecx, [ebp+0xc]
+        mov edx, [ebp+0x10]
+        mov ebx, [ebp+0x14]
+    copy_args:
+        push dword ptr [edx+ebx*4-4]
+        dec ebx
+        jnz copy_args
+        jmp eax
+    }
+}
+
+__declspec(naked) void finish_placement_check() {
+    __asm {
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+std::uintptr_t fixture_placement_lookup;
+std::array<std::byte, 0x204> fixture_placement_objects{};
+bool fixture_placement_has_object;
+int fixture_tile_reason;
+std::array<RONModBasePlacementCheckV1, 2> placement_events{};
+std::array<unsigned, 2> placement_calls{};
+const char* placement_message;
+unsigned placement_shown;
+
+int __fastcall native_placement_lookup(void* objects, void*, int x, int y, int filter, int slot, int owner) {
+    require(objects == fixture_placement_objects.data() && x == 3 && y == 1 && filter == 2 &&
+            slot == -1 && owner == 2, "Native building lookup arguments changed");
+    write(objects, 0x200, 2);
+    return 17;
+}
+
+int __fastcall native_placement_tile(void*, void*, int x, int y, int player, int slot) {
+    if (fixture_placement_has_object) {
+        const int args[]{x, y, player, slot, player};
+        const auto result = invoke_placement_check(reinterpret_cast<void*>(fixture_placement_lookup),
+                                                   fixture_placement_objects.data(), args, 5);
+        require(result == 17, "The placement adapter changed the native object slot");
+    }
+    return fixture_tile_reason;
+}
+
+int __fastcall native_placement_territory(void*, void*, int x, int y, int player) {
+    require(x == 3 && y == 0 && player == 2, "Native territory check arguments changed");
+    return 3;
+}
+
+void __stdcall placement_first(const RONModBasePlacementCheckV1* event, char* message, std::uint32_t capacity) {
+    ++placement_calls[0];
+    placement_events[0] = *event;
+    require(capacity >= 6, "Placement diagnostic notification buffer is too small");
+    std::memcpy(message, "first", 6);
+}
+
+void __stdcall placement_second(const RONModBasePlacementCheckV1* event, char* message, std::uint32_t capacity) {
+    ++placement_calls[1];
+    placement_events[1] = *event;
+    require(capacity >= 7, "Placement diagnostic notification buffer is too small");
+    std::memcpy(message, "second", 7);
+}
+
+void* __fastcall native_placement_string(void* text, void*, const char* message) {
+    placement_message = message;
+    return text;
+}
+
+void __fastcall native_placement_show(void*, void*, void*, int a, int b) {
+    require(std::string_view(placement_message) == "first" && a == 0 && b == 0,
+            "The first valid placement message must win in plugin priority order");
+    ++placement_shown;
+}
+
+void __fastcall native_placement_close(void*, void*) {}
+
+bool supply_messages_checked{};
+void __stdcall verify_supply_message_queue(const RONModBaseSimulationFrameV1*) {
+    const auto initial = placement_shown;
+    require(rf::SimulationDispatch::queue_message(1, "other", 5) == RONMODBASE_SIMULATION_MESSAGE_OTHER_PLAYER,
+            "A simulation message must not be sent to a different player");
+    require(rf::SimulationDispatch::queue_message(2, "f\0rst", 5) == RONMODBASE_SIMULATION_MESSAGE_INVALID_ARGUMENT,
+            "A simulation message must reject embedded terminators");
+    char source[] = "first";
+    for (int i = 0; i < 8; ++i) {
+        require(rf::SimulationDispatch::queue_message(2, source, 5) == RONMODBASE_SIMULATION_MESSAGE_QUEUED,
+                "The local player should have eight message slots");
+    }
+    source[0] = 'x';
+    require(rf::SimulationDispatch::queue_message(2, source, 5) == RONMODBASE_SIMULATION_MESSAGE_FULL &&
+            placement_shown == initial, "Messages should be copied and shown only after the callbacks finish");
+    supply_messages_checked = true;
+}
+
+std::uint32_t __stdcall reject_city_capture(const RONModBaseCityCaptureRequestV1*) {
+    return RONMODBASE_CITY_CAPTURE_DENY;
+}
+
+unsigned city_refusal_calls{};
+void __stdcall city_refusal_first(const RONModBaseCityCaptureRefusalV1* event, char* text, std::uint32_t capacity) {
+    if ((event->local_receiver != 0) == (event->request.receiving_player == 2) &&
+        std::string_view(event->owner) == "city_policy" && capacity >= 6) {
+        ++city_refusal_calls;
+        std::memcpy(text, "first", 6);
+    }
+}
+void __stdcall city_refusal_next(const RONModBaseCityCaptureRefusalV1*, char* text, std::uint32_t capacity) {
+    if (capacity >= 6) {
+        ++city_refusal_calls;
+        std::memcpy(text, "wrong", 6);
+    }
+}
+
+void verify_placement_checks(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto finish = reinterpret_cast<std::uintptr_t>(finish_placement_check);
+    const std::array probes{
+        layout_probe(image, 0x236db0, 6, reinterpret_cast<std::uintptr_t>(native_placement_tile)),
+        layout_probe(image, 0x236bd1, 9, finish),
+        layout_probe(image, 0x258c80, 6, reinterpret_cast<std::uintptr_t>(native_placement_lookup)),
+        layout_probe(image, 0x23715b, 6, finish),
+        layout_probe(image, 0x2389c0, 6, reinterpret_cast<std::uintptr_t>(native_placement_territory)),
+        layout_probe(image, 0x237695, 6, finish),
+        layout_probe(image, 0x61d660, 6, reinterpret_cast<std::uintptr_t>(native_placement_string)),
+        layout_probe(image, 0x3e9a50, 5, reinterpret_cast<std::uintptr_t>(native_placement_show)),
+        layout_probe(image, 0x61cf40, 6, reinterpret_cast<std::uintptr_t>(native_placement_close)),
+    };
+    manager.install_additional("placement native probes", probes);
+    rf::PlacementChecks checks;
+    checks.subscribe(RONMODBASE_PLACEMENT_TILE, placement_first);
+    checks.subscribe(RONMODBASE_PLACEMENT_TILE, placement_second);
+    checks.subscribe(RONMODBASE_PLACEMENT_TERRITORY, placement_first);
+    checks.attach();
+    const auto tile_plans = rf::PlacementChecks::plans(base, RONMODBASE_PLACEMENT_TILE);
+    const auto territory_plans = rf::PlacementChecks::plans(base, RONMODBASE_PLACEMENT_TERRITORY);
+    manager.install_additional("placement territory check", territory_plans);
+
+    const auto& inner_guard = tile_plans.back();
+    const rf::HookRequest competing{"earlier object rule", inner_guard.rva, inner_guard.expected,
+        rf::HookKind::guard, nullptr, nullptr, "other_placement", "fixture"};
+    manager.install_additional("earlier object rule", std::span(&competing, 1));
+    bool conflicted{};
+    try { manager.install_additional("placement tile check", tile_plans); }
+    catch (const std::runtime_error&) { conflicted = true; }
+    require(conflicted && !manager.has_group("placement tile check") && manager.has_group("placement territory check"),
+            "Earlier tile ownership must refuse the entire tile group without disabling territory diagnostics");
+    require(manager.remove("earlier object rule"), "Could not remove earlier placement claim");
+    manager.install_additional("placement tile check", tile_plans);
+
+    std::array<std::byte, 0x23c> type{};
+    std::array<std::byte, 0x13c> world{};
+    std::array<std::uint16_t, 32> masks{};
+    std::array<std::byte, 2 * 28> blocks{};
+    std::array<std::byte, 3 * 0x6eec> leaders{};
+    std::array<std::byte, 0x29c> console{};
+    write(type.data(), 4, 420);
+    write(type.data(), 0x234, 2);
+    write(type.data(), 0x238, 2);
+    write(world.data(), 0, 2);
+    write(world.data(), 4, 1);
+    write(world.data(), 0x18, 8);
+    write(world.data(), 0x1c, 4);
+    write(world.data(), 0x134, blocks.data());
+    write(world.data(), 0x138, masks.data());
+    write(leaders.data(), 2 * 0x6eec + 8, 2);
+    write(blocks.data(), 0xf, std::int8_t{2});
+    write(blocks.data(), 28 + 0xf, std::int8_t{-2});
+    write(blocks.data(), 28 + 4, std::int16_t{61});
+    write(console.data(), 0x298, 2);
+    masks[4] = 0x20;
+    masks[8 + 3] = 3;
+    write(image, 0x8061d0, world.data());
+    write(image, 0x8061e0, leaders.data());
+    write(image, 0x806210, console.data());
+    write(image, 0x8061e8, world.data());
+    write(image, 0x806208, world.data());
+    fixture_placement_lookup = base + 0x23714c;
+
+    const auto tile = [&](int player) {
+        const int args[]{3, 1, player, -1};
+        return invoke_placement_check(image + 0x236bcc, type.data(), args, 4);
+    };
+    fixture_tile_reason = 1;
+    require(tile(2) == 1 && placement_calls == std::array{1u, 1u} && placement_shown == 1 &&
+            placement_events[0].type_index == 420 && placement_events[1].tile_mask == 3 &&
+            placement_events[0].evidence == RONMODBASE_PLACEMENT_TILE_MARK && placement_events[0].blocker_slot == -1,
+            "A native mark-only refusal must preserve its return and expose no fabricated blocker");
+    masks[8 + 3] = 0x80;
+    fixture_placement_has_object = true;
+    require(tile(2) == 1 && placement_calls == std::array{2u, 2u} &&
+            placement_events[0].evidence == RONMODBASE_PLACEMENT_FOUND_OBJECT &&
+            placement_events[0].blocker_owner == 2 && placement_events[0].blocker_slot == 17,
+            "The real inner-call adapter must provide the exact matching object");
+    fixture_placement_has_object = false;
+    fixture_tile_reason = 0;
+    require(tile(2) == 0 && placement_calls[0] == 2, "A successful tile check must not emit a refusal");
+    fixture_tile_reason = 0x24;
+    require(tile(2) == 0x24 && placement_calls[0] == 3 && placement_events[0].tile_mask == 0 &&
+            placement_events[0].blocker_slot == -1, "An obscured failure must not publish the occupancy evidence");
+    fixture_tile_reason = 1;
+    require(tile(1) == 1 && placement_calls[0] == 3, "The local observer must not run for another player's preview");
+
+    const int args[]{3, 0, 2};
+    require(invoke_placement_check(image + 0x23768b, type.data(), args, 3) == 3 &&
+            placement_calls == std::array{4u, 3u} && placement_shown == 4 &&
+            placement_events[0].source == RONMODBASE_PLACEMENT_TERRITORY && placement_events[0].own_tiles == 2 &&
+            placement_events[0].reserved_tiles == 1 && placement_events[0].water_tiles == 1 &&
+            placement_events[0].first_non_owned_block_x == 1 && placement_events[0].first_non_owned_region == 61,
+            "Territory check must count the native footprint including cross-block ownership and water");
+    std::array<std::byte, 0x554> simulation_game{};
+    write(world.data(), 8, 2);
+    write(image, 0x806188, world.data());
+    write(image, 0x8061ec, simulation_game.data());
+    rf::SimulationDispatch simulation;
+    simulation.subscribe(verify_supply_message_queue);
+    require(rf::SimulationDispatch::queue_message(2, "first", 5) == RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE,
+            "Simulation messages should be rejected outside frame dispatch");
+    simulation.frame(base, simulation_game.data());
+    require(supply_messages_checked && placement_shown == 12,
+            "The original frame dispatcher must flush only local messages with copied bytes");
+
+    rf::CityCaptureDispatch capture;
+    const RONModBaseCityCaptureSubscriberV1 veto{sizeof(veto), reject_city_capture, nullptr};
+    capture.subscribe("city_policy", veto);
+    capture.subscribe_refusal(city_refusal_first);
+    capture.subscribe_refusal(city_refusal_next);
+    RONModBaseCityCaptureRequestV1 request{sizeof(request), RONMODBASE_CITY_CAPTURE_COMBAT, {}, 2};
+    require(!capture.allowed(request, base) && city_refusal_calls == 2 && placement_shown == 13,
+            "All observers must see the refusal and the first local message must win");
+    request.receiving_player = 1;
+    require(!capture.allowed(request, base) && city_refusal_calls == 4 && placement_shown == 13,
+            "Refusing another player's capture must leave the local HUD unchanged");
+
+    require(manager.remove("placement tile check") && manager.remove("placement territory check") &&
+            manager.remove("placement native probes"), "Failed to uninstall diagnostic hooks together");
+    for (const auto offset : {0x806188, 0x8061d0, 0x8061e0, 0x806210, 0x8061e8, 0x806208, 0x8061ec})
+        write(image, offset, static_cast<void*>(nullptr));
+}
+
+int mountain_scope_result{};
+int mountain_any_result{};
+unsigned mountain_find_calls{};
+int __fastcall fixture_find_mountain(void*, void*, int x, int y, int region, int* distance) {
+    require(x == 384 && y == 384 && (region == 11 || region == -1), "Mountain probe passed bad arguments");
+    ++mountain_find_calls;
+    *distance = region < 0 ? 1152 : 768;
+    return region < 0 ? mountain_any_result : mountain_scope_result;
+}
+
+int first_work_reason{};
+unsigned first_work_attempts{};
+unsigned construction_observations{};
+RONModBaseConstructionDiagnosticV1 construction_observed{};
+int __fastcall fixture_first_work(void*, void*, int x, int y, int owner, int slot, int* capacity) {
+    require(x == 384 && y == 384 && owner == 1 && (slot == 2 || slot == -1) && !capacity,
+            "The original site validator did not receive pristine arguments");
+    ++first_work_attempts;
+    return slot == -1 ? 0 : first_work_reason;
+}
+std::uint32_t __stdcall choose_diagnostic_retry(const RONModBaseConstructionCheckV1*) {
+    return RONMODBASE_CONSTRUCTION_RETRY_GATHER;
+}
+void __stdcall observe_first_work(const RONModBaseConstructionDiagnosticV1* event, char*, std::uint32_t) {
+    construction_observed = *event;
+    ++construction_observations;
+}
+
+void verify_mountain_diagnostics(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const std::array probes{
+        layout_probe(image, 0x49cd30, 6, reinterpret_cast<std::uintptr_t>(fixture_find_mountain)),
+        layout_probe(image, 0x236a50, 5, reinterpret_cast<std::uintptr_t>(fixture_first_work)),
+        layout_probe(image, 0x24354e, 9, reinterpret_cast<std::uintptr_t>(finish_placement_check)),
+    };
+    manager.install_additional("mountain diagnostic probes", probes);
+    const auto array_header = [](void* record, std::size_t offset, const auto& values) {
+        write(record, offset + 4, static_cast<int>(values.size()));
+        write(record, offset + 8, static_cast<int>(values.size()));
+        write(record, offset + 0x10, values.data());
+    };
+
+    std::array<std::byte, 0x13c> world{};
+    std::array<std::byte, 4 * 28> world_blocks{};
+    std::array<std::uint16_t, 4 * 16> tile_flags{};
+    write(world.data(), 0, 4);
+    write(world.data(), 4, 1);
+    write(world.data(), 0x18, 16);
+    write(world.data(), 0x1c, 4);
+    write(world.data(), 0x134, world_blocks.data());
+    write(world.data(), 0x138, tile_flags.data());
+    write(world_blocks.data(), 4, std::int16_t{11});
+    write(world_blocks.data(), 0xf, std::int8_t{-1});
+    write(world_blocks.data(), 28 + 0xf, std::int8_t{2});
+    write(world_blocks.data(), 56 + 0x0, std::uint8_t{0x20});
+    write(world_blocks.data(), 84 + 0xf, std::int8_t{1});
+    for (int i = 0; i < 4; ++i) tile_flags[34 + i * 4] = 2;
+
+    std::array<std::byte, 0x120> mountain{};
+    std::array<std::byte, 0xc0> shape{};
+    constexpr std::array mountain_vb{0, 0, 12};
+    constexpr std::array shape_vb{0, 0, 0, 12};
+    write(mountain.data(), 4, mountain_vb.data());
+    write(shape.data(), 4, shape_vb.data());
+    const std::array<std::uintptr_t, 1> shapes{reinterpret_cast<std::uintptr_t>(shape.data())};
+    constexpr std::array anchor{0};
+    constexpr std::array types{0};
+    constexpr std::array dx{0, 1, 2, 3}, dy{0, 0, 0, 0};
+    array_header(mountain.data() + 16, 0x4c, shapes);
+    array_header(mountain.data() + 16, 0x68, anchor);
+    array_header(mountain.data() + 16, 0x84, anchor);
+    array_header(mountain.data() + 16, 0xbc, types);
+    write(mountain.data() + 16, 0xa4, 1);
+    array_header(shape.data() + 16, 0x74, dx);
+    array_header(shape.data() + 16, 0x90, dy);
+
+    std::array<std::byte, 3 * 0x6eec> leaders{};
+    write(leaders.data(), 0x6eec + 8, 1);
+    write(leaders.data(), 0x6eec + 0x74 + 8, 2);
+    // Player 1 calls player 2 an ally, but the reverse relation is neutral.
+    constexpr std::array mine_tiles{std::array{2, 2}, std::array{6, 2}};
+    std::array<std::byte, 0x20> list{};
+    array_header(list.data(), 0, mine_tiles);
+    write(image, 0x8061d0, world.data());
+    write(image, 0x8061cc, mountain.data());
+    write(image, 0x8061e0, leaders.data());
+    mountain_scope_result = 0;
+    mountain_any_result = 0;
+    const auto inspect = [&](const void* selected_list) {
+        return rf::inspect_mountain_site(base, 384, 384, 1, selected_list);
+    };
+    const auto scope = inspect(list.data());
+    require(scope.evidence == RONMODBASE_MOUNTAIN_SITE_SAME_REGION && scope.range_index == 0 &&
+            scope.clear_rock_blocks == 3 && scope.rock_blocks == 4 && scope.territory_excluded == 1 &&
+            scope.first_excluding_owner == 2 && scope.list_entries == 2 &&
+            scope.matching_blocks == 1 && scope.list_excluded == 1 && scope.distance == 768,
+            "Mountain diagnostic must match forest, territory and mine-list filters");
+    write(leaders.data(), 2 * 0x6eec + 0x74 + 4, 2);
+    const auto reciprocal = inspect(list.data());
+    require(reciprocal.territory_excluded == 0 && reciprocal.matching_blocks == 2,
+            "A reciprocal alliance should admit the matching mountain square");
+    write(list.data(), 4, 0);
+    require(inspect(list.data()).list_excluded == 3 && inspect(nullptr).list_entries == -1,
+            "An empty list excludes all eligible squares while an absent list is unknown");
+    mountain_scope_result = -1;
+    require(inspect(list.data()).evidence == RONMODBASE_MOUNTAIN_SITE_OTHER_REGION,
+            "A mountain in another region must be reported independently");
+    mountain_any_result = -1;
+    require(inspect(list.data()).evidence == RONMODBASE_MOUNTAIN_SITE_NO_RANGE,
+            "No range must be distinguished from an unavailable snapshot");
+    const auto find_calls = mountain_find_calls;
+    write(world_blocks.data(), 4, std::int16_t{-1});
+    require(inspect(nullptr).evidence == RONMODBASE_MOUNTAIN_SITE_UNAVAILABLE && mountain_find_calls == find_calls,
+            "An invalid region must not be passed to the diagnostic lookup");
+
+    rf::BuildingDispatch construction;
+    const RONModBaseConstructionSubscriberV1 retry{sizeof(retry), choose_diagnostic_retry, nullptr};
+    construction.subscribe_diagnostic(observe_first_work);
+    construction.subscribe_check("test-retry", retry);
+    construction.attach();
+    const auto plan = construction.check_plan(base);
+    manager.install_additional("first-work diagnostic", std::span(&plan, 1));
+
+    std::array<std::byte, 8> build_type{};
+    std::array<std::byte, 0x29c> console{};
+    std::array<std::byte, 0x204> objects{};
+    std::array<std::byte, 0xb8> foundation{};
+    const std::array<void*, 3> slots{nullptr, nullptr, foundation.data()};
+    write(objects.data(), 0x1f4, 1);
+    array_header(objects.data(), 4 + 0x1c, slots);
+    write(foundation.data(), 0, base + 0x742174);
+    write(foundation.data(), 8, std::uint8_t{1});
+    write(foundation.data(), 9, std::uint8_t{1});
+    write(foundation.data(), 0x0a, std::int16_t{2});
+    write(foundation.data(), 0x18, build_type.data());
+    array_header(foundation.data(), 0x98, mine_tiles);
+    write(build_type.data(), 4, 419);
+    write(console.data(), 0x298, 1);
+    write(image, 0x806210, console.data());
+    write(image, 0x80618c, objects.data());
+    write(world_blocks.data(), 4, std::int16_t{11});
+    mountain_scope_result = 0;
+    const int args[]{384, 384, 1, 2, 0};
+    first_work_reason = 12;
+    require(invoke_placement_check(image + 0x243549, build_type.data(), args, 5) == 0 &&
+            first_work_attempts == 2 && construction_observations == 1 && construction_observed.local_player &&
+            construction_observed.outcome.check.native_reason == 12 && construction_observed.outcome.retry_reason == 0 &&
+            construction_observed.outcome.effective_reason == 0 && construction_observed.mountain.matching_blocks == 2,
+            "Construction diagnostic must share the original site hook and see the policy result exactly once");
+    first_work_reason = 0x2a;
+    require(invoke_placement_check(image + 0x243549, build_type.data(), args, 5) == 0x2a &&
+            construction_observations == 1, "The native special cases must not produce a false rejection report");
+    require(manager.remove("first-work diagnostic") && manager.remove("mountain diagnostic probes"),
+            "Could not roll back the construction diagnostic fixture");
+    for (const auto offset : {0x8061d0, 0x8061cc, 0x8061e0, 0x806210, 0x80618c})
+        write(image, offset, static_cast<void*>(nullptr));
+}
+
+void verify_world_publication(rf::HookManager& manager, std::uint8_t* image) {
+    namespace layout = rf::world_layout;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    grow_check_site = base + 0x29d6c1;
+    constexpr int width = 4;
+    constexpr int height = 3;
+    std::array<std::uint8_t, width * height * 28> tiles{};
+    std::array<std::uint8_t, 0x138> world{};
+    std::array<std::uint8_t, (width * height + 7) / 8> start_mask{};
+    std::array<std::uint8_t, 0x14> regions{};
+    std::array<std::uint8_t, 0x4400> table{};
+    layout_world = world.data();
+    layout_map = table.data();
+    write(world.data(), 0, width);
+    write(world.data(), 4, height);
+    write(world.data(), 8, width * height);
+    write(world.data(), 0x134, tiles.data());
+    write(world.data(), 0xf4, start_mask.size());
+    write(world.data(), 0xf8, start_mask.data());
+    write(regions.data(), 4, 128);
+    write(regions.data(), 0x10, table.data());
+    write(image, 0x806188, world.data());
+    write(image, 0x8061b8, regions.data());
+
+    const std::array<layout::Position, 2> starts{{{1, 1}, {2, 1}}};
+    const std::array<std::uint8_t, width * height> cells{0, 0, 0, 0, 0, 1, 2, 3, 0, 3, 2, 0};
+    const layout::Layout candidate{width, height, starts, cells};
+    layout_calls.clear();
+    stock_grow_calls = 0;
+    require(!layout::publish(base, layout_map, layout_world, candidate),
+            "Native publication must wait for the checked placement bypass");
+
+    const auto done = reinterpret_cast<std::uintptr_t>(finish_point_grow_check);
+    const std::array probes{
+        layout_probe(image, 0x29d000, 5, reinterpret_cast<std::uintptr_t>(original_grow_check)),
+        layout_probe(image, 0x2b2de0, 5, reinterpret_cast<std::uintptr_t>(observe_layout_start)),
+        layout_probe(image, 0x29d3f0, 5, reinterpret_cast<std::uintptr_t>(observe_layout_region)),
+        layout_probe(image, 0x29d5a0, 5, reinterpret_cast<std::uintptr_t>(observe_layout_point)),
+        layout_probe(image, 0x29d6ca, 6, done),
+        layout_probe(image, 0x29d6dd, 6, done),
+    };
+    manager.install("world publisher probes", probes);
+    const auto hooks = layout::plans(base);
+    manager.install_additional("scoped world publication", hooks);
+    auto invalid_cells = cells;
+    invalid_cells.back() = 32;
+    const std::array<layout::Position, 1> edge_start{{{0, 1}}};
+    require(!layout::publish(base, layout_map, layout_world, {width, height, starts, invalid_cells}) &&
+            !layout::publish(base, layout_map, layout_world, {width, height, edge_start, cells}) &&
+            layout_calls.empty(), "Invalid input must be refused before the first native write");
+    write(tiles.data(), 5 * 28 + 4, std::uint16_t{1});
+    require(!layout::publish(base, layout_map, layout_world, candidate) && layout_calls.empty(),
+            "An already assigned native tile must prevent partial publication");
+    write(tiles.data(), 5 * 28 + 4, std::uint16_t{0});
+    require(layout::publish(base, layout_map, layout_world, candidate), "The valid plan did not publish");
+    const std::vector<LayoutCall> expected{{'s', 0, 1, 1}, {'r', 1, 1, 1}, {'s', 0, 2, 1}, {'r', 2, 2, 1},
+        {'p', 1, 1, 1}, {'p', 2, 2, 1}, {'r', 3, 3, 1}, {'p', 3, 3, 1}, {'p', 3, 1, 2}, {'p', 2, 2, 2}};
+    require(layout_calls == expected && stock_grow_calls == 1,
+            "Native publication must create player regions, then place tiles in row-major order");
+    require(table[0x88] == 12 && table[0x88 + 4] == 12 && table[0x88 + 8] == 2 &&
+            table[3 * 0x88] == 6 && table[3 * 0x88 + 4] == 6 && table[3 * 0x88 + 8] == 0,
+            "Starting and neutral regions have different native modifiers");
+    require(invoke_point_grow_check(layout_map, nullptr, 1, 1, 1) == 0 && stock_grow_calls == 2,
+            "The normal native placement check must resume after publishing");
+    require(manager.remove("scoped world publication") && manager.remove("world publisher probes"),
+            "World publication fixture rollback failed");
+    write(image, 0x806188, static_cast<void*>(nullptr));
+    write(image, 0x8061b8, static_cast<void*>(nullptr));
+}
+
+std::uintptr_t generation_entry, make_probe_target, fill_terrain_entry, fix_terrain_entry, forest_stage_site;
+std::uint8_t* fixture_forest_tiles;
+std::uint16_t* fixture_path_grid;
+std::uintptr_t before_region_rebuild, forest_block_site, native_block_setter;
+std::vector<RONModBaseGeneratedOilChangeV1> oil_mutations;
+bool refuse_oil_batch;
+unsigned fixture_region_rebuilds;
+unsigned fixture_forest_calls;
+int fixture_forest_argument;
+bool accept_generator_plan;
+bool observe_generator_scope;
+
+__declspec(naked) int invoke_continents_fixture(void*, void*, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x70
+        push ebx
+        push esi
+        mov eax, [ebp + 8]
+        mov [ebp - 0x1c], eax
+        mov esi, [ebp + 12]
+        mov ebx, [ebp + 16]
+        jmp dword ptr [generation_entry]
+    }
+}
+
+__declspec(naked) void finish_generated_continents() {
+    __asm {
+        mov eax, 1
+        pop esi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void finish_stock_continents() {
+    __asm {
+        add esp, 8
+        xor eax, eax
+        pop esi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void yield_to_make_probe() {
+    __asm {
+        mov esp, ebp
+        pop ebp
+        jmp dword ptr [make_probe_target]
+    }
+}
+
+__declspec(naked) void __fastcall invoke_ground_stage(void*, void*, std::uintptr_t) {
+    __asm {
+        pop eax
+        pop edx
+        push eax
+        jmp edx
+    }
+}
+
+__declspec(naked) void finish_ground_stage() { __asm ret }
+
+__declspec(naked) void __fastcall invoke_forest_stage(void*, void*, std::uintptr_t, int) {
+    __asm {
+        pop eax
+        pop edx
+        xchg eax, [esp]
+        push eax
+        jmp edx
+    }
+}
+
+void __fastcall inspect_forest_stage(void* groups, void*, int argument) {
+    require(groups == layout_map, "The native forest call must receive the original TerrainGroups pointer");
+    ++fixture_forest_calls;
+    fixture_forest_argument = argument;
+}
+
+__declspec(naked) void __fastcall invoke_forest_block(void*, void*, std::uintptr_t, int*, int*, int) {
+    __asm {
+        pop eax
+        pop edx
+        push eax
+        push dword ptr [esp+12]
+        push dword ptr [esp+12]
+        push dword ptr [esp+12]
+        jmp edx
+    }
+}
+
+__declspec(naked) void finish_forest_block() { __asm ret 12 }
+
+void inspect_region_rebuild() {
+    ++fixture_region_rebuilds;
+    require(!(fixture_path_grid[4 * 16 + 4] & 0x4038),
+            "Region rebuild must receive the cleared hidden-tree cell");
+}
+
+void __fastcall inspect_oil_writer(void* world, void*, const int* x, const int* y, int present) {
+    require(world == layout_world && x && y && *x >= 0 && *x < 4 && *y >= 0 && *y < 3,
+            "The native oil writer must receive validated world coordinates");
+    const auto index = static_cast<std::uint32_t>(*y * 4 + *x);
+    oil_mutations.push_back({index, static_cast<std::uint32_t>(present)});
+    auto& flags = fixture_forest_tiles[index * 28 + 1];
+    if (present) flags |= 8;
+    else flags &= static_cast<std::uint8_t>(~8);
+}
+
+std::uint32_t __stdcall provide_oil_fixture(void*, const RONModBaseGeneratedOilContextV1* event,
+                                           RONModBaseGeneratedOilChangeV1* changes, std::uint32_t capacity) {
+    require(event->width == 4 && event->height == 3 && event->cell_count == 12 && capacity == 12 &&
+            event->start_count == 2 && event->starts[1].x == 2 && event->starts[1].y == 1 &&
+            event->cells[6].subtype == 8 && (event->cells[6].flags & RONMODBASE_GENERATED_OIL_PRESENT) &&
+            !(event->cells[0].flags & RONMODBASE_GENERATED_OIL_LAND),
+            "An oil policy must see accepted biomes and starts, native oil, and water");
+    changes[0] = {6, 0};
+    changes[1] = {refuse_oil_batch ? 0u : 2u, 1};
+    return 2;
+}
+
+void __fastcall inspect_generation_scope(void* map, void*, int players, int style, int mode) {
+    const auto world = reinterpret_cast<std::uintptr_t>(layout_world);
+    require(map == layout_map && players == 2 && style == 16 && mode == 7, "Map::make parameters were changed");
+    require(rf::world_generation::planned_ground(world, 1, 1) == -1, "A new generation inherited an old layout");
+    require(invoke_continents_fixture(map, layout_world, players) == static_cast<int>(accept_generator_plan),
+            "The generator did not take the expected native continuation");
+    if (accept_generator_plan) {
+        require(rf::world_generation::planned_ground(world, 1, 1) == 7 &&
+                rf::world_generation::planned_ground(world, -1, 1) == -1,
+                "The approved ground must be available only within the generation bounds");
+        invoke_ground_stage(nullptr, nullptr, fill_terrain_entry);
+        fixture_forest_tiles[0] = 0xa5;
+        fixture_forest_tiles[5 * 28] = 0xa5;
+        fixture_forest_tiles[6 * 28] = 0xa5;
+        const auto before = fixture_forest_calls;
+        invoke_forest_stage(layout_map, nullptr, forest_stage_site, 123);
+        require(fixture_forest_calls == before + 1 && fixture_forest_argument == 123 &&
+                fixture_forest_tiles[0] == 0xa5 && fixture_forest_tiles[5 * 28] == 0x85 &&
+                fixture_forest_tiles[6 * 28] == 0xa5,
+                "The filter must affect only planned land in a requested biome and call native once");
+        std::fill_n(fixture_path_grid, 16 * 12, std::uint16_t{});
+        auto& hidden_tree = fixture_path_grid[4 * 16 + 4];
+        auto& cliff = fixture_path_grid[4 * 16 + 6];
+        auto& mountain = fixture_path_grid[4 * 16 + 7];
+        auto& building = fixture_path_grid[5 * 16 + 7];
+        auto& reserved1 = fixture_path_grid[6 * 16 + 7];
+        auto& reserved2 = fixture_path_grid[7 * 16 + 7];
+        auto& bare_block = fixture_path_grid[7 * 16 + 4];
+        auto& visible = fixture_path_grid[4 * 16 + 8];
+        auto& water = fixture_path_grid[0];
+        hidden_tree = visible = water = 0x4038;
+        cliff = 0x4039;
+        mountain = 0x403a;
+        building = 0x403b;
+        reserved1 = 0x4078;
+        reserved2 = 0x40b8;
+        bare_block = 0x4000;
+        fixture_forest_tiles[5 * 28 + 0x11] = 7;
+        fixture_forest_tiles[5 * 28 + 0x13] = 0;
+
+        int x = 5, y = 5;
+        auto& orphan = fixture_path_grid[y * 16 + x];
+        auto& replaced_block = fixture_path_grid[y * 16 + x + 1];
+        invoke_forest_block(layout_world, nullptr, forest_block_site, &x, &y, 1);
+        ++x;
+        invoke_forest_block(layout_world, nullptr, forest_block_site, &x, &y, 1);
+        using SetBlock = void(__thiscall*)(void*, int*, int*, int);
+        reinterpret_cast<SetBlock>(native_block_setter)(layout_world, &x, &y, 1);
+        x = 4;
+        y = 7;
+        invoke_forest_block(layout_world, nullptr, forest_block_site, &x, &y, 1);
+        require((orphan & 0x4000) && (replaced_block & 0x4000), "Native forest placement must set both blocks");
+
+        fixture_forest_tiles[6 * 28 + 1] = 8;
+        fixture_forest_tiles[2 * 28 + 1] = 0;
+        oil_mutations.clear();
+        invoke_ground_stage(nullptr, nullptr, fix_terrain_entry);
+        if (refuse_oil_batch) {
+            require(oil_mutations.empty() && fixture_forest_tiles[6 * 28 + 1] == 8,
+                    "An invalid oil change must refuse the entire batch before touching native oil");
+        } else {
+            require(oil_mutations.size() == 2 && oil_mutations[0].cell == 6 && oil_mutations[0].present == 0 &&
+                    oil_mutations[1].cell == 2 && oil_mutations[1].present == 1 &&
+                    !fixture_forest_tiles[6 * 28 + 1] && fixture_forest_tiles[2 * 28 + 1] == 8,
+                    "Oil changes must reach the native writer in policy order");
+        }
+        refuse_oil_batch = !refuse_oil_batch;
+        require(!(hidden_tree & 0x4038) && (cliff & 0x40ff) == 0x4001 &&
+                (mountain & 0x40ff) == 0x4002 && (building & 0x40ff) == 0x4003 &&
+                (reserved1 & 0x40ff) == 0x4040 && (reserved2 & 0x40ff) == 0x4080 &&
+                (bare_block & 0x40ff) == 0x4000 && (visible & 0x40ff) == 0x4038 &&
+                (water & 0x40ff) == 0x4038 && !(orphan & 0x4000) && (replaced_block & 0x4000) &&
+                fixture_forest_tiles[5 * 28 + 0x11] == 7 && fixture_forest_tiles[5 * 28 + 0x13] == 6,
+                "The native setters must clear only tree markers and their own blocking, with counters updated");
+
+        hidden_tree = 0x4038;
+        ++fixture_forest_tiles[5 * 28 + 0x11];
+        const auto rebuilds = fixture_region_rebuilds;
+        invoke_ground_stage(nullptr, nullptr, before_region_rebuild);
+        require(fixture_region_rebuilds == rebuilds + 1 && fixture_forest_tiles[5 * 28 + 0x11] == 7,
+                "Late cleanup must run immediately before exactly one original region rebuild");
+    }
+    observe_generator_scope = true;
+}
+
+std::uint8_t* fixture_land_subtype;
+void __fastcall fill_terrain_probe(void*, void*) { *fixture_land_subtype = 1; }
+void __fastcall fix_terrain_probe(void*, void*) {
+    require(*fixture_land_subtype == 7, "Transition fixes must receive the generated fertile texture");
+    *fixture_land_subtype = 4;
+}
+
+std::uint32_t __stdcall provide_world_fixture(void* draw, const RONModBaseWorldGenerationContextV1* context,
+                                             const RONModBaseWorldGenerationOutputV1* output) {
+    require(context->width == 4 && context->height == 3 && context->players == 2 && context->fertile_count == 23 &&
+            std::wstring_view(context->tileset, context->tileset_length) == L"World" && output->cells == 12,
+            "The producer must receive the current dimensions, players, and named tileset");
+    *static_cast<std::uint32_t*>(draw) = context->random_draw;
+    if (!accept_generator_plan) return 0;
+    std::ranges::fill(std::span(output->regions, output->cells), std::uint8_t{0});
+    for (std::uint32_t cell = 0; cell < output->cells; ++cell)
+        output->fertile_textures[cell] = static_cast<std::uint8_t>(cell + 2);
+    output->regions[5] = 1;
+    output->regions[6] = 2;
+    output->starts[0] = {1, 1};
+    output->starts[1] = {2, 1};
+    return 1;
+}
+
+__declspec(naked) int invoke_coast_ground(std::uintptr_t, const void*, int, int) {
+    __asm {
+        push edi
+        push esi
+        mov eax, [esp+16]
+        mov edi, [esp+20]
+        mov esi, [esp+24]
+        jmp dword ptr [esp+12]
+    }
+}
+
+__declspec(naked) void finish_coast_edx() {
+    __asm {
+        mov eax, edx
+        pop esi
+        pop edi
+        ret
+    }
+}
+
+__declspec(naked) void finish_coast_eax() {
+    __asm {
+        pop esi
+        pop edi
+        ret
+    }
+}
+
+std::uintptr_t river_ground_site;
+
+__declspec(naked) int invoke_river_ground(int, int, int, int, int, int, int, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push ebx
+        sub esp, 0x18
+        mov eax, [ebp+0x14]
+        mov [esp+0x14], eax
+        mov eax, [ebp+0x18]
+        mov [esp+0x10], eax
+        mov eax, [ebp+0x1c]
+        mov [esp+0x0c], eax
+        mov edx, [ebp+0x20]
+        mov ebx, [ebp+0x24]
+        jmp dword ptr [river_ground_site]
+    }
+}
+
+__declspec(naked) void finish_river_ground() {
+    __asm {
+        sete cl
+        movzx ecx, cl
+        shl ecx, 8
+        lea eax, [ecx+ebx]
+        add esp, 0x18
+        pop ebx
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void finish_world_wipe() {
+    __asm {
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void finish_world_init() {
+    __asm {
+        mov esp, ebp
+        pop ebp
+        xor eax, eax
+        ret 8
+    }
+}
+
+std::array<int, 6> spot_land_args{};
+void* spot_land_terrain{};
+unsigned spot_land_calls{};
+unsigned spot_land_continuations{};
+
+void __fastcall inspect_spot_land(void* terrain, void*, int x, int y, int category, int subtype, int first, int second) {
+    ++spot_land_calls;
+    spot_land_terrain = terrain;
+    spot_land_args = {x, y, category, subtype, first, second};
+}
+
+void finish_spot_land() { ++spot_land_continuations; }
+
+__declspec(naked) void invoke_spot_land(std::uintptr_t, void*, int, int, int, int) {
+    __asm {
+        mov eax, [esp+4]
+        mov ecx, [esp+8]
+        push 0x22
+        push 0x11
+        push dword ptr [esp+0x20]
+        push dword ptr [esp+0x20]
+        push dword ptr [esp+0x20]
+        push dword ptr [esp+0x20]
+        jmp eax
+    }
+}
+
+void verify_world_generator(rf::HookManager& manager, std::uint8_t* image) {
+    namespace generation = rf::world_generation;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    generation_entry = base + 0x2985f8;
+    river_ground_site = base + 0x44d5aa;
+    grow_check_site = base + 0x29d6c1;
+    fill_terrain_entry = base + 0x28bfb8;
+    fix_terrain_entry = base + 0x28c101;
+    forest_stage_site = base + 0x28c08b;
+    before_region_rebuild = base + 0x28c77e;
+    forest_block_site = base + 0x2a2c14;
+    native_block_setter = base + 0x2b4900;
+    relocate_fixture_operand(image, 0x2b44b6, 0xc06188);
+    relocate_fixture_operand(image, 0x2b4a52, 0xadcaf4);
+    relocate_fixture_operand(image, 0x2b4a5a, 0xadc404);
+    relocate_fixture_operand(image, 0x2b29b2, 0xadc404);
+    relocate_fixture_operand(image, 0x2b29b8, 0xadcaf4);
+    make_probe_target = reinterpret_cast<std::uintptr_t>(inspect_generation_scope);
+    relocate_fixture_operand(image, 0x2985f4, 0xc06188);
+    relocate_fixture_operand(image, 0x639d76, 0xab22d0);
+    relocate_fixture_operand(image, 0x639d88, 0xc060a4);
+
+    std::array<std::uint8_t, 4 * 3 * 28> tiles{};
+    std::array<std::uint16_t, 16 * 12> path_grid{};
+    std::array<std::uint8_t, 0x13c> world{};
+    std::array<std::uint8_t, 2> start_mask{};
+    std::array<std::uint8_t, 0x14> regions{};
+    std::array<std::uint8_t, 0x4400> table{};
+    std::array<std::uint8_t, 0x30> map{};
+    std::array<std::uint8_t, 0x630> tileset{};
+    const std::array counts{23, 2, 1};
+    fixture_land_subtype = tiles.data() + 5 * 28 + 3;
+    fixture_forest_tiles = tiles.data();
+    fixture_path_grid = path_grid.data();
+    fixture_region_rebuilds = 0;
+    refuse_oil_batch = false;
+    fixture_forest_calls = 0;
+    write(world.data(), 0x138, path_grid.data());
+    write(world.data(), 0x18, 16);
+    write(world.data(), 0x1c, 12);
+    write(world.data(), 0x20, static_cast<std::uint32_t>(path_grid.size()));
+    tiles[2] = 2;
+    layout_world = world.data();
+    layout_map = map.data();
+    write(world.data(), 0, 4);
+    write(world.data(), 4, 3);
+    write(world.data(), 8, 12);
+    write(world.data(), 0x134, tiles.data());
+    write(world.data(), 0xf4, start_mask.size());
+    write(world.data(), 0xf8, start_mask.data());
+    write(regions.data(), 4, 128);
+    write(regions.data(), 0x10, table.data());
+    write(tileset.data(), 0, L"World");
+    write(tileset.data(), 8, std::uint16_t{5});
+    write(tileset.data(), 10, std::uint8_t{1});
+    write(tileset.data(), 0x20c, 3);
+    write(tileset.data(), 0x218, counts.data());
+    write(tileset.data(), 0x224, 1);
+    write(tileset.data(), 0x62c, 12);
+    std::uint32_t seed = 0x11223344;
+    const auto advanced = seed * 1664525u + 1013904223u;
+    std::uint32_t observed_draw{};
+    write(image, 0x806188, world.data());
+    write(image, 0x8061b8, regions.data());
+    write(image, 0x806184, &seed);
+    write(image, 0xa885f0, tileset.data());
+
+    const auto done = reinterpret_cast<std::uintptr_t>(finish_point_grow_check);
+    const auto finished_ground = reinterpret_cast<std::uintptr_t>(finish_ground_stage);
+    const std::array probes{
+        layout_probe(image, 0x28bc95, 5, reinterpret_cast<std::uintptr_t>(yield_to_make_probe)),
+        layout_probe(image, 0x2985fe, 5, reinterpret_cast<std::uintptr_t>(finish_stock_continents)),
+        layout_probe(image, 0x298a74, 6, reinterpret_cast<std::uintptr_t>(finish_generated_continents)),
+        layout_probe(image, 0x28bfbd, 5, finished_ground),
+        layout_probe(image, 0x28c106, 5, finished_ground),
+        layout_probe(image, 0x28c090, 5, finished_ground),
+        layout_probe(image, 0x28c783, 6, finished_ground),
+        layout_probe(image, 0x280060, 5, reinterpret_cast<std::uintptr_t>(inspect_region_rebuild)),
+        layout_probe(image, 0x2a2c19, 6, reinterpret_cast<std::uintptr_t>(finish_forest_block)),
+        layout_probe(image, 0x2a93b0, 5, reinterpret_cast<std::uintptr_t>(inspect_forest_stage)),
+        layout_probe(image, 0x2a6f90, 6, reinterpret_cast<std::uintptr_t>(fill_terrain_probe)),
+        layout_probe(image, 0x2a9f70, 5, reinterpret_cast<std::uintptr_t>(fix_terrain_probe)),
+        layout_probe(image, 0x2b2a10, 5, reinterpret_cast<std::uintptr_t>(inspect_oil_writer)),
+        layout_probe(image, 0x2b2de0, 5, reinterpret_cast<std::uintptr_t>(observe_layout_start)),
+        layout_probe(image, 0x29d3f0, 5, reinterpret_cast<std::uintptr_t>(observe_layout_region)),
+        layout_probe(image, 0x29d5a0, 5, reinterpret_cast<std::uintptr_t>(observe_layout_point)),
+        layout_probe(image, 0x29d000, 5, reinterpret_cast<std::uintptr_t>(original_grow_check)),
+        layout_probe(image, 0x29d6ca, 6, done),
+        layout_probe(image, 0x29d6dd, 6, done),
+        layout_probe(image, 0x44d9d2, 6, reinterpret_cast<std::uintptr_t>(finish_coast_edx)),
+        layout_probe(image, 0x44daa7, 6, reinterpret_cast<std::uintptr_t>(finish_coast_edx)),
+        layout_probe(image, 0x44dbb9, 6, reinterpret_cast<std::uintptr_t>(finish_coast_edx)),
+        layout_probe(image, 0x44e18b, 8, reinterpret_cast<std::uintptr_t>(finish_coast_eax)),
+        layout_probe(image, 0x44d5b0, 10, reinterpret_cast<std::uintptr_t>(finish_river_ground)),
+        layout_probe(image, 0x44fa50, 5, reinterpret_cast<std::uintptr_t>(inspect_spot_land)),
+        layout_probe(image, 0x44b9ab, 5, reinterpret_cast<std::uintptr_t>(finish_spot_land)),
+        layout_probe(image, 0x450cea, 6, reinterpret_cast<std::uintptr_t>(finish_spot_land)),
+        layout_probe(image, 0x2b2c05, 7, reinterpret_cast<std::uintptr_t>(finish_world_wipe)),
+        layout_probe(image, 0x2b76f5, 5, reinterpret_cast<std::uintptr_t>(finish_world_init)),
+    };
+    generation::Dispatch dispatch;
+    const RONModBaseWorldGeneratorV1 producer{sizeof(producer), &observed_draw, provide_world_fixture};
+    const auto group = dispatch.plans(base);
+    manager.install("world generator probes", probes);
+    manager.install_additional("world generator runtime", group);
+    const auto coast_ground = rf::world_ground::coast_plans(base);
+    const auto river_ground = rf::world_ground::river_plan(base);
+    manager.install_additional("generated coast ground", coast_ground);
+    manager.install_additional("generated river ground", std::span(&river_ground, 1));
+    const auto beach = rf::world_ground::beach_plan(base);
+    const auto footprint = rf::world_ground::footprint_plan(base);
+    manager.install_additional("preserve generated beach", std::span(&beach, 1));
+    manager.install_additional("preserve generated footprint", std::span(&footprint, 1));
+    const auto forest_filter = generation::forest_filter_plan(base);
+    manager.install_additional("generated forest filter", std::span(&forest_filter, 1));
+    generation::ForestFilter mask{};
+    mask[0] = (1u << 2) | (1u << 7);
+    const auto hidden_tree_cleanup = generation::hidden_tree_cleanup_plan(base);
+    manager.install_additional("generated hidden tree cleanup", std::span(&hidden_tree_cleanup, 1));
+    const auto orphaned_forest = generation::orphaned_forest_plans();
+    manager.install_additional("generated orphaned forest cleanup", orphaned_forest);
+    const RONModBaseGeneratedOilPolicyV1 oil_policy{sizeof(oil_policy), nullptr, provide_oil_fixture};
+    dispatch.attach(base, producer, {{L"World", mask}}, RONMODBASE_GENERATED_GROUND_CLEAR_HIDDEN_TREES |
+                    RONMODBASE_GENERATED_GROUND_CLEAR_ORPHANED_FOREST_BLOCKS, {{L"World", oil_policy}});
+    using Make = void(__thiscall*)(void*, int, int, int);
+    const auto make = reinterpret_cast<Make>(base + 0x28bc90);
+
+    layout_calls.clear();
+    accept_generator_plan = false;
+    observe_generator_scope = false;
+    make(layout_map, 2, 16, 7);
+    require(observe_generator_scope && observed_draw == 0 && seed == 0x11223344 && layout_calls.empty(),
+            "A stock RNG profile must leave the entire generation path native");
+
+    const auto rng = rf::random_ranges::mixed_multiply_high_plans();
+    manager.install_additional("mixed generation RNG", rng);
+    make(layout_map, 2, 16, 7);
+    const auto expected_draw = static_cast<std::uint32_t>(
+        (static_cast<std::uint64_t>(advanced ^ (advanced >> 16)) * 0x7fffffffu) >> 32);
+    require(observed_draw == expected_draw && seed == 0x11223344 && layout_calls.empty(),
+            "A refused generator plan must leave the real seed and layout untouched");
+
+    accept_generator_plan = true;
+    write(map.data(), 0x2c, 123);
+    make(layout_map, 2, 16, 7);
+    require(seed == advanced && layout_calls.size() == 6 && map[0x2c] == 0 &&
+            *fixture_land_subtype == 7 && tiles[3] == 0 &&
+            generation::planned_ground(reinterpret_cast<std::uintptr_t>(layout_world), 1, 1) == 7,
+            "Success must commit one draw and carry the biome map into terrain initialization");
+    require(invoke_coast_ground(base + 0x44d9cc, tileset.data(), 1, 1) == 7 &&
+            invoke_coast_ground(base + 0x44daa1, tileset.data(), 2, 1) == 11 &&
+            invoke_coast_ground(base + 0x44dbb3, tileset.data(), 1, 2) == 11 &&
+            invoke_coast_ground(base + 0x44e185, tileset.data(), 6, 0) == 8 &&
+            invoke_coast_ground(base + 0x44daa1, tileset.data(), 3, 1) == 12 &&
+            invoke_coast_ground(base + 0x44e185, tileset.data(), 12, 0) == 12,
+            "Every coast conversion must read the proper coordinate or use its native default");
+    require(invoke_river_ground(0, 0, 12, 1, 1, 0, 0, 12) == 0x107 &&
+            invoke_river_ground(0, 0, 12, 4, 1, 0, 0, 7) == 0x10c &&
+            invoke_river_ground(0, 0, 12, 1, 1, 2, 0, 12) == 12,
+            "River batches must preserve native category flags and restore the subtype on a missed lookup");
+
+    rf::SimulationStateDispatch ground_state;
+    ground_state.enable_ground_checkpoint(base);
+    const auto saved_ground = ground_state.encode();
+    const auto ground_digest = ground_state.checksum();
+    require(!saved_ground.empty() && ground_digest && !rf::SimulationStateDispatch{}.decode(saved_ground),
+            "Generated ground is a synchronized save record and requires the shared rule to load");
+
+    spot_land_calls = 0;
+    spot_land_continuations = 0;
+    invoke_spot_land(base + 0x44b9a6, layout_map, 1, 1, 1, 0);
+    invoke_spot_land(base + 0x450ce5, layout_map, 1, 1, 0, 19);
+    require(!spot_land_calls && spot_land_continuations == 2,
+            "The two biome rules must skip the spot update and resume the original callers");
+    invoke_spot_land(base + 0x450ce5, layout_map, 4, 1, 0, 19);
+    require(spot_land_calls == 1 && spot_land_continuations == 3 && spot_land_terrain == layout_map &&
+            spot_land_args == std::array{4, 1, 0, 19, 0x11, 0x22},
+            "A missing biome must forward the original object placement arguments");
+
+    using Wipe = void(__thiscall*)(void*);
+    using Init = int(__thiscall*)(void*, unsigned, unsigned);
+    reinterpret_cast<Wipe>(base + 0x2b2c00)(layout_world);
+    require(invoke_coast_ground(base + 0x44d9cc, tileset.data(), 1, 1) == 12 &&
+            generation::planned_ground(reinterpret_cast<std::uintptr_t>(layout_world), 6) == -1,
+            "World::wipe must discard the biome map even when storage and dimensions are reused");
+    make(layout_map, 2, 16, 7);
+    reinterpret_cast<Init>(base + 0x2b76f0)(layout_world, 4, 3);
+    require(invoke_river_ground(0, 0, 12, 1, 1, 0, 0, 7) == 0x10c &&
+            generation::planned_ground(reinterpret_cast<std::uintptr_t>(layout_world), 6) == -1,
+            "World::init must invalidate the previous world, including the native load path");
+
+    invoke_spot_land(base + 0x44b9a6, layout_map, 1, 1, 1, 0);
+    require(spot_land_calls == 2 && spot_land_continuations == 4 &&
+            spot_land_args == std::array{1, 1, 1, 0, 0x11, 0x22},
+            "Stock beach conversion must resume once the world no longer has a biome grid");
+
+    auto bad_ground = saved_ground;
+    bad_ground.back() = static_cast<std::uint8_t>(bad_ground.back() == 0 ? 1 : 0);
+    require(!ground_state.decode(bad_ground) && !ground_state.checksum(),
+            "A corrupted biome subtype must not restore a partial checkpoint");
+    write(tileset.data(), 0, L"Other");
+    require(!ground_state.decode(saved_ground) && !ground_state.checksum(),
+            "A checkpoint for a different tileset must be refused");
+    write(tileset.data(), 0, L"World");
+    std::array<std::uint8_t, 4 * 3 * 28> loaded_tiles{};
+    write(world.data(), 0x134, loaded_tiles.data());
+    require(ground_state.decode(saved_ground) && ground_state.checksum() == ground_digest &&
+            invoke_coast_ground(base + 0x44d9cc, tileset.data(), 1, 1) == 7 &&
+            invoke_river_ground(0, 0, 12, 1, 1, 0, 0, 12) == 0x107,
+            "The same checkpoint must rebind to the loaded tile allocation and restore both gameplay lookups");
+    require(ground_state.decode({}) && !ground_state.checksum() &&
+            invoke_coast_ground(base + 0x44d9cc, tileset.data(), 1, 1) == 12,
+            "Legacy saves without a biome checkpoint retain the stock path");
+
+    fixture_forest_tiles[5 * 28] = 0xa5;
+    const auto forest_calls_before = fixture_forest_calls;
+    invoke_forest_stage(layout_map, nullptr, forest_stage_site, 456);
+    require(fixture_forest_calls == forest_calls_before + 1 && fixture_forest_argument == 456 &&
+            fixture_forest_tiles[5 * 28] == 0xa5, "Outside active generation the forest filter must fall through");
+    require(manager.recheck() == 0 && manager.remove("generated orphaned forest cleanup") &&
+            manager.remove("generated hidden tree cleanup") &&
+            manager.remove("generated forest filter") &&
+            manager.remove("preserve generated footprint") &&
+            manager.remove("preserve generated beach") && manager.remove("generated river ground") &&
+            manager.remove("generated coast ground") && manager.remove("mixed generation RNG") &&
+            manager.remove("world generator runtime") && manager.remove("world generator probes"),
+            "The world generator group must uninstall together");
+    write(image, 0x806188, static_cast<void*>(nullptr));
+    write(image, 0x8061b8, static_cast<void*>(nullptr));
+    write(image, 0x806184, static_cast<void*>(nullptr));
+    write(image, 0xa885f0, static_cast<void*>(nullptr));
+}
+
+std::array<std::uintptr_t, 4> donor_sites{};
+std::array<std::uintptr_t, 2> donor_refresh_sites{};
+unsigned donor_refreshes;
+std::uint8_t* fixture_tree_image;
+std::uintptr_t fixture_real_graphics;
+std::uintptr_t fixture_active_tileset;
+std::uintptr_t fixture_donor_tileset;
+unsigned donor_loads;
+unsigned donor_closes;
+unsigned reader_closes;
+bool donor_failure;
+
+__declspec(naked) std::uintptr_t invoke_donor_read(std::uintptr_t, std::uintptr_t) {
+    __asm {
+        push ebx
+        mov ebx, [esp+8]
+        jmp dword ptr [esp+12]
+    }
+}
+
+__declspec(naked) void finish_donor_read() {
+    __asm {
+        pop ebx
+        ret
+    }
+}
+
+void inspect_donor_refresh() {
+    ++donor_refreshes;
+}
+
+int __fastcall inspect_tree_init(void* shadow, void*) {
+    ++donor_loads;
+    const auto receiver = reinterpret_cast<std::uintptr_t>(shadow);
+    require(receiver != fixture_real_graphics, "Detached loading must use its own GraphicPieces receiver");
+    for (const auto site : donor_sites)
+        require(invoke_donor_read(receiver, site) == fixture_donor_tileset &&
+                invoke_donor_read(fixture_real_graphics, site) == fixture_active_tileset,
+                "The four native tileset reads must override only the matching detached receiver");
+    for (const auto site : donor_refresh_sites) {
+        const auto before = donor_refreshes;
+        invoke_donor_read(receiver, site);
+        require(donor_refreshes == before, "Detached loading must suppress modal refresh");
+        invoke_donor_read(fixture_real_graphics, site);
+        require(donor_refreshes == before + 1, "The original receiver must still refresh during the extra load");
+    }
+    const auto* bytes = static_cast<std::uint8_t*>(shadow);
+    std::uintptr_t map{}, old_high{}, old_low{};
+    std::uint32_t tint{};
+    std::memcpy(&map, bytes + 0xa84, sizeof(map));
+    std::memcpy(&tint, bytes + 0xf54, sizeof(tint));
+    std::memcpy(&old_high, bytes + 0x60, sizeof(old_high));
+    std::memcpy(&old_low, bytes + 0x64, sizeof(old_low));
+    require(map == 0x7740 && tint == 0x12345678 && !old_high && !old_low,
+            "The detached loader must receive live render-map inputs and empty tree slots");
+    write(shadow, 0x60, std::uintptr_t{0x1100});
+    if (donor_failure) {
+        write(fixture_tree_image, 0xad73f0, std::uintptr_t{0x1234});
+        return 1;
+    }
+    write(shadow, 0x64, std::uintptr_t{0x2200});
+    return 0;
+}
+
+void __fastcall inspect_donor_close(void* shadow, void*) {
+    ++donor_closes;
+    std::uintptr_t high{}, low{};
+    const auto* bytes = static_cast<const std::uint8_t*>(shadow);
+    std::memcpy(&high, bytes + 0x60, sizeof(high));
+    std::memcpy(&low, bytes + 0x64, sizeof(low));
+    require(high == 0x1100 && low == (donor_failure ? 0u : 0x2200u),
+            "Native cleanup must own exactly the detached tree pointers");
+}
+
+void __fastcall inspect_reader_close(void* reader, void*) {
+    ++reader_closes;
+    require(reader == fixture_tree_image + 0xad73f0, "Native text cleanup must receive the game's Text object");
+    write(reader, 0, std::uintptr_t{});
+}
+
+void verify_tree_donor(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    constexpr std::array<std::uint32_t, 4> sites{0x4eec7b, 0x4eec95, 0x4eede8, 0x4ef359};
+    constexpr std::array<std::uint32_t, 2> refresh_sites{0x4eeff3, 0x4ef430};
+    std::array<std::uint8_t, 4172> graphics{};
+    std::array<std::uint8_t, 20> active{}, donor{};
+    fixture_real_graphics = reinterpret_cast<std::uintptr_t>(graphics.data());
+    fixture_active_tileset = reinterpret_cast<std::uintptr_t>(active.data());
+    fixture_donor_tileset = reinterpret_cast<std::uintptr_t>(donor.data());
+    fixture_tree_image = image;
+    donor_loads = donor_closes = reader_closes = donor_refreshes = 0;
+    donor_failure = false;
+
+    write(active.data(), 0, L"World");
+    write(active.data(), 8, std::uint16_t{5});
+    write(active.data(), 10, std::uint8_t{1});
+    write(donor.data(), 0, L"Snowy");
+    write(donor.data(), 8, std::uint16_t{5});
+    write(donor.data(), 10, std::uint8_t{1});
+    std::array<std::uintptr_t, 3> table{fixture_donor_tileset, fixture_active_tileset, 0};
+    write(image, 0xa885d8, 3);
+    write(image, 0xa885dc, 3);
+    write(image, 0xa885e4, table.data());
+    write(image, 0xa885f0, fixture_active_tileset);
+    write(image, 0xad73f0, std::uintptr_t{});
+    write(graphics.data(), 0xa84, std::uintptr_t{0x7740});
+    write(graphics.data(), 0xf54, std::uint32_t{0x12345678});
+    write(graphics.data(), 0x60, std::uintptr_t{0x3344});
+    write(graphics.data(), 0x64, std::uintptr_t{0x5566});
+    const auto original_graphics = graphics;
+
+    require(rf::tree_data::find_tileset(base, L"Snowy") == fixture_donor_tileset &&
+            rf::tree_data::find_tileset(base, L"World") == fixture_active_tileset &&
+            !rf::tree_data::find_tileset(base, L"snowy"), "Names must resolve exactly through the parsed table");
+    table[2] = fixture_donor_tileset;
+    require(!rf::tree_data::find_tileset(base, L"Snowy"), "Duplicate donor names must be rejected");
+    table[2] = 0;
+
+    std::vector<rf::HookRequest> probes;
+    const auto finish = reinterpret_cast<std::uintptr_t>(finish_donor_read);
+    for (std::size_t i = 0; i < sites.size(); ++i) {
+        donor_sites[i] = base + sites[i];
+        relocate_fixture_operand(image, sites[i] + 1, 0xe885f0);
+        probes.push_back(layout_probe(image, sites[i] + 5, 5, finish));
+    }
+    for (std::size_t i = 0; i < refresh_sites.size(); ++i) {
+        donor_refresh_sites[i] = base + refresh_sites[i];
+        probes.push_back(layout_probe(image, refresh_sites[i] + 5, 5, finish));
+    }
+    probes.push_back(layout_probe(image, 0x438ce0, 5, reinterpret_cast<std::uintptr_t>(inspect_donor_refresh)));
+    probes.push_back(layout_probe(image, 0x4eeb30, 5, reinterpret_cast<std::uintptr_t>(inspect_tree_init)));
+    probes.push_back(layout_probe(image, 0x4ef630, 6, reinterpret_cast<std::uintptr_t>(inspect_donor_close)));
+    probes.push_back(layout_probe(image, 0x643500, 5, reinterpret_cast<std::uintptr_t>(inspect_reader_close)));
+    manager.install("detached tree fixture", probes);
+    const auto plans = rf::tree_data::donor_load_plans(base);
+    manager.install_additional("detached tree data", plans);
+    require(invoke_donor_read(fixture_real_graphics, donor_sites[0]) == fixture_active_tileset,
+            "Stock tree loading must use its native tileset outside donor scope");
+
+    auto pair = rf::tree_data::load_donor(base, fixture_real_graphics, fixture_donor_tileset);
+    require(pair.high == 0x1100 && pair.low == 0x2200 && donor_loads == 1 && graphics == original_graphics,
+            "Loading must return the detached pair and leave live GraphicPieces unchanged");
+    rf::tree_data::close_donor(base, pair);
+    rf::tree_data::close_donor(base, pair);
+    require(!pair.high && !pair.low && donor_closes == 1, "A detached pair must be released once");
+
+    donor_failure = true;
+    pair = rf::tree_data::load_donor(base, fixture_real_graphics, fixture_donor_tileset);
+    require(!pair.high && !pair.low && donor_loads == 2 && donor_closes == 2 && reader_closes == 1 &&
+            graphics == original_graphics && invoke_donor_read(fixture_real_graphics, donor_sites[3]) == fixture_active_tileset,
+            "A failed donor must close its partial allocation and reader, then retire the override");
+    write(image, 0xad73f0, std::uintptr_t{0x1234});
+    pair = rf::tree_data::load_donor(base, fixture_real_graphics, fixture_donor_tileset);
+    require(!pair.high && !pair.low && donor_loads == 2 && reader_closes == 1,
+            "An already open text reader must prevent detached loading and remain owned by its caller");
+    donor_failure = false;
+    write(image, 0xad73f0, std::uintptr_t{});
+    write(image, 0x806214, fixture_real_graphics);
+    std::array<std::uint8_t, 0x138> world{};
+    std::array<std::uint8_t, 28 * 4> tiles{};
+    write(world.data(), 0, 2);
+    write(world.data(), 4, 2);
+    write(world.data(), 8, 4);
+    write(world.data(), 0x134, tiles.data());
+    write(image, 0x8061d0, world.data());
+    tiles[3] = 2;
+    tiles[28 + 3] = 4;
+    tiles[56 + 2] = 1;
+    tiles[56 + 3] = 2;
+    tiles[84 + 3] = 3;
+
+    const std::array<RONModBaseTreeVariantV1, 3> variants{
+        {{2, 1, L"Snowy", 5}, {3, 1, L"Snowy", 5}, {4, 1, L"Absent", 6}}};
+    rf::tree_visuals::Dispatch dispatch;
+    auto& profile = dispatch.profiles[L"World"];
+    require(rf::tree_visuals::read_profile(profile, variants), "Adjacent tree ranges must be accepted");
+    rf::tree_visuals::Profile invalid;
+    const std::array overlap{variants.front(), variants.front()};
+    require(!rf::tree_visuals::read_profile(invalid, overlap), "Overlapping tree ranges must be refused");
+    dispatch.attach(base);
+    dispatch.reload(fixture_real_graphics);
+    const auto selected = dispatch.pick(0, 0);
+    require(donor_loads == 3 && selected.high == 0x1100 && selected.low == 0x2200 &&
+            dispatch.pick(1, 1).high == selected.high && !dispatch.pick(1, 0).high &&
+            !dispatch.pick(0, 1).high && !dispatch.pick(-1, 0).high && graphics == original_graphics,
+            "The active profile must share identical donors and fall back for missing donors and non-fertile tiles");
+
+    dispatch.reload(fixture_real_graphics);
+    require(donor_loads == 4 && donor_closes == 3 && dispatch.pick(0, 0).high,
+            "Reinitialization must replace its retained donor before loading again");
+    write(image, 0xa885f0, fixture_donor_tileset);
+    require(!dispatch.pick(0, 0).high, "A tileset change must stop serving the old tree variants");
+    dispatch.close(fixture_donor_tileset);
+    require(donor_closes == 3, "Cleanup for another receiver must leave the live donor alone");
+    dispatch.close(fixture_real_graphics);
+    dispatch.close(fixture_real_graphics);
+    require(donor_closes == 4 && !dispatch.pick(0, 0).high && graphics == original_graphics,
+            "Live teardown must retire every extra tree pair once");
+
+    require(manager.recheck() == 0 && manager.remove("detached tree data") && manager.remove("detached tree fixture"),
+            "The donor-load sites must roll back together");
+    const auto rendering_plans = rf::tree_visuals::Dispatch::plans(base);
+    manager.install("shared tree rendering", rendering_plans);
+    require(manager.recheck() == 0 && manager.remove("shared tree rendering"),
+            "The complete tree lifecycle and render hook group must install and roll back together");
+    for (const auto slot : {0x8061d0, 0x806214, 0xa885d8, 0xa885dc, 0xa885e4, 0xa885f0, 0xad73f0})
+        write(image, slot, std::uintptr_t{});
 }
 
 void verify_native_guard(rf::HookManager& manager, const std::uint8_t* image) {
@@ -170,6 +2204,1324 @@ void verify_mountain_prefilter() {
     require(!skips(), "An unaudited world dimension must stay on the native path");
 }
 
+bool unit_snapshot_checked{};
+void __stdcall check_simulation_units(const RONModBaseSimulationFrameV1*) {
+    const auto read = rf::SimulationDispatch::read_units;
+    constexpr auto off_map = RONMODBASE_SIMULATION_UNITS_OFF_MAP_ONLY;
+    std::uint32_t count{};
+    require(read(2, nullptr, 0, &count) == RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT,
+            "The unit reader must reject unknown flags");
+    require(read(off_map, nullptr, 0, &count) == RONMODBASE_SIMULATION_UNITS_OK && count == 3,
+            "The off-map query must ignore inactive slots, recycled entries and mismatched units");
+    std::array<RONModBaseSimulationUnitV1, 4> observed{};
+    observed[0].owner = -1;
+    require(read(off_map, observed.data(), 1, &count) == RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL &&
+            count == 3 && observed[0].owner == -1, "The unit reader must preserve insufficient output buffers");
+    require(read(off_map, observed.data(), 3, &count) == RONMODBASE_SIMULATION_UNITS_OK &&
+            observed[0].object_slot == 1 && observed[0].coord_x == -1 && observed[0].coord_y == 0 &&
+            observed[0].outside_world == 1 && observed[1].object_slot == 2 && observed[1].coord_x == 1536 &&
+            observed[1].coord_y == 0 && observed[1].outside_world == 1 &&
+            observed[1].object_uid == 0xfffc && observed[1].type_index == 16 &&
+            observed[2].object_slot == 6 && observed[2].coord_x == 0 && observed[2].coord_y == 768 &&
+            observed[2].outside_world == 1,
+            "The unit reader must preserve signed coordinates, the unsigned UID and the half-open bounds");
+    require(read(0, observed.data(), 4, &count) == RONMODBASE_SIMULATION_UNITS_OK &&
+            count == 4 && observed[0].object_slot == 0 && observed[0].coord_y == 767 && !observed[0].outside_world,
+            "An unfiltered unit read must also return units inside the bounds in slot order");
+    unit_snapshot_checked = true;
+}
+
+void verify_unit_snapshot(std::uint8_t* image) {
+    std::array<std::byte, 0x13c> world{};
+    std::array<std::byte, 0x1c * 2> cells{};
+    std::array<std::byte, 0x554> game{};
+    std::array<std::byte, 0x184> objects{};
+    std::array<std::array<std::byte, 0x34>, 9> entries{};
+    std::array<const void*, 8> object_table{}, unit_table{};
+    std::array<int, 2> type{0, 16};
+    for (int slot = 0; slot < static_cast<int>(object_table.size()); ++slot) {
+        auto object = entries[slot].data();
+        write(object, 8, std::uint8_t{1});
+        write(object, 9, std::uint8_t{3});
+        write(object, 0xa, static_cast<std::int16_t>(slot));
+        write(object, 0x10, std::uint32_t{0x63637});
+        write(object, 0x14, std::uint32_t{0x63637});
+        write(object, 0x18, type.data());
+        write(object, 0x30, std::uint16_t{0xfffc});
+        object_table[slot] = unit_table[slot] = object;
+    }
+    write(entries[0].data(), 0x14, std::uint32_t{767 ^ 0x63637});
+    write(entries[1].data(), 0x10, 0xffffffffu ^ 0x63637u);
+    write(entries[2].data(), 0x10, std::uint32_t{1536 ^ 0x63637});
+    write(entries[6].data(), 0x14, std::uint32_t{768 ^ 0x63637});
+    write(entries[7].data(), 0x10, std::uint32_t{1536 ^ 0x63637});
+    entries[8] = entries[2];
+    unit_table[2] = entries[8].data();
+    write(entries[3].data(), 8, std::uint8_t{0});
+    object_table[4] = reinterpret_cast<const void*>(2);
+    unit_table[5] = entries[8].data();
+
+    constexpr int stride = 3 * 0x1c;
+    write(world.data(), 0, 2);
+    write(world.data(), 4, 1);
+    write(world.data(), 8, 2);
+    write(world.data(), 0x134, cells.data());
+    write(image, 0x806188, world.data());
+    write(image, 0x8061ec, game.data());
+    write(image, 0x80618c, objects.data());
+    write(objects.data(), 0x15c + 3 * sizeof(int), 7);
+    write(objects.data(), 4 + stride + 4, 8);
+    write(objects.data(), 4 + stride + 8, 8);
+    write(objects.data(), 4 + stride + 0x10, object_table.data());
+
+    const auto unit_descriptor = image + 0x80aeb0 + stride;
+    std::array<std::uint8_t, 0x1c> old_descriptor{};
+    std::memcpy(old_descriptor.data(), unit_descriptor, old_descriptor.size());
+    write(unit_descriptor, 4, 8);
+    write(unit_descriptor, 8, 8);
+    write(unit_descriptor, 0x10, unit_table.data());
+
+    rf::SimulationDispatch simulation;
+    simulation.subscribe(check_simulation_units);
+    simulation.frame(reinterpret_cast<std::uintptr_t>(image), game.data());
+    std::memcpy(unit_descriptor, old_descriptor.data(), old_descriptor.size());
+    for (const auto offset : {0x806188, 0x8061ec, 0x80618c})
+        write(image, offset, static_cast<void*>(nullptr));
+    std::uint32_t count{123};
+    require(unit_snapshot_checked &&
+            rf::SimulationDispatch::read_units(0, nullptr, 0, &count) == RONMODBASE_SIMULATION_UNITS_UNAVAILABLE &&
+            count == 0, "A unit snapshot must be available only during frame dispatch");
+}
+
+std::array<int, 5> observed_package_steps{};
+std::size_t next_package_step{};
+bool package_event_fields_valid{true};
+std::int32_t expected_package_admission;
+rf::path_search_budget::FrameQuota package_quota{1, rf::simulation_work::admitted_frame};
+
+void package_step(int step) noexcept {
+    if (next_package_step < observed_package_steps.size())
+        observed_package_steps[next_package_step++] = step;
+    else
+        package_event_fields_valid = false;
+}
+
+void __stdcall before_package_first(const RONModBaseCommandPackageV1* event) {
+    package_event_fields_valid &= rf::simulation_work::admitted_frame() == -1 && !package_quota.charge() &&
+        event->frame == 301 && event->player == 3 && event->stamp == 15 &&
+        event->payload_size == 2 && event->payload && event->payload[0] == 0x6a && event->payload[1] == 0xbc;
+    package_step(1);
+}
+
+void __stdcall before_package_second(const RONModBaseCommandPackageV1*) { package_step(2); }
+
+void __fastcall native_package_probe(void* package, void*) {
+    package_event_fields_valid &= rf::simulation_work::admitted_frame() == expected_package_admission &&
+        package_quota.charge() == (expected_package_admission >= 0);
+    package_step(3);
+    write(package, 0x10, std::int16_t{});
+    write(package, 0x12, std::uint8_t{0x41});
+}
+
+void __stdcall after_package_first(const RONModBaseCommandPackageV1* event) {
+    const auto* native = static_cast<const std::uint8_t*>(event->native_package);
+    package_event_fields_valid &= rf::simulation_work::admitted_frame() == -1 && !package_quota.charge() &&
+        !event->payload && event->payload_size == 2 &&
+        event->frame == 301 && native && native[0x12] == 0x41;
+    package_step(4);
+}
+
+void __stdcall after_package_second(const RONModBaseCommandPackageV1*) { package_step(5); }
+
+void check_build_package_observer(std::uintptr_t) noexcept {
+    package_event_fields_valid &= rf::simulation_work::admitted_frame() == -1;
+}
+
+void verify_command_package_dispatch(rf::HookManager& manager, std::uint8_t* image) {
+    rf::CommandPackageDispatch dispatch;
+    const RONModBaseCommandPackageSubscriberV1 first{sizeof(first), before_package_first, after_package_first};
+    const RONModBaseCommandPackageSubscriberV1 second{sizeof(second), before_package_second, after_package_second};
+    dispatch.subscribe(first);
+    dispatch.subscribe(second);
+    dispatch.attach(reinterpret_cast<std::uintptr_t>(image));
+
+    std::array<std::byte, 0x822> game{};
+    std::array<std::byte, 0x218> package{};
+    write(game.data(), 0x550, 301);
+    write(image, 0x8061ec, game.data());
+    auto* const entry = image + 0x54c500;
+    auto* const continuation = entry + 6;
+    // The audited prologue saves EBX and anchors ESP. This fixture unwinds
+    // exactly that prologue and supplies one observable native delivery.
+    std::array<std::uint8_t, 8> body{0x8b, 0xe3, 0x5b, 0xe9};
+    const auto target = reinterpret_cast<std::uintptr_t>(native_package_probe);
+    write(body.data(), 4, target - reinterpret_cast<std::uintptr_t>(continuation + body.size()));
+    std::array<std::uint8_t, body.size()> saved{};
+    std::memcpy(saved.data(), continuation, saved.size());
+    DWORD previous{}, discarded{};
+    require(VirtualProtect(continuation, body.size(), PAGE_EXECUTE_WRITECOPY, &previous) != 0,
+            "Could not write mapped package body");
+    std::memcpy(continuation, body.data(), body.size());
+    require(VirtualProtect(continuation, body.size(), previous, &discarded) &&
+            FlushInstructionCache(GetCurrentProcess(), continuation, body.size()), "Could not apply mapped package body");
+
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    using Call = void(__thiscall*)(void*);
+    const auto observe_call = [&](void* address, std::int32_t admission) {
+        expected_package_admission = admission;
+        package_quota.reset();
+        package_event_fields_valid = true;
+        next_package_step = 0;
+        write(package.data(), 0, std::uint32_t{15});
+        write(package.data(), 4, std::int32_t{3});
+        write(package.data(), 0x10, std::int16_t{2});
+        write(package.data(), 0x12, std::uint16_t{0xbc6a});
+        // Pre and Post must be excluded even inside an enclosing simulation scope.
+        const rf::simulation_work::Scope enclosing{base, game.data(), 301};
+        reinterpret_cast<Call>(address)(package.data());
+        const auto enclosing_frame = rf::simulation_work::editing(game.data()) ? -1 : 301;
+        require(rf::simulation_work::admitted_frame() == enclosing_frame,
+                "A package leaked its authority or lost the enclosing scope");
+        require(package_event_fields_valid && package_quota.checkpoint(301).spent == (admission >= 0 ? 1u : 0u) &&
+                next_package_step == 5 && observed_package_steps == std::array{1, 2, 3, 4, 5},
+                "Package provenance, native payload or observer order changed");
+    };
+    const std::array call_sites{0x53f10du, 0x53f17au, 0x53fa46u};
+    std::vector<rf::HookRequest> return_probes;
+    for (const auto site : call_sites)
+        return_probes.emplace_back("package return probe", site + 5, std::vector{image[site + 5]},
+            rf::HookKind::bytes, nullptr, nullptr, std::string{}, std::string{}, std::vector<std::uint8_t>{0xc3});
+    const auto plan = dispatch.plan();
+    manager.install("shared package", std::span(&plan, 1));
+    manager.install_additional("package returns", return_probes);
+    observe_call(entry, -1);
+    for (const auto site : call_sites) observe_call(image + site, 301);
+    game[0x821] = std::byte{8};
+    observe_call(image + call_sites[1], -1);
+    game[0x821] = std::byte{};
+    const auto bridges = rf::selection_build_capture::plans(base, {check_build_package_observer,
+        nullptr, nullptr, nullptr, check_build_package_observer});
+    manager.install_additional("selection package forwarding", bridges);
+    observe_call(image + call_sites[1], 301);
+    observe_call(image + call_sites[2], 301);
+    game[0x821] = std::byte{8};
+    observe_call(image + call_sites[1], -1);
+    require(manager.remove("selection package forwarding") && manager.remove("package returns"),
+            "Could not restore the validated native call sites");
+    require(rf::simulation_work::admitted_frame() == -1, "A package leaked its frame outside native work");
+    require(manager.remove("shared package") && std::equal(plan.expected.begin(), plan.expected.end(), entry),
+            "Package hook must roll back to the original prologue");
+    require(VirtualProtect(continuation, body.size(), PAGE_EXECUTE_WRITECOPY, &previous) != 0,
+            "Could not restore mapped package body");
+    std::memcpy(continuation, saved.data(), saved.size());
+    require(VirtualProtect(continuation, body.size(), previous, &discarded) &&
+            FlushInstructionCache(GetCurrentProcess(), continuation, body.size()), "Could not restore mapped package code");
+    write(image, 0x8061ec, static_cast<void*>(nullptr));
+}
+
+void* expected_frame_self;
+std::int32_t observed_work_frame;
+unsigned calls_to_frame_probe;
+unsigned admitted_probe_grants;
+bool frame_probe_args_valid = true;
+rf::path_search_budget::FrameQuota frame_work_quota{4, rf::simulation_work::admitted_frame};
+
+void __fastcall frame_work_probe(void* self, void*) {
+    frame_probe_args_valid &= self == expected_frame_self;
+    observed_work_frame = rf::simulation_work::admitted_frame();
+    ++calls_to_frame_probe;
+    if (frame_work_quota.charge()) ++admitted_probe_grants;
+}
+
+void __fastcall frame_diplomacy_probe(void* self, void*, int player, int relation) {
+    frame_probe_args_valid &= player == 4 && relation == -1;
+    frame_work_probe(self, nullptr);
+}
+
+__declspec(naked) std::uintptr_t __cdecl invoke_two_stack_args(void*, void*, std::uintptr_t, std::uintptr_t) {
+    __asm {
+        mov edx, [esp + 4]
+        mov ecx, [esp + 8]
+        push dword ptr [esp + 16]
+        push dword ptr [esp + 16]
+        jmp edx
+    }
+}
+
+void verify_native_frame_work(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto plans = rf::SimulationDispatch::work_plans(base);
+    const std::array<unsigned, plans.size()> targets{
+        0x398880, 0x2ed2a0, 0x2ec6a0, 0x2ed430, 0x332700,
+        0x2f3b00, 0x25dce0, 0x25db70, 0x2ed070, 0x2ec180,
+    };
+    std::array<std::byte, 0x822> game{};
+    write(game.data(), 0x550, 301);
+    write(image, 0x8061ec, game.data());
+    expected_frame_self = game.data();
+    const auto run = [&](unsigned site, unsigned target, const rf::HookRequest* bridge, int expected_frame) {
+        const bool diplomacy = target == 0x2ec6a0;
+        const auto probe = diplomacy ? reinterpret_cast<std::uintptr_t>(frame_diplomacy_probe)
+                                     : reinterpret_cast<std::uintptr_t>(frame_work_probe);
+        auto jump = rf::selection_call::bytes(base + target, probe);
+        jump.front() = 0xe9;
+        const std::array probes{
+            rf::HookRequest{"observe native work", target, {image + target, image + target + jump.size()},
+                rf::HookKind::bytes, nullptr, nullptr, {}, {}, std::move(jump)},
+            rf::HookRequest{"return from native call", site + 5, {image[site + 5]},
+                rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xc3}},
+        };
+        manager.install("frame work probes", probes);
+        if (bridge) manager.install_additional("frame work adapter", std::span(bridge, 1));
+        calls_to_frame_probe = 0;
+        auto* const entry = image + site;
+        if (diplomacy) invoke_two_stack_args(entry, expected_frame_self, 4, static_cast<std::uintptr_t>(-1));
+        else reinterpret_cast<void(__thiscall*)(void*)>(entry)(expected_frame_self);
+        require(calls_to_frame_probe == 1 && frame_probe_args_valid && observed_work_frame == expected_frame,
+                "A native frame call changed its ABI, scope or number of invocations");
+        require(rf::simulation_work::admitted_frame() == -1,
+                "Native frame work leaked admission after returning");
+        if (bridge) require(manager.remove("frame work adapter"), "Could not restore a native frame call");
+        require(manager.remove("frame work probes"), "Could not remove native frame probes");
+    };
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+        const auto& plan = plans[i];
+        require(plan.expected == rf::selection_call::bytes(base + plan.rva, base + targets[i]),
+                "A frame adapter changed the audited native target");
+        run(plan.rva, targets[i], &plan, 301);
+        if (i == 1) run(0x192259, 0x551300, nullptr, -1);
+    }
+    require(admitted_probe_grants == 4 && frame_work_quota.checkpoint(301).spent == 4,
+            "Regular frame work must share four grants and the intervening network pump must stay outside the scope");
+    game[0x821] = std::byte{8};
+    run(plans.front().rva, targets.front(), &plans.front(), -1);
+    game[0x821] = std::byte{};
+    write(game.data(), 0x550, 302);
+    run(plans.back().rva, targets.back(), &plans.back(), 302);
+    require(admitted_probe_grants == 5 && frame_work_quota.checkpoint(302).spent == 1 && manager.count() == 0,
+            "The next frame must renew the quota and all fixture patches must be removed");
+    write(image, 0x8061ec, static_cast<void*>(nullptr));
+    manager.install("all frame work adapters", plans);
+    require(manager.count() == plans.size() && manager.recheck() == 0 && manager.remove("all frame work adapters"),
+            "The ten verified native frame calls must install and roll back together");
+}
+
+struct ScriptWorkFixture {
+    std::uint8_t* image;
+    const std::byte* game;
+    std::int32_t admitted{};
+    unsigned modal_calls{};
+    unsigned native_calls{};
+    bool valid{true};
+    bool suspend_modal{true};
+    rf::path_search_budget::FrameQuota quota{4, rf::simulation_work::admitted_frame};
+};
+ScriptWorkFixture* script_work_fixture;
+
+__declspec(naked) int __cdecl invoke_script_call(void*, void*, const void*, int) {
+    __asm {
+        mov eax, [esp + 4]
+        push dword ptr [esp + 16]
+        push dword ptr [esp + 16]
+        push dword ptr [esp + 16]
+        jmp eax
+    }
+}
+
+void record_script_modal() {
+    auto& test = *script_work_fixture;
+    const rf::simulation_work::Scope nested{reinterpret_cast<std::uintptr_t>(test.image), test.game, 301};
+    test.valid &= rf::simulation_work::admitted_frame() == (test.suspend_modal ? -1 : 301) &&
+        test.quota.charge() != test.suspend_modal;
+    ++test.modal_calls;
+}
+
+int __cdecl fixture_modal_callback() { record_script_modal(); return 17; }
+long __fastcall fixture_script_popup(void* popup, void*, int source, int (__cdecl* callback)()) {
+    auto& test = *script_work_fixture;
+    test.valid &= popup == test.game && source == 21 && callback == fixture_modal_callback;
+    record_script_modal();
+    return callback();
+}
+void __cdecl fixture_modal_idle() { record_script_modal(); }
+int __fastcall fixture_script_error(void* reporter, void*, int domain, const void* message, int line,
+                                    const void* file, unsigned char* ignore, int severity) {
+    auto& test = *script_work_fixture;
+    test.valid &= reporter == test.game && domain == 2 && message == test.game && line == 5 &&
+        file == test.image && ignore && *ignore == 0 && severity == 3;
+    record_script_modal();
+    return 23;
+}
+void __fastcall fixture_script_objectives(void* dialog, void*, int mode) {
+    script_work_fixture->valid &= dialog == script_work_fixture->game && mode == 7;
+    record_script_modal();
+}
+
+void* __fastcall fixture_native_script_function(void* self, void*, int index, void* parameters) {
+    auto& test = *script_work_fixture;
+    ++test.native_calls;
+    test.valid &= index == 458 && self == test.game && parameters == test.image &&
+        rf::simulation_work::admitted_frame() == test.admitted && test.quota.charge() == (test.admitted >= 0);
+    using Popup = long(__thiscall*)(void*, int, int (__cdecl*)());
+    using Report = int(__thiscall*)(void*, int, const void*, int, const void*, unsigned char*, int);
+    unsigned char ignore{};
+    test.valid &= reinterpret_cast<Popup>(test.image + 0x12d970)(self, 21, fixture_modal_callback) == 17;
+    reinterpret_cast<void(__cdecl*)()>(test.image + 0x1994a0)();
+    test.valid &= reinterpret_cast<Report>(test.image + 0x62e550)(self, 2, self, 5, test.image, &ignore, 3) == 23;
+    reinterpret_cast<void(__thiscall*)(void*, int)>(test.image + 0x3bec20)(self, 7);
+    test.valid &= rf::simulation_work::admitted_frame() == test.admitted && test.quota.charge() == (test.admitted >= 0);
+    return parameters;
+}
+
+int __cdecl fixture_script_runtime(void* runtime, const void* script, int count) {
+    auto& test = *script_work_fixture;
+    test.valid &= runtime == test.game && script == test.image && count == 0 &&
+        rf::simulation_work::admitted_frame() < 0 && !test.quota.charge();
+    const auto value = invoke_two_stack_args(test.image + 0x5e0685, runtime, 458,
+                                             reinterpret_cast<std::uintptr_t>(test.image));
+    test.valid &= value == reinterpret_cast<std::uintptr_t>(test.image) && rf::simulation_work::admitted_frame() < 0;
+    return 19;
+}
+
+void verify_script_work(rf::HookManager& manager, std::uint8_t* image) {
+    std::array<std::byte, 0x822> game{};
+    write(game.data(), 0x550, 301);
+    write(image, 0x8061ec, game.data());
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    auto plans = rf::SimulationDispatch::script_work_plans(base);
+    const auto probe = [&](unsigned target, auto thunk, bool unwind) {
+        std::vector<std::uint8_t> body;
+        if (unwind) body = {0x8b, 0xe5, 0x5d}; // Restore the EBP frame created by each displaced prologue.
+        auto branch = rf::selection_call::bytes(base + target + body.size(), reinterpret_cast<std::uintptr_t>(thunk));
+        branch.front() = 0xe9;
+        body.insert(body.end(), branch.begin(), branch.end());
+        return rf::HookRequest{"observe native script call", target, {image + target, image + target + body.size()},
+            rf::HookKind::bytes, nullptr, nullptr, {}, {}, std::move(body)};
+    };
+    const auto finish_at = [&](unsigned rva) {
+        return rf::HookRequest{"finish native script fixture call", rva, {image[rva]},
+            rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xc3}};
+    };
+    const std::array probes{
+        probe(0x3d0e0, fixture_script_runtime, false),
+        probe(0x5d5500, fixture_native_script_function, false),
+        probe(0x12d975, fixture_script_popup, true),
+        probe(0x1994a6, fixture_modal_idle, true),
+        probe(0x62e555, fixture_script_error, true),
+        probe(0x3bec25, fixture_script_objectives, true),
+        finish_at(0x1920be), finish_at(0x1920fb), finish_at(0x5557dc), finish_at(0x5e068a),
+    };
+    manager.install("script probes", probes);
+    manager.install_additional("shared script work", plans);
+    ScriptWorkFixture test{image, game.data()};
+    script_work_fixture = &test;
+    const auto execute = [&](unsigned site, std::int32_t expected) {
+        test.admitted = expected;
+        test.modal_calls = test.native_calls = 0;
+        test.quota.reset();
+        require(invoke_script_call(image + site, game.data(), image, 0) == 19 && test.valid &&
+                test.modal_calls == 5 && test.native_calls == 1 &&
+                test.quota.checkpoint(301).spent == (expected < 0 ? 0u : 2u) && rf::simulation_work::admitted_frame() < 0,
+                "Script argument forwarding, modal suspension or quota admission changed");
+    };
+    execute(0x1920b6, 301);
+    execute(0x1920f3, 301);
+    execute(0x5557d4, -1);
+    game[0x821] = std::byte{8};
+    execute(0x1920b6, -1);
+    game[0x821] = std::byte{};
+    test.suspend_modal = false;
+    reinterpret_cast<void(__cdecl*)()>(image + 0x1994a0)();
+    require(test.valid && test.quota.checkpoint(301).spent == 1,
+            "An ordinary top-level UI pump suppressed a newly admitted native frame");
+    script_work_fixture = nullptr;
+    write(image, 0x8061ec, static_cast<void*>(nullptr));
+    require(manager.remove("shared script work") && manager.remove("script probes") && manager.count() == 0,
+            "Script work plans did not roll back cleanly");
+}
+
+struct RecoveryStream {
+    void* gzip{}; // The current native stream uses the plain-file seek convention.
+    std::span<const std::uint8_t> bytes;
+    int position{};
+    int native_error{};
+};
+
+struct RecoveryFixture {
+    std::uint8_t* image;
+    rf::path_search_budget::FrameQuota* quota;
+    RecoveryStream first{};
+    RecoveryStream later{};
+    int first_status{};
+    int later_status{};
+    unsigned restored_spent{};
+    int donor_save_status{};
+    unsigned opened_sources{};
+};
+RecoveryFixture* recovery_fixture;
+
+__declspec(naked) int __cdecl invoke_loader_call(void*, void*, RecoveryStream*) {
+    __asm {
+        mov edx, [esp + 4]
+        mov ecx, [esp + 8]
+        push dword ptr [esp + 12]
+        jmp edx
+    }
+}
+
+int __fastcall fixture_stream_tell(RecoveryStream* stream, void*) { return stream->position; }
+int __fastcall fixture_stream_seek(RecoveryStream* stream, void*, int position, int) {
+    stream->position = position;
+    return 0;
+}
+int __fastcall fixture_stream_read(RecoveryStream* stream, void*, void* bytes, int count) {
+    const auto remaining = stream->bytes.size() - static_cast<std::size_t>(stream->position);
+    const auto length = std::min(static_cast<std::size_t>(count), remaining);
+    if (length) std::memcpy(bytes, stream->bytes.data() + stream->position, length);
+    stream->position += static_cast<int>(length);
+    return static_cast<int>(length);
+}
+
+int __fastcall fixture_native_load(void*, void*, RecoveryStream* stream) {
+    const auto base = reinterpret_cast<std::uintptr_t>(recovery_fixture->image);
+    const rf::simulation_work::Scope nested{base, rf::simulation_work::live_game(base), 301};
+    require(rf::simulation_work::admitted_frame() == -1, "Native reconstruction allowed nested work to spend the quota");
+    return stream->native_error;
+}
+int __fastcall fixture_startup_loader(void* self, void*, RecoveryStream* stream) {
+    return invoke_loader_call(recovery_fixture->image + 0x1a7595, self, stream);
+}
+void __fastcall fixture_recovery_game(void* game, void*) {
+    auto& test = *recovery_fixture;
+    test.first_status = invoke_loader_call(test.image + 0x184ba6, game, &test.first);
+    test.restored_spent = test.quota->checkpoint(301).spent;
+    test.later_status = invoke_loader_call(test.image + 0x184ba6, game, &test.later);
+}
+
+__declspec(naked) int __cdecl invoke_recovery_file(void*, void*, const void*, int) {
+    __asm {
+        mov edx, [esp + 4]
+        mov ecx, [esp + 8]
+        push dword ptr [esp + 16]
+        push dword ptr [esp + 16]
+        jmp edx
+    }
+}
+
+__declspec(naked) int __cdecl invoke_recovery_send(void*, void*, const void*, int, int, void*) {
+    __asm {
+        mov edx, [esp + 4]
+        mov ecx, [esp + 8]
+        push dword ptr [esp + 24]
+        push dword ptr [esp + 24]
+        push dword ptr [esp + 24]
+        push dword ptr [esp + 24]
+        jmp edx
+    }
+}
+
+int __fastcall fixture_donor_save(void* save, void*, const void* filename, int overwrite) {
+    const auto& test = *recovery_fixture;
+    require(save == &test && filename == &test.first && overwrite == 1, "Donor save arguments changed");
+    return test.donor_save_status;
+}
+
+int __fastcall fixture_transfer_open(void* file, void*, const void* filename, int mode) {
+    auto& test = *recovery_fixture;
+    require(file == &test && (filename == &test.first || filename == &test.later) && mode == 0,
+            "Native source open arguments changed");
+    ++test.opened_sources;
+    return 0;
+}
+
+int __fastcall fixture_donor_send(void* transfer, void*, const void* filename, int option, int flags, void* peers) {
+    auto& test = *recovery_fixture;
+    require(transfer == &test && filename == &test.first && option == 17 && flags == 31 && peers == test.image,
+            "Donor send arguments changed");
+    require(invoke_recovery_file(test.image + 0x53976f, &test, &test.later, 0) == 0,
+            "Unrelated transfer open was refused");
+    return invoke_recovery_file(test.image + 0x53976f, &test, filename, 0);
+}
+
+void verify_mandatory_recovery_checkpoint(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    std::array<std::byte, 0x822> game{};
+    write(game.data(), 0x550, 301);
+    write(image, 0x8061ec, game.data());
+    rf::SimulationStateDispatch dispatch;
+    using namespace rf::path_search_budget;
+    FrameQuota quota{4, rf::simulation_work::admitted_frame};
+    (void)plans(base);
+    attach(250, 250, &quota);
+    dispatch.subscribe(quota_state_id, quota_state,
+        rf::SimulationStateDispatch::CheckpointRequirement::required_for_recovery);
+    dispatch.attach(base);
+
+    const auto load_plan = dispatch.plans(base)[1];
+    const auto recovery_plans = dispatch.recovery_plans(base);
+    const auto jump = [&](unsigned target, auto probe) {
+        auto bytes = rf::selection_call::bytes(base + target, reinterpret_cast<std::uintptr_t>(probe));
+        bytes.front() = 0xe9;
+        return rf::HookRequest{"observe recovery native call", target, {image + target, image + target + bytes.size()},
+            rf::HookKind::bytes, nullptr, nullptr, {}, {}, std::move(bytes)};
+    };
+    const auto finish_at = [&](unsigned site) {
+        return rf::HookRequest{"finish recovery fixture call", site + 5, {image[site + 5]},
+            rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xc3}};
+    };
+    const std::array probes{jump(0x184590, fixture_recovery_game), jump(0x1a72f0, fixture_startup_loader),
+        jump(0x1a6e30, fixture_native_load), jump(0x63a5a0, fixture_stream_tell),
+        jump(0x63a560, fixture_stream_seek), jump(0x63a650, fixture_stream_read),
+        jump(0x1a8220, fixture_donor_save), jump(0x5396e0, fixture_donor_send), jump(0x62dcd0, fixture_transfer_open),
+        finish_at(0x186e56), finish_at(0x184ba6), finish_at(0x1a7595),
+        finish_at(0x53ecbf), finish_at(0x53ecd9), finish_at(0x53976f)};
+    manager.install("recovery fixture probes", probes);
+    manager.install_additional("shared reconstruction", std::span(&load_plan, 1));
+    manager.install_additional("mark recovery checkpoint", recovery_plans);
+
+    RecoveryFixture fixture{image, &quota};
+    recovery_fixture = &fixture;
+    const rf::simulation_work::Scope caller{base, game.data(), 301};
+    require(quota.charge() && quota.charge() && quota.charge(), "Could not spend the original frame quota");
+    const auto payload = dispatch.encode();
+    std::vector<std::uint8_t> checkpoint{'R', 'O', 'N', 'M', 'O', 'D', 'S', 1, 0, 0, 0, 0};
+    write(checkpoint.data(), 8, static_cast<std::uint32_t>(payload.size()));
+    checkpoint.insert(checkpoint.end(), payload.begin(), payload.end());
+    const auto native_run = reinterpret_cast<void(__thiscall*)(void*)>(image + 0x186e56);
+    quota.reset();
+    fixture.first = {nullptr, checkpoint};
+    native_run(game.data());
+    require(fixture.first_status == 0 && fixture.restored_spent == 3 &&
+            fixture.first.position == static_cast<int>(checkpoint.size()) &&
+            fixture.later_status == 0 && fixture.later.position == 0,
+            "A valid recovery must accept its checkpoint and a later normal load must remain legacy-compatible");
+
+    // Another provider is present, but the quota record required on recovery is missing.
+    const std::array<std::uint8_t, 23> other_checkpoint{
+        'R','O','N','M','O','D','S',1,11,0,0,0, 1,'a',1,0,0,0,1,0,0,0,99,
+    };
+    fixture.first = {nullptr, other_checkpoint};
+    native_run(game.data());
+    require(fixture.first_status != 0 && fixture.later_status == 0,
+            "An unrelated save record passed the recovery gate or affected the following load");
+    fixture.first = {};
+    native_run(game.data());
+    require(fixture.first_status != 0 && fixture.later_status == 0 &&
+            invoke_loader_call(image + 0x184ba6, game.data(), &fixture.later) == 0,
+            "A missing recovery extension passed or poisoned a regular old save");
+    auto corrupt = checkpoint;
+    corrupt.back() ^= 0x80;
+    fixture.first = {nullptr, corrupt};
+    native_run(game.data());
+    require(fixture.first_status != 0 && fixture.later_status == 0, "A corrupt recovery checkpoint passed validation");
+    fixture.first = {nullptr, checkpoint, 0, 5};
+    native_run(game.data());
+    require(fixture.first_status == 5 && fixture.later_status == 0 && !fixture.first.position,
+            "A native load failure was overwritten or read a mod checkpoint");
+    require(rf::simulation_work::admitted_frame() == 301, "A load did not restore its surrounding scope");
+
+    const auto donor_save = [&] { return invoke_recovery_file(image + 0x53ecbf, &fixture, &fixture.first, 1); };
+    const auto donor_send = [&] {
+        return invoke_recovery_send(image + 0x53ecd9, &fixture, &fixture.first, 17, 31, image);
+    };
+    fixture.donor_save_status = 2;
+    require(donor_save() == 2 && donor_send() == 1 && fixture.opened_sources == 1,
+            "A failed donor save allowed the old source file to open");
+    require(invoke_recovery_file(image + 0x53976f, &fixture, &fixture.first, 0) == 0 &&
+            fixture.opened_sources == 2, "A later ordinary transfer inherited a donor failure");
+    fixture.donor_save_status = 0;
+    require(donor_save() == 0 && donor_send() == 0 && fixture.opened_sources == 4,
+            "A successful donor save did not use the normal source open");
+
+    recovery_fixture = nullptr;
+    attach(0, 0);
+    write(image, 0x8061ec, static_cast<void*>(nullptr));
+    require(manager.remove("mark recovery checkpoint") && manager.remove("shared reconstruction") &&
+            manager.remove("recovery fixture probes") && manager.count() == 0,
+            "Recovery checkpoint plans did not roll back cleanly");
+}
+
+struct CaravanBudgetFixture {
+    std::uint8_t* image;
+    std::uint32_t expected_slice{3200};
+    std::uint32_t final_work{};
+    std::uint32_t exit_site{0x28609c};
+    int index{0};
+};
+CaravanBudgetFixture* caravan_budget_fixture;
+
+__declspec(naked) int __cdecl invoke_caravan_search(void*, void*, void*, int) {
+    __asm {
+        mov edx, [esp + 4]
+        mov ecx, [esp + 8]
+        mov eax, [esp + 16]
+        push 4
+        push eax
+        push 33
+        push 55
+        push 66
+        push 77
+        push dword ptr [esp + 36]
+        jmp edx
+    }
+}
+
+__declspec(naked) int __cdecl invoke_caravan_comparison(void*, std::uint32_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x28
+        mov ecx, [ebp + 0xc]
+        mov [ebp - 0x28], ecx
+        jmp dword ptr [ebp + 8]
+    }
+}
+
+__declspec(naked) int caravan_cmp_expands() {
+    __asm { xor eax, eax }
+    __asm { mov esp, ebp }
+    __asm { pop ebp }
+    __asm { ret }
+}
+
+__declspec(naked) int caravan_cmp_defers() {
+    __asm { mov eax, 1 }
+    __asm { mov esp, ebp }
+    __asm { pop ebp }
+    __asm { ret }
+}
+
+__declspec(naked) int caravan_cmp_completes() {
+    __asm { mov eax, 2 }
+    __asm { mov esp, ebp }
+    __asm { pop ebp }
+    __asm { ret }
+}
+
+__declspec(naked) int __cdecl invoke_caravan_exit(void*, std::uint32_t, bool) {
+    __asm {
+        mov edx, [esp + 4]
+        mov eax, [esp + 8]
+        movzx ecx, byte ptr [esp + 12]
+        push 0
+        push 0
+        push 0
+        push 0
+        push 0
+        push 0
+        push 0
+        call enter_native_exit
+        ret
+    enter_native_exit:
+        push ebp
+        mov ebp, esp
+        sub esp, 0x28
+        mov [ebp - 0x28], eax
+        mov eax, fs:[0]
+        mov [ebp - 0xc], eax
+        push ebx
+        test ecx, ecx
+        jz restore_native_seh
+        push esi
+        push edi
+    restore_native_seh:
+        mov eax, 13
+        jmp edx
+    }
+}
+
+int __fastcall fixture_caravan_search(void* finder, void*, void* route, int from, int from_owner, int to, int to_owner,
+                                     int index, int player) {
+    const auto& test = *caravan_budget_fixture;
+    require(finder == &test && route == test.image && from == 77 && from_owner == 66 && to == 55 && to_owner == 33 &&
+            index == test.index && player == 4, "Caravan search receiver or stack arguments changed");
+    const auto compare = [&](unsigned rva, unsigned work) { return invoke_caravan_comparison(test.image + rva, work); };
+    require(compare(0x285d44, test.expected_slice - 1) == 0 &&
+            compare(0x285d44, test.expected_slice) == 1 &&
+            compare(0x2860af, test.expected_slice - 1) == 2 &&
+            compare(0x2860af, test.expected_slice) == 1, "The original signed branches used the wrong slice");
+    return invoke_caravan_exit(test.image + test.exit_site, test.final_work, test.exit_site != 0x2862ea);
+}
+
+void verify_caravan_search_budget(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::caravan_search_budget;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto redirect = [&](std::uint32_t target, auto callback) {
+        auto bytes = rf::selection_call::bytes(base + target, reinterpret_cast<std::uintptr_t>(callback));
+        bytes.front() = 0xe9;
+        return rf::HookRequest{"observe caravan fixture call", target, {image + target, image + target + bytes.size()},
+                               rf::HookKind::bytes, nullptr, nullptr, {}, {}, std::move(bytes)};
+    };
+    const std::array probes{
+        redirect(0x285990, fixture_caravan_search),
+        redirect(0x285d51, caravan_cmp_expands),
+        redirect(0x2860bc, caravan_cmp_defers),
+        redirect(0x286203, caravan_cmp_completes),
+        rf::HookRequest{"finish fixture road call", 0x288de8, {image[0x288de8]}, rf::HookKind::bytes,
+                        nullptr, nullptr, {}, {}, {0xc3}},
+    };
+    const auto budget_plans = plans(base);
+    manager.install("caravan fixture probes", probes);
+    manager.install_additional("shared caravan quota", budget_plans);
+    FrameBudget budget{6000, 150};
+    attach(&budget);
+    CaravanBudgetFixture fixture{image};
+    caravan_budget_fixture = &fixture;
+    std::array<std::byte, 0x822> game{};
+    write(game.data(), 0x550, 80);
+    write(image, 0x8061ec, game.data());
+    const auto run = [&] {
+        require(invoke_caravan_search(image + 0x288de3, &fixture, image, fixture.index) == 13,
+                "The road search did not preserve the native result");
+    };
+    fixture.final_work = 3100;
+    run();
+    require(budget.checkpoint(80).spent == 0, "Work without admission spent the caravan budget");
+    {
+        const rf::simulation_work::Scope work{base, game.data(), 80};
+        run();
+        require(budget.checkpoint(80).spent == 3100, "Early exhaustion lost final search work");
+        fixture.index = -1;
+        fixture.final_work = 3200;
+        fixture.exit_site = 0x2861f0;
+        run();
+        require(budget.checkpoint(80).spent == 3100, "A non-caravan route spent the caravan budget");
+        fixture.index = 0;
+        fixture.expected_slice = 2900;
+        fixture.final_work = 2904;
+        fixture.exit_site = 0x2861a8;
+        run();
+        require(budget.checkpoint(80).spent == 6000, "Final expansion overshoot failed to saturate the budget");
+        fixture.expected_slice = 150;
+        fixture.exit_site = 0x2862ea;
+        fixture.final_work = 151;
+        run();
+    }
+    std::array<std::uint8_t, 8> save{};
+    require(save_state.write(save.data(), static_cast<std::uint32_t>(save.size())) &&
+            save_state.validate(save.data(), static_cast<std::uint32_t>(save.size())), "Quota checkpoint invalid");
+    budget.reset();
+    save_state.restore(save.data(), static_cast<std::uint32_t>(save.size()));
+    require(budget.slice(80) == 150 && budget.slice(81) == 3200 && budget.slice(79) == 0,
+            "The quota checkpoint or frame rollover changed");
+    write(game.data(), 0x550, 81);
+    require(!save_state.validate(save.data(), static_cast<std::uint32_t>(save.size())),
+            "Another native frame accepted an earlier checkpoint");
+    {
+        const rf::simulation_work::Scope work{base, game.data(), 81};
+        fixture.expected_slice = 3200;
+        fixture.final_work = 9;
+        run();
+        require(budget.checkpoint(81).spent == 9, "Successful short search lost work after the last comparison");
+    }
+    save_state.restore(nullptr, 0);
+    require(budget.checkpoint(81).spent == 0, "Legacy load retained caravan quota state");
+    caravan_budget_fixture = nullptr;
+    attach(nullptr);
+    write(image, 0x8061ec, static_cast<void*>(nullptr));
+    require(manager.remove("shared caravan quota") && manager.remove("caravan fixture probes") && manager.count() == 0,
+            "Caravan quota hook group did not roll back cleanly");
+}
+
+unsigned completed_caravan_builds{};
+
+int __fastcall fixture_resume_caravan(void* caravan, void*) {
+    ++completed_caravan_builds;
+    write(caravan, 0x20, 1);
+    write(caravan, 0x28, static_cast<std::uintptr_t>(1));
+    return 17;
+}
+
+__declspec(naked) void fixture_clear_caravan() {
+    __asm {
+        mov dword ptr [esi + 0x20], 0
+        mov dword ptr [esi + 0x28], 0
+        pop edi
+        pop esi
+        ret
+    }
+}
+
+void verify_caravan_search_resumes(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::caravan_search_resume;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto redirect = [&](std::uint32_t target, auto callback) {
+        auto bytes = rf::selection_call::bytes(base + target, reinterpret_cast<std::uintptr_t>(callback));
+        bytes.front() = 0xe9;
+        return rf::HookRequest{"observe caravan continuation fixture", target, {image + target, image + target + bytes.size()},
+                               rf::HookKind::bytes, nullptr, nullptr, {}, {}, std::move(bytes)};
+    };
+    const std::array probes{
+        redirect(0x33db10, fixture_resume_caravan), redirect(0x33de87, fixture_clear_caravan),
+        rf::HookRequest{"return from caravan work fixture", 0x20d30b, {image[0x20d30b]}, rf::HookKind::bytes,
+                        nullptr, nullptr, {}, {}, {0xc3}},
+    };
+    const auto guards = plans(base);
+    manager.install("caravan continuation fixture probes", probes);
+    manager.install_additional("shared caravan continuation", guards);
+    attach(3, 1, 2);
+    completed_caravan_builds = 0;
+
+    static constexpr unsigned list = 0xa3a290;
+    std::array<std::byte, 0x822> game{};
+    std::array<std::array<std::byte, 0x50>, 4> caravans{};
+    const auto a = caravans[0].data();
+    const auto b = caravans[1].data();
+    const auto c = caravans[2].data();
+    const auto reused = caravans[3].data();
+    std::array<void*, 3> table{a, b, c};
+    write(image, 0x8061ec, game.data());
+    write(image, list + 4, 3);
+    write(image, list + 0x10, table.data());
+    for (std::uint16_t i = 0; i < table.size(); ++i) {
+        write(table[i], 8, i);
+        write(table[i], 0x20, 1);
+    }
+    write(reused, 8, std::uint16_t{0});
+    write(reused, 0x20, 1);
+    write(c, 0x28, static_cast<std::uintptr_t>(1));
+
+    const auto clear = reinterpret_cast<void(__thiscall*)(void*)>(image + 0x33de80);
+    const auto resume = reinterpret_cast<int(__thiscall*)(void*)>(image + 0x20d306);
+    const auto in_frame = [&](int frame, auto check) {
+        write(game.data(), 0x550, frame);
+        const rf::simulation_work::Scope work{base, game.data(), frame};
+        check();
+    };
+    std::array<std::uint8_t, 8> save{};
+    in_frame(10, [&] {
+        require(resume(a) == 17 && resume(b) == 0 && resume(c) == 17 && resume(a) == 17 &&
+                resume(a) == 0 && completed_caravan_builds == 3,
+                "Slot pressure stopped an existing tree or violated the per-frame limit");
+        require(save_state.write(save.data(), static_cast<std::uint32_t>(save.size())), "Could not write resume quota");
+    });
+    require(resume(b) == 17, "Unadmitted work did not follow the original call");
+    clear(b);
+    write(b, 0x20, 1);
+    in_frame(11, [&] {
+        require(resume(b) == 0, "A waiting search bypassed the tracked tree");
+        clear(a);
+        fixture_resume_caravan(a, nullptr);
+        require(resume(b) == 17, "A cleared and reused object kept its former slot");
+    });
+    in_frame(14, [&] {
+        require(resume(reused) == 17 && resume(a) == 17,
+                "Activity timeout did not release a slot or the original tree was denied");
+        table[0] = reused;
+        require(resume(reused) == 17, "The replacement slot could not acquire a tracking entry");
+    });
+    clear(b);
+    write(b, 0x20, 1);
+    table[0] = a;
+    in_frame(15, [&] {
+        require(resume(b) == 17, "A stale table entry continued to occupy a slot");
+    });
+
+    clear(b);
+    write(b, 0x20, 1);
+    write(game.data(), 0x550, 10);
+    require(save_state.validate(save.data(), static_cast<std::uint32_t>(save.size())), "Resume checkpoint invalid");
+    save_state.restore(save.data(), static_cast<std::uint32_t>(save.size()));
+    in_frame(10, [&] { require(resume(b) == 0, "Restore refilled attempts in the same frame"); });
+    in_frame(11, [&] { require(resume(b) == 17, "Restored quota did not reopen on the next frame"); });
+    save_state.restore(nullptr, 0);
+    in_frame(11, [&] { require(resume(a) == 17, "Legacy load retained resume state"); });
+
+    attach(0, 0, 0);
+    write(image, 0x8061ec, static_cast<void*>(nullptr));
+    write(image, list + 4, 0);
+    write(image, list + 0x10, static_cast<void*>(nullptr));
+    require(manager.remove("shared caravan continuation") && manager.remove("caravan continuation fixture probes") &&
+            manager.count() == 0, "Caravan continuation hooks did not restore their bytes");
+}
+
+void verify_gather_edge_refresh(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr std::array relocations{
+        std::pair{0x2b0252u, 0xe88eb0u}, std::pair{0x2b027fu, 0xc06188u},
+        std::pair{0x2b02c3u, 0xc06188u}, std::pair{0x2b02dcu, 0xc06188u},
+        std::pair{0x2b02fau, 0xc06188u}, std::pair{0x2b031du, 0xc06188u},
+        std::pair{0x2b4e9fu, 0xc061d0u}, std::pair{0x2b4eb2u, 0xadd214u},
+        std::pair{0x2b4eb8u, 0xadd254u}, std::pair{0x49c1a8u, 0xe85f64u},
+        std::pair{0x49c1b6u, 0xe86024u},
+    };
+    for (const auto& [rva, address] : relocations) relocate_fixture_operand(image, rva, address);
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto guard = rf::gather_edge_refresh::plan();
+    manager.install("gather-edge native contract", std::span(&guard, 1));
+    std::array<std::byte, 0x822> game{};
+    std::array<std::byte, 0x140> world{};
+    std::array<std::byte, 0x1c> block{};
+    std::array<std::byte, 0x10> mountain_metadata{};
+    std::array<std::uint16_t, 16> tiles{};
+    tiles.fill(0x4000);
+    tiles[5] = 0x4001;
+    tiles[15] = 0x4320;
+    write(world.data(), 0, 1);
+    write(world.data(), 4, 1);
+    write(world.data(), 8, 1);
+    write(world.data(), 0x18, 4);
+    write(world.data(), 0x1c, 4);
+    write(world.data(), 0x20, 16);
+    write(world.data(), 0x134, block.data());
+    write(world.data(), 0x138, tiles.data());
+    block[0] = std::byte{0x20};
+    write(image, 0x8061ec, game.data());
+    write(image, 0x806188, world.data());
+    write(image, 0x8061d0, world.data());
+    write(image, 0xa85f64, mountain_metadata.data());
+    write(image, 0xa86024, 0);
+    write(image, 0xa88eb0 + 0x44, 0);
+
+    rf::SimulationDispatch dispatch;
+    dispatch.enable_gather_edge_refresh(450);
+    const auto frame = [&](int number) {
+        write(game.data(), 0x550, number);
+        dispatch.frame(base, game.data());
+    };
+    frame(0);
+    require(tiles[5] == 0x4001, "An inaccessible rock acquired gather access");
+    tiles[4] = 0;
+    frame(449);
+    require(tiles[5] == 0x4001, "Gather edges refreshed off cadence");
+    game[0x821] = std::byte{8};
+    frame(450);
+    require(tiles[5] == 0x4001, "Gather-edge refresh ran in the editor");
+    game[0x821] = std::byte{};
+    write(image, 0x8061d0, static_cast<void*>(nullptr));
+    frame(450);
+    write(image, 0x8061d0, world.data());
+    write(world.data(), 0x20, 15);
+    frame(450);
+    require(tiles[5] == 0x4001, "Gather-edge refresh used an incomplete or mismatched grid");
+    write(world.data(), 0x20, 16);
+    frame(450);
+    require(tiles[5] == 0xc001 && tiles[4] == 0 && tiles[15] == 0x4320,
+            "The native rule failed to add only the right accessible harvest flag");
+    tiles[4] = 0x4000;
+    frame(900);
+    require(tiles[5] == 0xc001, "Refresh cleared an existing mark");
+    dispatch.enable_gather_edge_refresh(0);
+    tiles[5] = 0x4001;
+    tiles[4] = 0;
+    frame(1350);
+    require(tiles[5] == 0x4001, "An inactive rule refreshed terrain");
+    write(image, 0x8061ec, static_cast<void*>(nullptr));
+    write(image, 0x806188, static_cast<void*>(nullptr));
+    write(image, 0x8061d0, static_cast<void*>(nullptr));
+    write(image, 0xa85f64, static_cast<void*>(nullptr));
+    require(manager.remove("gather-edge native contract") && manager.count() == 0,
+            "The native gather-edge reservation was not removed");
+}
+
+const void* forwarded_boat{};
+std::array<int, 3> forwarded_boat_args{};
+unsigned native_boat_calls{};
+bool boat_args_intact{};
+
+void observe_native_boat_collision(safetyhook::Context& context) {
+    std::array<int, 3> actual{};
+    std::memcpy(actual.data(), reinterpret_cast<const void*>(context.ebp + 8), sizeof(actual));
+    boat_args_intact = actual == forwarded_boat_args &&
+        reinterpret_cast<const void*>(context.ebx) == forwarded_boat;
+    ++native_boat_calls;
+}
+
+void verify_boat_collision_rules(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::boat_collision;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto guards = plans(base);
+    const rf::HookRequest observe{"observe original boat collision", 0x1faf19,
+        {0x5f,0x5e,0xb8,0x01,0,0,0}, rf::HookKind::mid_hook,
+        reinterpret_cast<void*>(observe_native_boat_collision)};
+    manager.install("boat collision fixture", std::span(&observe, 1));
+    manager.install_additional("boat collision service", guards);
+
+    std::array<std::byte, 0x34> unit{};
+    std::array<std::byte, 0x300> type{};
+    const std::array<std::uint16_t, 2> galleon_types{320, 321};
+    const std::array<std::uint16_t, 1> warship_types{396};
+    // Neutral owner goes through a real early return without a live world.
+    unit[9] = std::byte{8};
+    write(unit.data(), 0x18, type.data());
+    write(type.data(), 0x218, 1);
+    write(type.data(), 4, 321);
+    write(type.data(), 0x280, 2);
+    write(type.data(), 0x28c, galleon_types.data());
+
+    const std::array<Rule, 3> rules{{
+        {321, RONMODBASE_BOAT_COLLISION_NATIVE},
+        {320, RONMODBASE_BOAT_COLLISION_SKIP},
+        {396, RONMODBASE_BOAT_COLLISION_SKIP},
+    }};
+    const auto native = reinterpret_cast<int(__thiscall*)(void*, int, int, int)>(image + 0x1fa8b0);
+    const auto run = [&](int moving) {
+        forwarded_boat = unit.data();
+        forwarded_boat_args = {17, -34, moving};
+        return native(unit.data(), 17, -34, moving);
+    };
+    native_boat_calls = 0;
+    attach(rules);
+    require(run(1) == 1 && native_boat_calls == 1 && boat_args_intact,
+            "An earlier exact preserve rule lost to a matching transport line");
+    attach(std::span(rules).subspan(1));
+    require(run(0) == 0 && run(1) == 0 && native_boat_calls == 1,
+            "The native inherited type was not skipped for both callers");
+    write(type.data(), 0x218, 0);
+    require(run(0) == 1 && native_boat_calls == 2 && boat_args_intact, "Non-sea unit lost the native result");
+
+    write(type.data(), 0x218, 1);
+    write(type.data(), 4, 396);
+    write(type.data(), 0x280, 1);
+    write(type.data(), 0x28c, warship_types.data());
+    attach(std::span(rules).subspan(1, 1));
+    require(run(1) == 1 && native_boat_calls == 3 && boat_args_intact,
+            "A different ship type did not keep native collision");
+    attach(std::span(rules).subspan(1));
+    require(run(1) == 0 && native_boat_calls == 3, "A second independent selector did not share the adapter");
+    attach({});
+    require(manager.remove("boat collision service") && run(1) == 1 && native_boat_calls == 4 && boat_args_intact &&
+            manager.remove("boat collision fixture") && manager.count() == 0,
+            "Boat collision hooks did not restore native execution");
+}
+
+RONModBaseUnitTrainingV1 native_training_event{};
+void __stdcall observe_native_training(const RONModBaseUnitTrainingV1* event, char*, std::uint32_t) {
+    native_training_event = *event;
+}
+
+std::uintptr_t fixture_training_discard{};
+bool fixture_unit_died{};
+
+void __fastcall fixture_training_death(void*, void*, int, int, float) {
+    fixture_unit_died = true;
+}
+
+__declspec(naked) void fixture_training_allocation() {
+    __asm {
+        mov eax, fixture_training_discard
+        test eax, eax
+        jz no_slot
+        // Resume at the original discard block with owner zero and slot three.
+        mov [esp], eax
+        xor esi, esi
+        mov edi, 12
+        mov dword ptr [ebp - 0x18], 3
+        ret 0x1c
+    no_slot:
+        mov eax, -1
+        ret 0x1c
+    }
+}
+
+void verify_native_training(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    rf::BuildingDispatch dispatch;
+    dispatch.subscribe_training(observe_native_training);
+    auto plans = dispatch.training_plans();
+    // Supply the two native paths with fixture state at the allocation call.
+    // The real early return and post-exit discard instructions run unchanged.
+    const std::uint32_t site = 0x22f9fe;
+    std::vector<std::uint8_t> bytes{0xe8,0,0,0,0};
+    const auto relative = reinterpret_cast<std::uintptr_t>(fixture_training_allocation) - (base + site + 5);
+    std::memcpy(bytes.data() + 1, &relative, sizeof(relative));
+    const rf::HookRequest no_creation{"refuse fixture allocation", site, {0xe8,0xbd,0xe6,0x02,0},
+        rf::HookKind::bytes, nullptr, nullptr, "fixture", "fixture", bytes};
+    manager.install("training fixture", std::span(&no_creation, 1));
+    manager.install_additional("training event", plans);
+    require(manager.count() == 3 && manager.recheck() == 0, "Training entry and discard branch must share one installation");
+    std::array<std::byte, 0x34> building{};
+    write(building.data(), 9, std::uint8_t{2});
+    write(building.data(), 0xa, std::int16_t{308});
+    write(building.data(), 0x10, std::uint32_t{192} ^ 0x63637u);
+    write(building.data(), 0x14, std::uint32_t{384} ^ 0x63637u);
+    relocate_fixture_operand(image, 0x22f9b6, 0xa89653);
+    relocate_fixture_operand(image, 0x22f9d4, 0xc0618c);
+
+    native_training_event = {};
+    require(dispatch.train(base, building.data(), 41) == -1 &&
+            native_training_event.outcome == RONMODBASE_UNIT_TRAINING_FAILED &&
+            native_training_event.owner == 2 && native_training_event.building_slot == 308 &&
+            native_training_event.unit_type == 41 && native_training_event.unit_slot == -1,
+            "The original training allocation failure must return untouched and cannot emit a blocked-exit loss");
+
+    constexpr std::uint32_t units_slot = 0x80aec0;
+    const void* saved_units{};
+    std::memcpy(&saved_units, image + units_slot, sizeof(saved_units));
+    std::array<void*, 0x159 / sizeof(void*) + 1> vtable{};
+    vtable[0x158 / sizeof(void*)] = reinterpret_cast<void*>(fixture_training_death);
+    auto* vtable_address = vtable.data();
+    const std::array<void*, 4> units{nullptr, nullptr, nullptr, &vtable_address};
+    write(image, units_slot, units.data());
+    relocate_fixture_operand(image, 0x22ff04, 0xc0aec0);
+    fixture_training_discard = base + 0x22ff02;
+    fixture_unit_died = false;
+    write(building.data(), 9, std::uint8_t{0});
+    native_training_event = {};
+    require(dispatch.train(base, building.data(), 41) == -1 && fixture_unit_died &&
+            native_training_event.outcome == RONMODBASE_UNIT_TRAINING_EXIT_DISCARDED &&
+            native_training_event.owner == 0 && native_training_event.unit_slot == 3,
+            "The native discard branch must run its death call and report the assigned slot");
+    fixture_training_discard = 0;
+    write(image, units_slot, saved_units);
+
+    require(manager.remove("training event") && manager.remove("training fixture") && manager.count() == 0,
+            "Training observation must be reversible");
+}
+
+void verify_unit_exit_placement(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::unit_exit_placement;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto requests = plans(base, true);
+    const auto preserve = plans(base, false);
+    manager.install("earlier unit exit owner", std::span(&preserve[1], 1));
+    bool refused = false;
+    try { manager.install_additional("unit exit fallback", requests); }
+    catch (const std::exception&) { refused = true; }
+    require(refused && manager.count() == 1, "An occupied exit call must refuse the entire search group");
+    require(manager.remove("earlier unit exit owner"), "The earlier exit guard must be removable");
+
+    for (const auto& request : requests)
+        require(std::equal(request.expected.begin(), request.expected.end(), image + request.rva),
+                "A refused exit group must leave all three original calls intact");
+    manager.install("unit exit fallback", requests);
+    require(manager.count() == 3 && manager.recheck() == 0, "All three exit calls must be installed");
+    for (const auto& request : requests) {
+        std::uintptr_t displacement{};
+        std::memcpy(&displacement, image + request.rva + 1, sizeof(displacement));
+        require(image[request.rva] == 0xe8 &&
+                base + request.rva + 5 + displacement == reinterpret_cast<std::uintptr_t>(search),
+                "The installed exit call must target the shared adapter");
+    }
+
+    relocate_fixture_operand(image, 0x21e004, 0xc06188);
+    relocate_fixture_operand(image, 0x21e057, 0xcae5fc);
+    relocate_fixture_operand(image, 0x21e2cc, 0xcae5fc);
+    auto* const div3_slot = image + 0x8ae5fc;
+    void* previous_world{};
+    void* previous_div3{};
+    std::memcpy(&previous_world, image + world_slot, sizeof(previous_world));
+    std::memcpy(&previous_div3, div3_slot, sizeof(previous_div3));
+
+    constexpr int width = 64;
+    constexpr int height = 60;
+    std::array<std::uint16_t, width * height> grid{};
+    std::array<int, 1024> div3{};
+    for (std::size_t i = 0; i < div3.size(); ++i) div3[i] = static_cast<int>(i / 3);
+    std::array<std::byte, 0x13c> world{};
+    std::array<std::byte, 0x300> type{};
+    write(world.data(), 0x18, width);
+    write(world.data(), 0x1c, height);
+    write(world.data(), 0x20, width * height);
+    write(world.data(), 0x138, grid.data());
+    write(image, world_slot, world.data());
+    write(div3_slot, 0, div3.data());
+    placement = {base, 24};
+
+    constexpr int cx = 30;
+    constexpr int cy = 27;
+    constexpr int x = cx * cell_size + 1;
+    constexpr int y = cy * cell_size + 1;
+    Point point{};
+    const auto run = [&] {
+        return search(type.data(), nullptr, x, y, &point.x, &point.y,
+                      0, 0, 0, 0x80000000u, 0, 123, 3, 1, 0, -1, 0, -1);
+    };
+    require(run() == 0 && point.x == x + 23 && point.y == y + 23,
+            "The original thiscall must keep its successful, finer-grained output");
+    grid.fill(0x4000);
+    require(run() == 1 && point.x == x && point.y == y,
+            "Exhaustion must preserve native failure and its output pair");
+
+    grid[(cy - 1) * width + cx] = 0x2000;
+    grid[(cy - 24) * width + cx] = 0;
+    require(run() == 0 && point.x == cx * cell_size + 96 && point.y == (cy - 24) * cell_size + 96,
+            "Clear land at radius 24 must win over the nearer relaxed candidate");
+    placement.radius = 23;
+    require(run() == 0 && point.y == (cy - 1) * cell_size + 96,
+            "A smaller radius must keep the z38 relaxed land pass");
+    placement.radius = 0;
+    require(run() == 1 && point.y == y, "Native mode must preserve the blocked result");
+
+    grid.fill(0);
+    grid[(cy - 1) * width + cx - 1] = 0x20;
+    require(find_cell(grid, width, height, {x, y}, 1, 24, point) &&
+            point.x == (cx - 1) * cell_size + 96 && point.y == (cy - 1) * cell_size + 96,
+            "Sea movement must select water in stable ring order");
+    grid.fill(0x4000);
+    require(find_cell(grid, width, height, {x, y}, 2, 1, point) &&
+            point.x == (cx - 1) * cell_size + 96 && point.y == (cy - 1) * cell_size + 96,
+            "Air movement must preserve the z38 bypass of ground occupancy flags");
+    require(!find_cell(grid, width, height, {-1, 1}, 0, 24, point),
+            "Negative origin must not silently truncate into the map");
+
+    write(image, world_slot, previous_world);
+    write(div3_slot, 0, previous_div3);
+    placement = {};
+    require(manager.remove("unit exit fallback") && manager.count() == 0, "The exit call patches must roll back");
+    for (const auto& request : requests)
+        require(std::equal(request.expected.begin(), request.expected.end(), image + request.rva),
+                "Removal must restore all three original placement calls");
+}
+
+void verify_city_capture_spell_names(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr std::array resumes{0x271b6du, 0x27361du};
+    constexpr std::array skips{0x271bfcu, 0x273693u};
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    auto* const cities = image + 0x809960;
+    std::array<std::uint8_t, 0x1c * 8> saved{};
+    std::memcpy(saved.data(), cities, saved.size());
+    std::array<std::byte, 0xb0> target{}, other{};
+    write(target.data(), 4, std::uint16_t{1});
+    write(target.data(), 6, std::int16_t{1});
+    write(target.data(), 0x5e, std::int8_t{4});
+    write(other.data(), 4, std::uint16_t{1});
+    write(other.data(), 6, std::int16_t{1});
+    write(other.data(), 0x5e, std::int8_t{1});
+    std::array<std::byte*, 2> targets{nullptr, target.data()}, others{nullptr, other.data()};
+    for (const int player : {1, 4}) {
+        auto* const list = cities + 0x1c * player;
+        write(list, 4, 2);
+        write(list, 8, 2);
+        write(list, 0x10, player == 4 ? targets.data() : others.data());
+    }
+    const auto plans = rf::city_capture_spell_name_plans(base);
+    for (const auto& plan : plans) relocate_fixture_operand(image, plan.rva + 3, 0xc09970);
+    manager.install("shared spell names", plans);
+    require(manager.count() == 2 && manager.recheck() == 0, "Both spell name lookups must install together");
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+        const auto inspect = reinterpret_cast<safetyhook::MidHookFn>(plans[i].destination);
+        safetyhook::Context context{};
+        context.edi = 4;
+        context.ebx = 1;
+        context.esi = 7;
+        context.ecx = 1;
+        context.esp = 0x1234;
+        context.eflags = 0x246;
+        inspect(context);
+        require(context.eax == reinterpret_cast<std::uintptr_t>(target.data()) && context.eip == base + resumes[i] &&
+                context.esi == 7 && context.edi == 4 && context.ebx == 1 && context.ecx == 1 &&
+                context.esp == 0x1234 && context.eflags == 0x246,
+                "The old town belongs to the target player and the caster lookup must keep its registers");
+        targets[1] = nullptr;
+        inspect(context);
+        require(context.eip == base + skips[i] && context.esi == 7, "An empty city slot must bypass formatting");
+        targets[1] = target.data();
+        context.ecx = 2;
+        inspect(context);
+        require(context.eip == base + skips[i], "The name reader must honor the target city list bounds");
+        context.ecx = 1;
+        write(target.data(), 0x5e, std::int8_t{1});
+        inspect(context);
+        require(context.eip == base + skips[i], "A mismatched city owner must bypass formatting");
+        write(target.data(), 0x5e, std::int8_t{4});
+    }
+    require(manager.remove("shared spell names"), "Spell name adapters must roll back together");
+    for (const auto& plan : plans)
+        require(std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva),
+                "Spell name rollback must restore both original loads");
+    std::memcpy(cities, saved.data(), saved.size());
+}
+
 void verify_region_lookup(rf::HookManager& manager, std::uint8_t* image) {
     std::array<std::byte, 0x13c> world{};
     std::array<std::byte, 0x1c * 4> cells{};
@@ -184,6 +3536,9 @@ void verify_region_lookup(rf::HookManager& manager, std::uint8_t* image) {
     write(cells.data(), 0x1c * 3 + 6, std::int16_t{-12});
     write(tiles.data(), 2 * 63, std::uint8_t{0x20});
 
+    RONModBaseRegionClampDiagnosticsV1 diagnostics{};
+    rf::region_lookup::read_diagnostics(diagnostics);
+    const auto initial_count = diagnostics.count;
     const auto plan = rf::region_lookup::plan();
     using NativeLookup = int(__thiscall*)(const void*, const int*, const int*);
     const auto lookup = reinterpret_cast<NativeLookup>(image + plan.rva);
@@ -193,12 +3548,25 @@ void verify_region_lookup(rf::HookManager& manager, std::uint8_t* image) {
     require(manager.count() == 1 && manager.recheck() == 0, "Region hook bytes are not installed intact");
     require(lookup(world.data(), &last, &last) == -12 && lookup(world.data(), &previous, &last) == 5,
             "Native secondary region or primary region handling changed");
-    require(lookup(world.data(), &below, &below) == 2 && lookup(world.data(), &above, &above) == -12 &&
-            lookup(world.data(), &above, &first) == 3 && lookup(world.data(), &below, &above) == 4,
+    rf::region_lookup::read_diagnostics(diagnostics);
+    require(diagnostics.count == initial_count, "An in-map coordinate must not count as a clamp");
+    require(lookup(world.data(), &below, &below) == 2 && lookup(world.data(), &above, &above) == -12,
+            "The region clamp must enter the mapped native routine");
+    rf::region_lookup::read_diagnostics(diagnostics);
+    require(diagnostics.count == initial_count + 2 && diagnostics.requested_tile_x == above &&
+            diagnostics.requested_tile_y == above && diagnostics.effective_tile_x == last &&
+            diagnostics.effective_tile_y == last && diagnostics.region == -12 &&
+            diagnostics.tile_width == 8 && diagnostics.tile_height == 8,
+            "Clamp diagnostics must capture the requested and effective tile and the signed native region");
+    require(lookup(world.data(), &above, &first) == 3 && lookup(world.data(), &below, &above) == 4,
             "Region clamp chose incorrect horizontal or vertical boundary");
     require(below == -25 && above == 263, "Region lookup mutated its caller's inputs");
     write(world.data(), 0x18, 0);
     require(lookup(world.data(), &above, &above) == 0, "Uninitialized region lookup must return unassigned");
+    rf::region_lookup::read_diagnostics(diagnostics);
+    require(diagnostics.count == initial_count + 4 && diagnostics.region == 4 &&
+            diagnostics.requested_tile_x == below && diagnostics.effective_tile_x == first,
+            "A closed world must retain the previous clamp snapshot");
     require(manager.remove("shared region lookup") && !rf::region_lookup::original &&
             std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva),
             "Rollback must remove the region hook and clear its trampoline");
@@ -335,11 +3703,35 @@ int wmain(int argc, wchar_t** argv) {
         for (const auto& plan : territory)
             require(std::equal(plan.expected.begin(), plan.expected.end(), image.get() + plan.rva),
                     "Rollback must restore both territory instructions");
+        verify_ai_spy_production(manager, image.get());
+        verify_commerce_rate_ceiling(manager, image.get());
+        verify_embark_search(manager, image.get());
+        verify_unit_soft_collision(manager, image.get());
+        verify_placement_checks(manager, image.get());
+        verify_mountain_diagnostics(manager, image.get());
         verify_region_lookup(manager, image.get());
+        verify_city_capture_spell_names(manager, image.get());
+        verify_command_package_dispatch(manager, image.get());
+        verify_native_frame_work(manager, image.get());
+        verify_script_work(manager, image.get());
+        verify_mandatory_recovery_checkpoint(manager, image.get());
+        verify_caravan_search_budget(manager, image.get());
+        verify_caravan_search_resumes(manager, image.get());
+        verify_gather_edge_refresh(manager, image.get());
+        verify_boat_collision_rules(manager, image.get());
+        verify_native_training(manager, image.get());
+        verify_unit_exit_placement(manager, image.get());
+        verify_unit_snapshot(image.get());
         verify_river_search(manager, image.get());
         verify_integer_random_mapping(manager, image.get());
         verify_territory_border_opacity(manager, image.get());
         verify_minimap_mountains(manager, image.get());
+        verify_smoke_underlay_guard(manager, image.get());
+        verify_coast_blend(manager, image.get());
+        verify_neighbor_blend(manager, image.get());
+        verify_world_publication(manager, image.get());
+        verify_world_generator(manager, image.get());
+        verify_tree_donor(manager, image.get());
         verify_native_guard(manager, image.get());
         verify_mountain_prefilter();
         std::cout << "PASS: shared gameplay and terrain rendering plans, relocated guards, and rollback\n";

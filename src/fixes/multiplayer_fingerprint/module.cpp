@@ -8,7 +8,6 @@
 #include "mods/lobby_mod_diagnostics.hpp"
 #include "mods/lobby_start_agreement.hpp"
 #include "mods/installed_packages.hpp"
-#include "mods/session_snapshot.hpp"
 #include <bcrypt.h>
 #include <intrin.h>
 #include <algorithm>
@@ -127,16 +126,8 @@ std::wstring_view notice_text(Notice notice) {
     default: return {};
     }
 }
-struct NativePlugin {
-    std::string id;
-    std::string version;
-    fs::path path;
-    std::string configuration;
-};
 struct LocalContent {
-    std::string installed;
-    std::string supplement;
-    std::vector<DeclaredPackage> packages;
+    mods::GameplayInventory gameplay;
     std::vector<diagnostics::Entry> details;
     std::map<std::string, std::wstring, std::less<>> names;
 };
@@ -156,36 +147,22 @@ void append_field(std::string& text, std::string_view value) {
     text.append(value);
 }
 
-LocalContent load_content(const fs::path& game, const fs::path& snapshot, std::vector<NativePlugin> natives) {
-    const std::array local{game / L"mods"};
-    auto inventory = mods::inspect_installed_packages(local, mods::steam_workshop_roots(game));
+LocalContent load_content(const fs::path& game, const fs::path& profile, std::vector<mods::NativeGameplayPlugin> natives) {
     LocalContent content;
-    std::string declaration = "RONModBase required installation v2 " + inventory.network_sha256;
-    std::ranges::sort(natives, {}, &NativePlugin::id);
-    for (const auto& plugin : natives) {
-        append_field(declaration, plugin.id);
-        append_field(declaration, plugin.version);
-        const auto digest = stable_file_sha256(plugin.path);
-        declaration += digest;
-        append_field(declaration, plugin.configuration);
-        std::string contract;
-        append_field(contract, plugin.version);
-        append_field(contract, digest);
-        append_field(contract, plugin.configuration);
-        content.details.push_back({"plugin:" + plugin.id, hash_text(contract)});
-        runtime_event("MPFINGERPRINT local DLL " + plugin.id + " " + plugin.version + " SHA256=" + digest);
+    mods::GameplayInventoryDetails details;
+    content.gameplay = mods::inspect_gameplay_inventory(game, profile, mods::steam_workshop_roots(game), natives, &details);
+    for (auto& plugin : details.natives) {
+        content.details.push_back({"plugin:" + plugin.id, std::move(plugin.contract_sha256)});
+        runtime_event("MPFINGERPRINT local DLL " + plugin.id + " " + plugin.version + " SHA256=" + plugin.file_sha256);
     }
-    content.installed = hash_text(declaration);
-    for (auto& item : mods::installed_package_fingerprints(inventory))
+    for (auto& item : mods::installed_package_fingerprints(details.declared))
         content.details.push_back({"declared:" + item.id, std::move(item.digest)});
-    for (const auto& package : inventory.packages) {
+    for (const auto& package : details.declared.packages) {
         if (package.metadata.network_mode == additive_mods::NetworkMode::networked) {
-            content.packages.push_back({package.metadata.id, package.root.lexically_normal()});
             content.names.emplace(package.metadata.id, package.metadata.name);
             runtime_event("MPFINGERPRINT local package " + package.metadata.id + " SHA256=" + package.payload_sha256);
         }
     }
-    if (fs::exists(snapshot)) content.supplement = mods::gameplay_fingerprint(mods::load_snapshot(snapshot));
     return content;
 }
 
@@ -334,6 +311,11 @@ struct AutomaticAttempt {
 };
 }
 
+struct MatchedStart {
+    std::string simulation;
+    std::string manifest;
+};
+
 struct State {
     Sdk sdk{};
     fs::path game;
@@ -352,6 +334,9 @@ struct State {
     std::uint32_t rise{}, proxy{}, net{};
     exchange::Exchange exchange;
     agreement::Agreement agreement;
+    ReadReplayOffer read_replay_offer{};
+    agreement::ReplayStartPermit replay_start;
+    agreement::ReplaySimulationScope replay_simulation;
     Lobby last_lobby{};
     std::string last_id;
     std::uint64_t round{}, next_read{}, next_post{};
@@ -377,6 +362,7 @@ struct State {
         last_id.clear();
         exchange.reset();
         agreement.reset();
+        replay_start.reset();
         last_result.reset();
         next_read = next_post = 0;
         automatic = {};
@@ -441,7 +427,7 @@ struct State {
 
     exchange::Status check_active_packages(const SetupSelection& selection) {
         try {
-            auto projection = project_packages(rise, game, content->packages, selection.game_mod,
+            auto projection = project_packages(rise, game, content->gameplay.packages, selection.game_mod,
                                                selection.scenario_mod, additive_enabled);
             package_projection_error.clear();
             if (active_packages_available(std::move(projection))) return exchange::Status::matched;
@@ -515,7 +501,7 @@ struct State {
                 registrations.remove_prefix(end + 1);
             }
         }
-        if (!content->supplement.empty()) inventory.active.push_back({"snapshot", content->supplement});
+        if (!content->gameplay.supplement.empty()) inventory.active.push_back({"snapshot", content->gameplay.supplement});
         return inventory;
     }
 
@@ -573,7 +559,7 @@ struct State {
 
     void publish_details(Lobby lobby, const EntityName& local, std::string_view session,
                          const diagnostics::Inventory& inventory, std::uint64_t now) {
-        const auto binding = details_binding(content->installed, session);
+        const auto binding = details_binding(content->gameplay.installed, session);
         if (visible_details_binding == binding) return;
         if (read_details(lobby, local, binding)) {
             visible_details_binding = binding;
@@ -769,7 +755,7 @@ struct State {
     }
 
     exchange::Status poll(const std::uint8_t* self, const std::vector<std::string>* required = nullptr,
-                          const NativeRoster* native_roster = nullptr) {
+                          const NativeRoster* native_roster = nullptr, MatchedStart* matched_start = nullptr) {
         // QlocPFMultiplayer holds the game lobby and its authenticated entity inline.
         const auto lobby = *reinterpret_cast<Lobby const*>(self + 0x46c);
         if (lobby != last_lobby) reset(lobby);
@@ -831,11 +817,40 @@ struct State {
         const auto selection = setup_selection(rise);
         const auto package_status = check_active_packages(selection);
         if (package_status != exchange::Status::matched) return package_status;
-        std::string effective = content->installed;
-        append_field(effective, content->supplement);
-        append_field(effective, active_packages.registration);
-        append_field(effective, active_package_content->digest);
-        exchange::View view{lobby_id, owner_name.key(), local_name.key(), selection.scope, hash_text(effective), {}};
+        const auto simulation = mods::effective_gameplay_fingerprint(
+            content->gameplay, active_packages.registration, active_package_content->digest);
+        const auto withdraw_replay = [&](exchange::Status status) {
+            agreement.invalidate();
+            replay_start.reset();
+            notice = status == exchange::Status::local_error ? Notice::local_error : Notice::waiting;
+            std::uint32_t connection{};
+            if (!required && SUCCEEDED(sdk.member_status(lobby, &local, &connection)) && connection == 1) {
+                Writes writes;
+                if (property(lobby, local, exchange::property_key, 99))
+                    writes.emplace_back(exchange::property_key, std::nullopt);
+                if (property(lobby, local, agreement::vote_key, 99))
+                    writes.emplace_back(agreement::vote_key, std::nullopt);
+                if (local_name.key() == owner_name.key()) {
+                    const auto proposal = property(lobby, local, agreement::proposal_key, 101);
+                    if (proposal && *proposal != "0") writes.emplace_back(agreement::proposal_key, "0");
+                }
+                post(lobby, local_name, now, writes);
+            }
+            return status;
+        };
+        std::string_view manifest;
+        std::array<char, 64> offered{};
+        if (read_replay_offer) {
+            switch (read_replay_offer(simulation.c_str(), offered.data())) {
+            case ReplayOffer::ordinary: break;
+            case ReplayOffer::verified: manifest = {offered.data(), offered.size()}; break;
+            case ReplayOffer::pending: return withdraw_replay(exchange::Status::pending);
+            default: return withdraw_replay(exchange::Status::local_error);
+            }
+        }
+        const auto fingerprint = agreement::replay_fingerprint(simulation, manifest);
+        if (!fingerprint) return withdraw_replay(exchange::Status::local_error);
+        exchange::View view{lobby_id, owner_name.key(), local_name.key(), selection.scope, *fingerprint, {}};
         std::set<std::string> connected;
         std::map<std::string, std::string> installations;
         std::vector<agreement::Vote> votes;
@@ -886,13 +901,13 @@ struct State {
         agreement::Result agreed;
         const auto local_installation = installations.find(view.local);
         const bool local_confirmed = local_installation != installations.end() &&
-            local_installation->second == content->installed;
+            local_installation->second == content->gameplay.installed;
         const auto confirmed_mismatch = [&](const auto& id) {
             return installations.contains(id) && std::ranges::contains(result.mismatching, id);
         };
         const bool installation_difference = std::ranges::any_of(canonical, [&](const auto& id) {
             const auto value = installations.find(id);
-            return id != view.local && value != installations.end() && value->second != content->installed;
+            return id != view.local && value != installations.end() && value->second != content->gameplay.installed;
         });
         const bool session_difference = std::ranges::any_of(canonical, confirmed_mismatch);
         const bool incompatible = std::ranges::any_of(canonical, [&](const auto& id) {
@@ -913,6 +928,8 @@ struct State {
         else if (missing_established) decision = exchange::Status::unconfirmed;
         else if (can_agree) decision = agreed.status;
         else if (!canonical.empty()) decision = exchange::Status::pending;
+        if (matched_start && decision == exchange::Status::matched)
+            *matched_start = {simulation, std::string(manifest)};
         if (!required && last_agreement != decision) {
             last_agreement = decision;
             runtime_event("MPFINGERPRINT agreement=" + std::string(status_name(decision)));
@@ -929,7 +946,7 @@ struct State {
             for (const auto& id : canonical) {
                 const auto installation = installations.find(id);
                 if (id != view.local && installation != installations.end() &&
-                    (installation->second != content->installed || confirmed_mismatch(id)))
+                    (installation->second != content->gameplay.installed || confirmed_mismatch(id)))
                     conflicting.push_back(id);
             }
         }
@@ -958,7 +975,7 @@ struct State {
         if (!required && connected.contains(view.local)) {
             Writes writes;
             if (!local_confirmed)
-                writes.emplace_back(exchange::installation_key, content->installed);
+                writes.emplace_back(exchange::installation_key, content->gameplay.installed);
             if (result.desired_property) writes.emplace_back(exchange::property_key, *result.desired_property);
             if (agreed.propose) writes.emplace_back(agreement::proposal_key, *agreed.propose);
             if (agreed.vote) writes.emplace_back(agreement::vote_key, *agreed.vote);
@@ -976,7 +993,7 @@ struct State {
                 if (conflicting.empty()) return decision;
                 const bool can_publish = writes.empty() && local_confirmed && local_member != view.members.end() &&
                     local_member->property && exchange::has_current_record(result, view.local) &&
-                    visible_details_binding != details_binding(content->installed, *local_member->property);
+                    visible_details_binding != details_binding(content->gameplay.installed, *local_member->property);
                 const auto inventory = diagnostic_inventory();
                 report_conflicts(lobby, view, result, inventory, names, installations, conflicting);
                 // Do not queue optional diagnostic updates ahead of a handshake update.
@@ -995,7 +1012,9 @@ struct State {
         return read<std::uint32_t>(qloc + 0x46c) ? qloc : 0;
     }
 
-    exchange::Status check_participants(std::uint32_t qloc, bool require_full = false) {
+    exchange::Status check_participants(std::uint32_t qloc, bool require_full = false,
+                                        MatchedStart* matched_start = nullptr) {
+        if (matched_start) *matched_start = {};
         if (thread.load(std::memory_order_relaxed) != GetCurrentThreadId() || busy) return exchange::Status::unknown;
         const auto roster = network_roster(rise, net, require_full);
         if (roster.players.empty()) return exchange::Status::unknown;
@@ -1004,7 +1023,7 @@ struct State {
             if (!observer) humans.push_back(id);
         const Polling polling(busy);
         try {
-            return poll(reinterpret_cast<const std::uint8_t*>(qloc), &humans, &roster);
+            return poll(reinterpret_cast<const std::uint8_t*>(qloc), &humans, &roster, matched_start);
         } catch (const std::exception& error) {
             runtime_event(error.what());
             agreement.invalidate();
@@ -1265,9 +1284,20 @@ void countdown_ready(safetyhook::Context& context) noexcept {
     } catch (...) {}
 }
 
+void after_network_game(safetyhook::Context&) noexcept {
+    if (!active || active->thread.load(std::memory_order_relaxed) != GetCurrentThreadId()) return;
+    active->replay_start.reset();
+    active->replay_simulation.reset();
+}
+
 void before_network_game(safetyhook::Context& context) noexcept {
     NativeEnvironment environment;
     if (!active || !active->net) return;
+    const auto thread = GetCurrentThreadId();
+    if (active->thread.load(std::memory_order_relaxed) == thread) {
+        active->replay_start.reset();
+        active->replay_simulation.reset();
+    }
     bool managed = false;
     try {
         if (!context.esi || context.ecx != context.esi ||
@@ -1277,8 +1307,11 @@ void before_network_game(safetyhook::Context& context) noexcept {
         const auto service = active->game_lobby_service();
         if (!service) return;
         managed = true;
-        const auto status = active->check_participants(service);
+        MatchedStart match;
+        const auto status = active->check_participants(service, false, &match);
         if (status == exchange::Status::matched) {
+            active->replay_start.grant(match.manifest);
+            active->replay_simulation.bind(context.esi, thread, std::move(match.simulation));
             runtime_event("MPFINGERPRINT network_entry=matched");
             return;
         }
@@ -1329,17 +1362,36 @@ std::vector<HookRequest> Binding::prepare(HMODULE proxy, HMODULE sdk, const RoNF
 }
 
 void Binding::start(const RoNFixesPluginHostV1& host) {
-    auto snapshot_path = fs::path(host.profile);
-    snapshot_path.replace_extension(L".ronmods");
-    std::vector<NativePlugin> natives;
+    std::vector<mods::NativeGameplayPlugin> natives;
     RoNFixesNetworkedPluginV1 entry{};
     if (!host.networked_plugin) throw std::runtime_error("Native compatibility inventory unavailable");
     for (std::uint32_t index = 0; host.networked_plugin(host.context, index, &entry); ++index)
         natives.push_back({entry.id, entry.version, entry.path, entry.configuration ? entry.configuration : ""});
-    state_->inspection = std::async(std::launch::async, load_content, state_->game, snapshot_path, std::move(natives));
+    state_->inspection = std::async(std::launch::async, load_content, state_->game, fs::path(host.profile), std::move(natives));
+}
+
+void Binding::bind_replay_lobby(ReadReplayOffer provider) {
+    state_->replay_start.reset();
+    state_->agreement.invalidate();
+    state_->read_replay_offer = provider;
+}
+
+bool Binding::consume_replay_lobby(std::string_view manifest) noexcept {
+    if (state_->thread.load(std::memory_order_relaxed) != GetCurrentThreadId()) return false;
+    return state_->replay_start.consume(manifest);
+}
+
+std::string_view Binding::replay_simulation(std::uintptr_t game) const noexcept {
+    const auto thread = GetCurrentThreadId();
+    if (state_->thread.load(std::memory_order_relaxed) != thread) return {};
+    return state_->replay_simulation.read(game, thread);
 }
 
 std::vector<HookRequest> Binding::start_hooks() const {
+    // At Game::run's return, retire the simulation digest and any unused permit.
+    std::vector<std::uint8_t> continuation{0x8b, 0x0d, 0, 0, 0, 0};
+    const auto sync_logger = state_->rise + 0x8c4b3c;
+    std::memcpy(continuation.data() + 2, &sync_logger, sizeof(sync_logger));
     // The displaced TEST/JLE consumes ESI before any lobby lock or button disable.
     return {quickmatch_notice_hook(state_->rise),
             {"fingerprint_check_before_manual_start", 0x1c5df8, {0x85, 0xf6, 0x0f, 0x8e, 0x1c, 0x01, 0, 0},
@@ -1355,6 +1407,8 @@ std::vector<HookRequest> Binding::start_hooks() const {
             {"fingerprint_countdown_ready", 0x1c321d, {0xfe, 0xc0, 0x88, 0x41, 0x3a},
              HookKind::mid_hook, reinterpret_cast<void*>(countdown_ready)},
             {"fingerprint_network_entry", 0x187683, {0xe8, 0x08, 0xcf, 0xff, 0xff},
-             HookKind::mid_hook, reinterpret_cast<void*>(before_network_game)}};
+             HookKind::mid_hook, reinterpret_cast<void*>(before_network_game)},
+            {"fingerprint_network_return", 0x187688, std::move(continuation), HookKind::mid_hook,
+             reinterpret_cast<void*>(after_network_game)}};
 }
 }

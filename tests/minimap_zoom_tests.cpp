@@ -1,6 +1,7 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/minimap_zoom.hpp"
+#include "game/ee2024/minimap_blip_filter.hpp"
 
 #include <algorithm>
 #include <array>
@@ -211,8 +212,9 @@ public:
         put(camera(), 0x308, world_height * 0.5f);
     }
 
-    bool clip_blip(int x, int y) {
-        std::array<int, 10> stack{0, x, y};
+    bool clip_blip(int x, int y, int shape = 0, int layer = 0, std::uint32_t outline = 0) {
+        std::array<std::uint32_t, 10> stack{0, static_cast<std::uint32_t>(x), static_cast<std::uint32_t>(y),
+            outline, 0, 0, 0, static_cast<std::uint32_t>(shape), static_cast<std::uint32_t>(layer)};
         safetyhook::Context context{};
         context.eip = reinterpret_cast<std::uintptr_t>(image_ + blip_hook);
         context.ecx = reinterpret_cast<std::uintptr_t>(map_.data());
@@ -227,6 +229,10 @@ public:
                     "Filtered blip did not preserve the native callee stack cleanup");
         }
         return skipped;
+    }
+
+    void set_blip_vertices(unsigned layer, unsigned vertices) {
+        put(map_.data(), 0xbfc + layer * 0x1c, vertices);
     }
 
     TexCoords uv(unsigned rva, float umax, float vmax) {
@@ -328,6 +334,272 @@ void verify_cases(Fixture& fixture) {
     require(!fixture.clip_blip(10000, 19000), "Same-address WorldMap reinit retained the old zoom");
 }
 
+struct MarkerObserver {
+    unsigned calls{};
+    bool hide{};
+    RONModBaseMinimapBlipV1 event{};
+};
+
+unsigned native_marker_calls;
+
+std::uint32_t __stdcall observe_marker(void* context, const RONModBaseMinimapBlipV1* event) {
+    auto& observer = *static_cast<MarkerObserver*>(context);
+    ++observer.calls;
+    observer.event = *event;
+    return observer.hide;
+}
+
+void __fastcall inspect_native_marker(void*, void*, int x, int y, int, int, int, int, int shape, int layer, float z) {
+    if (x == 500 && y == -700 && shape == 6 && layer == 3 && z == 1.f) ++native_marker_calls;
+}
+
+void probe_marker_entry(safetyhook::Context& context) {
+    context.eip = reinterpret_cast<std::uintptr_t>(inspect_native_marker);
+}
+
+__declspec(naked) void finish_marker_slice() {
+    __asm {
+        pop esi
+        ret
+    }
+}
+
+void probe_marker_return(safetyhook::Context& context) {
+    context.eip = reinterpret_cast<std::uintptr_t>(finish_marker_slice);
+}
+
+__declspec(naked) void __cdecl marker_slice(void*, void*) {
+    __asm {
+        push esi
+        mov eax, [esp+8]
+        mov esi, [esp+12]
+        mov ecx, esi
+        push 0x3f800000
+        push 3
+        push 6
+        push 2
+        push 2
+        push 0
+        push 0
+        push -700
+        push 500
+        jmp eax
+    }
+}
+
+struct OverlayObserver {
+    int direction{};
+    unsigned count{};
+    bool pass{};
+};
+
+unsigned native_button_calls;
+unsigned feedback_calls;
+void* feedback_receiver;
+int feedback_category;
+
+int __fastcall inspect_feedback(void* sound, void*, int category) {
+    ++feedback_calls;
+    feedback_receiver = sound;
+    feedback_category = category;
+    return 0;
+}
+
+void probe_feedback(safetyhook::Context& context) {
+    context.eip = reinterpret_cast<std::uintptr_t>(inspect_feedback);
+}
+
+const char* __stdcall observe_overlay_click(void* context, int direction) {
+    auto& observer = *static_cast<OverlayObserver*>(context);
+    observer.direction = direction;
+    ++observer.count;
+    return observer.pass ? nullptr : "";
+}
+
+void __fastcall inspect_native_button(void*, void*, void*) { ++native_button_calls; }
+
+void probe_native_button(safetyhook::Context& context) {
+    context.eip = reinterpret_cast<std::uintptr_t>(inspect_native_button);
+}
+
+void verify_overlay_controls(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::minimap_blip_filter;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto plans = Dispatch::button_plans(base);
+    // Rebase the copied vslots explicitly. SEC_IMAGE can have a different live module delta.
+    for (const auto& plan : plans) write_mapped(image, plan.rva, read<std::uintptr_t>(plan.expected.data()));
+    const std::array<rf::HookRequest, 3> probes{{
+        {"observe minimap feedback", 0x57f770, {0x55, 0x8b, 0xec, 0x8b, 0x45, 0x08},
+         rf::HookKind::mid_hook, reinterpret_cast<void*>(probe_feedback)},
+        {"observe stock left click", 0x415390, {0x55, 0x8b, 0xec, 0x56, 0x8b, 0x75, 0x08},
+         rf::HookKind::mid_hook, reinterpret_cast<void*>(probe_native_button)},
+        {"observe stock right click", 0x1d760, {0x55, 0x8b, 0xec, 0x8b, 0xc1},
+         rf::HookKind::mid_hook, reinterpret_cast<void*>(probe_native_button)},
+    }};
+
+    Dispatch dispatch;
+    OverlayObserver observer;
+    constexpr wchar_t name[] = L"overlay";
+    const RONModBaseMinimapControlV1 control{sizeof(control), name, 7, &observer, observe_overlay_click, nullptr};
+    dispatch.add_button(name, control, "overlay-fixture");
+    require(dispatch.button_owner(name) && *dispatch.button_owner(name) == "overlay-fixture",
+            "The accepted button owner was lost");
+    dispatch.attach(base);
+    manager.install_additional("minimap stock probes", probes);
+    manager.install_additional("minimap control fixture", plans);
+
+    std::array<std::uint8_t, 0x78> button{};
+    std::array<std::uint8_t, 0x230> scene{};
+    std::uint32_t pane{};
+    put(button.data(), 0x0c, -1);
+    put(button.data(), 0x10, name);
+    put(button.data(), 0x18, std::uint16_t{7});
+    put(button.data(), 0x1a, std::uint8_t{1});
+    put(button.data(), 0x74, &pane);
+    const auto original_scene = read<std::uintptr_t>(image + scene_rva);
+    write_mapped(image, scene_rva, scene.data());
+    using Native = void(__thiscall*)(void*, void*);
+    const auto left = read<Native>(image + plans[0].rva);
+    const auto right = read<Native>(image + plans[1].rva);
+    left(&pane, button.data());
+    require(observer.count == 1 && observer.direction == 1 && scene[scene_dirty] == 1 && !native_button_calls &&
+            feedback_calls == 1 && feedback_category == 0x25 && feedback_receiver == image + 0xab1b20,
+            "The named left click must refresh marker buffers and request the stock feedback sound");
+    scene[scene_dirty] = 0;
+    right(&pane, button.data());
+    require(observer.count == 2 && observer.direction == -1 && scene[scene_dirty] == 1 && !native_button_calls &&
+            feedback_calls == 1,
+            "The named right click must cycle backwards and consume the original action");
+
+    scene[scene_dirty] = 0;
+    observer.pass = true;
+    right(&pane, button.data());
+    observer.pass = false;
+    put(button.data(), 0x10, L"Overlay");
+    left(&pane, button.data());
+    put(button.data(), 0x10, name);
+    put(button.data(), 0x0c, 97);
+    left(&pane, button.data());
+    put(button.data(), 0x0c, -1);
+    put(button.data(), 0x74, static_cast<void*>(nullptr));
+    right(&pane, button.data());
+    require(observer.count == 3 && native_button_calls == 4 && !scene[scene_dirty] && feedback_calls == 1,
+            "Pass, other button names, stock IDs and another parent must follow native dispatch");
+
+    write_mapped(image, scene_rva, original_scene);
+    require(manager.recheck() == 0 && manager.remove("minimap control fixture") && manager.remove("minimap stock probes"),
+            "The click slots and probes must roll back together");
+}
+
+void verify_category_filters(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::minimap_blip_filter;
+    constexpr auto unit_site = 0x4cd6b1;
+    auto entry_probe = rf::minimap_zoom::blip_plan();
+    entry_probe.destination = reinterpret_cast<void*>(probe_marker_entry);
+    const std::array<rf::HookRequest, 2> probes{{std::move(entry_probe),
+        {"observe marker continuation", unit_site + 5, {0x8b, 0x7d, 0xec, 0x8b, 0x4d, 0xe4},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(probe_marker_return)}}};
+
+    Dispatch dispatch;
+    MarkerObserver first, second;
+    dispatch.add({sizeof(RONModBaseMinimapBlipFilterV1), &first, observe_marker});
+    dispatch.add({sizeof(RONModBaseMinimapBlipFilterV1), &second, observe_marker});
+    dispatch.attach(reinterpret_cast<std::uintptr_t>(image));
+
+    const auto plans = Dispatch::plans();
+    manager.install_additional("marker fixture probes", probes);
+    manager.install_additional("shared category filters", plans);
+
+    std::array<std::uint8_t, 0x30> unit{};
+    std::array<std::uint32_t, 2> type{0u, 0x142u};
+    put(unit.data(), 0x18, type.data());
+    put(unit.data(), 0x28, std::int16_t{33});
+    marker_slice(image + unit_site, unit.data());
+    require(native_marker_calls == 1 && first.calls == 1 && second.calls == 1 &&
+            first.event.category == RONMODBASE_MINIMAP_BLIP_UNIT && first.event.unit_line_id == 0x142 &&
+            first.event.has_passengers == 1 && first.event.layer == 3 && first.event.shape == 6 &&
+            first.event.world_x == 500 && first.event.world_y == -700, "Unit event or original marker ABI differed");
+
+    first.hide = true;
+    put(unit.data(), 0x28, std::int16_t{-1});
+    marker_slice(image + unit_site, unit.data());
+    require(native_marker_calls == 1 && first.calls == 2 && second.calls == 1 && first.event.has_passengers == 0,
+            "The first veto must resume with the native stack and stop later callbacks");
+
+    first.hide = false;
+    std::array<std::uint32_t, 9> stack{};
+    for (std::size_t i = 1; i < plans.size(); ++i) {
+        safetyhook::Context context{};
+        context.ecx = 1;
+        context.esi = 1;
+        context.esp = reinterpret_cast<std::uintptr_t>(stack.data());
+        using Callback = void (*)(safetyhook::Context&);
+        reinterpret_cast<Callback>(plans[i].destination)(context);
+        const std::uint32_t expected = i < 7 ? RONMODBASE_MINIMAP_BLIP_BUILDING : RONMODBASE_MINIMAP_BLIP_RESOURCE;
+        require(second.event.category == expected && second.event.unit_line_id == -1 && !second.event.has_passengers,
+                "Non-unit marker category or metadata was incorrect");
+    }
+    require(manager.recheck() == 0 && manager.remove("shared category filters") &&
+            manager.remove("marker fixture probes"), "The category hooks and probes must roll back together");
+    for (const auto& plan : plans)
+        require(std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva),
+                "A category call was not restored");
+}
+
+void verify_blip_budget(Fixture& fixture, rf::HookManager& manager, std::uint8_t* image) {
+    constexpr std::uint32_t black = 0x112233;
+    const auto original_black = read<std::uint32_t>(image + 0x88d260);
+    write_mapped(image, 0x88d260, black);
+    const auto scan = rf::minimap_zoom::raised_blip_scan_plans();
+    const auto& competing = scan.back();
+    const rf::HookRequest competing_claim{"competing minimap scan", competing.rva, competing.expected, rf::HookKind::guard};
+    manager.install_additional("earlier minimap mod", std::span(&competing_claim, 1));
+    bool refused{};
+    try {
+        manager.install_additional("minimap blip budget", scan);
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    require(refused && manager.has_group("shared minimap zoom") && !manager.has_group("minimap blip budget") &&
+            manager.recheck() == 0 && manager.remove("earlier minimap mod"),
+            "A competing scan claim must refuse every raised cutoff while leaving zoom active");
+    for (const auto& plan : scan)
+        require(read<unsigned>(image + plan.rva + 6) == 5000, "A rejected budget changed a native scan limit");
+
+    manager.install_additional("minimap blip budget", scan);
+    const auto category_plans = rf::minimap_blip_filter::Dispatch::plans();
+    manager.install_additional("compatible marker categories", category_plans);
+    for (const auto& plan : scan)
+        require(read<unsigned>(image + plan.rva + 6) == 60000, "All three native scans must use the raised limit");
+
+    fixture.set_focus(60000.f, 18000.f, {61000, 63000, 18000, 20000});
+    fixture.wheel(120, false);
+    fixture.redraw({62000, 19000, 40.f, 0}, true);
+    rf::minimap_zoom::set_blip_budget(reinterpret_cast<std::uintptr_t>(image), 48000);
+    fixture.set_blip_vertices(3, 47992);
+    require(!fixture.clip_blip(62000, 19000, 6, 3) && !fixture.clip_blip(62000, 19000, 0, 3, black),
+            "An eight-vertex blip must fit at the exact layer boundary");
+    fixture.set_blip_vertices(3, 47996);
+    require(fixture.clip_blip(62000, 19000, 6, 3) && fixture.clip_blip(62000, 19000, 0, 3, black),
+            "A second quad must not take the batch past its budget");
+    require(!fixture.clip_blip(62000, 19000, 1, 3, black) && !fixture.clip_blip(62000, 19000, 0, 3),
+            "A four-vertex blip must still fit");
+    fixture.set_blip_vertices(3, 48000);
+    require(fixture.clip_blip(62000, 19000, 1, 3) && !fixture.clip_blip(62000, 19000, 1, 4) &&
+            fixture.clip_blip(10000, 19000, 1, 4),
+            "Budget and zoom must share a hook while the five layer limits stay independent");
+    fixture.wheel(-120, false);
+    fixture.redraw({world_width * 0.5f, world_height * 0.5f, 80.f, 0}, true);
+    require(fixture.clip_blip(62000, 19000, 1, 3), "The budget must also apply at stock zoom");
+
+    rf::minimap_zoom::set_blip_budget(0, 0);
+    require(manager.recheck() == 0 && manager.remove("compatible marker categories") &&
+            manager.remove("minimap blip budget"), "Category hooks or blip scans did not roll back");
+    for (const auto& plan : scan)
+        require(read<unsigned>(image + plan.rva + 6) == 5000, "A stock scan limit was not restored");
+    write_mapped(image, 0x88d260, original_black);
+}
+
 void verify_rejection(const Plans& plans, rf::HookManager& manager, std::uint8_t* image) {
     const auto& damaged = site(plans, borders_hook);
     write_mapped(image, damaged.rva, std::uint8_t{0x90});
@@ -376,9 +648,12 @@ int wmain(int argc, wchar_t** argv) {
         manager.install_additional("shared minimap zoom", plans);
         require(manager.count() == 1 + plans.size() && manager.recheck() == 0, "Minimap zoom did not install intact");
         verify_cases(fixture);
+        verify_blip_budget(fixture, manager, image.get());
         require(manager.remove("shared minimap zoom"), "Minimap zoom rollback failed");
         require_guards(plans, image.get());
         fixture.wheel(120, true);
+        verify_category_filters(manager, image.get());
+        verify_overlay_controls(manager, image.get());
         require(manager.remove("minimap zoom fixture") && manager.count() == 0, "Minimap zoom probe rollback failed");
         std::cout << "PASS mapped minimap zoom wheel, redraw, focus, UVs, blips, reinit and rollback\n";
         return 0;

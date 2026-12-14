@@ -42,6 +42,9 @@ RONModBaseCityCaptureEventV1 last_event{};
 City* old_city{};
 bool deny{};
 bool fail_native{};
+RONModBaseCityCaptureRequestV1 last_refused{};
+std::string refusal_owner;
+bool refusal_local{};
 
 std::uint32_t __stdcall pre_check(const RONModBaseCityCaptureRequestV1* request) {
     calls.push_back(1);
@@ -66,6 +69,15 @@ void __stdcall record_capture(const RONModBaseCityCaptureEventV1* event) {
     calls.push_back(4);
     last_event = *event;
 }
+
+void __stdcall record_refusal(const RONModBaseCityCaptureRefusalV1* event, char*, std::uint32_t) {
+    calls.push_back(5);
+    last_refused = event->request;
+    refusal_owner = event->owner;
+    refusal_local = event->local_receiver != 0;
+}
+
+void __stdcall next_refusal(const RONModBaseCityCaptureRefusalV1*, char*, std::uint32_t) { calls.push_back(6); }
 
 void verify_building_room() {
     std::vector<std::byte> image(0x80619c);
@@ -123,11 +135,23 @@ int main() try {
     const RONModBaseCityCaptureSubscriberV1 second{sizeof(second), lower_check, nullptr};
     check(dispatch.subscribe("first", first) && dispatch.subscribe("second", second) &&
           !dispatch.subscribe("first", second), "Unexpected subscription result");
+    dispatch.subscribe_refusal(record_refusal);
+    dispatch.subscribe_refusal(next_refusal);
     *dispatch.plan().original_out = reinterpret_cast<void*>(native_transfer);
     RONModBaseCityCaptureRequestV1 request{sizeof(request), RONMODBASE_CITY_CAPTURE_COMBAT, {0, 0, -1, 0, 0}, 1};
     deny = true;
-    check(dispatch.transfer(cities.data(), request) == -1 && calls == std::vector<int>{1},
-          "Veto did not short-circuit original and later checks");
+    check(dispatch.transfer(cities.data(), request) == -1 && calls == std::vector<int>{1, 5, 6},
+          "The selected veto must notify all observers and bypass the original and later checks");
+    check(refusal_owner == "first" && last_refused.previous.center_slot == 2044 &&
+          last_refused.source == RONMODBASE_CITY_CAPTURE_COMBAT && !refusal_local,
+          "The refusal must identify the winning policy and copy the old city");
+    for (const std::uint32_t source_kind : {RONMODBASE_CITY_CAPTURE_BRIBE, RONMODBASE_CITY_CAPTURE_ASSIMILATE}) {
+        auto preflight = last_refused;
+        preflight.source = source_kind;
+        calls.clear();
+        check(!dispatch.allowed(preflight) && calls == std::vector<int>{1, 5, 6} &&
+              last_refused.source == source_kind, "Spell preflight must publish exactly one selected refusal");
+    }
     check(previous_request.previous.center_slot == 2044 && previous_request.previous.coord_x == 4137 &&
           previous_request.previous.coord_y == 9821, "Missing source city snapshot");
     deny = false;

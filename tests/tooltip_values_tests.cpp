@@ -71,7 +71,7 @@ void conflict_contract() {
           "Identical registration was changed");
     request.context = &first_updated;
     check(values.register_value("mod-a", &request, &result) == RONMODBASE_TOOLTIP_VALUE_UPDATED &&
-          values.resolve(key, "de")->numbers[0] == 34, "Owner update did not take effect");
+          values.resolve(key, "de")->numbers[7] == 34, "Owner update did not take effect");
 
     request = registration(key, RONMODBASE_TOOLTIP_VALUE_NUMBER, 8, other_number);
     check(values.register_value("mod-a", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_REGISTERED,
@@ -82,12 +82,12 @@ void conflict_contract() {
 
     request = registration(L"buildings/pyramids", RONMODBASE_TOOLTIP_VALUE_NUMBER, 7, second);
     check(values.register_value("mod-b", &request, &result) == RONMODBASE_TOOLTIP_VALUE_CONFLICT &&
-          std::string_view(result.owner) == "mod-a" && values.resolve(key, "de")->numbers[0] == 34,
+          std::string_view(result.owner) == "mod-a" && values.resolve(key, "de")->numbers[7] == 34,
           "Unforced conflict did not preserve the provider and report its owner");
     request.force = 1;
     check(values.register_value("mod-b", &request, &result) == RONMODBASE_TOOLTIP_VALUE_REPLACED &&
           std::string_view(result.owner) == "mod-a", "First forced takeover failed");
-    check(values.resolve(key, "de")->numbers[0] == 40, "First replaced provider never became effective");
+    check(values.resolve(key, "de")->numbers[7] == 40, "First replaced provider never became effective");
 
     request.context = &third;
     check(values.register_value("mod-c", &request, &result) == RONMODBASE_TOOLTIP_VALUE_REPLACED &&
@@ -98,10 +98,10 @@ void conflict_contract() {
     check(!values.resolve(L"BUILDINGS/HANGINGGARDENS", "de"), "Provider leaked into a different tooltip");
 
     const auto resolved = values.resolve(key, "de");
-    check(resolved && resolved->number_present[0] && resolved->numbers[0] == -5 &&
-          resolved->number_present[1] && resolved->numbers[1] == 18 && !resolved->number_present[2],
+    check(resolved && resolved->number_present[7] && resolved->numbers[7] == -5 &&
+          resolved->number_present[8] && resolved->numbers[8] == 18 && !resolved->number_present[9],
           "Forced takeover modified independent slots");
-    check(resolved->string_present[0] && std::wstring_view(resolved->strings[0].data()) == L"Städte",
+    check(resolved->string_present[7] && std::wstring_view(resolved->strings[7].data()) == L"Städte",
           "Independent string provider did not survive takeover");
     check(third.calls == 1 && third.last_key == key && third.last_language == "de",
           "Winner did not receive the native help key and game language");
@@ -131,18 +131,39 @@ void defaults_and_validation() {
     request = registration(L"units/theceo", RONMODBASE_TOOLTIP_VALUE_NUMBER, 7, unavailable);
     check(values.register_value("mod-b", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_REGISTERED &&
           values.resolve(L"UNITS/THECEO", "en").has_value(), "Expected an audited Patriot help key to resolve");
-    request = registration(L"UNITS/PIKEMEN", RONMODBASE_TOOLTIP_VALUE_NUMBER, 7, unavailable);
+    request = registration(L"UNITS/PIKEMEN", RONMODBASE_TOOLTIP_VALUE_STRING, 0, text);
+    check(values.register_value("mod-b", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_REGISTERED,
+          "Primary unit help should accept a string in a free slot");
+    request = registration(L"BUILDINGS/CITY", RONMODBASE_TOOLTIP_VALUE_NUMBER, 3, unavailable);
+    check(values.register_value("mod-b", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_REGISTERED &&
+          values.resolve(L"BUILDINGS/CITY", "en")->number_present[3],
+          "Primary city help should accept the additional oil value");
+    request = registration(L"TRIBES/TRIBE20CTW", RONMODBASE_TOOLTIP_VALUE_NUMBER, 9, unavailable);
+    check(values.register_value("mod-b", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_REGISTERED,
+          "Campaign nation help should accept its free number slot");
+    request.index = 8;
+    request.force = 1;
     check(values.register_value("mod-b", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT,
-          "Accepted an unaudited unit help key");
+          "Force should not overwrite a native nation value");
+    check(values.resolve(L"TRIBES/TRIBE20CTW", "en")->number_present[9] &&
+          !values.resolve(L"TRIBES/TRIBE20", "en"), "Campaign and ordinary nation keys must be independent");
+    for (std::uint32_t slot = 0; slot < rf::tooltip_slot_count; ++slot) {
+        request = registration(L"MODS/EXAMPLE/HELP", RONMODBASE_TOOLTIP_VALUE_NUMBER, slot, unavailable);
+        check(values.register_value("example", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_REGISTERED,
+              "Mod-owned tooltips should have all ten number slots");
+        request = registration(L"MODS/EXAMPLE/HELP", RONMODBASE_TOOLTIP_VALUE_STRING, slot, text);
+        check(values.register_value("example", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_REGISTERED,
+              "Mod-owned tooltips should have all ten string slots");
+    }
     request = registration(key, RONMODBASE_TOOLTIP_VALUE_STRING, 9, text, 2);
     check(values.register_value("mod-b", &request, nullptr) == RONMODBASE_TOOLTIP_VALUE_INVALID_ARGUMENT,
           "Accepted an invalid force flag");
     const auto resolved = values.resolve(key, nullptr);
-    check(resolved && resolved->number_present[0] && resolved->numbers[0] == 0,
+    check(resolved && resolved->number_present[7] && resolved->numbers[7] == 0,
           "Provider writes escaped its unavailable result");
-    check(resolved->string_present[1] && resolved->strings[1][0] == L'\0',
+    check(resolved->string_present[8] && resolved->strings[8][0] == L'\0',
           "Unterminated provider text escaped the bounded buffer");
-    check(resolved->string_present[2] && std::wstring_view(resolved->strings[2].data()) == L"αβ" &&
+    check(resolved->string_present[9] && std::wstring_view(resolved->strings[9].data()) == L"αβ" &&
           text.last_language == "en", "Valid Unicode output or language fallback failed");
 }
 
@@ -175,10 +196,58 @@ void live_rule_values() {
           !read_tooltip_rule(image, L"CITY_GATHER", std::size_t{6}) &&
           !read_tooltip_rule(image, L"METRO_BUILDINGS", std::size_t{0}), "Invalid array or scalar index was accepted");
 
+    write_value(0xb4c, 384);
+    check(read_tooltip_rule(image, L"HERO_FORCED_MARCH_SPEED_BONUS_PERCENT", {}) == 50,
+          "Hero Forced March multiplier was not displayed as a bonus percentage");
+    write_value(0xb4c, 192);
+    check(read_tooltip_rule(image, L"HERO_FORCED_MARCH_SPEED_BONUS_PERCENT", {}) == -25,
+          "Hero Forced March multiplier below one lost the negative percentage");
+    write_value(0x874, 7);
+    check(read_tooltip_rule(image, L"AMERICANS_MARINE_ENTRENCH_SECONDS", {}) == 5,
+          "Marine entrenchment counter was not displayed in game seconds");
+    write_value(0x874, 16);
+    check(read_tooltip_rule(image, L"AMERICANS_MARINE_ENTRENCH_SECONDS", {}) == 15,
+          "Marine entrenchment conversion did not account for the 16-frame interval");
+
+    constexpr std::size_t unit_types_reference = 0x8061fc;
+    constexpr std::size_t unit_types_object = 0x80a264;
+    using TestUnit = std::array<std::byte, 0x2f0>;
+    std::array<const std::byte*, 360> unit_types{};
+    TestUnit general{}, alexander{}, napoleon{};
+    const auto set_unit = [&](TestUnit& unit, std::size_t index, std::int32_t mana) {
+        const auto vtable = image + 0x741fd4;
+        std::memcpy(unit.data(), &vtable, sizeof(vtable));
+        std::memcpy(unit.data() + 4, &index, sizeof(index));
+        std::memcpy(unit.data() + 0x2ec, &mana, sizeof(mana));
+        unit_types[index] = unit.data();
+    };
+    const auto* unit_types_data = unit_types.data();
+    const auto* unit_table = mapped_image.data() + unit_types_object;
+    const auto unit_count = static_cast<std::int32_t>(unit_types.size());
+    std::memcpy(mapped_image.data() + unit_types_reference, &unit_table, sizeof(unit_table));
+    std::memcpy(mapped_image.data() + unit_types_object + 4, &unit_count, sizeof(unit_count));
+    std::memcpy(mapped_image.data() + unit_types_object + 0x10, &unit_types_data, sizeof(unit_types_data));
+    set_unit(general, 54, 1000);
+    set_unit(alexander, 358, 4000);
+    set_unit(napoleon, 359, 3500);
+    check(read_tooltip_rule(image, L"ALEXANDER_MAX_CRAFT_PERCENT", {}) == 400 &&
+          read_tooltip_rule(image, L"NAPOLEON_MAX_CRAFT_PERCENT", {}) == 350,
+          "The heroes did not read their own unit type and compare its craft to the General");
+    set_unit(general, 54, 500);
+    check(read_tooltip_rule(image, L"ALEXANDER_MAX_CRAFT_PERCENT", {}) == 800,
+          "A General's changed craft did not update the hero comparison");
+    set_unit(general, 54, 0);
+    check(!read_tooltip_rule(image, L"ALEXANDER_MAX_CRAFT_PERCENT", {}),
+          "A General with zero craft is not a valid reference");
+    set_unit(general, 54, 1000);
+    unit_types[358] = napoleon.data();
+    check(!read_tooltip_rule(image, L"ALEXANDER_MAX_CRAFT_PERCENT", {}),
+          "A different unit type was accepted for Alexander");
+
     rf::tooltip_bindings::Slots slots;
-    slots.numbers[0] = rf::tooltip_bindings::Number{.literal = 99};
-    slots.numbers[1] = rf::tooltip_bindings::Number{.rule = L"METRO_BUILDINGS"};
-    slots.strings[0] = L"Cities";
+    slots.numbers[7] = rf::tooltip_bindings::Number{.literal = 99};
+    slots.numbers[8] = rf::tooltip_bindings::Number{.rule = L"METRO_BUILDINGS"};
+    slots.strings[7] = rf::tooltip_bindings::Text{.plain = L"Cities"};
     rf::TooltipValues values;
     TestProvider provider{.number = -3};
     const auto request = registration(key, RONMODBASE_TOOLTIP_VALUE_NUMBER, 7, provider);
@@ -187,10 +256,29 @@ void live_rule_values() {
     auto resolved = values.resolve(key, "en");
     check(resolved.has_value(), "Expected SDK registration to resolve in XML composition fixture");
     rf::tooltip_bindings::fill_unclaimed(*resolved, slots, image);
-    check(resolved->number_present[0] && resolved->numbers[0] == -3 &&
-          resolved->number_present[1] && resolved->numbers[1] == 11 &&
-          resolved->string_present[0] && std::wstring_view(resolved->strings[0].data()) == L"Cities" &&
-          !resolved->number_present[2] && !resolved->string_present[1], "Composed SDK and XML slots were not independent");
+    check(resolved->number_present[7] && resolved->numbers[7] == -3 &&
+          resolved->number_present[8] && resolved->numbers[8] == 11 &&
+          resolved->string_present[7] && std::wstring_view(resolved->strings[7].data()) == L"Cities" &&
+          !resolved->number_present[9] && !resolved->string_present[8], "Composed SDK and XML slots were not independent");
+
+    slots.strings[9] = rf::tooltip_bindings::Text{
+        .if_rule = L"AMERICANS_FREE_SCIENCE",
+        .translations = {{"de", L"Wissenschaft"}, {"en", L"Science"}},
+    };
+    rf::TooltipValues::Values conditional;
+    write_value(0x87c, 0);
+    rf::tooltip_bindings::fill_unclaimed(conditional, slots, image, "de");
+    check(conditional.string_present[9] && conditional.strings[9][0] == L'\0',
+          "A disabled condition must resolve to empty text");
+    write_value(0x87c, 1);
+    conditional = {};
+    rf::tooltip_bindings::fill_unclaimed(conditional, slots, image, "de");
+    check(std::wstring_view(conditional.strings[9].data()) == L"Wissenschaft",
+          "An active condition must resolve using the current language");
+    conditional = {};
+    rf::tooltip_bindings::fill_unclaimed(conditional, slots, image, "it");
+    check(std::wstring_view(conditional.strings[9].data()) == L"Science",
+          "A missing condition translation must fall back to English");
 }
 
 void xml_bindings() {
@@ -214,20 +302,26 @@ void xml_bindings() {
     const auto accepted = parse(
         "<TOOLTIP_VALUES><TOOLTIP key='buildings/Metropolis'><NUMBER index='7' rule='metro_buildings'/>"
         "<NUMBER index='8' rule='CITY_GATHER' entry='3'/><NUMBER index='9' value='-2147483648'/>"
-        "<STRING index='7'>St&#228;dte &amp; M&#228;rkte</STRING></TOOLTIP>"
+        "<NUMBER index='3' rule='CITY_GATHER' entry='5'/>"
+        "<STRING index='7'>St&#228;dte &amp; M&#228;rkte</STRING>"
+        "<STRING index='9' if-rule='AMERICANS_FREE_SCIENCE'><TEXT lang='en'>Science</TEXT>"
+        "<TEXT lang='de'>Wissenschaft</TEXT></STRING></TOOLTIP>"
         "<TOOLTIP key='UNITS/THECEO'><NUMBER index='8' value='+2147483647'/>"
         "<STRING index='9'/></TOOLTIP></TOOLTIP_VALUES>");
     const auto city = accepted.find(L"BUILDINGS/METROPOLIS");
     const auto ceo = accepted.find(L"units/theceo");
-    check(city && city->numbers[0] && city->numbers[0]->rule == L"METRO_BUILDINGS" && !city->numbers[0]->entry &&
-          !city->numbers[0]->literal &&
-          city->numbers[1] && city->numbers[1]->rule == L"CITY_GATHER" && city->numbers[1]->entry == std::size_t{3} &&
-          city->numbers[2] && city->numbers[2]->literal == (std::numeric_limits<std::int32_t>::min)(),
+    check(city && city->numbers[3] && city->numbers[3]->entry == std::size_t{5} &&
+          city->numbers[7] && city->numbers[7]->rule == L"METRO_BUILDINGS" && !city->numbers[7]->entry &&
+          !city->numbers[7]->literal &&
+          city->numbers[8] && city->numbers[8]->rule == L"CITY_GATHER" && city->numbers[8]->entry == std::size_t{3} &&
+          city->numbers[9] && city->numbers[9]->literal == (std::numeric_limits<std::int32_t>::min)(),
           "XML tooltip rule mapping or minimum value was lost");
-    check(city->strings[0] == L"St\u00e4dte & M\u00e4rkte" && !city->strings[1] &&
-          ceo && ceo->numbers[1] && ceo->numbers[1]->literal == (std::numeric_limits<std::int32_t>::max)() &&
-          ceo->strings[2] == L"" && !accepted.find(L"BUILDINGS/CASTLE"),
+    check(city->strings[7] && city->strings[7]->plain == L"St\u00e4dte & M\u00e4rkte" && !city->strings[8] &&
+          ceo && ceo->numbers[8] && ceo->numbers[8]->literal == (std::numeric_limits<std::int32_t>::max)() &&
+          ceo->strings[9] && ceo->strings[9]->plain.empty() && !accepted.find(L"BUILDINGS/CASTLE"),
           "XML tooltip exact-key match or literal output was lost");
+    check(city->strings[9] && city->strings[9]->if_rule == L"AMERICANS_FREE_SCIENCE" &&
+          city->strings[9]->translations.at("de") == L"Wissenschaft", "Localized tooltip condition was lost");
     check(parse("<TOOLTIP_VALUES/>").empty(), "Empty tooltip binding file was not empty");
 
     const auto rejects = [&](std::string_view xml) {
@@ -239,7 +333,8 @@ void xml_bindings() {
     const auto rejects_slot = [&](std::string_view xml) {
         rejects("<TOOLTIP_VALUES><TOOLTIP key='BUILDINGS/CITY'>" + std::string(xml) + "</TOOLTIP></TOOLTIP_VALUES>");
     };
-    rejects_slot("<NUMBER index='6' value='50'/>");
+    rejects_slot("<NUMBER index='2' value='50'/>");
+    rejects_slot("<STRING index='9' if-rule='AMERICANS_FREE_SCIENCE'><TEXT lang='de'>Only German</TEXT></STRING>");
     rejects_slot("<NUMBER index='7' value='2147483648'/>");
     rejects_slot("<NUMBER index='7' value='-2147483649'/>");
     rejects_slot("<NUMBER index='7' value='3.14'/>");

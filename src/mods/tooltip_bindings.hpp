@@ -19,12 +19,21 @@ struct Number {
     std::optional<std::size_t> entry;
 };
 
+struct Text {
+    std::wstring plain;
+    std::wstring if_rule;
+    std::map<std::string, std::wstring, std::less<>> translations;
+};
+
 struct Slots {
-    std::array<std::optional<Number>, 3> numbers;
-    std::array<std::optional<std::wstring>, 3> strings;
+    std::array<std::optional<Number>, tooltip_slot_count> numbers;
+    std::array<std::optional<Text>, tooltip_slot_count> strings;
 };
 
 bool accepts_key(std::wstring_view key) noexcept;
+bool standalone_key(std::wstring_view key) noexcept;
+bool accepts_secondary_scene_key(std::wstring_view key) noexcept;
+bool accepts_slot(std::wstring_view key, bool number, std::size_t index) noexcept;
 
 class File {
     struct KeyLess {
@@ -44,6 +53,7 @@ public:
 File read(const std::filesystem::path& path);
 
 // Preserve an explicit SDK provider, including its standard missing-value result.
-void fill_unclaimed(TooltipValues::Values& values, const Slots& slots, std::uintptr_t image) noexcept;
+void fill_unclaimed(TooltipValues::Values& values, const Slots& slots, std::uintptr_t image,
+                    std::string_view language = "en") noexcept;
 
 }

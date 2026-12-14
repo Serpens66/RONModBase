@@ -67,6 +67,18 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
         require(resolve(first_dll, "HookGroupFixtureRoster")() == (prefer_second ? 2u : 0u) &&
             resolve(second_dll, "HookGroupFixtureRoster")() == (prefer_second ? 1u : 0u),
             "Required plugin inventory reported the wrong order");
+        const auto gameplay = plugins.gameplay_plugins();
+        const std::string_view primary = prefer_second ? "fixture_group_b" : "fixture_group_a";
+        const std::string_view secondary = prefer_second ? "fixture_group_a" : "fixture_group_b";
+        require(gameplay.size() == 2 && gameplay[0].id == primary && gameplay[1].id == secondary &&
+            gameplay[0].configuration == std::string(primary) + "_shared\n" + (prefer_second ? "load-order:1\n" : "") &&
+            gameplay[1].configuration == (prefer_second ? "load-order:2\n" : ""),
+            "Host's copied gameplay inventory differs from the compatibility callback");
+        const auto profile = directory / "hook-group.ini";
+        const auto install = rf::mods::inspect_gameplay_inventory(directory, profile, {}, gameplay);
+        require(install.installed.size() == 64 &&
+                install.installed != rf::mods::inspect_gameplay_inventory(directory, profile, {}, {}).installed,
+                "Host's effective plugin roster did not reach the installation digest");
         plugins.retain();
         require(resolve(prefer_second ? first_dll : second_dll, "HookGroupFixtureCheckLate")() == 0,
             "The late group did not report the installed owner");

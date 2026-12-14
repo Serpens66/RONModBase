@@ -2,11 +2,13 @@
 #include "hooks/economy.hpp"
 #include "hooks/simulation.hpp"
 #include "hooks/simulation_state.hpp"
+#include "game/ee2024/object_lifetimes.hpp"
 
 #include <array>
 #include <bit>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -80,6 +82,73 @@ void verify_completion() {
     dispatch.activate(false, building.data(), &manager, 0x5f4ea5, 0, 1, 1);
     check(events.size() == 3 && original_activations == 8,
           "Duplicate, inapplicable or replaced-slot activation published an event");
+}
+
+std::vector<RONModBaseUnitTrainingV1> training_events;
+std::vector<int> training_order;
+safetyhook::MidHookFn mark_training_discard{};
+rf::BuildingDispatch* training_dispatch{};
+std::uintptr_t training_base{};
+
+int __fastcall native_train(void* building, void*, int type) {
+    // Second training returns a slot. The outer call still owns the discard.
+    if (type == 82) return 7;
+    if (type == 83) return -1;
+    constexpr int discarded_slot = 21;
+    safetyhook::Context context{};
+    context.ebp = reinterpret_cast<std::uintptr_t>(&discarded_slot) + 0x18;
+    mark_training_discard(context);
+    check(training_dispatch->train(training_base, building, 82) == 7, "Nested native return changed");
+    write(building, 0x30, std::uint16_t{1});
+    return -1;
+}
+
+void __stdcall first_training(const RONModBaseUnitTrainingV1* event, char*, std::uint32_t) {
+    training_events.push_back(*event);
+    training_order.push_back(1);
+}
+
+void __stdcall second_training(const RONModBaseUnitTrainingV1*, char*, std::uint32_t) {
+    training_order.push_back(2);
+}
+
+void verify_training() {
+    rf::BuildingDispatch dispatch;
+    training_dispatch = &dispatch;
+    dispatch.subscribe_training(first_training);
+    dispatch.subscribe_training(second_training);
+    auto plans = dispatch.training_plans();
+    *plans[0].original_out = reinterpret_cast<void*>(native_train);
+    mark_training_discard = reinterpret_cast<safetyhook::MidHookFn>(plans[1].destination);
+
+    auto image = std::make_unique<std::byte[]>(0x806214);
+    training_base = reinterpret_cast<std::uintptr_t>(image.get());
+    std::array<std::byte, 0x29c> console{};
+    write(console.data(), 0x298, 4);
+    write(image.get(), 0x806210, console.data());
+    std::array<std::byte, 0x34> building{};
+    write(building.data(), 9, std::uint8_t{4});
+    write(building.data(), 0xa, std::int16_t{503});
+    write(building.data(), 0x10, std::bit_cast<std::uint32_t>(-21) ^ 0x63637u);
+    write(building.data(), 0x14, std::uint32_t{2816} ^ 0x63637u);
+    write(building.data(), 0x30, std::uint16_t{60000});
+    write(building.data(), 0x18, final_type.data());
+    write(final_type.data(), 4, 415);
+    check(dispatch.train(training_base, building.data(), 81) == -1, "Discard changed the native training result");
+    check(training_events.size() == 2, "Nested and outer calls should each publish one result");
+    check(training_events[0].outcome == RONMODBASE_UNIT_TRAINING_CREATED &&
+          training_events[0].unit_slot == 7 && training_events[0].native_result == 7,
+          "The nested success inherited the outer discard");
+    const auto& lost = training_events[1];
+    check(lost.outcome == RONMODBASE_UNIT_TRAINING_EXIT_DISCARDED && lost.unit_slot == 21 &&
+          lost.unit_type == 81 && lost.owner == 4 && lost.local_player && lost.building_slot == 503 &&
+          lost.building_type == 415 && lost.building_uid == 60000 && lost.coord_x == -21 && lost.coord_y == 2816,
+          "Discard must retain the original building identity and assigned unit slot");
+    write(console.data(), 0x298, 3);
+    check(dispatch.train(training_base, building.data(), 83) == -1 && training_events.size() == 3 &&
+          training_events[2].outcome == RONMODBASE_UNIT_TRAINING_FAILED && training_events[2].unit_slot == -1 &&
+          !training_events[2].local_player, "An unrelated creation failure looked like an exit discard");
+    check(training_order == std::vector{1,2,1,2,1,2}, "Training observers ran out of priority order");
 }
 
 std::vector<int> checked_slots;
@@ -331,15 +400,72 @@ void verify_simulation_state() {
           "Restored state differs from the original sample");
     check(forward.decode({}) && first_state == 0 && second_state == 0, "Legacy save inherited the previous state");
 }
+
+void verify_required_object_lifetimes() {
+    auto lives = std::make_unique<rf::object_lifetimes::State>();
+    lives->begin_new_world();
+    for (int slot = 0; slot < 5000; ++slot)
+        check(lives->record(1, slot, static_cast<std::uint16_t>(slot)), "Could not populate required checkpoint state");
+    check(lives->record(1, 0, 0), "Could not repeat native object identifier");
+
+    const RONModBaseSimulationStateV1 first{sizeof(first), 1, 1, write_first, validate_state, restore_first};
+    first_state = 27;
+    rf::SimulationStateDispatch recording, legacy;
+    recording.enable_object_lifetimes(*lives, rf::SimulationStateDispatch::LifetimeCheckpoints::required);
+    recording.subscribe("a", first);
+    legacy.subscribe("a", first);
+    const auto old_save = legacy.encode();
+    const auto save = recording.encode();
+    const auto checksum = recording.checksum();
+    check(save.size() > 65536 && !legacy.decode(save), "Required state must fit independently of v1 plugins and reject an unsupported host");
+
+    auto restored = std::make_unique<rf::object_lifetimes::State>();
+    rf::SimulationStateDispatch loading;
+    loading.enable_object_lifetimes(*restored, rf::SimulationStateDispatch::LifetimeCheckpoints::required);
+    loading.subscribe("a", first);
+    check(!loading.decode(old_save), "A required object lifetime provider accepted a save with no object checkpoint");
+    first_state = 36;
+    auto corrupt = save;
+    // Keep the entry structurally valid but change a generation byte inside the required block.
+    corrupt[save.size() - old_save.size() - 1] ^= 0x02;
+    check(!loading.decode(corrupt) && first_state == 36 && restored->generation(1, 0, 0) == 0,
+          "A failed required block integrity check changed simulation state");
+
+    check(loading.decode(save) && loading.checksum() == checksum && loading.encode() == save &&
+          first_state == 27 && restored->generation(1, 0, 0) == 2,
+          "Required lifetimes, fixed plug-in state and multiplayer checksum did not survive reload");
+    first_state = 38;
+    corrupt = save;
+    corrupt.back() = 200;
+    check(restored->record(1, 0, 0) && !loading.decode(corrupt) && first_state == 38 &&
+          restored->generation(1, 0, 0) == 3 && loading.checksum() != checksum,
+          "All plug-in blocks must validate before restoring required object state");
+    loading.reset();
+    check(!restored->generation(1, 0, 0) && first_state == 0, "World close retained required object lifetimes");
+
+    rf::SimulationStateDispatch compatible;
+    compatible.enable_object_lifetimes(*restored, rf::SimulationStateDispatch::LifetimeCheckpoints::optional);
+    compatible.subscribe("a", first);
+    check(compatible.decode(save) && compatible.checksum() == checksum,
+          "The legacy-compatible reader must restore and hash a valid checkpoint");
+    check(!compatible.decode(corrupt) && restored->generation(1, 0, 0) == 2,
+          "The legacy-compatible reader must validate every present record before publishing state");
+    first_state = 89;
+    check(compatible.decode(old_save) && first_state == 27 && restored->generation(1, 0, 0) == 0 &&
+          !restored->record(1, 0, 0) && compatible.encode() == old_save && compatible.checksum() == legacy.checksum(),
+          "A save containing only legacy plugin state must round-trip without adding an object checkpoint");
+}
 }
 
 int main() try {
     verify_completion();
+    verify_training();
     verify_construction_check();
     verify_construction_work();
     verify_economy();
     verify_territory_snapshot();
     verify_simulation_state();
+    verify_required_object_lifetimes();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

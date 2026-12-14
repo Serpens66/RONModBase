@@ -1,4 +1,5 @@
 #include "game/ee2024/path_search_budget.hpp"
+#include "game/ee2024/simulation_work.hpp"
 
 #include <cstring>
 
@@ -8,6 +9,7 @@ constexpr std::uintptr_t resume = 0x2837c8;
 std::uintptr_t image;
 unsigned block_budget;
 unsigned tile_budget;
+FrameQuota* frame_quota;
 
 void select_budget(safetyhook::Context& context) noexcept {
     unsigned step;
@@ -16,14 +18,55 @@ void select_budget(safetyhook::Context& context) noexcept {
     switch (step) {
         case 0x300: budget = block_budget; break;
         case 0xc0: budget = tile_budget; break;
+        case 0x30:
+            // z38 charges Unit starts before their separate native limit is selected.
+            if (frame_quota) (void)frame_quota->charge();
+            return;
     }
-    if (!budget) return;
+    if (!budget || (frame_quota && !frame_quota->charge())) return;
 
     // Keep the native work accounting, budget exits and separate Unit limit.
     std::memcpy(reinterpret_cast<void*>(context.ebp - 0x80), &budget, sizeof budget);
     context.eip = image + resume;
 }
+
+std::int32_t native_frame() noexcept {
+    return simulation_work::frame(simulation_work::live_game(image));
 }
+
+using Checkpoint = FrameQuota::Checkpoint;
+static_assert(sizeof(Checkpoint) == 8);
+
+Checkpoint read_checkpoint(const std::uint8_t* bytes) noexcept {
+    Checkpoint checkpoint;
+    std::memcpy(&checkpoint, bytes, sizeof(checkpoint));
+    return checkpoint;
+}
+
+std::uint32_t __stdcall write_quota(std::uint8_t* bytes, std::uint32_t length) noexcept {
+    if (!frame_quota || length != sizeof(Checkpoint)) return 0;
+    // A native save made after the increment carries the new frame with zero spent.
+    const auto checkpoint = frame_quota->checkpoint(native_frame());
+    std::memcpy(bytes, &checkpoint, length);
+    return 1;
+}
+
+std::uint32_t __stdcall validate_quota(const std::uint8_t* bytes, std::uint32_t length) noexcept {
+    return frame_quota && length == sizeof(Checkpoint) &&
+        frame_quota->accepts(read_checkpoint(bytes), native_frame());
+}
+
+void __stdcall restore_quota(const std::uint8_t* bytes, std::uint32_t length) noexcept {
+    if (!frame_quota) return;
+    // An absent record covers legacy saves and the shared world-close reset.
+    if (length != sizeof(Checkpoint) || !frame_quota->restore(read_checkpoint(bytes), native_frame()))
+        frame_quota->reset();
+}
+}
+
+const RONModBaseSimulationStateV1 quota_state{
+    sizeof(quota_state), 1, sizeof(Checkpoint), write_quota, validate_quota, restore_quota,
+};
 
 std::array<HookRequest, 6> plans(std::uintptr_t base) {
     image = base;
@@ -46,8 +89,36 @@ std::array<HookRequest, 6> plans(std::uintptr_t base) {
     }};
 }
 
-void attach(unsigned block_multiplier, unsigned tile_multiplier) noexcept {
+FrameQuota::FrameQuota(std::uint32_t grants_per_frame, AdmittedFrame& admitted_frame) noexcept
+    : grants_per_frame_(grants_per_frame), admitted_frame_(&admitted_frame) {}
+
+bool FrameQuota::charge() noexcept {
+    const auto frame = admitted_frame_();
+    if (frame < 0 || frame < state_.frame) return false;
+    if (frame != state_.frame) state_ = {frame, 0};
+    if (state_.spent == grants_per_frame_) return false;
+    ++state_.spent;
+    return true;
+}
+
+FrameQuota::Checkpoint FrameQuota::checkpoint(std::int32_t native_frame) const noexcept {
+    if (native_frame < 0) return {};
+    return native_frame == state_.frame ? state_ : Checkpoint{native_frame, 0};
+}
+
+bool FrameQuota::accepts(Checkpoint checkpoint, std::int32_t native_frame) const noexcept {
+    return native_frame >= 0 && checkpoint.frame == native_frame && checkpoint.spent <= grants_per_frame_;
+}
+
+bool FrameQuota::restore(Checkpoint checkpoint, std::int32_t native_frame) noexcept {
+    if (!accepts(checkpoint, native_frame)) return false;
+    state_ = checkpoint;
+    return true;
+}
+
+void attach(unsigned block_multiplier, unsigned tile_multiplier, FrameQuota* quota) noexcept {
     block_budget = block_multiplier;
     tile_budget = tile_multiplier;
+    frame_quota = quota;
 }
 }

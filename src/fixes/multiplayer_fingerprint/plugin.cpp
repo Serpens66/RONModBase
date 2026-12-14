@@ -1,8 +1,12 @@
 #include "module.hpp"
 #include "fixes/plugin_support.hpp"
 #include <RoNFixes/feature_status.h>
+#include <cstring>
 
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
+#pragma comment(linker, "/EXPORT:RoNModBasePluginBindReplayLobbyV1=_RoNModBasePluginBindReplayLobbyV1@4")
+#pragma comment(linker, "/EXPORT:RoNModBasePluginConsumeReplayLobbyV1=_RoNModBasePluginConsumeReplayLobbyV1@8")
+#pragma comment(linker, "/EXPORT:RoNModBasePluginReadReplaySimulationV1=_RoNModBasePluginReadReplaySimulationV1@12")
 
 namespace {
 namespace support = rf::plugin_support;
@@ -52,3 +56,28 @@ constexpr RoNFixesPluginV1 plugin{
 }
 
 extern "C" const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) { return &plugin; }
+
+extern "C" std::uint32_t __stdcall RoNModBasePluginBindReplayLobbyV1(
+    rf::multiplayer_fingerprint::ReadReplayOffer provider) noexcept {
+    if (!binding) return 1;
+    try {
+        binding->bind_replay_lobby(provider);
+        return 0;
+    } catch (...) {
+        return 1;
+    }
+}
+
+extern "C" std::uint32_t __stdcall RoNModBasePluginConsumeReplayLobbyV1(const char* manifest,
+                                                                      std::uint32_t size) noexcept {
+    return binding && manifest && size == 64 && binding->consume_replay_lobby({manifest, size}) ? 1u : 0u;
+}
+
+extern "C" std::uint32_t __stdcall RoNModBasePluginReadReplaySimulationV1(std::uintptr_t game, char* output,
+                                                                        std::uint32_t size) noexcept {
+    if (!binding || !game || !output || size != rf::multiplayer_fingerprint::simulation_digest_size) return 0;
+    const auto digest = binding->replay_simulation(game);
+    if (digest.size() != size) return 0;
+    std::memcpy(output, digest.data(), size);
+    return 1;
+}

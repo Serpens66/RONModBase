@@ -1,4 +1,8 @@
 #include "mods/runtime_observation.hpp"
+#include "fixes/mod_observation/module.hpp"
+#include <algorithm>
+#include <array>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -7,9 +11,70 @@ namespace {
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
+
+struct Input {
+    RoNFixesModFileSource source{};
+    std::uint32_t count{};
+    bool had_buffer{};
+    std::array<std::uint8_t, 4> bytes{};
+};
+std::array<Input, 4> consumed{};
+std::size_t next_input{};
+
+void __stdcall observe_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept {
+    if (next_input == consumed.size()) return;
+    auto& input = consumed[next_input++];
+    input.source = source;
+    input.count = count;
+    input.had_buffer = bytes != nullptr;
+    if (bytes && count == input.bytes.size()) std::memcpy(input.bytes.data(), bytes, count);
+}
+
+void verify_gameplay_read_hooks() {
+    const rf::BuildIdentity identity{rf::ee2024_hash, rf::ee2024_guid, 1, IMAGE_FILE_MACHINE_I386};
+    const auto plans = rf::mod_observation::hooks(identity);
+    const auto callback = [&](std::string_view name) {
+        const auto hook = std::ranges::find(plans, name, &rf::HookRequest::name);
+        require(hook != plans.end() && hook->kind == rf::HookKind::mid_hook, "Missing shared gameplay input site");
+        return reinterpret_cast<void(*)(safetyhook::Context&)>(hook->destination);
+    };
+    const auto read_bhs = callback("mod_bhs_read");
+    const auto read_scenario = callback("mod_scenario_read");
+    rf::mod_observation::bind_gameplay_input(observe_input);
+    const std::array<std::uint8_t, 4> disk{0xff, 0xfe, 0x61, 0};
+    alignas(4) std::array<std::uint8_t, 24> empty_name{};
+    safetyhook::Context script{};
+    script.edi = reinterpret_cast<std::uintptr_t>(disk.data());
+    script.esi = reinterpret_cast<std::uintptr_t>(empty_name.data());
+    script.eax = script.ebx = static_cast<std::uint32_t>(disk.size());
+    read_bhs(script);
+    script.eax = 3;
+    read_bhs(script);
+    script.eax = script.ebx = 0;
+    read_bhs(script);
+
+    const std::array<std::uint8_t, 4> scenario{0x5c, 0x9a, 0x34, 0x01};
+    alignas(4) std::array<std::uint8_t, 0x158> frame{};
+    constexpr std::int32_t request = static_cast<std::int32_t>(scenario.size());
+    std::memcpy(frame.data() + frame.size() - 0x68, &request, sizeof(request));
+    safetyhook::Context chunk{};
+    chunk.ebp = reinterpret_cast<std::uintptr_t>(frame.data() + frame.size());
+    chunk.esi = reinterpret_cast<std::uintptr_t>(scenario.data());
+    chunk.eax = request;
+    read_scenario(chunk);
+    chunk.eax = 2;
+    read_scenario(chunk);
+    rf::mod_observation::bind_gameplay_input(nullptr);
+    require(next_input == 4 && consumed[0].source == RF_MOD_BHS_READ && consumed[0].bytes == disk &&
+            !consumed[1].had_buffer && consumed[1].count == 0 &&
+            consumed[2].source == RF_MOD_SCENARIO_READ && consumed[2].bytes == scenario &&
+            !consumed[3].had_buffer && consumed[3].count == 0,
+            "The shared observer lost the consumed bytes or accepted a partial read");
+}
 }
 
 int main() try {
+    verify_gameplay_read_hooks();
     using namespace rf::mods;
     constexpr auto base = LR"(D:\Steam\steamapps\common\Rise of Nations)";
     constexpr auto local_file = LR"(d:\steam\STEAMAPPS\common\Rise of Nations\MODS\Test Pack\Data\rules.xml)";

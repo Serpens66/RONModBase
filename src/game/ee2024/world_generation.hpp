@@ -1,0 +1,54 @@
+#pragma once
+
+#include "hooks/manager.hpp"
+
+#include <RoNFixes/world_generation.h>
+
+#include <array>
+#include <map>
+
+namespace rf::world_generation {
+
+inline constexpr char feature[] = "new_world_generation";
+using ForestFilter = std::array<std::uint8_t, RONMODBASE_FOREST_FILTER_BYTES>;
+using ForestFilters = std::map<std::wstring, ForestFilter, std::less<>>;
+using OilPolicies = std::map<std::wstring, RONModBaseGeneratedOilPolicyV1, std::less<>>;
+HookRequest forest_filter_plan(std::uintptr_t base);
+HookRequest hidden_tree_cleanup_plan(std::uintptr_t base);
+std::array<HookRequest, 2> orphaned_forest_plans();
+
+class Dispatch {
+public:
+    ~Dispatch();
+    std::vector<HookRequest> plans(std::uintptr_t base);
+    void attach(std::uintptr_t base, const RONModBaseWorldGeneratorV1& generator,
+                ForestFilters forest_filters = {}, std::uint32_t ground_rules = 0, OilPolicies oil_policies = {}) noexcept;
+
+    void make_map(void* map, int players, int style, int mode) const;
+    bool try_generate(void* map, void* world, int players) const;
+    void apply_ground() const noexcept;
+    void filter_forest() const noexcept;
+    void distribute_oil() const noexcept;
+    void remove_hidden_trees(bool after_transitions) const noexcept;
+    void observe_block_write(std::uintptr_t world, std::uintptr_t caller, int x, int y, bool blocked) const noexcept;
+    std::uintptr_t continuation() const noexcept;
+
+private:
+    std::uintptr_t image_{};
+    RONModBaseWorldGeneratorV1 generator_{};
+    ForestFilters forest_filters_;
+    OilPolicies oil_policies_;
+    std::uint32_t ground_rules_{};
+    void* original_map_{};
+};
+
+inline constexpr std::size_t ground_snapshot_limit = 1024 * 1024;
+std::vector<std::uint8_t> save_ground(std::uintptr_t image);
+bool restore_ground(std::uintptr_t image, std::span<const std::uint8_t> snapshot);
+std::uint32_t ground_checksum(std::uintptr_t image) noexcept;
+void clear_ground() noexcept;
+
+int planned_ground(std::uintptr_t world, int x, int y) noexcept;
+int planned_ground(std::uintptr_t world, int cell) noexcept;
+
+}

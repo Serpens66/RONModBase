@@ -1,4 +1,5 @@
 #include "game/ee2024/minimap_drag.hpp"
+#include "game/ee2024/minimap_selection.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +35,7 @@ void center_view(safetyhook::Context& context) noexcept {
     // W46 replaces the periodic update. The original button-down move remains
     // separate and can run before the first rendered view rectangle is ready.
     context.eip = image + resume;
+    if (minimap_selection::box_active(map)) return;
     const auto camera = read(image + main_camera_rva);
     const auto world = read(image + world_rva);
     if (!camera || !world || (read<std::uint8_t>(camera, 0x35c) & 4)) return;

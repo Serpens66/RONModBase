@@ -62,6 +62,8 @@ struct ArtifactOutbox {
 
 std::optional<ArtifactFileRevision> artifact_revision(HANDLE file) noexcept;
 std::optional<ArtifactFileRevision> artifact_revision(const std::filesystem::path& path) noexcept;
+// The caller owns a read handle to a stable revision.
+bool artifact_has_gzip_trailer(HANDLE file, std::int64_t size, ArtifactGzipTrailer expected) noexcept;
 ArtifactSidecarResult process_artifact_sidecar(const ArtifactSidecarJob& job);
 bool bind_artifact_outbox(HANDLE mapping) noexcept;
 // Only after bootstrap hook rollback, before game callbacks can run.

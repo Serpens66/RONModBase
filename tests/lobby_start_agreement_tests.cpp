@@ -138,6 +138,61 @@ void temporary_loss_of_evidence() {
     check(next.propose && next.propose != old_proposal, "The host needs a new attempt");
 }
 
+std::string member_property(std::string_view fingerprint) {
+    return "2:" + std::string(32, 'a') + ':' + std::string(fingerprint);
+}
+
+void replay_manifest_agreement() {
+    const std::string manifest(64, 'c');
+    const std::string different(64, 'd');
+    const auto replay = start::replay_fingerprint(digest, manifest);
+    const auto other = start::replay_fingerprint(digest, different);
+    check(start::replay_fingerprint(digest, {}) == digest && replay && other &&
+          *replay != digest && *other != *replay, "The replay manifest did not bind the ordinary lobby fingerprint");
+    check(!start::replay_fingerprint(digest, "unknown") &&
+          !start::replay_fingerprint("bad", manifest), "Invalid replay or simulation digests entered the exchange");
+
+    TestLobby lobby;
+    lobby.view.fingerprint = *replay;
+    lobby.view.members[0].property = member_property(*replay);
+    // A participant who only has the matching mods still needs the exact replay.
+    check(lobby.owner().status == Status::mismatch && !lobby.owner().propose,
+          "Ordinary game approval admitted a replay");
+    lobby.view.members[1].property = member_property(*other);
+    check(lobby.owner().status == Status::mismatch, "Another archive with the same mods admitted a replay");
+    lobby.view.members[1].property = member_property(*replay);
+    lobby.open();
+    lobby.commit();
+    lobby.acknowledge();
+    check(lobby.owner().status == Status::matched && lobby.participant().status == Status::matched,
+          "Two current observations of the same manifest did not admit replay forwarding");
+    lobby.view.members[1].property.reset();
+    check(lobby.owner().status == Status::pending && lobby.participant().status == Status::pending,
+          "A withdrawn local replay offer left an approved start");
+
+    start::ReplayStartPermit permit;
+    check(!permit.consume(manifest), "No native entry check still admitted a replay");
+    permit.grant(manifest);
+    check(!permit.consume(different) && !permit.consume(manifest), "A replaced file reused a permit");
+    permit.grant(manifest);
+    check(permit.consume(manifest) && !permit.consume(manifest), "A permit was reused by another native open");
+    permit.grant(manifest);
+    permit.reset();
+    check(!permit.consume(manifest), "A previous Game::run call left a live replay permit");
+
+    start::ReplaySimulationScope recording;
+    check(recording.read(1, 2).empty(), "An unchecked native entry supplied a simulation digest");
+    recording.bind(1, 2, digest);
+    permit.grant(manifest);
+    check(permit.consume(manifest) && recording.read(1, 2) == digest &&
+          recording.read(3, 2).empty() && recording.read(1, 3).empty(),
+          "The recorder used a bound manifest, the wrong game or the wrong thread");
+    recording.reset();
+    check(recording.read(1, 2).empty(), "A finished game left its simulation identity available");
+    recording.bind(1, 2, "invalid");
+    check(recording.read(1, 2).empty(), "An invalid simulation digest was pinned");
+}
+
 void invalidation() {
     TestLobby lobby;
     lobby.open();
@@ -170,6 +225,7 @@ int main() try {
     cancelled_attempt();
     temporary_loss_of_evidence();
     invalidation();
+    replay_manifest_agreement();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "Lobby start agreement: " << error.what() << '\n';

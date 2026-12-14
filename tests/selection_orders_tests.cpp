@@ -1,0 +1,944 @@
+#include <windows.h>
+
+#include "game/ee2024/host_commands.hpp"
+#include "game/ee2024/command_framing.hpp"
+#include "game/ee2024/object_lifetimes.hpp"
+#include "game/ee2024/selection_orders.hpp"
+#include "game/ee2024/selection_spell_command.hpp"
+#include "game/ee2024/selection_spell_receive.hpp"
+
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <utility>
+#include <vector>
+
+using namespace rf::selection_orders;
+
+namespace {
+std::uintptr_t base;
+int group_calls, command_calls;
+int last_captain_count;
+int represented;
+bool reject_group, reject_command, reject_issue;
+int stale_index = -1;
+constexpr int recipient_count = 129;
+constexpr std::uintptr_t game_rva = 0x8061ec;
+constexpr std::uintptr_t package_rva = 0xa8ff88;
+constexpr std::array<std::uint8_t, 1> halt{0x0c};
+std::span<const std::uint8_t> expected_command = halt;
+
+template <class T>
+T read(std::uintptr_t address) {
+    T value;
+    std::memcpy(&value, reinterpret_cast<void*>(address), sizeof(T));
+    return value;
+}
+
+template <class T>
+void write(std::uintptr_t address, const T& value) {
+    std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(T));
+}
+
+void require(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL %s\n", message);
+        std::exit(1);
+    }
+}
+
+template <class Function>
+void install(std::uintptr_t rva, Function callback) {
+    std::array<std::uint8_t, 7> code{0xb8, 0, 0, 0, 0, 0xff, 0xe0};
+    const auto pointer = reinterpret_cast<std::uintptr_t>(callback);
+    std::memcpy(code.data() + 1, &pointer, sizeof(pointer));
+    const auto page = (base + rva) & ~static_cast<std::uintptr_t>(0xfff);
+    DWORD previous{};
+    require(VirtualProtect(reinterpret_cast<void*>(page), 4096, PAGE_READWRITE, &previous) != 0,
+            "stub code is writable");
+    write(base + rva, code);
+    require(VirtualProtect(reinterpret_cast<void*>(page), 4096, PAGE_EXECUTE_READ, &previous) != 0,
+            "stub code protection");
+    require(FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(base + rva), code.size()) != 0,
+            "stub instruction cache");
+}
+
+int __fastcall accept(std::uintptr_t manager, void*) {
+    require(manager == base + 0xa8ff60, "native acceptance ABI");
+    return !reject_issue;
+}
+
+int __fastcall add_group(std::uintptr_t package, void*, std::uintptr_t group) {
+    require(package == base + package_rva, "native group ABI");
+    ++group_calls;
+    const auto count = read<int>(group + 0x0c);
+    require(count >= 1 && count <= 128 && read<std::uint8_t>(group + 0x4a) == 0, "native group capacity/owner");
+    represented += count;
+    last_captain_count = count;
+    write(base + 0x8ae5fb, static_cast<std::uint8_t>(count));
+    write(base + 0x806354, 0);
+    write(base + 0x8bfeb0, read<std::int16_t>(group + 0x8cc));
+    write(base + 0x8bffb0, std::uint16_t{85});
+    write(package + 0x10, static_cast<std::int16_t>(3 + 2 * count));
+    write(package + 0x12, std::uint8_t{0xff});
+    write(package + 0x214, std::uint32_t{123});
+    return !reject_group;
+}
+
+int __fastcall add_command(std::uintptr_t package, void*, const std::uint8_t* payload, std::int16_t length) {
+    ++command_calls;
+    require(package == base + package_rva && length > 0 &&
+            static_cast<std::size_t>(length) == expected_command.size() &&
+            std::memcmp(payload, expected_command.data(), expected_command.size()) == 0, "native command ABI");
+    const auto size = read<std::int16_t>(package + 0x10);
+    require(size >= 5 && size + length + 92 <= 512, "metadata room");
+    std::memcpy(reinterpret_cast<void*>(package + 0x12 + size), payload, length);
+    write(package + 0x10, static_cast<std::int16_t>(size + length));
+    return !reject_command;
+}
+
+int __fastcall unit_predicate(std::uintptr_t, void*) { return 1; }
+int __fastcall captain_predicate(std::uintptr_t unit, void*) { return read<std::int16_t>(unit + 0x8e) < 0; }
+bool is_live(const Recipient& member) noexcept { return member.index != stale_index; }
+
+std::optional<Recipient> lookup_target(int owner, int index) noexcept {
+    if ((owner != 3 || (index != 200 && index != 202)) && (owner != 0 || index != 203))
+        return std::nullopt;
+    return Recipient{index, owner, 18, base + index, 7, 1};
+}
+
+void array(std::uintptr_t descriptor, int count, std::uintptr_t data) {
+    write(descriptor + 4, count);
+    write(descriptor + 8, count);
+    write(descriptor + 0x10, data);
+}
+
+struct Fixture {
+    std::array<std::uint8_t, 0x900> game{};
+    std::array<std::uint8_t, 0x300> console{};
+    std::array<std::uint8_t, 0x200> objects{};
+    std::array<std::uint8_t, 0x9f0> group{};
+    std::array<std::uintptr_t, recipient_count + 1> object_table{}, unit_table{};
+    std::array<std::array<std::uint8_t, 0x32>, recipient_count + 1> object_data{};
+    std::array<std::uintptr_t, 60> vtable{};
+    std::array<std::uint8_t, 0x20> military_type{}, civilian_type{};
+    std::array<std::uint8_t, 0x92> military_unit{}, civilian_unit{};
+    std::vector<Recipient> recipients;
+    std::uintptr_t package{};
+    std::uint32_t frame{};
+    Queue queue;
+
+    Fixture() {
+        base = reinterpret_cast<std::uintptr_t>(VirtualAlloc(nullptr, 0xb00000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        require(base != 0, "fixture mapped image");
+        install(0x540a70, accept);
+        install(0x54bb60, add_group);
+        install(0x54bae0, add_command);
+
+        package = base + package_rva;
+        write(base + game_rva, address(game));
+        write(base + 0x806188, address(game));
+        write(base + 0x806180, address(game));
+        write(base + 0x806210, address(console));
+        write(base + 0x80618c, address(objects));
+        write(address(game) + 0x558, 1);
+        write(address(game) + 0x44 + 0x30, std::uint16_t{1});
+        write(address(objects) + 0x15c, recipient_count + 1);
+        array(address(objects) + 4, recipient_count + 1, address(object_table));
+        array(base + 0x80aeb0, recipient_count + 1, address(unit_table));
+        array(base + 0xa8d434, 1, address(group));
+        write(address(group) + 0x0c, 1);
+        write(address(group) + 0x8cc, std::int16_t{0});
+        vtable[0x18 / 4] = reinterpret_cast<std::uintptr_t>(&unit_predicate);
+        vtable[0xe8 / 4] = reinterpret_cast<std::uintptr_t>(&captain_predicate);
+        write(address(military_unit), address(vtable));
+        write(address(civilian_unit), address(vtable));
+        write(address(military_unit) + 0x18, address(military_type));
+        write(address(civilian_unit) + 0x18, address(civilian_type));
+        for (const auto unit : {address(military_unit), address(civilian_unit)}) {
+            write(unit + 0x8e, std::int16_t{-1});
+            write(unit + 0x90, std::int16_t{-1});
+        }
+        write(address(civilian_type) + 0x14, 5);
+        for (int i = 0; i <= recipient_count; ++i) {
+            object_table[i] = address(object_data[i]);
+            unit_table[i] = address(military_unit);
+            write(object_table[i], address(vtable));
+            write(object_table[i] + 8, std::uint8_t{1});
+            write(object_table[i] + 0x0a, static_cast<std::int16_t>(i));
+            write(object_table[i] + 0x30, static_cast<std::uint16_t>(i));
+            if (i != 0)
+                recipients.push_back({i, 0, static_cast<std::uint16_t>(i), object_table[i], 0, 1});
+        }
+    }
+
+    ~Fixture() { VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE); }
+
+    template <class Array>
+    static std::uintptr_t address(Array& data) { return reinterpret_cast<std::uintptr_t>(data.data()); }
+
+    void next_frame() {
+        write(address(game) + 0x550, ++frame);
+        write(package + 0x10, std::int16_t{0});
+    }
+
+    std::optional<Queue::Pending> prepare(std::span<const Recipient> recipients_in,
+                                       std::span<const std::uint8_t> payload = halt, TargetLookup lookup = lookup_target) {
+        write(package + 0x10, std::int16_t{3});
+        return queue.prepare_append(base, package, address(group), payload, recipients_in, 1, lookup);
+    }
+
+    void commit(Queue::Pending&& pending, std::span<const std::uint8_t> payload) {
+        std::memcpy(reinterpret_cast<void*>(package + 0x15), payload.data(), payload.size());
+        write(package + 0x10, static_cast<std::int16_t>(3 + payload.size()));
+        queue.commit_append(std::move(pending), true, 1);
+    }
+
+    void enqueue(std::span<const Recipient> recipients_in, bool accepted = true, std::uint8_t appended = 0x0c) {
+        auto pending = prepare(recipients_in);
+        require(pending.has_value(), "valid typed prepare");
+        write(package + 0x15, appended);
+        write(package + 0x10, std::int16_t{4});
+        queue.commit_append(std::move(*pending), accepted, 1);
+    }
+
+    DrainResult drain(std::uint64_t generation = 1) { return queue.drain(base, generation, is_live); }
+};
+
+
+void test_append_and_batches(Fixture& f) {
+    constexpr std::array<std::uint8_t, 1> hotkey{0x22};
+    require(!f.prepare(f.recipients, hotkey), "untyped payload");
+    f.enqueue(f.recipients, false);
+    f.next_frame();
+    require(f.drain() == DrainResult::idle, "rejected original append");
+    f.enqueue(f.recipients, true, 0x07);
+    f.next_frame();
+    require(f.drain() == DrainResult::idle, "mismatched payload");
+    f.enqueue(f.recipients);
+    require(f.drain() == DrainResult::waiting, "nonempty package priority");
+    f.next_frame();
+    reject_issue = true;
+    require(f.drain() == DrainResult::waiting, "native acceptance gate");
+    reject_issue = false;
+    require(f.drain() == DrainResult::appended && group_calls == 1 && represented == 128, "first batch");
+    write(f.package + 0x10, std::int16_t{0});
+    require(f.drain() == DrainResult::waiting, "deduplicated frame");
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && command_calls == 2 && represented == 129, "second batch");
+}
+
+void test_world_and_object_identity(Fixture& f) {
+    const auto one = std::span{f.recipients}.first(1);
+    f.enqueue(one);
+    f.next_frame();
+    require(f.drain(2) == DrainResult::discarded && group_calls == 2, "generation switch blocks job");
+    f.enqueue(one);
+    f.next_frame();
+    write(f.object_table[1] + 0x30, std::uint16_t{100});
+    require(f.drain() == DrainResult::discarded && group_calls == 2, "UID replacement");
+    write(f.object_table[1] + 0x30, std::uint16_t{1});
+    f.enqueue(one);
+    f.next_frame();
+    stale_index = 1;
+    require(f.drain() == DrainResult::discarded && group_calls == 2, "generation callback");
+    stale_index = -1;
+    f.enqueue(one);
+    f.next_frame();
+    write(Fixture::address(f.game) + 0x821, std::uint8_t{8});
+    require(f.drain() == DrainResult::discarded && group_calls == 2, "immediate mode");
+    write(Fixture::address(f.game) + 0x821, std::uint8_t{0});
+}
+
+void test_rollback(Fixture& f) {
+    for (const bool fail_group : {false, true}) {
+        const auto one = std::span{f.recipients}.first(1);
+        f.enqueue(one);
+        f.next_frame();
+        auto before_package = read<std::array<std::uint8_t, 536>>(f.package);
+        auto before_slots = read<std::array<std::uint8_t, 256>>(base + 0x8bfeb0);
+        auto before_uids = read<std::array<std::uint8_t, 256>>(base + 0x8bffb0);
+        auto before_owner = read<int>(base + 0x806354);
+        auto before_count = read<std::uint8_t>(base + 0x8ae5fb);
+        reject_group = fail_group;
+        reject_command = !fail_group;
+        require(f.drain() == DrainResult::discarded, "failed transaction discarded");
+        require(read<decltype(before_package)>(f.package) == before_package &&
+            read<decltype(before_slots)>(base + 0x8bfeb0) == before_slots &&
+            read<decltype(before_uids)>(base + 0x8bffb0) == before_uids &&
+            read<int>(base + 0x806354) == before_owner &&
+            read<std::uint8_t>(base + 0x8ae5fb) == before_count, "package and sender cache rollback");
+    }
+    reject_group = reject_command = false;
+    require(command_calls == 3 && group_calls == 4, "failed group skips command");
+}
+
+void test_typed_capture_and_capacity(Fixture& f) {
+    constexpr std::array<std::uint8_t, 22> move{0x07};
+    constexpr std::array<std::uint8_t, 10> patrol{0x0a};
+    constexpr std::array<std::uint8_t, 5> stance{0x02};
+    constexpr std::array<std::uint8_t, 13> form{0x03, 0xfe, 0xff, 0xff, 0xff};
+    constexpr std::array<std::uint8_t, 9> unit_mask{0x20, 0, 0, 0x20, 0, 1};
+    const auto one = std::span{f.recipients}.subspan(1, 1);
+    require(f.prepare(one, move).has_value() && f.prepare(one, patrol).has_value() &&
+        f.prepare(one, stance).has_value() && f.prepare(one, form).has_value() &&
+        f.prepare(one, unit_mask).has_value(), "audited opcode lengths and original relative payloads");
+    require(!f.prepare(one, std::span{stance}.first(4)), "incorrect typed length");
+    auto pending = f.prepare(one);
+    require(pending.has_value(), "typed pending before reset");
+    f.queue.reset();
+    write(f.package + 0x15, halt[0]);
+    write(f.package + 0x10, std::int16_t{4});
+    f.queue.commit_append(std::move(*pending), true, 1);
+    require(f.drain() == DrainResult::idle, "reset invalidates capture");
+    pending = f.prepare(one);
+    require(pending.has_value(), "typed pending before package stamp change");
+    write(f.package + 0x15, halt[0]);
+    write(f.package + 0x10, std::int16_t{4});
+    write(f.package, std::uint32_t{2});
+    f.queue.commit_append(std::move(*pending), true, 1);
+    require(f.drain() == DrainResult::idle, "package stamp change invalidates capture");
+    for (int order = 0; order < 16; ++order)
+        f.enqueue(one);
+    require(!f.prepare(one), "bounded queue");
+    f.queue.reset();
+    require(f.prepare(one).has_value(), "cleared queue can capture again");
+}
+
+void test_command_targets(Fixture& f) {
+    constexpr std::array<std::uint8_t, 25> launch_patrol{0x0b};
+    const auto put_target = [](auto& payload, unsigned offset, int index, int owner) {
+        const auto address = reinterpret_cast<std::uintptr_t>(payload.data() + offset);
+        write(address, index);
+        write(address + 4, owner);
+    };
+    const auto one = std::span{f.recipients}.first(1);
+    require(f.prepare(one, launch_patrol).has_value(), "full 25-byte launch patrol payload");
+    std::array<std::uint8_t, 17> attack{0x04};
+    put_target(attack, 1, 200, 3);
+    require(!f.prepare(one, attack, nullptr), "target lookup is required for an object command");
+    put_target(attack, 1, 200, 2);
+    require(!f.prepare(one, attack), "matching index with a different owner failed lookup");
+    put_target(attack, 1, 200, 3);
+    auto swarm = attack;
+    swarm[0] = 0x06;
+    require(f.prepare(one, swarm).has_value(), "swarm target layout");
+
+    std::array<std::uint8_t, 21> trade{0x11};
+    put_target(trade, 1, 200, 3);
+    put_target(trade, 9, -1, 3);
+    require(f.prepare(one, trade).has_value(), "native trade absent second endpoint");
+    put_target(trade, 9, 201, 3);
+    require(!f.prepare(one, trade), "second target identity missing");
+    put_target(trade, 9, 202, 3);
+
+    const auto enqueue_payload = [&](auto& payload) {
+        auto pending = f.prepare(f.recipients, payload);
+        require(pending.has_value(), "targeted order capture");
+        f.commit(std::move(*pending), payload);
+    };
+
+    const auto before = group_calls;
+    enqueue_payload(attack);
+    f.next_frame();
+    stale_index = 200;
+    require(f.drain() == DrainResult::discarded && group_calls == before,
+            "reused attack target changed no native package state");
+    stale_index = -1;
+    enqueue_payload(trade);
+    expected_command = trade;
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && group_calls == before + 1,
+            "trade with two live endpoints forwarded the first batch");
+    f.next_frame();
+    stale_index = 202;
+    require(f.drain() == DrainResult::discarded && group_calls == before + 1,
+            "second target rechecked before the next batch");
+    stale_index = -1;
+    expected_command = halt;
+}
+
+void test_repeat_and_target_policies(Fixture& f) {
+    constexpr std::array<std::uint8_t, 5> disband_single{0x15};
+    constexpr std::array<std::uint8_t, 5> disband_all{0x15, 1};
+    const auto one = std::span{f.recipients}.first(1);
+    require(!f.prepare(f.recipients, disband_single), "single disband must stay in the native command");
+    auto multi = f.prepare(f.recipients, disband_all);
+    require(multi.has_value(), "disband all includes overflow selection");
+    f.commit(std::move(*multi), disband_all);
+    expected_command = disband_all;
+    const auto before = group_calls;
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && group_calls == before + 1, "disband all first batch");
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && group_calls == before + 2, "disband all second batch");
+    expected_command = halt;
+
+    std::array<std::uint8_t, 17> eject{};
+    eject.front() = 0x1a;
+    const auto eject_data = reinterpret_cast<std::uintptr_t>(eject.data());
+    for (const int offset : {5, 9, 13}) write(eject_data + offset, -1);
+    require(f.prepare(one, eject).has_value(), "untargeted eject iterates extra transports");
+    write(eject_data + 9, 200);
+    require(!f.prepare(one, eject), "targeted eject must stay in the native command");
+
+    std::array<std::uint8_t, 9> gather{0x13};
+    const auto gather_data = reinterpret_cast<std::uintptr_t>(gather.data());
+    write(gather_data + 1, 200);
+    write(gather_data + 5, 3);
+    require(!f.prepare(one, gather), "gather treats the next dword as QueuePos, not the owner");
+    write(gather_data + 1, 203);
+    auto pending = f.prepare(one, gather);
+    require(pending.has_value(), "gather uses its primary group's object table");
+    f.commit(std::move(*pending), gather);
+    f.next_frame();
+    stale_index = 203;
+    require(f.drain() == DrainResult::discarded && group_calls == before + 2, "recycled gather target");
+    stale_index = -1;
+
+    const auto check_targeted = [&](auto payload) {
+        const auto address = reinterpret_cast<std::uintptr_t>(payload.data());
+        write(address + 1, 200);
+        write(address + 5, 3);
+        require(f.prepare(one, payload).has_value(), "explicit object target accepted");
+        write(address + 5, -1);
+        require(!f.prepare(one, payload), "missing required target owner");
+    };
+    check_targeted(std::array<std::uint8_t, 13>{0x14});
+    check_targeted(std::array<std::uint8_t, 25>{0x1c});
+    check_targeted(std::array<std::uint8_t, 13>{0x1e});
+    check_targeted(std::array<std::uint8_t, 13>{0x1f});
+    for (const auto opcode : std::array<std::uint8_t, 3>{0x1b, 0x23, 0x24})
+        require(f.prepare(one, std::array<std::uint8_t, 1>{opcode}).has_value(), "validated aircraft/worker opcode");
+}
+
+std::optional<Recipient> lookup_build_target(int owner, int index) noexcept {
+    if (owner != 0 || (index != 0 && index != 202)) return std::nullopt;
+    return Recipient{index, owner, 18, base + 0x10000 + index, 7, 1};
+}
+
+void test_build_once(Fixture& f) {
+    constexpr int first = 3;
+    constexpr int second = 33;
+    constexpr auto data = 0x12u;
+    std::array<std::uint8_t, 25> build{0x19};
+    const auto payload_address = reinterpret_cast<std::uintptr_t>(build.data());
+    write(payload_address + 1, 420);
+    write(payload_address + 5, 720);
+    write(payload_address + 9, 421);
+    write(payload_address + 13, 721);
+    write(payload_address + 17, 0x1ac);
+    write(payload_address + 21, 2);
+    const auto recipient = std::span{f.recipients}.first(1);
+    const auto enqueue = [&](int offset, bool accepted) {
+        write(f.package + 0x10, static_cast<std::int16_t>(offset));
+        auto pending = f.queue.prepare_append(base, f.package, Fixture::address(f.group), build, recipient, 1);
+        require(pending.has_value(), "original build admission");
+        std::memcpy(reinterpret_cast<void*>(f.package + data + offset), build.data(), build.size());
+        write(f.package + 0x10, static_cast<std::int16_t>(offset + build.size() + 2));
+        f.queue.commit_append(std::move(*pending), accepted, 1);
+    };
+    constexpr auto stamp_rva = 0xa8ff84u;
+    const auto seal = [&](std::uint32_t stamp) {
+        write(base + stamp_rva, stamp);
+        write(f.package, stamp);
+        f.queue.seal_builds(base, f.package, 1);
+    };
+
+    enqueue(first, false);
+    f.next_frame();
+    require(f.drain() == DrainResult::idle, "refused native Build append never creates a future job");
+
+    enqueue(first, true);
+    enqueue(second, true);
+    seal(1);
+    auto echo = read<std::array<std::uint8_t, 536>>(f.package);
+    const auto received = Fixture::address(echo);
+    auto* const first_payload = echo.data() + data + first;
+    auto* const second_payload = echo.data() + data + second;
+    const auto begin = [&](const std::uint8_t* payload, std::uint64_t generation = 1) {
+        return f.queue.begin_build(base, received, payload, generation);
+    };
+
+    f.next_frame();
+    require(f.drain() == DrainResult::waiting, "sealed build cannot repeat placement while waiting");
+    write(received + 4, 1);
+    require(!begin(first_payload), "remote seat cannot acknowledge a local build");
+    write(received + 4, 0);
+    write(received, std::uint32_t{2});
+    require(!begin(first_payload), "unsealed stamp");
+    write(received, std::uint32_t{1});
+    require(!begin(first_payload, 2) && !begin(build.data()), "old world or foreign memory");
+    first_payload[1] ^= 1;
+    require(!begin(first_payload), "recognition requires the exact payload");
+    first_payload[1] ^= 1;
+
+    const auto failure = begin(first_payload);
+    require(failure && !begin(first_payload), "a build scope consumes its own stamped offset once");
+    f.queue.end_build(failure);
+    const auto success = begin(second_payload);
+    require(success && success != failure, "identical command at a different offset can succeed independently");
+    f.queue.placed_build(success, 0, 0, 2, 1, lookup_build_target);
+    require(f.drain() == DrainResult::waiting, "placement snapshot cannot send before original receive returns");
+    f.queue.end_build(success);
+    f.queue.finish_build_package(base, received, 1);
+
+    std::array<std::uint8_t, 17> assignment{0x06};
+    const auto assignment_address = reinterpret_cast<std::uintptr_t>(assignment.data());
+    write(assignment_address + 9, 2);
+    write(assignment_address + 13, 6);
+    expected_command = assignment;
+    const auto group_before = group_calls;
+    require(f.drain() == DrainResult::appended && group_calls == group_before + 1, "slot zero gets a BUILD_AT follow-up");
+    f.next_frame();
+    expected_command = halt;
+    require(f.drain() == DrainResult::idle && !begin(second_payload), "completed echo cannot be reused");
+
+    enqueue(first, true);
+    seal(2);
+    echo = read<decltype(echo)>(f.package);
+    f.queue.finish_build_package(base, received, 1);
+    f.next_frame();
+    require(f.drain() == DrainResult::idle && !begin(first_payload), "finished package expires an unobserved build");
+
+    enqueue(first, true);
+    seal(3);
+    echo = read<decltype(echo)>(f.package);
+    const auto stale_target = begin(first_payload);
+    require(stale_target != 0, "valid next build stamp");
+    f.queue.placed_build(stale_target, 202, 0, 2, 1, lookup_build_target);
+    f.queue.end_build(stale_target);
+    stale_index = 202;
+    f.next_frame();
+    require(f.drain() == DrainResult::discarded && group_calls == group_before + 1,
+            "a recycled construction slot does not get the follow-up");
+    stale_index = -1;
+
+    enqueue(first, true);
+    seal(4);
+    echo = read<decltype(echo)>(f.package);
+    const auto mismatch = begin(first_payload);
+    require(mismatch != 0, "native build result scope was opened");
+    f.queue.placed_build(mismatch, 202, 0, 1, 1, lookup_build_target);
+    f.queue.end_build(mismatch);
+    f.next_frame();
+    require(f.drain() == DrainResult::idle, "an unrelated allocation with a different QueuePos is ignored");
+
+    enqueue(first, true);
+    seal(5);
+    echo = read<decltype(echo)>(f.package);
+    const auto abandoned = begin(first_payload);
+    require(abandoned != 0, "matched receiver can be interrupted");
+    f.queue.placed_build(abandoned, 0, 0, 2, 1, lookup_build_target);
+    f.queue.finish_build_package(base, received, 1);
+    f.queue.end_build(abandoned);
+    f.next_frame();
+    require(f.drain() == DrainResult::idle, "finishing a package expires an unfinished receiver scope");
+
+    enqueue(first, true);
+    f.next_frame();
+    require(f.drain() == DrainResult::discarded && group_calls == group_before + 1,
+            "cleared outbox without a native seal expires unsealed work");
+}
+
+void test_independent_spell(Fixture& f) {
+    constexpr int pack = 0x28b;
+    constexpr int arms = 0x294;
+    constexpr int ranged = 0x297;
+    constexpr int melee = 0x298;
+    constexpr int count = 0x2ac;
+    constexpr std::uintptr_t spelltypes_rva = 0x8061a8;
+    constexpr std::uintptr_t types_list_rva = 0xa85dcc;
+    std::array<std::uint8_t, 0x1c> spell_list{};
+    std::array<std::uintptr_t, count> spells{}, types{};
+    std::array<std::uint8_t, 0x200> pack_type{}, other_type{}, ranged_type{};
+    for (const int index : {pack, arms, ranged, melee}) {
+        auto& record = index == pack ? pack_type : index == ranged ? ranged_type : other_type;
+        write(Fixture::address(record) + 4, index);
+        spells[index] = types[index] = Fixture::address(record);
+    }
+    write(Fixture::address(ranged_type) + 0x1c8, 0x40u);
+    array(Fixture::address(spell_list), count, Fixture::address(spells));
+    array(base + types_list_rva, count, Fixture::address(types));
+    write(base + spelltypes_rva, Fixture::address(spell_list));
+
+    std::array<std::uint8_t, 21> spell{0x17};
+    const auto payload = Fixture::address(spell);
+    const auto one = std::span{f.recipients}.first(1);
+    write(payload + 1, -1);
+    write(payload + 5, -1);
+    write(payload + 9, ranged);
+    require(f.prepare(one, spell).has_value(), "native order interruption flag can coexist with independent casts");
+    write(payload + 9, pack);
+    require(f.prepare(one, spell).has_value(), "untargeted pack can repeat");
+
+    write(payload + 1, 200);
+    require(!f.prepare(one, spell), "mixed negative target fields are never forwarded");
+    write(payload + 5, 3);
+    require(!f.prepare(one, spell), "unproved explicit target not accepted for an untargeted ability");
+    write(payload + 1, -1);
+    write(payload + 5, -1);
+    write(payload + 13, 420);
+    require(!f.prepare(one, spell), "area payload is outside the verified contract");
+    write(payload + 13, 0);
+    for (const int type : {0x275, 0x284, 0x28a, 0x29a, -1, count}) {
+        write(payload + 9, type);
+        require(!f.prepare(one, spell), "single-caster and special types retain only the native path");
+    }
+
+    write(payload + 9, pack);
+    write(Fixture::address(pack_type) + 0x1c8, 0x1000u);
+    require(!f.prepare(one, spell), "changed spell with group-cast preference blocked");
+    write(Fixture::address(pack_type) + 0x1c8, 2u);
+    require(!f.prepare(one, spell), "changed spell requiring an object blocked");
+    write(Fixture::address(pack_type) + 0x1c8, 0u);
+    write(Fixture::address(spell_list) + 4, pack);
+    require(!f.prepare(one, spell), "short spell descriptor");
+    write(Fixture::address(spell_list) + 4, count);
+    types[pack] = spells[melee];
+    require(!f.prepare(one, spell), "same type ID must resolve to the same live record in both tables");
+    types[pack] = spells[pack];
+
+    auto pending = f.prepare(f.recipients, spell);
+    require(pending.has_value(), "stock independent ability enters the overflow queue");
+    f.commit(std::move(*pending), spell);
+    expected_command = spell;
+    const auto before = group_calls;
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && group_calls == before + 1, "native per-unit ability forwarded");
+    write(Fixture::address(pack_type) + 0x1c8, 8u);
+    f.next_frame();
+    require(f.drain() == DrainResult::discarded && group_calls == before + 1,
+            "a newly targeted definition drops the remaining batches");
+    expected_command = halt;
+    write(base + spelltypes_rva, std::uintptr_t{0});
+}
+
+void test_named_spell_payload() {
+    namespace spell = rf::selection_spell_command;
+    namespace wire = rf::host_commands;
+    spell::NamedCast cast{{32767, 7, 0xffff, 0x104030201ULL}, spell::ObjectIdentity{0, 9, 0x8000, 42},
+                         0x275, 123456, -1234};
+    std::array<std::uint8_t, 64> packet{};
+    const auto length = spell::encode(cast, packet);
+    require(length == 41 && packet[0] == wire::opcode && packet[1] == length && packet[2] == 0 &&
+            packet[3] == spell::version && packet[4] == spell::kind, "exact named-caster wire header");
+    const auto body = std::span{packet}.subspan(wire::header_size, length - wire::header_size);
+    require(body[0] == 0xff && body[1] == 0x7f && body[2] == 7 && body[3] == 0xff &&
+            body[4] == 0xff && body[9] == 1, "unsigned native UID and wide caster generation, little endian");
+    require(spell::decode(body) == cast, "distinct caster and target identity with coordinates");
+    require(!spell::decode(body.first(body.size() - 1)), "short caster record");
+    require(!spell::decode(std::span{packet}.subspan(wire::header_size, body.size() + 1)), "trailing caster bytes");
+    body[2] = 8;
+    require(!spell::decode(body), "neutral owner may be a target, never a caster");
+    body[2] = 7;
+
+    cast.target.reset();
+    require(spell::encode(cast, packet) == length && spell::decode(body) == cast,
+            "object-targetless cast round-trips with a canonical absent target");
+    body[13] = 1;
+    require(!spell::decode(body), "partially filled target with no generation");
+    cast.caster.generation = 0;
+    require(!spell::encode(cast, packet), "wire generation cannot be unspecified");
+    cast.caster.generation = 1;
+    require(!spell::encode(cast, std::span{packet}.first(40)), "short named-caster output");
+}
+
+void test_receiver_capacity(Fixture& f) {
+    auto root = f.military_unit, first = f.military_unit, second = f.military_unit;
+    const auto root_addr = Fixture::address(root);
+    const auto first_addr = Fixture::address(first);
+    const auto second_addr = Fixture::address(second);
+    // The last captain costs three receiver slots. Leave its entire chain for the next package.
+    write(root_addr + 0x90, std::int16_t{128});
+    write(first_addr + 0x8e, std::int16_t{127});
+    write(first_addr + 0x90, std::int16_t{129});
+    write(second_addr + 0x8e, std::int16_t{128});
+    const auto original_units = f.unit_table;
+    f.unit_table[127] = root_addr;
+    f.unit_table[128] = first_addr;
+    f.unit_table[129] = second_addr;
+
+    const auto recipients = std::span{f.recipients}.first(127);
+    f.enqueue(recipients);
+    const auto before = group_calls;
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && group_calls == before + 1 && last_captain_count == 126,
+            "a follower chain must fit as a whole in the remaining receiver slots");
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && group_calls == before + 2 && last_captain_count == 1 &&
+            read<std::int16_t>(base + 0x8bfeb0) == 127,
+            "the first captain that did not fit starts the next package");
+
+    const auto captain = recipients.last(1);
+    write(second_addr + 0x90, std::int16_t{128});
+    f.enqueue(captain);
+    f.next_frame();
+    require(f.drain() == DrainResult::discarded && group_calls == before + 2, "cyclic chain discarded");
+    write(first_addr + 0x8e, std::int16_t{42});
+    f.enqueue(captain);
+    f.next_frame();
+    require(f.drain() == DrainResult::discarded && group_calls == before + 2, "unrelated follower discarded");
+    std::array<std::array<std::uint8_t, 0x92>, recipient_count> oversized{};
+    for (int index = 1; index <= recipient_count; ++index) {
+        auto& unit = oversized[index - 1];
+        unit = f.military_unit;
+        f.unit_table[index] = Fixture::address(unit);
+        write(f.unit_table[index] + 0x8e, static_cast<std::int16_t>(index == 1 ? -1 : index - 1));
+        write(f.unit_table[index] + 0x90, static_cast<std::int16_t>(index == recipient_count ? -1 : index + 1));
+    }
+    f.enqueue(recipients.first(1));
+    f.next_frame();
+    require(f.drain() == DrainResult::discarded && group_calls == before + 2, "oversized single chain not truncated");
+    f.unit_table = original_units;
+}
+
+void test_military_preference(Fixture& f) {
+    const auto first_two = std::span{f.recipients}.first(2);
+    f.unit_table[1] = Fixture::address(f.civilian_unit);
+    f.enqueue(first_two);
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && read<std::uint8_t>(base + 0x8ae5fb) == 1 &&
+        read<std::int16_t>(base + 0x8bfeb0) == 2, "W48 excludes civilian");
+    f.unit_table[0] = Fixture::address(f.civilian_unit);
+    f.enqueue(first_two);
+    f.next_frame();
+    require(f.drain() == DrainResult::appended && read<std::uint8_t>(base + 0x8ae5fb) == 2 &&
+        read<std::int16_t>(base + 0x8bfeb0) == 1, "civilian-only stock permits both");
+}
+
+namespace spell = rf::selection_spell_command;
+constexpr int cast_seat = 5;
+constexpr unsigned ignore_flag = 0x8c02f8;
+constexpr unsigned ignore_list = 0xad6570;
+constexpr unsigned kill_entry = 0x314110;
+std::array<std::uintptr_t, 5> group_vtable{};
+std::uintptr_t received_caster;
+int cast_actions;
+
+std::uintptr_t __fastcall construct_group(std::uintptr_t group, void*, int virtual_base) {
+    require(virtual_base == 1 && read<int>(group + 0x0c) == 0, "native temporary group constructor ABI");
+    write(group, Fixture::address(group_vtable));
+    write(group + 4, -1);
+    return group;
+}
+
+void __fastcall kill_in_group(std::uintptr_t group, void*, int index, int owner, int followers, int force) {
+    require(index == 1 && owner == 0 && followers == 0 && force == 0, "native scenario filter ABI");
+    // The audited native Kill visit from captain 1 reaches the sole member, follower 2.
+    write(group + 0x0c, 0);
+}
+
+void __fastcall cast_from_group(std::uintptr_t group, void*, int type, int target, int owner, int x, int y) {
+    require(read<int>(group + 4) == -1 && read<int>(group + 0x0c) == 1 &&
+        read<std::uint8_t>(group + 0x49) == 0 && read<std::uint8_t>(group + 0x4a) == 0 &&
+        read<std::int16_t>(group + 0x8cc) == 2, "native spell sees exactly the named follower");
+    require(type == 0x275 && target == 1 && owner == 0 && x == -23 && y == 200, "native spell target and coordinates ABI");
+    require(read<std::uint8_t>(received_caster + 0xb6) == cast_seat && read<std::int16_t>(received_caster + 0x80) == 47,
+        "authorized seat is stamped without replacing the follower's group link");
+    ++cast_actions;
+}
+
+void test_named_spell_receive(Fixture& f) {
+    namespace receive = rf::selection_spell_receive;
+    install(0x3140c0, construct_group);
+    install(kill_entry, kill_in_group);
+    install(0x2fe1a0, cast_from_group);
+    group_vtable[4] = base + kill_entry;
+    const auto seat_flags = Fixture::address(f.game) + 0x44 + 0x8c * cast_seat + 0x30;
+    write(seat_flags, std::uint16_t{1});
+
+    std::array<std::uint8_t, 0xbc> caster{}, captain{};
+    received_caster = Fixture::address(caster);
+    const auto captain_address = Fixture::address(captain);
+    const auto set_unit = [&](std::uintptr_t unit, std::int16_t slot, std::uint16_t uid) {
+        write(unit, Fixture::address(f.vtable));
+        write(unit + 8, std::uint8_t{1});
+        write(unit + 0x0a, slot);
+        write(unit + 0x30, uid);
+        write(unit + 0xb6, std::uint8_t{7});
+        f.object_table[slot] = unit;
+        f.unit_table[slot] = unit;
+    };
+    set_unit(received_caster, 2, 0xffff);
+    set_unit(captain_address, 1, 0x8000);
+    write(received_caster + 0x80, std::int16_t{47});
+    write(received_caster + 0x8e, std::int16_t{1});
+    write(captain_address + 0x90, std::int16_t{2});
+
+    const auto admit = +[](std::uintptr_t, const spell::NamedCast& cast) noexcept {
+        return cast.spell == 0x275 && cast.target.has_value();
+    };
+    const auto lifetimes = std::make_unique<rf::object_lifetimes::State>();
+    lifetimes->begin_new_world();
+    require(lifetimes->record(0, 2, 0xffff) && lifetimes->record(0, 1, 0x8000), "named cast initial lifetime tracking");
+    spell::NamedCast cast{{2, 0, 0xffff, 1}, spell::ObjectIdentity{1, 0, 0x8000, 1}, 0x275, -23, 200};
+    const auto send = [&](const spell::NamedCast& requested, int seat = cast_seat) {
+        std::array<std::uint8_t, 64> wire{};
+        const auto size = spell::encode(requested, wire);
+        require(size > rf::host_commands::header_size, "named cast encoding");
+        return receive::receive(base, {33, seat}, std::span{wire}.first(size).subspan(rf::host_commands::header_size),
+                                admit, *lifetimes);
+    };
+    auto other_lifetime = cast;
+    ++other_lifetime.caster.generation;
+    require(send(other_lifetime) && read<std::uint8_t>(received_caster + 0xb6) == 7, "wrapped caster UID does not reuse lifetime");
+    other_lifetime = cast;
+    ++other_lifetime.target->generation;
+    require(send(other_lifetime) && send(cast, 6), "retired target and inactive seat are consumed");
+    write(seat_flags + 3, std::uint8_t{1});
+    require(send(cast), "seat belonging to another owner cannot cast");
+    write(seat_flags + 3, std::uint8_t{0});
+    std::array ignored{1};
+    array(base + ignore_list, 1, Fixture::address(ignored));
+    write(base + ignore_flag, 1);
+    require(send(cast) && cast_actions == 0 && read<std::uint8_t>(received_caster + 0xb6) == 7,
+        "ignored captain prevents the follower cast before stamping a seat");
+    write(base + ignore_flag, 0);
+    require(send(cast) && cast_actions == 1 && read<std::uint8_t>(captain_address + 0xb6) == 7,
+        "only the named follower acts when the scenario permits it");
+    require(!receive::receive(base, {33, cast_seat}, {}, admit, *lifetimes), "malformed named cast is rejected by the handler");
+}
+
+void test_object_checkpoint() {
+    const auto peer_a = std::make_unique<rf::object_lifetimes::State>();
+    const auto peer_b = std::make_unique<rf::object_lifetimes::State>();
+    require(!peer_a->record(0, 1, 0xfffe) && peer_a->snapshot_size() == 0,
+            "no lifetime record before world admission");
+    peer_a->begin_new_world();
+    require(!peer_a->record(10, 0, 0) && !peer_a->record(0, 32768, 0) &&
+            peer_a->record(0, 0, 0xffff) && peer_a->record(9, 32767, 0), "checkpoint key boundaries");
+    for (unsigned uid = 0; uid <= 0xffff; ++uid)
+        require(peer_a->record(0, 0, static_cast<std::uint16_t>(uid)), "observe complete native UID cycle");
+    require(peer_a->generation(0, 0, 0xffff) == 65537 && peer_a->generation(0, 0, 0xfffe) == 0,
+            "exact native owner/slot/UID repetition retains a distinct lifetime");
+
+    std::vector<std::uint8_t> snapshot(peer_a->snapshot_size());
+    require(peer_a->write_snapshot(snapshot) == snapshot.size() && peer_b->restore_snapshot(snapshot) &&
+            peer_b->generation(0, 0, 0xffff) == 65537 && peer_b->generation(9, 32767, 0) == 1,
+            "a peer restored from the same checkpoint can resolve both live generation tokens");
+    require(peer_a->record(0, 0, 0) && peer_b->record(0, 0, 0) &&
+            peer_a->generation(0, 0, 0) == 65538 && peer_b->generation(0, 0, 0) == 65538,
+            "subsequent slot reuse agrees after loading");
+
+    auto invalid = snapshot;
+    constexpr std::size_t key_size = sizeof(std::uint32_t);
+    constexpr std::size_t section_header = 8;
+    constexpr std::size_t first_entry_size = 14;
+    std::memcpy(invalid.data() + section_header + first_entry_size, invalid.data() + section_header, key_size);
+    require(!peer_b->restore_snapshot(invalid) &&
+            !peer_b->restore_snapshot(std::span{snapshot}.first(snapshot.size() - 1)) &&
+            peer_b->generation(0, 0, 0) == 65538, "duplicate or truncated data leaves the loaded world unchanged");
+    peer_b->invalidate();
+    require(peer_b->generation(0, 0, 0) == 0 && !peer_b->record(0, 0, 0), "detached checkpoints issue no tokens");
+    peer_b->begin_new_world();
+    require(peer_b->generation(9, 32767, 0) == 0 && peer_b->record(0, 0, 0) && peer_b->generation(0, 0, 0) == 1,
+            "fresh admitted worlds start with an empty ledger");
+}
+
+void test_replay_command_framing() {
+    namespace framing = rf::command_framing;
+    namespace host = rf::host_commands;
+    const auto never_execute = +[](const host::Context&, std::span<const std::uint8_t>) noexcept -> bool {
+        std::abort();
+    };
+    const auto check_shape = +[](std::span<const std::uint8_t> body) noexcept {
+        return spell::decode(body).has_value();
+    };
+    const std::array installed{host::Registration{spell::kind, spell::version, never_execute, check_shape}};
+    const std::array allowed{host::Schema{spell::kind, spell::version}};
+    const spell::NamedCast cast{{5, 0, 0xffff, 1}, std::nullopt, 0x28b, 0, 0};
+    std::array<std::uint8_t, 64> encoded{};
+    const auto size = spell::encode(cast, encoded);
+    require(size > host::header_size, "named caster fixture encoded");
+    const auto command = std::span{encoded}.first(size);
+    using Encoding = framing::Encoding;
+    using Padding = framing::Padding;
+    const framing::PacketFormat plain{Encoding::plaintext, Padding::none, 0};
+
+    const std::array<std::uint8_t, 5> group{0, 1, 0, 3, 0};
+    const std::array<std::uint8_t, 14> spline{0x33, 0, 0, 0, 1, 0};
+    std::array<std::uint8_t, 21> chat{0x44};
+    chat[13] = 1;
+    chat[17] = 'a';
+    std::array<std::uint8_t, 53> rename{0x4b};
+    rename[9] = 'a';
+    std::array<std::uint8_t, 512> oversized{0x4e};
+    require(framing::stock_record_size(group) == group.size() &&
+            framing::stock_record_size(spline) == spline.size() &&
+            framing::stock_record_size(chat) == chat.size() &&
+            framing::stock_record_size(rename) == rename.size() && !framing::stock_record_size(oversized),
+            "variable native lengths and oversized native console record");
+    auto invalid_group = group;
+    invalid_group[1] = 129;
+    chat[19] = 'b';
+    require(!framing::stock_record_size(invalid_group) && !framing::stock_record_size(std::span{spline}.first(13)) &&
+            !framing::stock_record_size(chat), "invalid count, truncated spline or unterminated chat frame");
+    chat[13] = 0xff;
+    chat[14] = 0xff;
+    chat[15] = 0xff;
+    chat[16] = 0xff;
+    require(!framing::stock_record_size(chat), "oversized native chat count cannot wrap record length");
+
+    require(framing::validate_packet(command, plain, installed, allowed) &&
+            !framing::validate_packet(command, plain, installed, {}) &&
+            !framing::validate_packet(command, plain, {}, allowed), "replay declaration and installed decoder both required");
+    const std::array without_validator{host::Registration{spell::kind, spell::version, never_execute}};
+    require(!framing::validate_packet(command, plain, without_validator, allowed), "opaque replay body cannot be approved by executing it");
+    auto invalid_command = encoded;
+    invalid_command[host::header_size + 2] = 99;
+    require(!framing::validate_packet(std::span{invalid_command}.first(size), plain, installed, allowed),
+            "valid host envelope with a malformed caster body");
+
+    std::vector<std::uint8_t> vanilla_packet{0x0c, host::opcode};
+    vanilla_packet.insert(vanilla_packet.end(), command.begin(), command.end());
+    vanilla_packet.insert(vanilla_packet.end(), {0x0c, host::opcode});
+    require(framing::validate_packet(vanilla_packet, {Encoding::plaintext, Padding::vanilla, 0}, installed, allowed) &&
+            !framing::validate_packet(vanilla_packet, {Encoding::plaintext, Padding::mixed_multiply_high, 0}, installed, allowed),
+            "stock seed zero requires its original first and third padding byte");
+    vanilla_packet.erase(vanilla_packet.begin() + 1);
+    require(framing::validate_packet(vanilla_packet, {Encoding::plaintext, Padding::mixed_multiply_high, 0}, installed, allowed),
+            "mixed RNG mapping consumes a different proven padding sequence");
+    vanilla_packet.pop_back();
+    require(!framing::validate_packet(vanilla_packet, {Encoding::plaintext, Padding::mixed_multiply_high, 0}, installed, allowed),
+            "missing native padding after final replay command");
+
+    constexpr std::uint32_t network_seed = 0x00010200;
+    std::vector<std::uint8_t> network(command.begin(), command.end());
+    network.insert(network.end(), {host::opcode, 0x0c});
+    for (std::size_t i = 0; i + 1 < network.size(); i += 2) {
+        network[i] ^= 0x02;
+        network[i + 1] ^= 0x01;
+    }
+    require(network.size() % 2 == 1 && network.back() == 0x0c &&
+            framing::validate_packet(network, {Encoding::network_words, Padding::mixed_multiply_high, network_seed}, installed, allowed) &&
+            !framing::validate_packet(network, {Encoding::plaintext, Padding::mixed_multiply_high, network_seed}, installed, allowed),
+            "network replay framing uses protected complete words and preserves the odd byte");
+    const std::array<std::uint8_t, 4> drop{0x50, 1, 2, 0xff};
+    require(framing::validate_packet(drop, {Encoding::network_recording, Padding::mixed_multiply_high, network_seed}, {}, {}) &&
+            !framing::validate_packet(drop, {Encoding::network_words, Padding::mixed_multiply_high, network_seed}, {}, {}),
+            "recorded drop uses the native unencoded short record exception");
+}
+}
+
+int main() {
+    Fixture fixture;
+    test_append_and_batches(fixture);
+    test_world_and_object_identity(fixture);
+    test_rollback(fixture);
+    test_military_preference(fixture);
+    test_typed_capture_and_capacity(fixture);
+    test_command_targets(fixture);
+    test_repeat_and_target_policies(fixture);
+    test_receiver_capacity(fixture);
+    test_build_once(fixture);
+    test_independent_spell(fixture);
+    test_named_spell_payload();
+    test_named_spell_receive(fixture);
+    test_object_checkpoint();
+    test_replay_command_framing();
+    std::puts("PASS selection orders, receiver capacity, build placement and per-unit spells");
+}
+

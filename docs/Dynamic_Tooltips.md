@@ -21,12 +21,12 @@ RONModBase bereitet die Vorlagen beim Laden der Vanilla-Sprachdateien vor. Eine 
 
 ## Werte aus einem XML-Mod
 
-Lege `Data/tooltip_values.xml` in den ausgewählten Spiele-Mod. Jede Bindung benennt den genauen Hilfeschlüssel und eine Position von 7 bis 9. Der Wert kann aus einer unterstützten, bereits geladenen Spielregel stammen oder direkt angegeben werden. Die Bindung gilt für den Text, den RoN für diesen Schlüssel geladen hat. Ein Textpatch kann zum Beispiel die Vanilla-Hilfe erweitern, ein vollständiger Modtext kann dieselbe Bindung verwenden.
+Lege `Data/tooltip_values.xml` in den ausgewählten Spiele-Mod. Jede Bindung benennt den genauen Hilfeschlüssel, den Werttyp und eine freie Position von 0 bis 9. Der Wert kann aus einer unterstützten, bereits geladenen Spielregel stammen oder direkt angegeben werden. Die Bindung gilt für den Text, den RoN für diesen Schlüssel geladen hat. Ein Textpatch kann zum Beispiel die Vanilla-Hilfe erweitern, ein vollständiger Modtext kann dieselbe Bindung verwenden.
 
 ```xml
 <TOOLTIP_VALUES>
   <TOOLTIP key="BUILDINGS/METROPOLIS">
-    <NUMBER index="7" rule="METRO_BUILDINGS"/>
+    <NUMBER index="3" rule="CITY_GATHER" entry="5"/>
     <NUMBER index="8" rule="CITY_GATHER" entry="2"/>
     <STRING index="7">Grundeinkommen</STRING>
   </TOOLTIP>
@@ -34,23 +34,28 @@ Lege `Data/tooltip_values.xml` in den ausgewählten Spiele-Mod. Jede Bindung ben
     <NUMBER index="7" rule="THECEO_UNIT_RANGE"/>
     <NUMBER index="8" rule="THECEO_UNIT_LOS"/>
   </TOOLTIP>
+  <TOOLTIP key="TRIBES/TRIBE20">
+    <NUMBER index="9" rule="AMERICANS_BARRACKS_GATHER"/>
+    <STRING index="9" if-rule="AMERICANS_FREE_SCIENCE">
+      <TEXT lang="en">Start with free Science research.</TEXT>
+      <TEXT lang="de">Sie beginnen mit einer kostenlosen Wissenschaftsforschung.</TEXT>
+    </STRING>
+  </TOOLTIP>
 </TOOLTIP_VALUES>
 ```
 
 Der Text kann zum Beispiel `$STRING7: +$NUMBER8 Reichtum.` oder `+$NUMBER7 Reichweite und +$NUMBER8 Sichtweite.` enthalten. Zahlen lassen sich auch direkt als `<NUMBER index="7" value="-15"/>` angeben. `NUMBER7` und `STRING7` sind unterschiedliche Positionen. Prozentzeichen, Einheiten und Satzbau kommen aus der Vorlage. Regeln werden während der Anzeige aus den wirksamen Spielwerten gelesen.
 
-- Unterstützte Schlüssel sind der Bau- und Wunderpfad `BUILDINGS/…` sowie `UNITS/THECEO`, `UNITS/THESENATOR` und `UNITS/THEMONARCH`. Für andere Teilansichten gelten deren eigene native Anzeigepfade. Das Beispiel zur Weltstadt bindet den Wert an den **Haupttooltip** der Weltstadt.
-- Skalare Regelquellen sind `CITY_BUILDINGS`, `METRO_BUILDINGS`, `THECEO_UNIT_RANGE`, `THECEO_UNIT_LOS`, `THESENATOR_BUILD_ARMOR`, `THEMONARCH_CAV_ARMOR`, `AMERICANS_BARRACKS_GATHER` und `INCA_WEALTH_PER_MINER`. `CITY_GATHER` benötigt `entry="0"` bis `entry="5"` für Nahrung, Holz, Reichtum, Wissen, Metall und Öl. Das sind die Grundwerte vor kontextabhängigen Zuschlägen.
+- Allgemeine Bau- und Wunderschlüssel `BUILDINGS/…` geben wie bisher die Positionen 7–9 frei. Bei Dorf, Stadt und Metropole sind im Haupttooltip Zahlen ab Position 3 und alle Stringplätze frei. Die angehängten Ausbauhinweise `BUILDINGS/CITYBUILD` und `BUILDINGS/METROPOLISBUILD` haben alle zehn Positionen je Typ.
+- Im Haupttooltip zu `UNITS/…` sind die Zahlpositionen 2–9 und alle Stringpositionen frei. Vanilla kann dort die Zahlpositionen 0 und 1 für Generalswerte verwenden. `TRIBES/TRIBE0` bis `TRIBES/TRIBE23` und ihre CTW-Varianten reservieren je Nation die belegten Plätze. Bei den Amerikanern ist beispielsweise `$NUMBER9` frei.
+- Ein Mod kann einen eigenen Schlüssel unter `MODS/…` mit bis zu zehn Werten je Typ belegen. Seine Oberfläche muss den Schlüssel über den nativen Szene-Hilfelader mit einer leeren Liste und ausgeschaltetem Parse-Flag laden. Der Schlüssel in der Bindungsdatei allein erzeugt keinen Menüpunkt oder Tooltip-Aufruf. Bei anderen nativen Anzeigepfaden hängt die Unterstützung von einem eigenen Adapter ab.
+- `CITY_GATHER` benötigt `entry="0"` bis `entry="5"` für Nahrung, Holz, Reichtum, Wissen, Metall und Öl. Das sind die Grundwerte vor kontextabhängigen Zuschlägen. Weitere Wertquellen stehen im [Regelkatalog](../src/mods/tooltip_rule_values.cpp). Ein `STRING` mit `if-rule` zeigt den lokalisierten Klartext bei einem geladenen Regelwert ungleich null und sonst einen leeren String. Englisch ist die erforderliche Rückfallvariante. Für eine optionale Aussage kann der String am Ende eines vorhandenen Satzes stehen.
 - RONModBase liest die Datei beim Aufbau der Spielhilfe neu. Eine vorhandene Sprachvariante wie `tooltip_values.xml.7` liefert die vollständige Belegung für diese Sprache. Andernfalls gilt `tooltip_values.xml`. Jede Position darf pro Hilfeschlüssel und Art einmal vorkommen. Eine ungültige Datei wird protokolliert und RoN zeigt die Hilfe über den normalen Pfad an.
 - Ein registrierter C++-Anbieter hat für genau seine Position Vorrang. Die Anzeige selbst darf lokal variieren. Die Inhaltsprüfung erfasst weiterhin Dateien, die Teil eines abgleichpflichtigen Gameplay-Pakets sind.
 
-## Weitere native Anzeigepfade
-
-Die separaten Bauhinweise für den Stadtausbau und Nationstexte wie das amerikanische Kaserneneinkommen verwenden eigene native Aufrufe. Bei Nationen belegt RoN je nach Nation auch die hohen Positionen. Diese Pfade benötigen eine eigene Zuordnung der freien Slots, bevor sie XML-Bindungen unterstützen können. Änderungen an Voraussetzungen oder Fähigkeiten können zusätzlich unterschiedliche Textzeilen erfordern.
-
 ## Werte aus einem nativen Mod
 
-Registriere während `prepare` für einen genauen Schlüssel wie `BUILDINGS/PYRAMIDS` jeweils eine Zahl oder einen String. Die Schnittstelle [tooltip_values.h](../include/RoNFixes/tooltip_values.h) wird aus der geladenen `RONModBase.dll` aufgelöst. Die Schnittstelle verwendet dieselben Positionen 7 bis 9. Bau- und Wunderwerte werden verarbeitet, wenn RoN den Text parst. Die drei oben genannten Einheiten können ihre Werte auch im Haupttooltip beziehen.
+Registriere während `prepare` für einen genauen Schlüssel wie `BUILDINGS/PYRAMIDS` jeweils eine Zahl oder einen String. Die Schnittstelle [tooltip_values.h](../include/RoNFixes/tooltip_values.h) wird aus der geladenen `RONModBase.dll` aufgelöst. Die Schnittstelle nutzt dieselben Schlüssel und Platzregeln wie XML. Ein von Vanilla belegter Platz liefert `INVALID_ARGUMENT`, auch mit `force=1`.
 
 Die Eingabe `force` ist beim ersten Aufruf normalerweise `0`. Bei `CONFLICT` enthält das Ergebnis die ID des aktuellen Anbieters. Der Mod kann die eigene Registrierung überspringen, eine andere Position samt eigener Vorlage wählen oder ausdrücklich mit `force=1` erneut aufrufen. Bei `REPLACED` erhält er die verdrängte Plugin-ID. Eine Übernahme betrifft genau das Tupel aus Hilfeschlüssel, Positionsart und Index. Andere Zahlen und Strings desselben Tooltips bleiben registriert. Die Plugin-Priorität bestimmt die Reihenfolge der Vorbereitung. Die letzte erfolgreiche erzwungene Registrierung gewinnt.
 
