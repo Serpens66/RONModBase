@@ -1817,7 +1817,7 @@ __declspec(naked) std::uint32_t invoke_record_compression(std::uintptr_t, void*,
     }
 }
 
-void invoke_record_package(std::uintptr_t site, void* receiver, void* argument);
+std::uint32_t invoke_record_package(std::uintptr_t site, void* receiver, void* argument);
 
 std::span<const std::uint8_t> fixture_written_header;
 unsigned fixture_walk_tags{}, fixture_walk_data{};
@@ -1856,7 +1856,7 @@ void __fastcall count_native_package(void* record, void*, void* packet) noexcept
     recorded_native_package = reinterpret_cast<std::uintptr_t>(packet);
 }
 
-__declspec(naked) void invoke_record_package(std::uintptr_t, void*, void*) {
+__declspec(naked) std::uint32_t invoke_record_package(std::uintptr_t, void*, void*) {
     __asm {
         mov eax, [esp + 4]
         mov ecx, [esp + 8]
@@ -2328,17 +2328,13 @@ struct FixtureString {
     std::wstring_view view() const { return {text + offset, length}; }
 };
 
-std::wstring fixture_filter;
-unsigned filter_appends;
-FixtureString* __fastcall assign_filter_probe(FixtureString* target, void*, const FixtureString* value) {
-    *target = *value;
-    return target;
+bool __fastcall native_compare_extension(const FixtureString* extension, void*, const FixtureString* filter) {
+    return extension->view() == filter->view();
 }
-FixtureString* __fastcall append_filter_probe(FixtureString* target, void*, const FixtureString* value) {
-    fixture_filter = std::wstring(target->view()) + std::wstring(value->view());
-    *target = FixtureString(fixture_filter);
-    ++filter_appends;
-    return target;
+
+bool match_list_extension(const FixtureString& extension, const FixtureString& filter) {
+    return static_cast<std::uint8_t>(invoke_record_package(base + 0x43c7df,
+        const_cast<FixtureString*>(&extension), const_cast<FixtureString*>(&filter))) != 0;
 }
 int __fastcall native_check_ext_probe(FixtureString*, void*, const FixtureString*, int) {
     return 17;
@@ -2355,9 +2351,11 @@ FixtureString* __fastcall native_remove_ext_probe(FixtureString* name, void*) {
 FixtureString* __fastcall chooser_probe(void*, void*, FixtureString* result, const FixtureString*,
                                        const FixtureString*, const FixtureString* extensions, int first, int second) {
     require(extensions->view() == L"rcx" && first == 1 && second == 1, "The replay chooser changed its native entry arguments");
-    FixtureString filter(L"");
-    invoke_record_package(base + 0x43d132, &filter, const_cast<FixtureString*>(extensions));
-    require(filter.view() == L"rcx ronreplay", "The chooser did not accept both replay extensions");
+    const FixtureString archive_extension(L"RONREPLAY");
+    const FixtureString other_extension(L"txt");
+    require(match_list_extension(archive_extension, *extensions) && match_list_extension(*extensions, *extensions) &&
+            !match_list_extension(other_extension, *extensions),
+            "The replay list must admit archive and stock extensions with the stock filter intact");
 
     FixtureString archive_name(L"Same.RONREPLAY");
     FixtureString stock_name(L"Same.rcx");
@@ -2365,14 +2363,14 @@ FixtureString* __fastcall chooser_probe(void*, void*, FixtureString* result, con
     invoke_two_args(base + 0x43c8af, &stock_name, reinterpret_cast<void*>(4), -1);
     require(archive_name.view() == L"Same.RONREPLAY" && stock_name.view() == L"Same",
             "The chooser did not distinguish an archive from a stock replay with the same stem");
-    require(invoke_two_args(base + 0x43e4ba, &archive_name, &filter, 1) == 1 &&
-            invoke_two_args(base + 0x43e4ba, &stock_name, &filter, 1) == 17,
+    require(invoke_two_args(base + 0x43e4ba, &archive_name, extensions, 1) == 1 &&
+            invoke_two_args(base + 0x43e4ba, &stock_name, extensions, 1) == 17,
             "The native three-letter extension check received an archive");
     using Remove = void* (__thiscall *)(void*);
     reinterpret_cast<Remove>(base + 0x43e363)(&archive_name);
     require(archive_name.view() == L"Same.RONREPLAY", "The archive label was shortened before lookup");
     *result = archive_name;
-    require(invoke_two_args(base + 0x43e4ba, result, &filter, 1) == 1 &&
+    require(invoke_two_args(base + 0x43e4ba, result, extensions, 1) == 1 &&
             result->view() == L"Same.RONREPLAY", "The selected archive path was rewritten at acceptance");
     return result;
 }
@@ -2381,19 +2379,16 @@ void verify_replay_chooser(std::uint8_t* image, std::size_t image_size) {
     const auto finish = reinterpret_cast<std::uintptr_t>(return_from_probe);
     auto probes = std::array{
         jump_probe(0x5de00, {0x55, 0x8b, 0xec, 0x6a, 0xff}, reinterpret_cast<std::uintptr_t>(chooser_probe)),
-        jump_probe(0x61eeb0, {0x55, 0x8b, 0xec, 0x56, 0x57}, reinterpret_cast<std::uintptr_t>(assign_filter_probe)),
-        jump_probe(0x61d440, {0x55, 0x8b, 0xec, 0x56, 0x57}, reinterpret_cast<std::uintptr_t>(append_filter_probe)),
+        jump_probe(0x61f140, {0x55, 0x8b, 0xec, 0x8b, 0x55, 0x08}, reinterpret_cast<std::uintptr_t>(native_compare_extension)),
         jump_probe(0x616120, {0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf8}, reinterpret_cast<std::uintptr_t>(native_label_probe)),
         jump_probe(0x61bce0, {0x55, 0x8b, 0xec, 0x6a, 0xff}, reinterpret_cast<std::uintptr_t>(native_check_ext_probe)),
         jump_probe(0x61ce50, {0x56, 0x51, 0x6a, 0x01, 0x6a, 0x2e}, reinterpret_cast<std::uintptr_t>(native_remove_ext_probe)),
         jump_probe(0x55296a, {0xc7, 0x45, 0xfc, 0, 0, 0, 0}, finish),
-        jump_probe(0x43d137, {0xa1, 0, 0, 0, 0}, finish),
+        jump_probe(0x43c7e4, {0x8a, 0xd8, 0xc6, 0x45, 0xfc, 0x03}, finish),
         jump_probe(0x43c8b4, {0x8b, 0x5d, 0xc0, 0x8b, 0x4d, 0xb8}, finish),
         jump_probe(0x43e368, {0x6a, 0x20, 0x8d, 0x4d, 0xe0}, finish),
         jump_probe(0x43e4bf, {0x8b, 0xcf, 0xe8, 0xfa, 0x6d, 0x21, 0}, finish),
     };
-    // The filter assignment's native continuation loads a relocated pointer.
-    std::memcpy(probes[7].expected.data() + 1, image + 0x43d138, sizeof(std::uintptr_t));
     rf::HookManager manager(image, image_size);
     manager.install("replay chooser probes", probes);
     manager.install_additional("replay chooser", rf::replay_selection::plans(base));
@@ -2405,10 +2400,9 @@ void verify_replay_chooser(std::uint8_t* image, std::size_t image_size) {
     require(invoke_chooser(base + 0x552965, nullptr, &result, &title, &directory, &stock, 1, 1) == &result &&
             result.view() == L"Same.RONREPLAY", "The native replay chooser did not return the archive path");
 
-    FixtureString ordinary_filter(L"");
-    invoke_record_package(base + 0x43d132, &ordinary_filter, const_cast<FixtureString*>(&stock));
-    require(filter_appends == 1 && ordinary_filter.view() == L"rcx" &&
-            invoke_two_args(base + 0x43e4ba, &result, &ordinary_filter, 1) == 17,
+    const FixtureString archive_extension(L"ronreplay");
+    require(!match_list_extension(archive_extension, stock) && match_list_extension(stock, stock) &&
+            invoke_two_args(base + 0x43e4ba, &result, &stock, 1) == 17,
             "The replay chooser scope affected an unrelated native file dialog");
     require(manager.remove("replay chooser") && manager.remove("replay chooser probes"), "Replay chooser rollback failed");
 }

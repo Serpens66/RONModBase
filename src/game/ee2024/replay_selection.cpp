@@ -11,8 +11,7 @@ namespace {
 
 constexpr char feature[] = "replay_archive";
 constexpr unsigned load_rva = 0x5de00;
-constexpr unsigned assign_rva = 0x61eeb0;
-constexpr unsigned append_rva = 0x61d440;
+constexpr unsigned compare_rva = 0x61f140;
 constexpr unsigned check_ext_rva = 0x61bce0;
 constexpr unsigned remove_ext_rva = 0x61ce50;
 constexpr unsigned reinit_rva = 0x616120;
@@ -33,14 +32,23 @@ static_assert(sizeof(NativeString) == 20);
 std::uintptr_t image;
 thread_local bool replay_dialog;
 
-bool archive_name(const NativeString& name) noexcept {
-    if (!name.data || name.length < archive_suffix.size()) return false;
+std::wstring_view string_view(const NativeString& name) noexcept {
+    if (!name.data || !name.length) return {};
     const auto text = name.flags & 1 ? reinterpret_cast<const wchar_t*>(name.data)
                                      : *reinterpret_cast<const wchar_t* const*>(name.data);
-    if (!text) return false;
-    const auto length = static_cast<int>(archive_suffix.size());
-    const auto suffix = text + name.offset + name.length - length;
-    return CompareStringOrdinal(suffix, length, archive_suffix.data(), length, TRUE) == CSTR_EQUAL;
+    return text ? std::wstring_view(text + name.offset, name.length) : std::wstring_view{};
+}
+
+bool equals_ignore_case(std::wstring_view value, std::wstring_view expected) noexcept {
+    if (value.size() != expected.size()) return false;
+    const auto length = static_cast<int>(expected.size());
+    return CompareStringOrdinal(value.data(), length, expected.data(), length, TRUE) == CSTR_EQUAL;
+}
+
+bool archive_name(const NativeString& name) noexcept {
+    const auto value = string_view(name);
+    return value.size() >= archive_suffix.size() &&
+        equals_ignore_case(value.substr(value.size() - archive_suffix.size()), archive_suffix);
 }
 
 struct ReplayDialog {
@@ -50,24 +58,18 @@ struct ReplayDialog {
 
 NativeString* __fastcall choose(void* dialog, void*, NativeString* result, const NativeString* title,
                                 const NativeString* directory, const NativeString* extensions, int first, int second) {
-    // Preserve the original extension argument. LoadWin uses it to select its
-    // localized help page before it copies the extension filter into the dialog.
+    // LoadWin uses its original extension argument to select localized help.
     const ReplayDialog scope;
     using Native = NativeString* (__thiscall *)(void*, NativeString*, const NativeString*, const NativeString*,
                                                const NativeString*, int, int);
     return reinterpret_cast<Native>(image + load_rva)(dialog, result, title, directory, extensions, first, second);
 }
 
-NativeString* __fastcall assign_filter(NativeString* target, void*, const NativeString* original) noexcept {
-    using Native = NativeString* (__thiscall *)(NativeString*, const NativeString*);
-    const auto result = reinterpret_cast<Native>(image + assign_rva)(target, original);
-    if (replay_dialog && target->length && target->length == original->length) {
-        static constexpr wchar_t extension[] = L" ronreplay";
-        constexpr auto length = static_cast<std::uint16_t>(std::size(extension) - 1);
-        const NativeString extra{reinterpret_cast<std::uintptr_t>(extension), length, 0, length, 1, target->module, 0, 0};
-        reinterpret_cast<Native>(image + append_rva)(target, &extra);
-    }
-    return result;
+bool __fastcall match_list_extension(const NativeString* extension, void*, const NativeString* filter) noexcept {
+    // The native replay filter is one token. Its delimiter is empty in EE 2024.
+    if (replay_dialog && equals_ignore_case(string_view(*extension), archive_suffix.substr(1))) return true;
+    using Native = bool (__thiscall *)(const NativeString*, const NativeString*);
+    return reinterpret_cast<Native>(image + compare_rva)(extension, filter);
 }
 
 int __fastcall keep_archive_label(NativeString* name, void*, int length, int mode) noexcept {
@@ -99,7 +101,7 @@ std::vector<HookRequest> plans(std::uintptr_t base) {
     image = base;
     std::vector<HookRequest> result{
         replace_call("scope native replay chooser", 0x552965, load_rva, reinterpret_cast<std::uintptr_t>(choose)),
-        replace_call("extend replay chooser filter", 0x43d132, assign_rva, reinterpret_cast<std::uintptr_t>(assign_filter)),
+        replace_call("list replay archive extension", 0x43c7df, compare_rva, reinterpret_cast<std::uintptr_t>(match_list_extension)),
         replace_call("distinguish archive and stock replay labels", 0x43c8af, reinit_rva,
                      reinterpret_cast<std::uintptr_t>(keep_archive_label)),
     };
