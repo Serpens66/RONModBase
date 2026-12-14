@@ -1,8 +1,10 @@
 #include "manager_ui.hpp"
 
+#include "core/features.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <algorithm>
 #include <fstream>
+#include <cwctype>
 #include <set>
 #include <sstream>
 #include <tuple>
@@ -37,6 +39,33 @@ void add_problem(Row& row, std::wstring_view message) {
     if (!row.problem.empty()) row.problem += L"\r\n";
     row.problem += message;
 }
+fs::path feature_preferences(const Model& model) {
+    auto profile = fs::absolute(model.profile.empty() ? model.installation / L"RONModBase.ini" :
+                                model.profile).lexically_normal().wstring();
+    CharLowerBuffW(profile.data(), static_cast<DWORD>(profile.size()));
+    const auto path = utf8(profile);
+    return model.state / (L"Features-" + wide(sha256({
+        reinterpret_cast<const std::uint8_t*>(path.data()), path.size()})) + L".ini");
+}
+
+void atomic_preferences(const fs::path& path, const std::string& bytes) {
+    fs::create_directories(path.parent_path());
+    const auto temp = path.parent_path() / (L"Launcher-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        out << bytes;
+        out.close();
+        if (!out) {
+            DeleteFileW(temp.c_str());
+            throw std::runtime_error("Cannot write launcher preferences");
+        }
+    }
+    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        throw std::runtime_error("Cannot replace launcher preferences");
+    }
+}
+
 }
 
 std::wstring wide(std::string_view text) {
@@ -50,6 +79,29 @@ std::wstring wide(std::string_view text) {
 
 const wchar_t* Model::t(const wchar_t* english, const wchar_t* deutsch) const {
     return german ? deutsch : english;
+}
+
+std::wstring capability_name(const Model& model, std::string_view capability) {
+    if (capability == "integer_random_mapping") return model.t(L"Random number rules", L"Zufallsregeln");
+    return wide(capability);
+}
+
+std::wstring mode_name(std::string_view mode) {
+    if (mode == "cbp_alpha11") return L"CBP Alpha 11";
+    if (mode == "mixed_multiply_high") return L"New Worlds Mixed";
+    return wide(mode);
+}
+
+std::wstring feature_name(const Model& model, std::string_view feature) {
+    if (feature == "roncbpexe_random_mapping") return L"CBP Alpha 11";
+    if (feature == "new_worlds_integer_random_mapping") return L"New Worlds Mixed";
+    if (feature == "new_worlds_whole_world") return model.t(L"New Worlds world generator", L"New-Worlds-Weltgenerator");
+    if (feature.starts_with("roncbpexe_")) feature.remove_prefix(std::string_view("roncbpexe_").size());
+    if (feature.starts_with("new_worlds_")) feature.remove_prefix(std::string_view("new_worlds_").size());
+    auto name = wide(feature);
+    std::replace(name.begin(), name.end(), L'_', L' ');
+    if (!name.empty()) name.front() = static_cast<wchar_t>(towupper(name.front()));
+    return name;
 }
 
 bool Row::can_enable() const {
@@ -109,23 +161,86 @@ void Model::save() const {
     content << "[launcher]\r\nquick_start=" << (quick ? "true" : "false") << "\r\n\r\n[enabled]\r\n";
     for (const auto& [id, choice] : choices)
         content << id << '=' << choice.source << ',' << choice.digest << "\r\n";
-    const auto bytes = content.str();
-    fs::create_directories(state);
-    const auto path = state / L"Launcher.ini";
-    const auto temp = state / (L"Launcher-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
-    {
-        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
-        out << bytes;
-        out.close();
-        if (!out) {
-            DeleteFileW(temp.c_str());
-            throw std::runtime_error("Cannot write Launcher.ini");
-        }
+    atomic_preferences(state / L"Launcher.ini", content.str());
+}
+
+void Model::read_feature_preferences() {
+    const auto path = feature_preferences(*this);
+    std::error_code error;
+    if (fs::file_size(path, error) > 1024 * 1024 || error) return;
+    std::ifstream input(path);
+    std::string line;
+    if (!std::getline(input, line) || (line != "format=1" && line != "format=1\r")) return;
+    decltype(feature_overrides) overrides;
+    decltype(mode_choices) choices_by_mode;
+    while (std::getline(input, line)) {
+        if (line.ends_with('\r')) line.pop_back();
+        std::istringstream fields(line);
+        std::string type, first, second, feature, value, extra;
+        if (!(fields >> type >> first >> second)) return;
+        if (type == "mode") {
+            if ((fields >> extra) || !valid_feature_id(first) || !valid_feature_id(second) ||
+                !choices_by_mode.emplace(first, second).second) return;
+        } else if (type == "feature") {
+            if (!(fields >> feature >> value) || (fields >> extra) || first.size() > 80 ||
+                !additive_mods::valid_mod_id(first) || !valid_source(second) || !valid_feature_id(feature) ||
+                (value != "true" && value != "false") ||
+                !overrides[{first, second}].emplace(feature, value == "true").second) return;
+        } else return;
     }
-    if (!MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temp.c_str());
-        throw std::runtime_error("Cannot replace Launcher.ini");
+    if (!input.eof()) return;
+    feature_overrides.swap(overrides);
+    mode_choices.swap(choices_by_mode);
+}
+
+void Model::save_feature_preferences() const {
+    std::ostringstream content;
+    content << "format=1\r\n";
+    for (const auto& [key, values] : feature_overrides)
+        for (const auto& [id, value] : values)
+            content << "feature " << key.first << ' ' << key.second << ' ' << id << ' ' <<
+                (value ? "true" : "false") << "\r\n";
+    for (const auto& [capability, mode] : mode_choices)
+        content << "mode " << capability << ' ' << mode << "\r\n";
+    atomic_preferences(feature_preferences(*this), content.str());
+}
+
+void Model::edit_features(const Row& row, const FeatureOverrides& changes, bool reset) {
+    if (!reset && changes.empty()) return;
+    auto previous = feature_overrides;
+    const auto key = std::pair(row.package.id, row.source);
+    if (reset) feature_overrides.erase(key);
+    for (const auto& [id, value] : changes)
+        if (row.package.fixes.contains(id)) feature_overrides[key].insert_or_assign(id, value);
+    try { save_feature_preferences(); }
+    catch (...) {
+        feature_overrides.swap(previous);
+        throw;
     }
+    validate();
+}
+
+void Model::choose_mode(std::string_view capability, std::string_view mode) {
+    const auto active = modes.find(capability);
+    if (active == modes.end() || !active->second.providers.contains(mode)) return;
+    auto previous = mode_choices;
+    mode_choices.insert_or_assign(std::string(capability), std::string(mode));
+    try { save_feature_preferences(); }
+    catch (...) {
+        mode_choices.swap(previous);
+        throw;
+    }
+    validate();
+}
+
+FeatureOverrides Model::launch_overrides(const Row& row) const {
+    FeatureOverrides result;
+    const auto user = feature_overrides.find({row.package.id, row.source});
+    for (const auto& [id, feature] : row.features)
+        if (feature.effective != feature.inherited ||
+            (user != feature_overrides.end() && user->second.contains(id)))
+            result.emplace(id, feature.effective);
+    return result;
 }
 
 void Model::scan() {
@@ -193,8 +308,21 @@ void Model::scan() {
 void Model::validate() {
     std::map<std::string_view, Row*> selected;
     std::map<std::string_view, Row*> plugins, options;
+    modes.clear();
     for (auto& row : rows) {
         row.problem = row.note;
+        row.features.clear();
+        const auto user = feature_overrides.find({row.package.id, row.source});
+        for (const auto& [id, value] : row.package.fixes) {
+            const auto profile_entry = config.fixes.find(id);
+            const auto inherited = profile_entry != config.fixes.end() ? profile_entry->second : value;
+            auto requested = inherited;
+            if (user != feature_overrides.end()) {
+                const auto preference = user->second.find(id);
+                if (preference != user->second.end()) requested = preference->second;
+            }
+            row.features.emplace(id, FeaturePreview{inherited, requested, requested, {}});
+        }
         const auto choice = choices.find(row.package.id);
         row.selected = choice != choices.end() && choice->second.source == row.source;
         if (row.package.id.empty()) continue;
@@ -240,6 +368,48 @@ void Model::validate() {
                 add_problem(*row, t(L"Incompatible with ", L"Inkompatibel mit ") + other->second->name);
                 add_problem(*other->second, t(L"Incompatible with ", L"Inkompatibel mit ") + row->name);
             }
+        }
+    }
+    for (const auto& [id, row] : selected) {
+        if (!row->can_enable()) continue;
+        for (const auto& [feature, claim] : row->package.claims)
+            if (row->features.at(feature).requested) {
+                auto& providers = modes[claim.capability].providers[claim.mode];
+                if (std::ranges::find(providers, row->name) == providers.end()) providers.push_back(row->name);
+            }
+    }
+    for (auto& [capability, mode] : modes) {
+        const auto choice = mode_choices.find(capability);
+        if (mode.providers.size() == 1) mode.selected = mode.providers.begin()->first;
+        else if (choice != mode_choices.end() && mode.providers.contains(choice->second))
+            mode.selected = choice->second;
+    }
+    for (const auto& [id, row] : selected) {
+        if (!row->can_enable()) continue;
+        for (const auto& [feature, claim] : row->package.claims) {
+            auto& status = row->features.at(feature);
+            if (!status.requested) continue;
+            const auto& choice = modes.at(claim.capability).selected;
+            if (choice == claim.mode) continue;
+            status.effective = false;
+            if (choice.empty()) {
+                status.reason = t(L"Conflicting modes for ", L"Unvereinbare Modi für ") +
+                    capability_name(*this, claim.capability) +
+                    t(L". Choose a mode before playing.", L". Wähle vor dem Spielen einen Modus.");
+                add_problem(*row, status.reason);
+            } else {
+                status.reason = t(L"Suspended. Selected mode is ", L"Ausgesetzt. Gewählter Modus ist ") +
+                    mode_name(choice) + L".";
+            }
+        }
+        for (const auto& [feature, requirement] : row->package.prerequisites) {
+            auto& status = row->features.at(feature);
+            if (!status.requested) continue;
+            const auto mode = modes.find(requirement.capability);
+            if (mode != modes.end() && mode->second.selected == requirement.mode) continue;
+            status.effective = false;
+            status.reason = t(L"Suspended. Requires ", L"Ausgesetzt. Benötigt ") +
+                mode_name(requirement.mode) + L".";
         }
     }
 }
@@ -288,7 +458,7 @@ void Model::stage(WorkshopSession& session) const {
     std::ranges::sort(selected, {}, [](const Row* row) { return row->package.id; });
     for (const auto* row : selected) {
         log.write("MOD_MANAGER selected " + row->package.id + " " + row->package.version + " " + row->source);
-        session.add(row->package, approval_state(*this, *row));
+        session.add(row->package, approval_state(*this, *row), launch_overrides(*row));
     }
     session.publish();
 }
@@ -297,7 +467,7 @@ void Model::stage(WorkshopSession& session) const {
 
 namespace rf {
 bool manage_mods(const std::filesystem::path& installation, const std::filesystem::path& game,
-                 const std::filesystem::path& log_path, const Config& config, Log& log,
+                 const std::filesystem::path& log_path, const std::filesystem::path& profile, const Config& config, Log& log,
                  bool no_workshop, std::wstring_view failure, Handle& guard, WorkshopSession& session) {
     const auto state = manager::install_state(installation);
     if (!guard) {
@@ -314,7 +484,9 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
     const bool german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
     manager::Model model{installation, game, log_path, state, config, log, no_workshop, german};
     model.message = failure;
+    model.profile = profile;
     model.read();
+    model.read_feature_preferences();
     model.scan();
     auto action = manager::Action::manage;
     if (failure.empty() && model.quick && model.ready()) action = manager::show_countdown(model);

@@ -5,6 +5,7 @@
 #include "mod_settings_widget.hpp"
 #include "native_settings_ui.hpp"
 #include "game_language.hpp"
+#include "core/config.hpp"
 #include "core/dialog_ui.hpp"
 #include "core/platform.hpp"
 #include "fixes/additive_mods/rules.hpp"
@@ -34,6 +35,9 @@ struct Editor {
     int height{}, scroll{};
     std::vector<Item> items;
     std::vector<HWND> fields;
+    std::wstring_view title;
+    std::span<const StartupSwitch> switches;
+    bool reset{};
 };
 
 HWND add_control(HWND window, const wchar_t* kind, const wchar_t* caption, DWORD style,
@@ -56,8 +60,8 @@ HWND add_item(Editor& editor, const wchar_t* kind, const wchar_t* caption, DWORD
 std::wstring display_value(const Editor& editor, const Option& option, std::string_view value) {
     if (option.kind == Kind::boolean) {
         return value == "true"
-            ? text(L"An", L"On", L"Activé", L"Attivo", L"Activado")
-            : text(L"Aus", L"Off", L"Désactivé", L"Disattivo", L"Desactivado");
+            ? text(editor.language, L"An", L"On", L"Activé", L"Attivo", L"Activado")
+            : text(editor.language, L"Aus", L"Off", L"Désactivé", L"Disattivo", L"Desactivado");
     }
     auto display = additive_mods::to_wide(value);
     if (option.kind == Kind::decimal && editor.language != "en")
@@ -65,9 +69,9 @@ std::wstring display_value(const Editor& editor, const Option& option, std::stri
     return display;
 }
 
-void clear_status(HWND window) {
+void clear_status(HWND window, std::string_view language) {
     SetDlgItemTextW(window, status_id, L"");
-    SetDlgItemTextW(window, IDCANCEL, text(L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"));
+    SetDlgItemTextW(window, IDCANCEL, text(language, L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"));
 }
 
 void scroll_to(Editor& editor, int desired) {
@@ -89,7 +93,7 @@ LRESULT CALLBACK viewport_proc(HWND viewport, UINT message, WPARAM wparam, LPARA
                                UINT_PTR, DWORD_PTR context) noexcept {
     auto& editor = *reinterpret_cast<Editor*>(context);
     if (message == WM_COMMAND && HIWORD(wparam) == RMB_WIDGET_CHANGED) {
-        clear_status(GetParent(viewport));
+        clear_status(GetParent(viewport), editor.language);
         return 0;
     }
     if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN)
@@ -133,11 +137,11 @@ std::wstring range_text(const Editor& editor, const Option& option) {
     const auto value = [&](std::int64_t number) {
         return display_value(editor, option, value_text(option.kind, number));
     };
-    auto result = std::wstring(text(L"Standard", L"Default", L"Par défaut", L"Predefinito", L"Predeterminado")) +
+    auto result = std::wstring(text(editor.language, L"Standard", L"Default", L"Par défaut", L"Predefinito", L"Predeterminado")) +
         L" " + display_value(editor, option, option.default_value);
     if (option.kind != Kind::boolean) {
         result += L"  ·  " + value(option.minimum) + L" – " + value(option.maximum) + L"  ·  " +
-            text(L"Schritt", L"Step", L"Pas", L"Passo", L"Paso") + L" " + value(option.step);
+            text(editor.language, L"Schritt", L"Step", L"Pas", L"Passo", L"Paso") + L" " + value(option.step);
     }
     return result;
 }
@@ -213,23 +217,28 @@ void save_editor(HWND window, Editor& editor) {
         editor.values.at(option.id) = value_text(option.kind, value);
     }
     const auto values = resolve(editor.manifest, editor.values);
+    if (!editor.switches.empty()) {
+        editor.values = values;
+        EndDialog(window, IDOK);
+        return;
+    }
     std::wstring name;
     if (!editor.manifest.bindings.empty())
         name = deploy_configured_package(editor.game, editor.source, editor.manifest, values).filename().wstring();
     save_values(editor, values);
     const auto note = name.empty()
-        ? std::wstring(text(L"Gespeichert. Die Einstellungen gelten nach dem nächsten Spielstart.",
+        ? std::wstring(text(editor.language, L"Gespeichert. Die Einstellungen gelten nach dem nächsten Spielstart.",
                             L"Saved. The settings take effect the next time the game starts.",
                             L"Enregistré. Les réglages s'appliquent au prochain démarrage du jeu.",
                             L"Salvato. Le impostazioni saranno attive al prossimo avvio del gioco.",
                             L"Guardado. Los ajustes se aplicarán al volver a iniciar el juego."))
-        : text(L"Gespeichert. Lade die Assets neu und wähle das Paket oder sein Skript: ",
+        : text(editor.language, L"Gespeichert. Lade die Assets neu und wähle das Paket oder sein Skript: ",
                L"Saved. Reload Assets, then select the package or its script: ",
                L"Enregistré. Rechargez les ressources, puis sélectionnez le module ou son script : ",
                L"Salvato. Ricarica le risorse e seleziona il pacchetto o il suo script: ",
                L"Guardado. Recarga los recursos y selecciona el paquete o su script: ") + name;
     SetDlgItemTextW(window, status_id, note.c_str());
-    SetDlgItemTextW(window, IDCANCEL, text(L"Schließen", L"Close", L"Fermer", L"Chiudi", L"Cerrar"));
+    SetDlgItemTextW(window, IDCANCEL, text(editor.language, L"Schließen", L"Close", L"Fermer", L"Chiudi", L"Cerrar"));
 }
 
 void size_editor(HWND window, int desired_height) noexcept {
@@ -265,8 +274,10 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
             editor = reinterpret_cast<Editor*>(lparam);
             SetWindowLongPtrW(window, DWLP_USER, reinterpret_cast<LONG_PTR>(editor));
             dialog_ui::initialize(window);
-            SetWindowTextW(window, (std::wstring(text(L"Mod-Einstellungen", L"Mod settings", L"Réglages du mod",
-                L"Impostazioni della mod", L"Ajustes del mod")) + L" - " + additive_mods::to_wide(editor->manifest.id)).c_str());
+            const auto title = editor->title.empty() ? additive_mods::to_wide(editor->manifest.id)
+                                                      : std::wstring(editor->title);
+            SetWindowTextW(window, (std::wstring(text(editor->language, L"Mod-Einstellungen", L"Mod settings",
+                L"Réglages du mod", L"Impostazioni della mod", L"Ajustes del mod")) + L" - " + title).c_str());
             RECT area{};
             GetClientRect(window, &area);
             size_editor(window, area.bottom);
@@ -284,12 +295,12 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
             scroll_to(*editor, 0);
             add_control(window, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 12, area.bottom - 116, width, 60, status_id);
             const auto button_width = std::min<int>(155, (width - 16) / 3);
-            add_control(window, L"BUTTON", text(L"Standardwerte", L"Defaults", L"Valeurs par défaut",
+            add_control(window, L"BUTTON", text(editor->language, L"Standardwerte", L"Defaults", L"Valeurs par défaut",
                                                L"Valori predefiniti", L"Valores iniciales"),
                         WS_TABSTOP, 12, area.bottom - 42, button_width, 30, reset_id);
-            add_control(window, L"BUTTON", text(L"Speichern", L"Save", L"Enregistrer", L"Salva", L"Guardar"),
+            add_control(window, L"BUTTON", text(editor->language, L"Speichern", L"Save", L"Enregistrer", L"Salva", L"Guardar"),
                         WS_TABSTOP | BS_DEFPUSHBUTTON, area.right - 20 - 2 * button_width, area.bottom - 42, button_width, 30, IDOK);
-            add_control(window, L"BUTTON", text(L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"),
+            add_control(window, L"BUTTON", text(editor->language, L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"),
                         WS_TABSTOP, area.right - 12 - button_width, area.bottom - 42, button_width, 30, IDCANCEL);
             return TRUE;
         }
@@ -305,10 +316,13 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
         const int id = LOWORD(wparam);
         if (id == reset_id) {
             editor->values = resolve(editor->manifest);
-            clear_status(window);
+            editor->reset = true;
+            for (const auto& option : editor->switches)
+                editor->values.at(option.id) = value_text(Kind::boolean, option.inherited);
+            clear_status(window, editor->language);
             for (std::size_t index = 0; index < editor->fields.size(); ++index) {
                 const auto& option = editor->manifest.options[index];
-                if (!setting_widgets().set_value(editor->fields[index], numeric_value(option, option.default_value)))
+                if (!setting_widgets().set_value(editor->fields[index], numeric_value(option, editor->values.at(option.id))))
                     throw std::runtime_error("Cannot reset mod settings widget");
             }
             return TRUE;
@@ -319,7 +333,8 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
         }
     } catch (const std::exception& error) {
         runtime_event(std::string("mod_settings: ") + error.what());
-        const auto failure = text(L"Die Einstellungen konnten nicht verarbeitet werden. Weitere Informationen stehen im Log.",
+        const auto language = editor ? editor->language : game_language::active_or_english();
+        const auto failure = text(language, L"Die Einstellungen konnten nicht verarbeitet werden. Weitere Informationen stehen im Log.",
                                   L"Could not process the settings. See the log for details.",
                                   L"Impossible de traiter les réglages. Consultez le journal pour les détails.",
                                   L"Impossibile elaborare le impostazioni. Consulta il registro per i dettagli.",
@@ -340,13 +355,18 @@ struct alignas(DWORD) DialogTemplate {
     WORD menu, window_class, title;
 };
 
+struct PluginChoices {
+    std::span<const std::string> plugins;
+    std::string_view language;
+};
+
 INT_PTR CALLBACK choose_plugin(HWND window, UINT message, WPARAM wparam, LPARAM lparam) noexcept {
     constexpr int plugin_list = 100;
     try {
         if (message == WM_INITDIALOG) {
-            const auto& plugins = *reinterpret_cast<const std::vector<std::string>*>(lparam);
+            const auto& [plugins, language] = *reinterpret_cast<const PluginChoices*>(lparam);
             dialog_ui::initialize(window);
-            SetWindowTextW(window, text(L"Plugin-Einstellungen", L"Plugin settings", L"Réglages des extensions",
+            SetWindowTextW(window, text(language, L"Plugin-Einstellungen", L"Plugin settings", L"Réglages des extensions",
                                         L"Impostazioni dei plugin", L"Ajustes de complementos"));
             RECT area{};
             GetClientRect(window, &area);
@@ -357,9 +377,9 @@ INT_PTR CALLBACK choose_plugin(HWND window, UINT message, WPARAM wparam, LPARAM 
                 SendMessageW(list, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(display.c_str()));
             }
             SendMessageW(list, LB_SETCURSEL, 0, 0);
-            add_control(window, L"BUTTON", text(L"Öffnen", L"Open", L"Ouvrir", L"Apri", L"Abrir"),
+            add_control(window, L"BUTTON", text(language, L"Öffnen", L"Open", L"Ouvrir", L"Apri", L"Abrir"),
                         WS_TABSTOP | BS_DEFPUSHBUTTON, area.right - 244, area.bottom - 42, 110, 30, IDOK);
-            add_control(window, L"BUTTON", text(L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"),
+            add_control(window, L"BUTTON", text(language, L"Abbrechen", L"Cancel", L"Annuler", L"Annulla", L"Cancelar"),
                         WS_TABSTOP, area.right - 122, area.bottom - 42, 110, 30, IDCANCEL);
             return TRUE;
         }
@@ -382,34 +402,43 @@ INT_PTR CALLBACK choose_plugin(HWND window, UINT message, WPARAM wparam, LPARAM 
     return FALSE;
 }
 
-fs::path choose_native_manifest(HWND owner, const fs::path& profile) {
-    const auto plugins = loaded_native_settings_plugins();
+fs::path choose_native_manifest(HWND owner, const fs::path& profile,
+                                std::span<const std::string> plugins, std::string_view language) {
     if (plugins.empty()) return {};
     if (plugins.size() == 1) return native_manifest(profile, plugins.front());
+    const PluginChoices choices{plugins, language};
     const DialogTemplate layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME | DS_CENTER,
                                 0, 0, 0, 0, 265, 150}, 0, 0, 0};
     const auto choice = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.header, owner, choose_plugin,
-                                               reinterpret_cast<LPARAM>(&plugins));
+                                               reinterpret_cast<LPARAM>(&choices));
     if (choice == -1) throw std::runtime_error("Could not open mod settings selector");
     return choice > 0 && static_cast<std::size_t>(choice) <= plugins.size()
         ? native_manifest(profile, plugins[choice - 1]) : fs::path{};
 }
 
+INT_PTR run_editor(HWND owner, Editor& editor) {
+    const DialogTemplate layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME | DS_CENTER,
+                                0, 0, 0, 0, 354, 270}, 0, 0, 0};
+    const auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.header, owner, dialog,
+                                                reinterpret_cast<LPARAM>(&editor));
+    if (result == -1) throw std::runtime_error("Could not open mod settings dialog");
+    return result;
+}
+
 void edit_manifest(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& file,
-                   bool native) {
+                   bool native, bool allow_custom, std::string_view language) {
     auto manifest = load_manifest(file);
     if (native ? manifest.plugin != file.parent_path().filename().string() : !manifest.plugin.empty())
         throw std::runtime_error("Settings manifest does not belong to this package");
+    if (native && (!manifest.bindings.empty() || std::ranges::any_of(manifest.options, [](const auto& option) {
+            return option.scope != Scope::startup;
+        })))
+        throw std::runtime_error("Native plugin settings require startup scope and cannot bind game data");
     auto values = load_preset(manifest, preset_directory(profile, manifest.plugin));
-    Editor editor{std::move(manifest), std::move(values), profile, game, file.parent_path(),
-                  game_language::active_or_english()};
-    if (native && edit_custom_native_settings(owner, editor.manifest, editor.values,
+    Editor editor{std::move(manifest), std::move(values), profile, game, file.parent_path(), language};
+    if (allow_custom && edit_custom_native_settings(owner, editor.manifest, editor.values,
         [&](const Values& accepted) { save_values(editor, accepted); })) return;
-    const DialogTemplate layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME | DS_CENTER,
-                           0, 0, 0, 0, 354, 270}, 0, 0, 0};
-    if (DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.header, owner, dialog,
-                               reinterpret_cast<LPARAM>(&editor)) == -1)
-        throw std::runtime_error("Could not open mod settings dialog");
+    run_editor(owner, editor);
 }
 }
 
@@ -430,11 +459,65 @@ bool has_native_settings(const fs::path&) noexcept {
 
 void edit_package_settings(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& selection) {
     if (has_package_settings(selection))
-        edit_manifest(owner, game, profile, selection / manifest_filename, false);
+        edit_manifest(owner, game, profile, selection / manifest_filename, false, false, game_language::active_or_english());
 }
 
 void edit_native_settings(HWND owner, const fs::path& game, const fs::path& profile) {
-    const auto file = choose_native_manifest(owner, profile);
-    if (!file.empty()) edit_manifest(owner, game, profile, file, true);
+    const auto language = game_language::active_or_english();
+    const auto plugins = loaded_native_settings_plugins();
+    const auto file = choose_native_manifest(owner, profile, plugins, language);
+    if (!file.empty()) edit_manifest(owner, game, profile, file, true, true, language);
+}
+
+std::optional<StartupSwitchEdits> edit_startup_switches(HWND owner, std::wstring_view package_name,
+    std::span<const StartupSwitch> switches, bool german) {
+    if (switches.empty()) return std::nullopt;
+    Editor editor{};
+    editor.language = german ? "de" : "en";
+    editor.title = package_name;
+    editor.switches = switches;
+    for (const auto& entry : switches) {
+        Option option;
+        option.id = entry.id;
+        option.name = entry.name;
+        option.help = entry.help;
+        option.kind = Kind::boolean;
+        option.scope = Scope::startup;
+        option.control = Control::checkbox;
+        option.minimum = 0;
+        option.maximum = 1;
+        option.step = 1;
+        option.default_value = value_text(Kind::boolean, entry.package_default);
+        editor.manifest.options.push_back(std::move(option));
+        editor.values.emplace(entry.id, value_text(Kind::boolean, entry.selected));
+    }
+    if (run_editor(owner, editor) != IDOK) return std::nullopt;
+
+    StartupSwitchEdits edits{{}, editor.reset};
+    for (const auto& entry : switches) {
+        const auto value = editor.values.at(entry.id) == "true";
+        if (value != (edits.reset ? entry.inherited : entry.selected))
+            edits.changes.emplace(entry.id, value);
+    }
+    return edits;
+}
+
+std::vector<std::string> configured_native_plugins(const fs::path& profile, const Config& config) {
+    std::vector<std::string> plugins;
+    for (const auto& entry : config.plugins) {
+        const auto& plugin = entry.first;
+        std::error_code error;
+        const auto dll = profile.parent_path() / L"plugins" / (plugin + ".dll");
+        if (fs::is_regular_file(dll, error) && fs::is_regular_file(native_manifest(profile, plugin), error))
+            plugins.push_back(plugin);
+    }
+    return plugins;
+}
+
+void edit_configured_native_settings(HWND owner, const fs::path& profile,
+    std::span<const std::string> plugins, bool german) {
+    const auto language = german ? "de" : "en";
+    const auto file = choose_native_manifest(owner, profile, plugins, language);
+    if (!file.empty()) edit_manifest(owner, {}, profile, file, true, false, language);
 }
 }

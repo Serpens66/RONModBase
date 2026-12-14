@@ -150,6 +150,58 @@ void validate_invalid_packages() {
     rejects([&] { workshop::inspect("../123", temporary.path); }, "Invalid item ID accepted");
 }
 
+void validate_feature_capabilities() {
+    TestRoot temporary;
+    const auto plugins = temporary.path / L"plugins";
+    fs::create_directory(plugins);
+    sample_dll(plugins / L"pilot.dll", 'a');
+    const auto local_manifest = temporary.path / workshop::local_manifest_name;
+    const auto workshop_manifest = temporary.path / workshop::manifest_name;
+    const auto legacy = std::string(manifest) + "pilot_generator=true\r\n";
+    auto format3 = legacy;
+    format3.replace(format3.find("format=1"), sizeof("format=1") - 1, "format=3");
+
+    constexpr auto capabilities =
+        "[feature_claims]\r\npilot_option=integer_random_mapping, mixed_multiply_high\r\n"
+        "[feature_requires]\r\npilot_generator=integer_random_mapping,mixed_multiply_high\r\n";
+    write(local_manifest, format3 + capabilities);
+    write(workshop_manifest, format3 + capabilities);
+    const auto local = workshop::inspect_local(temporary.path).value();
+    const auto shared = workshop::inspect(item, temporary.path).value();
+    for (const auto* package : {&local, &shared}) {
+        const auto& claim = package->claims.at("pilot_option");
+        const auto& required = package->prerequisites.at("pilot_generator");
+        expect(claim.capability == "integer_random_mapping" && claim.mode == "mixed_multiply_high",
+               "Declared mode was not parsed");
+        expect(required.capability == claim.capability && required.mode == claim.mode,
+               "Declared prerequisite was not parsed");
+        expect(!package->fixes.at("pilot_option") && package->fixes.at("pilot_generator"),
+               "Capability metadata changed the feature defaults");
+    }
+
+    write(local_manifest, legacy);
+    const auto plain = workshop::inspect_local(temporary.path).value();
+    expect(plain.claims.empty() && plain.prerequisites.empty(),
+           "Old manifests must default to no capability metadata");
+    expect(plain.digest != local.digest, "Capability metadata was not covered by package approval");
+
+    write(local_manifest, legacy + capabilities);
+    rejects([&] { workshop::inspect_local(temporary.path); }, "Old manifest accepted capability declarations");
+    for (const auto invalid : {
+            "[feature_claims]\nnot_a_fix=integer_random_mapping,mixed_multiply_high\n",
+            "[feature_requires]\nnot_a_fix=integer_random_mapping,mixed_multiply_high\n",
+            "[feature_claims]\npilot_option=integer_random_mapping\n",
+            "[feature_claims]\npilot_option=integer_random_mapping,mixed_multiply_high,extra\n",
+            "[feature_claims]\npilot_option=integer_random_mapping,../other\n",
+            "[feature_claims]\npilot_option=integer_random_mapping,mixed\npilot_option=integer_random_mapping,cbp\n",
+            "[feature_claims]\npilot_option=integer_random_mapping,mixed\n"
+            "[feature_requires]\npilot_option=integer_random_mapping,mixed\n",
+        }) {
+        write(local_manifest, format3 + invalid);
+        rejects([&] { workshop::inspect_local(temporary.path); }, "Invalid capability metadata accepted");
+    }
+}
+
 void validate_local_package_and_metadata() {
     TestRoot temporary;
     const auto root = temporary.path / L"patch-mods" / L"example.test";
@@ -208,6 +260,7 @@ int main() {
     try {
         validate_package_lifecycle();
         validate_invalid_packages();
+        validate_feature_capabilities();
         validate_local_package_and_metadata();
         return 0;
     } catch (const std::exception& error) {

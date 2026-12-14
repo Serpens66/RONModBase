@@ -593,8 +593,10 @@ void verify_ai_spy_production(rf::HookManager& manager, std::uint8_t* image) {
     } catch (const std::runtime_error&) {
         conflicted = true;
     }
-    require(conflicted && !manager.has_group("shared AI spy ratio") && accepted(1, 20) &&
-            manager.remove("earlier AI policy"), "A comparison overlap must leave the entire stock decision intact");
+    require(conflicted, "An earlier comparison owner must refuse the proposed spy ratio");
+    require(!manager.has_group("shared AI spy ratio"), "A rejected spy ratio must leave no installed group");
+    require(accepted(1, 20), "A rejected spy ratio must preserve the stock production decision");
+    require(manager.remove("earlier AI policy"), "The earlier comparison owner must remain removable");
 
     manager.install_additional("shared AI spy ratio", plans);
     require(accepted(0, 20) && !accepted(1, 20) && !accepted(1, 30) && accepted(1, 31) &&

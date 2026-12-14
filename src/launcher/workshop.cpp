@@ -76,7 +76,12 @@ std::vector<workshop::Package> discover_native_workshop(const fs::path& game, Lo
     return packages;
 }
 
-void WorkshopSession::add(const workshop::Package& package, const fs::path& state) {
+void WorkshopSession::add(const workshop::Package& package, const fs::path& state,
+                          const std::map<std::string, bool, std::less<>>& overrides) {
+    for (const auto& [id, value] : overrides)
+        if (!package.fixes.contains(id))
+            throw std::runtime_error("Native add-on does not declare option " + id);
+
     if (!plan_) plan_ = std::make_unique<WorkshopPlan>();
     auto& plan = *plan_;
     const auto enabled = [](const auto& entry) { return entry.second; };
@@ -104,7 +109,11 @@ void WorkshopSession::add(const workshop::Package& package, const fs::path& stat
         option = {};
         copy_text(option.id, std::string_view(id));
         option.package = number;
-        option.enabled = value;
+        const auto choice = overrides.find(id);
+        if (choice == overrides.end())
+            option.mode = value ? WorkshopOptionMode::package_enabled : WorkshopOptionMode::package_disabled;
+        else
+            option.mode = choice->second ? WorkshopOptionMode::launcher_enabled : WorkshopOptionMode::launcher_disabled;
     }
     packages_.push_back(std::move(staged));
     plan.plugin_count = plugin_index;
@@ -170,7 +179,9 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
         for (const auto& option : package.fixes) ++option_ids[option.first];
     };
     const auto needs_manager = [&](const workshop::Package& package) {
-        return request.action == WorkshopAction::start && (!package.requires_ids.empty() || !package.conflicts.empty());
+        return request.action == WorkshopAction::start &&
+            (!package.requires_ids.empty() || !package.conflicts.empty() ||
+             !package.claims.empty() || !package.prerequisites.empty());
     };
     for (const auto& candidate : candidates)
         if (candidate.approved && !needs_manager(candidate.package)) claim(candidate.package);

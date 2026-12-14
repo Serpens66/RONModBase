@@ -9,6 +9,10 @@ namespace rf::workshop {
 inline constexpr wchar_t manifest_name[] = L"ronmodbase-workshop.ini";
 inline constexpr wchar_t local_manifest_name[] = L"ronmodbase-mod.ini";
 
+struct FeatureCapability {
+    std::string capability, mode;
+};
+
 struct Package {
     std::string item_id, id, version, digest;
     std::string name, github, homepage;
@@ -18,6 +22,7 @@ struct Package {
     std::uint32_t game_build{}, sdk_abi{};
     std::map<std::string, bool, std::less<>> plugins, fixes;
     std::vector<std::string> dlls;
+    std::map<std::string, FeatureCapability, std::less<>> claims, prerequisites;
 
     bool compatible() const noexcept;
 };

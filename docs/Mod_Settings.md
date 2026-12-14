@@ -6,6 +6,21 @@ Open the game's **Tools & Extras → Steam Workshop** menu, select an XML or scr
 
 The first version covers Solo data packages and startup settings for native plugins installed beside the selected profile. Host transfer, settings that change on entering a match, and saving or replaying a configuration have separate verification requirements.
 
+In **RONModBaseLauncher**, select a managed patch mod and choose **Mod settings**
+to edit its startup switches. Select the RONModBase row for standard settings of
+plugins installed directly through the profile. The launcher uses the same
+saved typed settings as the in-game editor. Package-specific DLL editors are
+available in-game.
+
+For managed packages, a saved launcher switch takes precedence over an explicit
+profile switch and the package default. **Defaults** restores inheritance on
+save. When packages request incompatible native modes, **Choose patch mode**
+shows the requesting packages and blocks the next launch until a mode is
+chosen. A switch may remain requested while its native mode or prerequisite
+is suspended. The details show its reason. The host checks real hook claims
+at launch and uses the resulting active configuration in multiplayer.
+Use the launcher and runtime from the same package.
+
 ## For authors
 
 Use a `ronmodbase-settings.xml` manifest and stable package and option IDs. `OPTION` entries provide a localized label, a type, a default, and for numbers the minimum, maximum and step. Integers and fixed-point decimals are supported, along with Boolean switches. A package binds XML options to explicit numeric fields. A BHS binding changes the integer initializer marked with `// @ron-setting option_id`. The source package stays read-only. Choose the [examples](../examples/mod-settings/) for population, unit costs, and Auto Ages.
@@ -27,6 +42,23 @@ The [setting widget API](../include/RoNFixes/setting_widgets.h) creates the same
 # Mod-Einstellungen
 
 Öffne **Extras → Steam Workshop** im Spiel, wähle ein XML- oder Skriptpaket mit eigenen Optionen und klicke **Mod-Einstellungen**. Nach dem Speichern liegt ein lokales **Configured**-Paket vor. Klicke **Assets neu laden** und wähle in der Solo-Schnellschlacht dieses Paket oder sein erzeugtes Skript. Die Prüfsumme im Namen kennzeichnet den erzeugten Stand. Frühere Varianten bleiben auswählbar. Startwerte nativer Plugins gelten ab dem nächsten Spielprozess.
+
+Wähle im **RONModBase-Launcher** ein verwaltetes Patch-Paket und öffne
+**Mod-Einstellungen** für seine Startschalter. In der Zeile **RONModBase**
+öffnet dieselbe Schaltfläche die Standard-Einstellungen der direkt im
+Profil eingetragenen Plugins. Der Launcher und das Spiel lesen dieselben
+gespeicherten typisierten Werte. Benutzerdefinierte DLL-Editoren sind im
+Spiel verfügbar.
+
+Bei verwalteten Paketen hat ein gespeicherter Launcher-Wert Vorrang vor
+dem expliziten Profilwert und dem Paketstandard. **Standardwerte** stellt
+beim Speichern diese Vererbung wieder her. Fordern Pakete unvereinbare
+native Modi an, zeigt **Patch-Modus wählen** die beteiligten Pakete.
+Der nächste Start wartet auf die Auswahl. Die Details zeigen, warum
+ein gewünschtes Feature ausgesetzt ist. Sobald die Voraussetzung wieder
+erfüllt ist, kann der gewünschte Schalter beim Start erneut greifen. Die
+Runtime prüft die tatsächliche Hook-Belegung und gleicht im Multiplayer
+die wirksame Konfiguration ab. Verwende Launcher und Runtime aus demselben Paket.
 
 Die erste Fassung unterstützt Datenpakete in Solo und Startwerte lokal installierter nativer Plugins. Für die automatische Hostübertragung, Partiewerte nativer Plugins und die Wiederverwendung in Spielständen oder Replays sind weitere Spielprüfungen erforderlich.
 

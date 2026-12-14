@@ -141,14 +141,18 @@ INT_PTR CALLBACK notice_dialog(HWND window, UINT message, WPARAM wparam, LPARAM 
 
 }
 
-const wchar_t* text(const wchar_t* de, const wchar_t* en, const wchar_t* fr,
-                    const wchar_t* it, const wchar_t* es) noexcept {
-    const auto language = game_language::active_or_english();
+const wchar_t* text(std::string_view language, const wchar_t* de, const wchar_t* en,
+                    const wchar_t* fr, const wchar_t* it, const wchar_t* es) noexcept {
     if (language == "de") return de;
     if (language == "fr") return fr;
     if (language == "it") return it;
     if (language == "es") return es;
     return en;
+}
+
+const wchar_t* text(const wchar_t* de, const wchar_t* en, const wchar_t* fr,
+                    const wchar_t* it, const wchar_t* es) noexcept {
+    return text(game_language::active_or_english(), de, en, fr, it, es);
 }
 
 void initialize(HWND dialog) noexcept {

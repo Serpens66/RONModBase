@@ -1,9 +1,13 @@
 #pragma once
 
 #include <optional>
+#include <string_view>
 #include <windows.h>
 
 namespace rf::dialog_ui {
+
+const wchar_t* text(std::string_view language, const wchar_t* de, const wchar_t* en,
+                    const wchar_t* fr, const wchar_t* it, const wchar_t* es) noexcept;
 
 const wchar_t* text(const wchar_t* de, const wchar_t* en, const wchar_t* fr,
                     const wchar_t* it, const wchar_t* es) noexcept;

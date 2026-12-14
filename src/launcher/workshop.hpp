@@ -21,7 +21,8 @@ class WorkshopSession {
     std::unique_ptr<WorkshopPlan> plan_;
     Handle mapping_;
 public:
-    void add(const workshop::Package& package, const std::filesystem::path& state);
+    void add(const workshop::Package& package, const std::filesystem::path& state,
+             const std::map<std::string, bool, std::less<>>& overrides = {});
     void publish();
     bool prepare(const WorkshopRequest& request, const std::filesystem::path& game,
                  const Config& config, Log& log);

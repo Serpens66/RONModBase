@@ -218,7 +218,8 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
         if (line.empty() || line.front() == ';' || line.front() == '#') continue;
         if (line.front() == '[' && line.back() == ']') {
             section = line.substr(1, line.size() - 2);
-            if ((section != "package" && section != "plugins" && section != "fixes") ||
+            if ((section != "package" && section != "plugins" && section != "fixes" &&
+                 section != "feature_claims" && section != "feature_requires") ||
                 !sections.insert(section).second)
                 throw std::runtime_error("Invalid or repeated native package manifest section");
             continue;
@@ -232,6 +233,20 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
                  key != "sdk_abi" && key != "name" && key != "requires" && key != "conflicts" &&
                  key != "github" && key != "homepage") || !details.emplace(key, value).second)
                 throw std::runtime_error("Invalid or repeated native package key");
+            continue;
+        }
+        if (section == "feature_claims" || section == "feature_requires") {
+            auto& declarations = section == "feature_claims" ? package.claims : package.prerequisites;
+            const auto comma = value.find(',');
+            if (comma == value.npos)
+                throw std::runtime_error("Expected a capability and mode for " + std::string(key));
+            const auto capability = trim(value.substr(0, comma));
+            const auto mode = trim(value.substr(comma + 1));
+            if (!valid_feature_id(key) || !valid_feature_id(capability) || !valid_feature_id(mode) ||
+                declarations.size() == 256 ||
+                !declarations.try_emplace(std::string(key),
+                    FeatureCapability{std::string(capability), std::string(mode)}).second)
+                throw std::runtime_error("Invalid or repeated feature capability declaration");
             continue;
         }
         if (value != "true" && value != "false")
@@ -251,10 +266,23 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
     for (const auto key : {"format", "id", "version", "game_build", "sdk_abi"})
         if (!details.contains(key)) throw std::runtime_error("Incomplete native package header");
     const auto format = details.at("format");
-    if ((format != "1" && format != "2") || !package_id(details.at("id")) ||
+    if ((format != "1" && format != "2" && format != "3") || !package_id(details.at("id")) ||
         details.at("version").size() > 80 || package.plugins.empty() ||
         (!local && format == "1" && (details.size() != 5 || !ascii(input))))
         throw std::runtime_error("Invalid native package header");
+    if (format != "3" && (sections.contains("feature_claims") || sections.contains("feature_requires")))
+        throw std::runtime_error("Feature capability declarations require native package format 3");
+    for (const auto& entry : package.claims) {
+        if (!package.fixes.contains(entry.first))
+            throw std::runtime_error("Feature capability claim is missing from [fixes]: " + entry.first);
+    }
+    for (const auto& entry : package.prerequisites) {
+        if (!package.fixes.contains(entry.first))
+            throw std::runtime_error("Feature capability prerequisite is missing from [fixes]: " + entry.first);
+        // Keep mode selection independent of the features it enables.
+        if (package.claims.contains(entry.first))
+            throw std::runtime_error("A feature cannot claim and require a capability mode: " + entry.first);
+    }
     package.id = details.at("id");
     package.version = details.at("version");
     static_cast<void>(additive_mods::parse_mod_version(package.version));

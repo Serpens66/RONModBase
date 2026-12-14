@@ -318,7 +318,7 @@ int wmain(int argc,wchar_t** argv) {
         bool choose_mods = managed_profile.has_value();
         for (;;) {
             if (choose_mods) {
-                if (!rf::manage_mods(std::filesystem::absolute(config).parent_path(), game, log, *managed_profile,
+                if (!rf::manage_mods(std::filesystem::absolute(config).parent_path(), game, log, config, *managed_profile,
                     logger, workshop_request.action == rf::WorkshopAction::disabled, managed_failure, managed_guard, workshop)) {
                     logger.write("MOD_MANAGER_CANCELLED");
                     return 0;

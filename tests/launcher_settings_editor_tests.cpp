@@ -1,0 +1,189 @@
+#include "core/config.hpp"
+#include "mods/mod_settings.hpp"
+#include "mods/mod_settings_dialog.hpp"
+#include "mods/mod_settings_paths.hpp"
+#include "mods/mod_settings_widget.hpp"
+#include "mods/workshop_packages.hpp"
+
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+namespace fs = std::filesystem;
+using namespace rf::mod_settings;
+
+void check(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+
+struct PrivateDesktop {
+    HDESK previous{GetThreadDesktop(GetCurrentThreadId())};
+    HDESK desktop{};
+    ~PrivateDesktop() {
+        if (!desktop) return;
+        SetThreadDesktop(previous);
+        CloseDesktop(desktop);
+    }
+};
+
+enum class Action { cancel, save, reset, change_switch, change_native };
+struct DialogAction {
+    Action action;
+    bool initialized{}, control_ready{};
+    std::size_t field_index{};
+    int switch_value{};
+    HWND window{};
+    bool expired{};
+};
+DialogAction* pending{};
+
+// Drive only the fixture thread's own dialog. No input events or desktop switch are needed.
+LRESULT CALLBACK send_dialog_action(int code, WPARAM wparam, LPARAM lparam) {
+    if (code == HC_ACTION && pending && !pending->initialized) {
+        const auto& call = *reinterpret_cast<const CWPRETSTRUCT*>(lparam);
+        if (call.message == WM_INITDIALOG) {
+            pending->initialized = true;
+            pending->window = call.hwnd;
+            const auto view = GetDlgItem(call.hwnd, 100);
+            const auto field = GetDlgItem(view, 1000 + static_cast<int>(pending->field_index));
+            pending->control_ready = field != nullptr;
+            if (pending->action == Action::reset)
+                SendMessageW(call.hwnd, WM_COMMAND, 101, 0);
+            if (pending->action == Action::change_switch || pending->action == Action::change_native) {
+                const auto value = pending->action == Action::change_switch ? pending->switch_value : 31;
+                pending->control_ready = field && setting_widgets().set_value(field, value);
+            }
+            if (pending->control_ready && pending->action != Action::cancel)
+                PostMessageW(call.hwnd, WM_COMMAND, IDOK, 0);
+            if (!pending->control_ready || pending->action == Action::cancel || pending->action == Action::change_native)
+                PostMessageW(call.hwnd, WM_COMMAND, IDCANCEL, 0);
+        }
+    }
+    return CallNextHookEx(nullptr, code, wparam, lparam);
+}
+
+void CALLBACK close_stalled_dialog(HWND, UINT, UINT_PTR, DWORD) {
+    if (!pending) return;
+    pending->expired = true;
+    if (pending->window) PostMessageW(pending->window, WM_CLOSE, 0, 0);
+}
+
+template <typename Callback>
+auto with_dialog(Action action, Callback callback, std::size_t field_index = 0, int switch_value = 0) {
+    DialogAction selected{action, false, false, field_index, switch_value};
+    const auto hook = SetWindowsHookExW(WH_CALLWNDPROCRET, send_dialog_action, nullptr, GetCurrentThreadId());
+    check(hook != nullptr, "Could not install fixture's thread-local dialog observer");
+    struct Watch {
+        HHOOK hook;
+        UINT_PTR timer{};
+        ~Watch() {
+            pending = nullptr;
+            if (timer) KillTimer(nullptr, timer);
+            UnhookWindowsHookEx(hook);
+        }
+    } cleanup{hook};
+    pending = &selected;
+    cleanup.timer = SetTimer(nullptr, 0, 5000, close_stalled_dialog);
+    check(cleanup.timer != 0, "Could not arm fixture dialog timeout");
+    const auto result = callback();
+    check(!selected.expired, "Standard dialog did not complete its action");
+    check(selected.initialized && selected.control_ready, "Standard dialog did not create its selected field");
+    return result;
+}
+
+void verify_switch_editor() {
+    const std::array switches{
+        StartupSwitch{"patch_test", L"Patch test", L"Paused unless Mixed is active.", false, true, true},
+        StartupSwitch{"other_test", L"Another feature", L"", true, false, false},
+    };
+    const auto open = [&] { return edit_startup_switches(nullptr, L"Fixture", switches, true); };
+    check(!with_dialog(Action::cancel, open), "Cancel returned edits");
+    const auto unchanged = with_dialog(Action::save, open);
+    check(unchanged && !unchanged->reset && unchanged->changes.empty(), "Unchanged Save wrote overrides");
+    const auto reset = with_dialog(Action::reset, open);
+    check(reset && reset->reset && reset->changes.empty(), "Reset didn't restore inherited profile values");
+    const auto changed = with_dialog(Action::change_switch, open);
+    check(changed && !changed->reset && changed->changes.size() == 1 && !changed->changes.at("patch_test"),
+          "Edited Boolean not returned correctly");
+}
+
+void verify_cbp_switches(const fs::path& package_root) {
+    const auto cbp = rf::workshop::inspect_local(package_root);
+    check(cbp && cbp->id == "roncbpexe" && cbp->fixes.size() == 23, "Expected the built 23-feature CBP package");
+    std::vector<StartupSwitch> switches;
+    for (const auto& [id, value] : cbp->fixes) {
+        const std::wstring name(id.begin(), id.end());
+        switches.push_back({id, name, L"", value, value, value});
+    }
+    const auto open = [&] { return edit_startup_switches(nullptr, L"RONCBPExe", switches, true); };
+    for (std::size_t index = 0; index < switches.size(); ++index) {
+        auto& current = switches[index];
+        const auto initial = current.selected;
+        std::cout << "Checking " << current.id << std::endl;
+        for (const auto value : {!initial, initial}) {
+            const auto update = with_dialog(Action::change_switch, open, index, value);
+            check(update && !update->reset && update->changes.size() == 1 && update->changes.at(current.id) == value,
+                  "CBP checkbox selected the wrong feature or value");
+            current.selected = value;
+        }
+    }
+    std::cout << "All 23 packaged CBP checkboxes accepted both user choices\n";
+}
+
+void verify_native_editor(const fs::path& root) {
+    check(fs::create_directory(root), "Could not create fresh fixture directory");
+    constexpr std::string_view plugin = "fixture_plugin";
+    const auto profile = root / "test.ini";
+    const auto dll = root / "plugins" / "fixture_plugin.dll";
+    const auto manifest_file = native_manifest(profile, plugin);
+    const auto preset_path = preset_directory(profile, plugin);
+    fs::create_directories(dll.parent_path());
+    fs::create_directories(manifest_file.parent_path());
+    std::ofstream(dll) << "The standalone editor must never load this";
+    std::ofstream(manifest_file) <<
+        "<SETTINGS id=\"fixture.startup\" format=\"1\" plugin=\"fixture_plugin\">"
+        "<OPTION id=\"startup_value\" type=\"integer\" name=\"Threshold\" default=\"10\" "
+        "scope=\"startup\" min=\"1\" max=\"60\" step=\"1\"/>"
+        "</SETTINGS>";
+
+    const auto config = rf::parse_config("[plugins]\nfixture_plugin=false\nmissing=true\n");
+    const auto plugins = configured_native_plugins(profile, config);
+    check(plugins == std::vector<std::string>{"fixture_plugin"}, "Wrong configured plugin selection");
+    with_dialog(Action::change_native, [&] {
+        edit_configured_native_settings(nullptr, profile, plugins, true);
+        return 0;
+    });
+    const auto manifest = load_manifest(manifest_file);
+    const auto preset = load_preset(manifest, preset_path);
+    check(preset.at("startup_value") == "31", "Shared typed preset not persisted");
+
+    std::error_code error;
+    const std::array paths{preset_path / "package-fixture.startup.ini", preset_path, preset_path.parent_path(),
+        preset_path.parent_path().parent_path(), manifest_file, manifest_file.parent_path(),
+        manifest_file.parent_path().parent_path(),
+        root / "settings", dll, dll.parent_path(), root};
+    for (const auto& path : paths) fs::remove(path, error);
+}
+}
+
+int wmain(int argc, wchar_t** argv) try {
+    const auto name = L"RONSettingsFixture-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+        std::to_wstring(GetTickCount64());
+    PrivateDesktop desktop;
+    desktop.desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    if (!desktop.desktop && GetLastError() == ERROR_ACCESS_DENIED) {
+        std::cout << "A separate Windows desktop is unavailable in this environment\n";
+        return 77;
+    }
+    check(desktop.desktop && SetThreadDesktop(desktop.desktop), "Could not open private desktop");
+    verify_switch_editor();
+    verify_native_editor(fs::current_path() / name);
+    if (argc == 2) verify_cbp_switches(argv[1]);
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

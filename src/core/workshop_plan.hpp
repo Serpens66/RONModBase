@@ -13,10 +13,19 @@ struct WorkshopPlugin {
     std::uint32_t package{};
 };
 
+// Existing launcher plans use 0 and 1 for package defaults. The additional
+// values mark explicit choices without changing the mapping's size or layout.
+enum class WorkshopOptionMode : std::uint32_t {
+    package_disabled = 0,
+    package_enabled = 1,
+    launcher_disabled = 2,
+    launcher_enabled = 3,
+};
+
 struct WorkshopOption {
     char id[RONFIXES_FEATURE_ID_MAX_BYTES + 1]{};
     std::uint32_t package{};
-    std::uint32_t enabled{};
+    WorkshopOptionMode mode{};
 };
 
 struct WorkshopPlan {

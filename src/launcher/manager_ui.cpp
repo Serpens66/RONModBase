@@ -2,6 +2,7 @@
 
 #include "manager_resource.h"
 #include "updates.hpp"
+#include "mods/mod_settings_dialog.hpp"
 
 #include <shellapi.h>
 #include <algorithm>
@@ -30,6 +31,7 @@ struct ManagerDialog {
     Model& model;
     std::map<Check, updates::Result> results;
     std::shared_ptr<UpdateJob> job;
+    std::vector<std::string> native_plugins;
 };
 
 bool open_in_shell(HWND owner, const std::wstring& target) {
@@ -89,11 +91,18 @@ void details(HWND window, const ManagerDialog& dialog) {
     if (row) {
         text = row->name + L"    " + wide(row->package.version) + L"\r\n" + source_label(model, *row);
         if (!row->problem.empty()) text += L"\r\n" + row->problem;
+        for (const auto& [id, feature] : row->features)
+            if (!feature.reason.empty() && row->problem.find(feature.reason) == std::wstring::npos)
+                text += L"\r\n" + feature_name(model, id) + L" — " + feature.reason;
         if (!row->package.item_id.empty())
             text += model.t(L"\r\nSteam downloads Workshop updates.", L"\r\nSteam lädt Workshop-Updates herunter.");
     } else {
         text = L"RONModBase " + wide(RONMODBASE_RELEASE_VERSION);
         if (!model.message.empty()) text += L"\r\n" + model.message + L"\r\n" + model.log_path.wstring();
+        for (const auto& [capability, mode] : model.modes)
+            if (mode.providers.size() > 1)
+                text += L"\r\n" + capability_name(model, capability) + L" — " +
+                    (mode.selected.empty() ? model.t(L"choose a mode", L"Modus auswählen") : mode_name(mode.selected));
     }
     if (const auto result = dialog.results.find(key); result != dialog.results.end())
         text += L"\r\n" + result->second.text;
@@ -105,6 +114,12 @@ void details(HWND window, const ManagerDialog& dialog) {
     EnableWindow(GetDlgItem(window, IDC_ENABLE_MOD),
         row && row->can_enable() && (!row->selected || confirm));
     EnableWindow(GetDlgItem(window, IDC_DISABLE_MOD), row && row->selected);
+    EnableWindow(GetDlgItem(window, IDC_EDIT_MOD_SETTINGS),
+        row ? row->can_enable() && !row->features.empty() : !dialog.native_plugins.empty());
+    const auto competing = std::ranges::any_of(model.modes, [](const auto& entry) {
+        return entry.second.providers.size() > 1;
+    });
+    EnableWindow(GetDlgItem(window, IDC_CHOOSE_MODE), competing);
     EnableWindow(GetDlgItem(window, IDC_CHECK_UPDATE), !dialog.job && !key.first.empty());
     EnableWindow(GetDlgItem(window, IDC_CHECK_ALL), !dialog.job);
     EnableWindow(GetDlgItem(window, IDC_OPEN_RELEASE), !page(dialog, row).empty());
@@ -123,6 +138,9 @@ void fill(HWND window, const ManagerDialog& dialog, int index) {
     for (const auto& row : model.rows) {
         std::wstring status;
         if (!row.problem.empty()) status = L"!";
+        else if (row.selected && std::ranges::any_of(row.features, [](const auto& entry) {
+            return !entry.second.reason.empty();
+        })) status = model.t(L"Partial", L"Teilweise");
         else if (row.selected) status = model.t(L"On", L"An");
         else status = model.t(L"Off", L"Aus");
         auto text = L"[" + status + L"] " + row.name + L"   " + wide(row.package.version) +
@@ -132,6 +150,59 @@ void fill(HWND window, const ManagerDialog& dialog, int index) {
     const auto row = std::clamp(index, 0, static_cast<int>(model.rows.size()));
     SendDlgItemMessageW(window, IDC_MOD_LIST, LB_SETCURSEL, row, 0);
     details(window, dialog);
+}
+
+void edit_settings(HWND window, ManagerDialog& dialog, const Row* row) {
+    auto& model = dialog.model;
+    if (!row) {
+        mod_settings::edit_configured_native_settings(window, model.profile, dialog.native_plugins, model.german);
+        return;
+    }
+    if (!row->can_enable() || row->features.empty()) return;
+    std::vector<mod_settings::StartupSwitch> switches;
+    switches.reserve(row->features.size());
+    for (const auto& [id, feature] : row->features)
+        switches.push_back({id, feature_name(model, id), feature.reason,
+                            row->package.fixes.at(id), feature.requested, feature.inherited});
+    if (const auto edited = mod_settings::edit_startup_switches(window, row->name, switches, model.german))
+        model.edit_features(*row, edited->changes, edited->reset);
+}
+
+void choose_mode(HWND window, Model& model) {
+    const auto menu = CreatePopupMenu();
+    if (!menu) throw std::runtime_error("Cannot open the patch mode menu");
+    struct MenuOwner {
+        HMENU handle;
+        ~MenuOwner() { DestroyMenu(handle); }
+    } owner{menu};
+    std::vector<std::pair<std::string, std::string>> commands;
+    for (const auto& [capability, modes] : model.modes) {
+        if (modes.providers.size() < 2) continue;
+        if (!commands.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        const auto title = capability_name(model, capability);
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.c_str());
+        for (const auto& [mode, providers] : modes.providers) {
+            auto text = mode_name(mode) + L" (";
+            for (std::size_t i = 0; i < providers.size(); ++i) {
+                if (i) text += L", ";
+                text += providers[i];
+            }
+            text += L")";
+            commands.emplace_back(capability, mode);
+            const auto checked = mode == modes.selected ? MF_CHECKED : MF_UNCHECKED;
+            if (!AppendMenuW(menu, MF_STRING | checked, commands.size(), text.c_str()))
+                throw std::runtime_error("Cannot add a patch mode to the menu");
+        }
+    }
+    if (commands.empty()) return;
+    RECT anchor{};
+    GetWindowRect(GetDlgItem(window, IDC_CHOOSE_MODE), &anchor);
+    const auto selection = static_cast<std::size_t>(TrackPopupMenu(
+        menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.left, anchor.bottom, 0, window, nullptr));
+    if (selection && selection <= commands.size()) {
+        const auto& [capability, mode] = commands[selection - 1];
+        model.choose_mode(capability, mode);
+    }
 }
 
 void start_checks(HWND window, ManagerDialog& dialog, bool all) {
@@ -193,6 +264,8 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 model.t(L"Play once without patch mods", L"Einmal ohne Patch-Mods spielen"));
             label(window, IDC_QUICK_START, model.t(L"Play directly next time", L"Künftig direkt spielen"));
             label(window, IDC_DISABLE_MOD, model.t(L"Disable", L"Deaktivieren"));
+            label(window, IDC_EDIT_MOD_SETTINGS, model.t(L"Mod settings", L"Mod-Einstellungen"));
+            label(window, IDC_CHOOSE_MODE, model.t(L"Choose patch mode", L"Patch-Modus wählen"));
             label(window, IDC_REFRESH_MODS, model.t(L"Refresh list", L"Liste aktualisieren"));
             label(window, IDC_MOD_FOLDER, model.t(L"Open patch mods folder", L"Patch-Mods-Ordner öffnen"));
             label(window, IDC_SETTINGS_FOLDER, model.t(L"Open settings folder", L"Einstellungsordner öffnen"));
@@ -251,7 +324,16 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return TRUE;
         case IDC_REFRESH_MODS:
             model.scan();
+            data->native_plugins = mod_settings::configured_native_plugins(model.profile, model.config);
             fill(window, *data, 0);
+            return TRUE;
+        case IDC_EDIT_MOD_SETTINGS:
+            edit_settings(window, *data, row_at(model, index));
+            fill(window, *data, index);
+            return TRUE;
+        case IDC_CHOOSE_MODE:
+            choose_mode(window, model);
+            fill(window, *data, index);
             return TRUE;
         case IDC_MOD_FOLDER: {
             const auto path = model.installation / L"patch-mods";
@@ -360,6 +442,7 @@ Action result(INT_PTR value) {
 
 Action show_manager(Model& model) {
     ManagerDialog data{model};
+    data.native_plugins = mod_settings::configured_native_plugins(model.profile, model.config);
     const auto value = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_MANAGER),
         nullptr, dialog_proc, reinterpret_cast<LPARAM>(&data));
     if (data.job) data.job->cancelled = true;

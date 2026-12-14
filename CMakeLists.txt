@@ -102,15 +102,18 @@ if(NOT PROJECT_IS_TOP_LEVEL)
   return()
 endif()
 
+add_library(ronmodbase_settings_editor STATIC
+  src/mods/mod_settings_dialog.cpp src/mods/native_settings_ui.cpp)
+target_link_libraries(ronmodbase_settings_editor PUBLIC RONModBase::SDK)
+
 add_library(ronmodbase_components STATIC
   src/fixes/additive_mods/module.cpp src/fixes/additive_mods/dialog.cpp
   src/fixes/local_mod_scripts/module.cpp src/fixes/local_mod_startup/module.cpp
   src/fixes/game_restart/module.cpp
   src/fixes/multiplayer_mod_acquisition/module.cpp
   src/fixes/mod_observation/module.cpp src/fixes/mod_observation/context.cpp
-  src/fixes/mod_observation/artifact.cpp src/mods/runtime_observation.cpp
-  src/mods/mod_settings_dialog.cpp src/mods/native_settings_ui.cpp)
-target_link_libraries(ronmodbase_components PUBLIC RONModBase::SDK)
+  src/fixes/mod_observation/artifact.cpp src/mods/runtime_observation.cpp)
+target_link_libraries(ronmodbase_components PUBLIC ronmodbase_settings_editor)
 
 add_library(RONModBase SHARED src/core/runtime.cpp src/core/exports.def)
 target_link_libraries(RONModBase PRIVATE RONModBase::SDK)
@@ -149,7 +152,7 @@ add_executable(RONModBaseLauncher
   src/launcher/main.cpp src/launcher/workshop.cpp src/launcher/manager.cpp
   src/launcher/manager_ui.cpp src/launcher/manager.rc src/launcher/updates.cpp)
 target_compile_definitions(RONModBaseLauncher PRIVATE RONMODBASE_RELEASE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(RONModBaseLauncher PRIVATE ronmodbase_workshop shell32 winhttp)
+target_link_libraries(RONModBaseLauncher PRIVATE ronmodbase_workshop ronmodbase_settings_editor shell32 winhttp)
 add_executable(RONModBaseMods src/mods/main.cpp)
 target_link_libraries(RONModBaseMods PRIVATE RONModBase::SDK)
 add_custom_command(TARGET RONModBase POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -181,8 +184,12 @@ if(BUILD_TESTING)
   add_test(NAME launcher_updates COMMAND LauncherUpdateTests)
   add_executable(LauncherManagerTests
     tests/launcher_manager_tests.cpp src/launcher/manager.cpp src/launcher/workshop.cpp)
-  target_link_libraries(LauncherManagerTests PRIVATE ronmodbase_workshop shell32)
+  target_link_libraries(LauncherManagerTests PRIVATE ronmodbase_workshop ronmodbase_settings_editor shell32)
   add_test(NAME launcher_manager COMMAND LauncherManagerTests)
+  add_executable(LauncherSettingsEditorTests tests/launcher_settings_editor_tests.cpp)
+  target_link_libraries(LauncherSettingsEditorTests PRIVATE ronmodbase_settings_editor ronmodbase_workshop)
+  add_test(NAME launcher_settings_editor COMMAND LauncherSettingsEditorTests)
+  set_tests_properties(launcher_settings_editor PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
   add_executable(RoNFixesAdditiveModsTests tests/additive_mods_tests.cpp)
   target_link_libraries(RoNFixesAdditiveModsTests PRIVATE RONModBase::SDK)
   add_test(NAME additive_mods COMMAND RoNFixesAdditiveModsTests)

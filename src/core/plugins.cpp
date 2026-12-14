@@ -2775,14 +2775,17 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         std::set<std::string_view> options;
         for (const auto& option : std::span(workshop->options).first(workshop->option_count)) {
             if (option.id[std::size(option.id) - 1] || !valid_feature_id(option.id) || !option.package ||
-                option.enabled > 1 || !options.insert(option.id).second)
+                option.mode > WorkshopOptionMode::launcher_enabled || !options.insert(option.id).second)
                 throw std::runtime_error("Invalid or duplicate Workshop plugin option");
             const auto owner = state_->feature_owners.find(option.id);
             if (owner == state_->feature_owners.end() || owner->second->workshop_package != option.package ||
                 owner->second->id == option.id)
                 throw std::runtime_error("Workshop package does not own option " + std::string(option.id));
-            // An explicit choice in the player's local profile overrides a packaged default.
-            config.fixes.try_emplace(option.id, option.enabled != 0);
+            // Explicit launcher choices take precedence over the local profile buffer.
+            if (option.mode >= WorkshopOptionMode::launcher_disabled)
+                config.fixes.insert_or_assign(option.id, option.mode == WorkshopOptionMode::launcher_enabled);
+            else
+                config.fixes.try_emplace(option.id, option.mode == WorkshopOptionMode::package_enabled);
         }
     }
     // Prepare may inspect the configured inventory. Start can inspect the effective

@@ -6,6 +6,7 @@
 #include "replay_header.hpp"
 #include "fixes/multiplayer_fingerprint/native_lobby.hpp"
 #include "mods/game_language.hpp"
+#include <format>
 #include <iterator>
 #include <chrono>
 #include <future>
@@ -313,16 +314,22 @@ public:
     }
     void observe_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept {
         if (required_inputs_.empty() || input_failed_) return;
-        if (!bytes || next_input_ == required_inputs_.size()) {
-            input_failed_ = true;
-            return;
-        }
-        const auto& expected = required_inputs_[next_input_];
         try {
-            if (expected.source == source && expected.size == count && expected.after_packets == packet_count_ &&
-                expected.sha256 == sha256({bytes, count})) {
-                ++next_input_;
-                return;
+            if (!bytes || next_input_ == required_inputs_.size()) {
+                runtime_event(std::format("REPLAY {} gameplay read after packet {} (source {}, {} bytes)",
+                                          bytes ? "unexpected" : "incomplete", packet_count_,
+                                          static_cast<unsigned>(source), count));
+            } else {
+                const auto& expected = required_inputs_[next_input_];
+                if (expected.source == source && expected.size == count && expected.after_packets == packet_count_ &&
+                    expected.sha256 == sha256({bytes, count})) {
+                    ++next_input_;
+                    return;
+                }
+                runtime_event(std::format("REPLAY gameplay read {} differed: got source {}, {} bytes, after packet {}; "
+                                          "expected source {}, {} bytes, after packet {}",
+                                          next_input_, static_cast<unsigned>(source), count, packet_count_,
+                                          static_cast<unsigned>(expected.source), expected.size, expected.after_packets));
             }
         } catch (const std::exception&) {
         }
@@ -331,6 +338,17 @@ public:
     bool ready_for_packet() const noexcept {
         return !input_failed_ && (next_input_ == required_inputs_.size() ||
                                   required_inputs_[next_input_].after_packets > packet_count_);
+    }
+    void report_missing_input() const noexcept {
+        if (input_failed_ || next_input_ == required_inputs_.size()) return;
+        const auto& expected = required_inputs_[next_input_];
+        try {
+            runtime_event(std::format("REPLAY missing gameplay read {} at packet boundary {}: "
+                                      "expected source {}, {} bytes, after packet {}",
+                                      next_input_, packet_count_, static_cast<unsigned>(expected.source),
+                                      expected.size, expected.after_packets));
+        } catch (const std::exception&) {
+        }
     }
     void accept_packet() noexcept { ++packet_count_; }
     bool consumed_all_inputs() const noexcept { return !input_failed_ && next_input_ == required_inputs_.size(); }
@@ -574,8 +592,10 @@ void __fastcall close_stream(std::uintptr_t file, void*) noexcept {
 }
 
 void __fastcall close_eof_stream(std::uintptr_t file, void*) noexcept {
-    if (playing_file == file && staged && !staged->consumed_all_inputs())
+    if (playing_file == file && staged && !staged->consumed_all_inputs()) {
+        staged->report_missing_input();
         runtime_event("REPLAY gameplay inputs differed from the archive");
+    }
     close_stream(file, nullptr);
 }
 
@@ -726,7 +746,8 @@ bool __stdcall prepare_record(std::uintptr_t file, std::uintptr_t package) noexc
     std::uint16_t size;
     auto* size_field = reinterpret_cast<void*>(package + package_size_offset);
     std::memcpy(&size, size_field, sizeof(size));
-    if (size > package_capacity || !staged->ready_for_packet()) {
+    if (!staged->ready_for_packet() || size > package_capacity) {
+        if (size <= package_capacity) staged->report_missing_input();
         reject_package(package);
         return false;
     }
