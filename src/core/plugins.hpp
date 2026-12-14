@@ -98,8 +98,10 @@ public:
     std::uint32_t request_wide_border_geometry(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_drag_center(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_zoom(void* image, std::uint32_t maximum_zoom, RONModBaseMinimapZoomClaimV1* claim);
-    std::uint32_t register_minimap_control(void* image, const RONModBaseMinimapControlV1* control,
+    std::uint32_t register_map_target_input(void* image, const RONModBaseMapTargetListenerV1* listener,
         RONModBaseHookConflictV1* conflict);
+    std::uint32_t register_minimap_control(void* image, const RONModBaseMinimapControlV1* control,
+        RONModBaseHookConflictV1* conflict, bool floating = false);
     std::uint32_t register_minimap_blip_filter(void* image, const RONModBaseMinimapBlipFilterV1* filter,
         RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_blip_budget(void* image, std::uint32_t vertices, RONModBaseMinimapBlipBudgetClaimV1* claim);

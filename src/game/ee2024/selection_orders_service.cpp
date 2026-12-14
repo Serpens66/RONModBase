@@ -56,11 +56,12 @@ void finish(std::uintptr_t package) noexcept {
     queue.finish_build_package(image, package, selection_overflow::world_generation());
 }
 
-int __fastcall process_turn(void* manager, void*) {
+int __fastcall process_turn(void* incoming_ecx, void*) {
     queue.drain(image, selection_overflow::world_generation(), selection_overflow::is_live);
-    host_commands::drain_outbox(reinterpret_cast<std::uintptr_t>(manager));
+    // These calls use the fixed native manager. The incoming ECX may contain a timer intermediate.
+    host_commands::drain_outbox();
     using Original = int (__thiscall *)(void*);
-    return reinterpret_cast<Original>(image + process_turn_rva)(manager);
+    return reinterpret_cast<Original>(image + process_turn_rva)(incoming_ecx);
 }
 
 }

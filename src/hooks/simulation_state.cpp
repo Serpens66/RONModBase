@@ -137,7 +137,7 @@ void close_hook(safetyhook::Context& context) noexcept {
     const auto current = dispatcher.load(std::memory_order_acquire);
     if (!current) return;
     const PreserveThreadState preserve;
-    if (context.ecx == *reinterpret_cast<const std::uintptr_t*>(current->image() + 0x806188)) current->reset();
+    if (context.ecx == *reinterpret_cast<const std::uintptr_t*>(current->image() + 0x806188)) current->reset(true);
 }
 
 void checksum_hook(safetyhook::Context& context) noexcept {
@@ -380,9 +380,14 @@ std::uint32_t SimulationStateDispatch::checksum() const noexcept {
     }
 }
 
-void SimulationStateDispatch::reset() const noexcept {
+void SimulationStateDispatch::reset(bool native_world_close) const noexcept {
     if (ground_image_) world_generation::clear_ground();
-    if (object_lifetimes_) object_lifetimes_->invalidate();
+    if (object_lifetimes_) {
+        if (native_world_close)
+            object_lifetimes_->close_world();
+        else
+            object_lifetimes_->invalidate();
+    }
     for (const auto& subscriber : subscribers_) {
         try { subscriber.state.restore(nullptr, 0); }
         catch (...) { runtime_event("simulation_state: plugin reset failed"); }

@@ -428,7 +428,9 @@ void __stdcall finish_promotion(const mods::ReplayArtifactCompletion* completion
             const std::filesystem::path promoted_path(completion->path);
             if (promoted_path.lexically_normal() == capture->private_path) {
                 const auto promoted = mods::artifact_revision(promoted_path);
-                if (promoted && completion->opened_gzip->same_file(*promoted) &&
+                // NTFS can inherit the deleted destination's creation time on rename.
+                // The publisher also verifies the closed stream's SHA-256 and GZIP trailer.
+                if (promoted && completion->opened_gzip->same_file_id(*promoted) &&
                     replay_archive::publish(promoted_path, *promoted, *completion->trailer, completion->closed_digest,
                                             capture->session(), capture->schemas, capture->format, capture->original_path)) {
                     // Retire only the temporary files owned by this recording.

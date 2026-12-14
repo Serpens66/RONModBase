@@ -110,6 +110,15 @@ void State::invalidate() noexcept {
     phase_ = Phase::inactive;
 }
 
+void State::close_world() noexcept {
+    // World::init closes the world before it creates the new map. Clear its
+    // old slots while keeping the enclosing fresh initializer able to record.
+    if (phase_ == Phase::initializing)
+        begin_world_initialization();
+    else
+        invalidate();
+}
+
 bool State::record(int owner, int slot, std::uint16_t uid) noexcept {
     const auto index = key(owner, slot);
     if (phase_ == Phase::inactive || index < 0)

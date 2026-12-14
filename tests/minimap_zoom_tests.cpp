@@ -491,6 +491,114 @@ void verify_overlay_controls(rf::HookManager& manager, std::uint8_t* image) {
             "The click slots and probes must roll back together");
 }
 
+void* stock_mouse_window{};
+void* floating_test_window{};
+int* mouse_nonclient_flag{};
+int floating_tests{};
+int floating_parent_x{}, floating_parent_y{};
+
+void* __cdecl stock_mouse_probe(int* x, int* y, int) {
+    *x -= 10;
+    *y -= 20;
+    return stock_mouse_window;
+}
+
+void* __cdecl floating_hit_probe(void* button, int* x, int* y) {
+    ++floating_tests;
+    floating_parent_x = *x;
+    floating_parent_y = *y;
+    *x = 5;
+    *y = 7;
+    // The native recurse may update this even on a failed button hit.
+    if (button != floating_test_window) *mouse_nonclient_flag = 1;
+    return button == floating_test_window ? button : nullptr;
+}
+
+void probe_stock_mouse(safetyhook::Context& context) {
+    context.eip = reinterpret_cast<std::uintptr_t>(stock_mouse_probe);
+}
+
+void probe_floating_hit(safetyhook::Context& context) {
+    context.eip = reinterpret_cast<std::uintptr_t>(floating_hit_probe);
+}
+
+void verify_floating_buttons(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::minimap_blip_filter;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    constexpr unsigned mouse_nonclient = 0xa333bc, console = 0x806210, mouse_capture = 0xa334f4;
+    const std::array probes{
+        rf::HookRequest{"mouse lookup fixture", 0x64ede0, {0x55,0x8b,0xec,0x83,0xec,8},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(probe_stock_mouse)},
+        rf::HookRequest{"floating recursive test fixture", 0x64f1e0, {0x55,0x8b,0xec,0x83,0xec,0x10},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(probe_floating_hit)}
+    };
+    const auto plans = Dispatch::floating_button_plans(base);
+    manager.install_additional("floating pointer fixture probes", probes);
+    manager.install_additional("floating controls", plans);
+
+    std::array<std::uint8_t, 0x136> pane{};
+    std::array<std::uint8_t, 0x78> map{}, button{};
+    std::uint32_t view{}, modal{};
+    std::array<void*, 1> children{button.data()};
+    put(pane.data(), 0, base + 0x73b058);
+    put(pane.data(), 0x84, 1);
+    put(pane.data(), 0x88, 1);
+    put(pane.data(), 0x90, children.data());
+    put(pane.data(), 0x126, std::int16_t{300});
+    put(pane.data(), 0x12a, std::int16_t{400});
+    put(map.data(), 0x74, pane.data());
+    put(button.data(), 0, base + 0x722fe8);
+    put(button.data(), 4, 0x20u);
+    put(button.data(), 0x0c, -1);
+    put(button.data(), 0x74, pane.data());
+    put(button.data(), 0x10, L"floating");
+    put(button.data(), 0x18, std::uint16_t{8});
+    put(button.data(), 0x1a, std::uint8_t{1});
+    const std::array globals{console, current_map_rva, mouse_capture, mouse_nonclient};
+    std::array<std::uintptr_t, globals.size()> saved{};
+    for (std::size_t i = 0; i < globals.size(); ++i) saved[i] = read<std::uintptr_t>(image + globals[i]);
+    write_mapped(image, console, &view);
+    write_mapped(image, current_map_rva, map.data());
+    write_mapped(image, mouse_capture, static_cast<void*>(nullptr));
+    write_mapped(image, mouse_nonclient, 0);
+    mouse_nonclient_flag = reinterpret_cast<int*>(image + mouse_nonclient);
+
+    Dispatch dispatch;
+    OverlayObserver observer;
+    constexpr wchar_t name[] = L"floating";
+    const RONModBaseMinimapControlV1 control{sizeof(control), name, 8, &observer, observe_overlay_click, nullptr};
+    dispatch.add_button(name, control, "fixture", true);
+    dispatch.attach(base);
+    using Pick = void*(__cdecl*)(int*, int*, int);
+    const auto replacement = read<std::uint32_t>(plans[0].replacement.data(), 1);
+    const auto route = reinterpret_cast<Pick>(base + plans[0].rva + 5 + replacement);
+    stock_mouse_window = &view;
+    floating_test_window = button.data();
+    floating_tests = 0;
+    int x = 420, y = 321;
+    require(route(&x, &y, 0) == button.data() && x == 5 && y == 7 && floating_tests == 1 &&
+            floating_parent_x == 120 && floating_parent_y == -79,
+            "A floating child uses the original point converted to pane coordinates, outside the pane's bounds");
+    stock_mouse_window = &modal;
+    require(route(&x, &y, 1) == &modal && floating_tests == 1, "Preserve the stock modal window");
+    stock_mouse_window = &view;
+    write_mapped(image, mouse_capture, &view);
+    require(route(&x, &y, 1) == &view && floating_tests == 1, "Preserve the active native mouse capture");
+    write_mapped(image, mouse_capture, static_cast<void*>(nullptr));
+    floating_test_window = nullptr;
+    x = 420;
+    y = 321;
+    require(route(&x, &y, 0) == &view && x == 410 && y == 301 && floating_tests == 2 &&
+            *mouse_nonclient_flag == 0, "A floating miss must preserve the native result and client state");
+    dispatch.remove_button(name);
+    dispatch.add_button(name, control, "fixture");
+    require(route(&x, &y, 0) == &view && floating_tests == 2, "Only explicitly registered floating controls can take a world hit");
+
+    require(manager.recheck() == 0 && manager.remove("floating controls") &&
+            manager.remove("floating pointer fixture probes"), "Floating input hook rollback");
+    for (std::size_t i = 0; i < globals.size(); ++i) write_mapped(image, globals[i], saved[i]);
+}
+
 void verify_category_filters(rf::HookManager& manager, std::uint8_t* image) {
     using namespace rf::minimap_blip_filter;
     constexpr auto unit_site = 0x4cd6b1;
@@ -654,6 +762,7 @@ int wmain(int argc, wchar_t** argv) {
         fixture.wheel(120, true);
         verify_category_filters(manager, image.get());
         verify_overlay_controls(manager, image.get());
+        verify_floating_buttons(manager, image.get());
         require(manager.remove("minimap zoom fixture") && manager.count() == 0, "Minimap zoom probe rollback failed");
         std::cout << "PASS mapped minimap zoom wheel, redraw, focus, UVs, blips, reinit and rollback\n";
         return 0;

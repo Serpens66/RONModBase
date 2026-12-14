@@ -5,6 +5,7 @@
 #include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/selection_orders.hpp"
+#include "game/ee2024/selection_orders_service.hpp"
 #include "game/ee2024/selection_spell_command.hpp"
 #include "game/ee2024/selection_spell_receive.hpp"
 
@@ -998,9 +999,13 @@ std::uint32_t __stdcall execute_queued_command(void*, std::uint32_t, std::int32_
     return 0;
 }
 
+int __fastcall finish_native_turn(std::uintptr_t incoming_ecx, void*) {
+    require(incoming_ecx == 0x1234, "The turn hook preserves native ECX");
+    return 17;
+}
+
 void test_registered_command_sender(Fixture& fixture) {
     namespace host = rf::host_commands;
-    constexpr std::uintptr_t manager = rf::command_outbox::manager_rva;
     constexpr std::uint8_t kind = 0x73;
     constexpr std::uint8_t version = 1;
     constexpr std::uintptr_t token = (kind << 8) | version;
@@ -1009,7 +1014,19 @@ void test_registered_command_sender(Fixture& fixture) {
     const std::array registrations{host::Registration{kind, version, nullptr, nullptr, {}, false, registered, true}};
     host::plans(base, registrations);
     const auto queue = [&](std::uint8_t byte) { return host::queue_from_plugin(token, &byte, 1); };
-    const auto turn = [&] { host::drain_outbox(base + manager); };
+    install(0x53ef10, finish_native_turn);
+    const auto turn_plans = rf::selection_orders_service::turn_plans(base);
+    const auto turn = [&] {
+        using TurnHook = int (__fastcall *)(std::uintptr_t, void*);
+        for (const auto& plan : turn_plans) {
+            require(plan.replacement.size() == 5 && plan.replacement.front() == 0xe8,
+                    "The native turn call is replaced by a relative call");
+            std::int32_t displacement{};
+            std::memcpy(&displacement, plan.replacement.data() + 1, sizeof(displacement));
+            const auto hook = reinterpret_cast<TurnHook>(base + plan.rva + 5 + displacement);
+            require(hook(0x1234, nullptr) == 17, "The hook returns the native turn result");
+        }
+    };
     auto& objects = rf::object_lifetimes::live_state();
     objects.begin_new_world();
     host::enable_live_plugin_commands(true);

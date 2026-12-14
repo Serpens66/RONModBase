@@ -1,5 +1,6 @@
 #include "game/ee2024/minimap_blip_filter.hpp"
 #include "game/ee2024/local_game_message.hpp"
+#include "game/ee2024/selection_call.hpp"
 #include "hooks/preserve_thread_state.hpp"
 #include "hooks/simulation.hpp"
 
@@ -18,6 +19,10 @@ constexpr std::size_t native_arguments = 9 * sizeof(std::uint32_t);
 constexpr std::size_t type_pointer_offset = 0x18;
 constexpr std::size_t type_id_offset = 4;
 constexpr std::size_t first_passenger_offset = 0x28;
+constexpr std::uintptr_t mouse_window_rva = 0x64ede0, mouse_window_recurse_rva = 0x64f1e0;
+constexpr std::uintptr_t mouse_nonclient_rva = 0xa333bc, mouse_capture_rva = 0xa334f4, nc_capture_rva = 0xa334f0;
+constexpr std::uintptr_t active_minimap_rva = 0xa399ac, console_rva = 0x806210;
+constexpr std::uintptr_t minimap_vtable_rva = 0x73b058, iface_button_vtable_rva = 0x722fe8;
 std::atomic<Dispatch*> active;
 
 template<class T>
@@ -34,6 +39,14 @@ void __fastcall click_button(void* pane, void*, void* button) noexcept {
     const auto image = dispatch ? dispatch->image() : reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     using Native = void(__thiscall*)(void*, void*);
     reinterpret_cast<Native>(image + Original)(pane, button);
+}
+
+void* __cdecl pick_floating(int* x, int* y, int ignore_capture) noexcept {
+    if (const auto* dispatch = active.load(std::memory_order_acquire))
+        return dispatch->pick_floating_button(x, y, ignore_capture);
+    using Native = void*(__cdecl*)(int*, int*, int);
+    const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    return reinterpret_cast<Native>(base + mouse_window_rva)(x, y, ignore_capture);
 }
 
 std::vector<std::uint8_t> address_bytes(std::uintptr_t address) {
@@ -71,8 +84,9 @@ const std::string* Dispatch::button_owner(std::wstring_view name) const noexcept
     return found == buttons_.end() ? nullptr : &found->second.owner;
 }
 
-void Dispatch::add_button(std::wstring_view name, const RONModBaseMinimapControlV1& control, std::string owner) {
-    buttons_.emplace(name, Button{control.context, control.click, std::move(owner)});
+void Dispatch::add_button(std::wstring_view name, const RONModBaseMinimapControlV1& control,
+                          std::string owner, bool floating) {
+    buttons_.emplace(name, Button{control.context, control.click, std::move(owner), floating});
 }
 
 void Dispatch::remove_button(std::wstring_view name) noexcept {
@@ -80,21 +94,26 @@ void Dispatch::remove_button(std::wstring_view name) noexcept {
     if (found != buttons_.end()) buttons_.erase(found);
 }
 
-bool Dispatch::click(void* pane, void* button, int direction) const noexcept {
-    if (!pane || !button) return false;
+const Dispatch::Button* Dispatch::find_button(void* pane, void* button) const noexcept {
+    if (!pane || !button) return nullptr;
     const auto address = reinterpret_cast<std::uintptr_t>(button);
-    if (read<int>(address, 0x0c) != -1 || read<void*>(address, 0x74) != pane) return false;
+    if (read<int>(address, 0x0c) != -1 || read<void*>(address, 0x74) != pane) return nullptr;
     const auto length = read<std::uint16_t>(address, 0x18);
-    if (!length || length > 63) return false;
-    const PreserveThreadState preserve;
+    if (!length || length > 63) return nullptr;
     using Text = const wchar_t*(__thiscall*)(const void*);
     const auto name = reinterpret_cast<Text>(image_ + 0x61f0a0)(reinterpret_cast<const void*>(address + 0x10));
-    if (!name) return false;
+    if (!name) return nullptr;
     const auto found = buttons_.find(std::wstring_view(name, length));
-    if (found == buttons_.end()) return false;
+    return found == buttons_.end() ? nullptr : &found->second;
+}
+
+bool Dispatch::click(void* pane, void* button, int direction) const noexcept {
+    const PreserveThreadState preserve;
+    const auto* found = find_button(pane, button);
+    if (!found) return false;
     const auto* message = [&] {
         const LocalSelectionScope selection{image_};
-        return found->second.click(found->second.context, direction);
+        return found->click(found->context, direction);
     }();
     if (!message) return false;
     if (direction == 1) {
@@ -105,6 +124,60 @@ bool Dispatch::click(void* pane, void* button, int direction) const noexcept {
         *reinterpret_cast<std::uint8_t*>(scene + 0x22e) = 1;
     show_local_game_message(image_, message);
     return true;
+}
+
+void* Dispatch::pick_floating_button(int* x, int* y, int ignore_capture) const noexcept {
+    using Native = void*(__cdecl*)(int*, int*, int);
+    auto pane_x = *x, pane_y = *y;
+    const auto native_result = reinterpret_cast<Native>(image_ + mouse_window_rva)(x, y, ignore_capture);
+    if (!native_result || native_result != read<void*>(image_ + console_rva, 0) ||
+        read<void*>(image_ + mouse_capture_rva, 0) || read<void*>(image_ + nc_capture_rva, 0)) return native_result;
+
+    const auto map = read<std::uintptr_t>(image_ + active_minimap_rva, 0);
+    if (!map) return native_result;
+    const auto pane = read<std::uintptr_t>(map, 0x74);
+    if (!pane || read<std::uintptr_t>(pane, 0) != image_ + minimap_vtable_rva) return native_result;
+    const auto count = read<int>(pane, 0x84);
+    const auto* children = read<void* const*>(pane, 0x90);
+    if (count <= 0 || count > read<int>(pane, 0x88) || !children) return native_result;
+
+    const PreserveThreadState preserve;
+    const auto original_nonclient = read<int>(image_ + mouse_nonclient_rva, 0);
+    using Enabled = int(__thiscall*)(void*);
+    using Localize = void(__thiscall*)(void*, int*, int*);
+    reinterpret_cast<Localize>(image_ + 0x6539c0)(reinterpret_cast<void*>(pane), &pane_x, &pane_y);
+    using Recurse = void*(__cdecl*)(void*, int*, int*);
+    const auto enabled = reinterpret_cast<Enabled>(image_ + 0x2a390);
+    const auto recurse = reinterpret_cast<Recurse>(image_ + mouse_window_recurse_rva);
+    for (int i = 0; i < count; ++i) {
+        auto* button = children[i];
+        const auto address = reinterpret_cast<std::uintptr_t>(button);
+        if (!address || read<std::uintptr_t>(address, 0) != image_ + iface_button_vtable_rva) continue;
+        const auto* found = find_button(reinterpret_cast<void*>(pane), button);
+        if (!found || !found->floating || !enabled(button)) continue;
+        auto button_x = pane_x, button_y = pane_y;
+        // IFaceMiniMap attaches these buttons as native children, including
+        // XML entries with CHILD="0". Native recursion uses the pane-local
+        // point for children and the stock lookup's original pixels otherwise.
+        if (recurse(button, &button_x, &button_y) == button && !read<int>(image_ + mouse_nonclient_rva, 0)) {
+            *x = button_x;
+            *y = button_y;
+            return button;
+        }
+    }
+    std::memcpy(reinterpret_cast<void*>(image_ + mouse_nonclient_rva), &original_nonclient, sizeof original_nonclient);
+    return native_result;
+}
+
+std::array<HookRequest, 5> Dispatch::floating_button_plans(std::uintptr_t base) {
+    const auto call = [base](const char* name, unsigned site) {
+        return HookRequest{name, site, selection_call::bytes(base + site, base + mouse_window_rva),
+            HookKind::bytes, nullptr, nullptr, "floating_minimap_controls", "ronmodbase",
+            selection_call::bytes(base + site, reinterpret_cast<std::uintptr_t>(pick_floating))};
+    };
+    return {{call("floating button mouse move", 0x149596), call("floating button left down", 0x149674),
+        call("floating button left up", 0x14977b), call("floating button right down", 0x149931),
+        call("floating button right up", 0x1499bb)}};
 }
 
 std::array<HookRequest, 2> Dispatch::button_plans(std::uintptr_t base) {

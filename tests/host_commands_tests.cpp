@@ -1,6 +1,7 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/host_commands.hpp"
+#include "game/ee2024/map_target_input.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/replay_playback.hpp"
 #include "game/ee2024/replay_header.hpp"
@@ -791,6 +792,10 @@ int __fastcall inspect_world_init(WorldInitProbe* probe, void*, int loading, int
             "The world initializer changed the native argument order or values");
     require(state.generation(5, 120, 10) == 0 && state.checksum() == 0 && state.snapshot_size() == 0,
             "A world in initialization must not expose an old identity or a partial snapshot");
+    rf::SimulationStateDispatch state_dispatch;
+    state_dispatch.enable_object_lifetimes(state, rf::SimulationStateDispatch::LifetimeCheckpoints::optional);
+    require(state.record(5, 119, 9) == (loading == 0), "Only a fresh initializer can track pre-close references");
+    state_dispatch.reset(true);
     require(state.record(5, 120, 10) == (loading == 0) && state.generation(5, 120, 10) == 0,
             "Preinitialization must track a fresh world and ignore save preparation");
     probe->called = true;
@@ -813,14 +818,153 @@ __declspec(naked) void finish_world_init() {
     }
 }
 
-void verify_local_building_selection(std::uint8_t* image, WorldInitProbe& game) {
+struct MapTargetProbe {
+    bool consume{};
+    int calls{};
+    RONModBaseMapTargetInputV1 input{};
+};
+
+const char* __stdcall observe_map_target(void* context, const RONModBaseMapTargetInputV1* input) {
+    auto& probe = *static_cast<MapTargetProbe*>(context);
+    ++probe.calls;
+    probe.input = *input;
+    return probe.consume ? "" : nullptr;
+}
+
+std::uintptr_t main_target_cleanup{}, minimap_target_exit{};
+unsigned stock_main_target_calls{}, stock_minimap_target_calls{};
+
+__declspec(naked) void native_main_target_probe() {
+    __asm {
+        inc stock_main_target_calls
+        jmp dword ptr [main_target_cleanup]
+    }
+}
+
+__declspec(naked) void native_minimap_target_probe() {
+    __asm {
+        inc stock_minimap_target_calls
+        jmp dword ptr [minimap_target_exit]
+    }
+}
+
+SHORT WINAPI mock_map_key_state(int) { return 0; }
+
+// Enter at the audited instruction with the register/stack contract of the
+// stock Right-Up method. Native cleanup restores our saved nonvolatiles.
+__declspec(naked) void __stdcall invoke_map_target(std::uintptr_t, void*, int, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push 0
+        push 0
+        push offset resumed
+        push ebp
+        mov ebp, esp
+        sub esp, 20h
+        push esi
+        push edi
+        mov eax, [ebp]
+        mov edx, [eax + 0ch]
+        mov [esp + 0ch], edx
+        mov esi, [eax + 10h]
+        mov edi, [eax + 14h]
+        jmp dword ptr [eax + 8]
+    resumed:
+        pop ebp
+        ret 16
+    }
+}
+
+void verify_map_target_input(rf::HookManager& manager, std::uint8_t* image, std::uint8_t* console) {
+    using namespace rf::map_target_input;
+    constexpr unsigned active_minimap = 0xa399ac, current_options = 0x806204, preferences = 0xacd064;
+    constexpr unsigned key_state_slot = 0x6c53e8, key_state_reference = 0x4c7263;
+    const auto old_map = load<std::uintptr_t>(base, active_minimap);
+    const auto old_options = load<std::uintptr_t>(base, current_options);
+    const auto old_preferences = load<unsigned>(base, preferences);
+    const auto old_key_state = load<std::uintptr_t>(base, key_state_slot);
+    const auto old_reference = load<std::uintptr_t>(base, key_state_reference);
+    std::array<std::uint8_t, 0x28> options{};
+    std::uint32_t map{};
+    write_mapped(image, active_minimap, &map);
+    write_mapped(image, current_options, options.data());
+    write_mapped(image, preferences, 0u);
+    write_mapped(image, key_state_slot, &mock_map_key_state);
+    write_mapped(image, key_state_reference, base + key_state_slot);
+    main_target_cleanup = base + 0x3cd8c8;
+    minimap_target_exit = base + 0x4c76e7;
+    stock_main_target_calls = stock_minimap_target_calls = 0;
+    auto minimap_probe = jump_probe(0x4c7267, {0x98,0x33,0xc9,0xc1,0xe8,0x08},
+                                   reinterpret_cast<std::uintptr_t>(native_minimap_target_probe));
+    auto main_probe = jump_probe(0x3cd5aa, {0xa1,0,0,0,0}, reinterpret_cast<std::uintptr_t>(native_main_target_probe));
+    std::memcpy(main_probe.expected.data() + 1, image + 0x3cd5ab, sizeof(std::uintptr_t));
+    const std::array probes{std::move(main_probe), std::move(minimap_probe)};
+    const auto sites = Dispatch::plans(base);
+    manager.install_additional("map target native fixture probes", probes);
+    manager.install_additional("map target gesture", sites);
+    Dispatch dispatch;
+    MapTargetProbe early{}, late{};
+    dispatch.add({sizeof(RONModBaseMapTargetListenerV1), &early, observe_map_target});
+    dispatch.add({sizeof(RONModBaseMapTargetListenerV1), &late, observe_map_target});
+    dispatch.attach(base);
+    store(console, 0x310, 120);
+    store(console, 0x314, 234);
+    store(console, 0x2dc, 2);
+    const auto main = base + 0x3cd595;
+    const auto mini = base + 0x4c725f;
+    const auto console_register = reinterpret_cast<int>(console);
+    invoke_map_target(main, nullptr, 0, console_register);
+    require(early.calls == 1 && late.calls == 1 && stock_main_target_calls == 1 &&
+            early.input.surface == RONMODBASE_MAP_TARGET_MAIN && early.input.world_x == 120 &&
+            early.input.world_y == 234, "An unclaimed main target continues the original instructions");
+
+    early.consume = true;
+    store(console, 0x2dc, 2);
+    store(console, 0x2f0, 1);
+    invoke_map_target(main, nullptr, 0, console_register);
+    require(early.calls == 2 && late.calls == 1 && stock_main_target_calls == 1 &&
+            load<int>(reinterpret_cast<std::uintptr_t>(console),0x2dc) == 0 &&
+            load<int>(reinterpret_cast<std::uintptr_t>(console),0x2f0) == 0,
+            "The first consumer wins and the stock main cleanup clears both gestures");
+    store(options.data(), 0x24, 1);
+    invoke_map_target(main, nullptr, 0, console_register);
+    store(options.data(), 0x24, 0);
+    write_mapped(image, preferences, 0x400u);
+    invoke_map_target(main, nullptr, 0, console_register);
+    write_mapped(image, preferences, 0u);
+    require(early.calls == 2 && late.calls == 1 && stock_main_target_calls == 3,
+            "Options targeting and right-click deselection continue without calling plugins");
+
+    early.consume = false;
+    invoke_map_target(mini, &map, 123, 345);
+    require(early.calls == 3 && late.calls == 2 && stock_minimap_target_calls == 1 &&
+            late.input.surface == RONMODBASE_MAP_TARGET_MINIMAP && late.input.world_x == 123 &&
+            late.input.world_y == 345, "Minimap uses the projected pair and preserves the imported stock call");
+    late.consume = true;
+    invoke_map_target(mini, &map, 345, 123);
+    invoke_map_target(mini, nullptr, 345, 123);
+    invoke_map_target(mini, &map, -1, 0);
+    require(early.calls == 4 && late.calls == 3 && stock_minimap_target_calls == 3 &&
+            late.input.world_x == 345 && late.input.world_y == 123,
+            "One minimap gesture is consumed and unrelated or invalid input stays native");
+    require(manager.recheck() == 0 && manager.remove("map target gesture") &&
+            manager.remove("map target native fixture probes"), "Native map target hooks must roll back");
+    write_mapped(image, key_state_reference, old_reference);
+    write_mapped(image, key_state_slot, old_key_state);
+    write_mapped(image, preferences, old_preferences);
+    write_mapped(image, current_options, old_options);
+    write_mapped(image, active_minimap, old_map);
+}
+
+void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* image, WorldInitProbe& game) {
     auto& lifetimes = rf::object_lifetimes::live_state();
     constexpr int local_owner = 5, local_seat = 2, airbase_type = 447;
     constexpr unsigned objects_global = 0x80618c, world_global = 0x806188, console_global = 0x806210;
     constexpr unsigned leaders_global = 0x806180, primary_groups = 0xa8d434;
     const auto mapped_game = reinterpret_cast<std::uint8_t*>(&game);
     std::array<std::uint8_t, 0x138> world{};
-    std::array<std::uint8_t, 0x2a4> console{};
+    std::array<std::uint8_t, 0x318> console{};
     std::array<std::uint8_t, 0x1f8> objects{};
     std::array<std::uint8_t, 0x9f0 * (local_seat + 1)> groups{};
     std::array<std::uint8_t, 0x38> first{}, second{}, retired{};
@@ -896,6 +1040,17 @@ void verify_local_building_selection(std::uint8_t* image, WorldInitProbe& game) 
             building.object_slot == 120 && building.object_uid == 10 && building.generation == 1 &&
             building.type_index == airbase_type, "Filter by exact building type");
         require(read(airbase_type, nullptr, 0, &selection) && selection.count == 1, "Permit a count-only query");
+        const auto find = rf::SimulationDispatch::find_local_building_near;
+        require(find(-1, 128, 384, 0, &selection, &building) && building.object_slot == 120,
+            "At equal distance prefer the lower native slot instead of selection order");
+        require(find(airbase_type + 1, 120, 375, 17, &selection, &building) && building.object_slot == 121 &&
+            !find(airbase_type, 120, 375, 16, &selection, &building) && building.object_slot == 121,
+            "Manhattan distance is inclusive, with the exact type and untouched output on refusal");
+        auto stale_world = selection;
+        --stale_world.world_revision;
+        require(!find(airbase_type, 128, 384, 0, &stale_world, &building),
+            "Do not use a selection captured in an earlier world");
+
         bool other_thread_read = true;
         std::thread other([&] {
             const rf::LocalSelectionScope wrong_thread{base};
@@ -911,6 +1066,14 @@ void verify_local_building_selection(std::uint8_t* image, WorldInitProbe& game) 
         store(mapped_game, 0x820, std::uint8_t{0x10});
         require(!read(-1, nullptr, 0, &selection), "Decline replay UI selection");
     }
+    store(mapped_game, 0x820, std::uint8_t{0});
+    const auto command_world = rf::SimulationDispatch::command_world(base);
+    require(rf::SimulationDispatch::read_player_owner(local_seat) == -1 &&
+            rf::SimulationDispatch::apply_command(base, command_world, [](void*, std::int32_t) noexcept {
+                const auto owner = rf::SimulationDispatch::read_player_owner;
+                return owner(local_seat) == local_owner && owner(0) == -1 && owner(-1) == -1 && owner(8) == -1;
+            }, nullptr), "A scoped package seat must resolve to the active object owner, even when they differ");
+    verify_map_target_input(manager, image, console.data());
     write_mapped(image, primary_groups + 4, old_count);
     write_mapped(image, primary_groups + 8, old_capacity);
     write_mapped(image, primary_groups + 0x10, old_storage);
@@ -941,7 +1104,9 @@ void verify_native_world_start(std::uint8_t* image, std::size_t image_size) {
     WorldInitProbe saved{1, 0, 0};
     require(invoke_world_init(base + 0x184daf, &fresh, 1) == 0 && fresh.called &&
             state.generation(5, 120, 10) == 1, "Fresh initialization must publish only its own assignments");
-    verify_local_building_selection(image, fresh);
+    require(!state.generation(5, 119, 9),
+            "World::init must drop pre-close lifetimes and publish post-close assignments");
+    verify_local_building_selection(manager, image, fresh);
     require(invoke_world_init(base + 0x184daf, &failure, 0) == 7 && failure.called &&
             state.generation(5, 120, 10) == 0 && !state.record(5, 120, 10) &&
             !lifetimes::on_world_thread(&failure),
@@ -2086,7 +2251,9 @@ void verify_recording_capture(std::uint8_t* image, std::size_t image_size) {
     const auto digest = rf::stable_file_sha256(private_path);
     const rf::mods::WantsReplayArtifact wants = recording::wants_promotion;
     const rf::mods::ReplayArtifactFinished finish = recording::finish_promotion;
-    rf::mods::ReplayArtifactCompletion completion{output + 1, private_path.c_str(), &*revision, &trailer, digest.c_str()};
+    auto closed_revision = *revision;
+    --closed_revision.created; // A native rename may inherit the deleted destination's creation time.
+    rf::mods::ReplayArtifactCompletion completion{output + 1, private_path.c_str(), &closed_revision, &trailer, digest.c_str()};
     finish(&completion);
     require(wants(output) && !wants(completion.output) && !std::filesystem::exists(archive_path),
             "An unrelated native output consumed the verified recording");

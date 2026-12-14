@@ -59,7 +59,7 @@ void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reade
 void enable_live_plugin_commands(bool enabled) noexcept;
 void end_replay() noexcept;
 std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8_t* body, std::uint32_t length) noexcept;
-void drain_outbox(std::uintptr_t manager) noexcept;
+void drain_outbox() noexcept;
 
 // Prepare once through the host with all registered versions. Activation requires
 // multiplayer and replay agreement for any command that can be emitted.

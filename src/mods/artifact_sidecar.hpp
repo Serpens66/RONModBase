@@ -19,6 +19,7 @@ struct ArtifactFileRevision {
     std::int64_t written;
     std::int64_t bytes;
 
+    bool same_file_id(const ArtifactFileRevision& other) const noexcept;
     bool same_file(const ArtifactFileRevision& other) const noexcept;
     bool operator==(const ArtifactFileRevision& other) const = default;
 };

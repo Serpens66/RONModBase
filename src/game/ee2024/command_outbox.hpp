@@ -31,6 +31,15 @@ struct LocalSession {
     bool operator==(const LocalSession&) const noexcept = default;
 };
 
+inline int playing_owner(std::uintptr_t game, int seat) noexcept {
+    if (!game || seat < 0 || seat >= 8) return -1;
+    const auto* row = reinterpret_cast<const std::uint8_t*>(game + 0x44 + seat * 0x8c);
+    std::uint16_t flags{};
+    std::memcpy(&flags, row + 0x30, sizeof flags);
+    const auto owner = row[0x33];
+    return (flags & 1) && !(flags & 0x1d0) && owner < 8 ? owner : -1;
+}
+
 inline LocalSession local_session(std::uintptr_t image) noexcept {
     const auto read = []<class T>(std::uintptr_t address) {
         T value;
@@ -48,12 +57,8 @@ inline LocalSession local_session(std::uintptr_t image) noexcept {
         read.template operator()<std::uint8_t>(image + manager_rva + 0x15264)) return {};
 
     const auto seat = read.template operator()<int>(console + 0x2a0);
-    if (seat < 0 || seat >= 8) return {};
-    const auto player = game + 0x44 + seat * 0x8c;
-    const auto flags = read.template operator()<std::uint16_t>(player + 0x30);
-    const auto owner = read.template operator()<std::uint8_t>(player + 0x33);
-    if (!(flags & 1) || (flags & 0x1d0) || owner >= 8 ||
-        read.template operator()<int>(console + 0x298) != owner) return {};
+    const auto owner = playing_owner(game, seat);
+    if (owner < 0 || read.template operator()<int>(console + 0x298) != owner) return {};
     return {game, world, seat, owner};
 }
 

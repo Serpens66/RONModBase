@@ -38,6 +38,7 @@
 #include "game/ee2024/minimap_drag.hpp"
 #include "game/ee2024/minimap_projection.hpp"
 #include "game/ee2024/minimap_zoom.hpp"
+#include "game/ee2024/map_target_input.hpp"
 #include "game/ee2024/minimap_blip_filter.hpp"
 #include "game/ee2024/minimap_lifecycle.hpp"
 #include "game/ee2024/minimap_selection.hpp"
@@ -341,6 +342,9 @@ struct NativePlugins::State {
     minimap_blip_filter::Dispatch minimap_categories;
     void* minimap_categories_image{};
     void* minimap_controls_image{};
+    bool minimap_floating_controls{};
+    map_target_input::Dispatch map_targets;
+    void* map_targets_image{};
     bool fast_mountain_placement{};
     TerrainTransitionBudget terrain_transition;
     world_generation::Dispatch world_generation;
@@ -1692,8 +1696,26 @@ std::uint32_t NativePlugins::request_minimap_zoom(void* image, std::uint32_t max
     return state_->minimap_zoom_limit == maximum_zoom ? RONMODBASE_HOOK_GROUP_OK : RONMODBASE_HOOK_GROUP_CONFLICT;
 }
 
-std::uint32_t NativePlugins::register_minimap_control(void* image, const RONModBaseMinimapControlV1* control,
+std::uint32_t NativePlugins::register_map_target_input(void* image, const RONModBaseMapTargetListenerV1* listener,
     RONModBaseHookConflictV1* conflict) {
+    if (!listener || listener->size != sizeof(*listener) || !listener->target) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    state_->map_targets.add(*listener);
+    if (state_->map_targets_image) return RONMODBASE_HOOK_GROUP_OK;
+    try {
+        auto plans = map_target_input::Dispatch::plans(reinterpret_cast<std::uintptr_t>(image));
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result == RONMODBASE_HOOK_GROUP_OK) state_->map_targets_image = image;
+        else state_->map_targets.remove_last();
+        return result;
+    } catch (...) {
+        state_->map_targets.remove_last();
+        throw;
+    }
+}
+
+std::uint32_t NativePlugins::register_minimap_control(void* image, const RONModBaseMinimapControlV1* control,
+    RONModBaseHookConflictV1* conflict, bool floating) {
     if (!control || control->size != sizeof(*control) || !control->click || !control->name ||
         !control->name_length || control->name_length > 63) return RONMODBASE_HOOK_GROUP_REFUSED;
     const std::wstring_view name(control->name, control->name_length);
@@ -1719,7 +1741,12 @@ std::uint32_t NativePlugins::register_minimap_control(void* image, const RONModB
         for (auto& plan : categories) plans.push_back(std::move(plan));
     }
 
-    dispatch.add_button(name, *control, (*current)->id);
+    if (floating && !state_->minimap_floating_controls) {
+        auto hit_paths = minimap_blip_filter::Dispatch::floating_button_plans(reinterpret_cast<std::uintptr_t>(image));
+        for (auto& plan : hit_paths) plans.push_back(std::move(plan));
+    }
+
+    dispatch.add_button(name, *control, (*current)->id, floating);
     bool added_filter{};
     try {
         if (control->hide) {
@@ -1729,6 +1756,7 @@ std::uint32_t NativePlugins::register_minimap_control(void* image, const RONModB
         const auto result = plans.empty() ? RONMODBASE_HOOK_GROUP_OK : try_queue_shared_group(image, plans, conflict);
         if (result == RONMODBASE_HOOK_GROUP_OK) {
             state_->minimap_controls_image = image;
+            if (floating) state_->minimap_floating_controls = true;
             if (added_filter) state_->minimap_categories_image = image;
             return result;
         }
@@ -2831,6 +2859,8 @@ void NativePlugins::start(Log& log) {
         state_->tree_visuals.attach(reinterpret_cast<std::uintptr_t>(state_->tree_visual_image));
     if (const auto image = state_->minimap_categories_image ? state_->minimap_categories_image : state_->minimap_controls_image)
         state_->minimap_categories.attach(reinterpret_cast<std::uintptr_t>(image));
+    if (state_->map_targets_image)
+        state_->map_targets.attach(reinterpret_cast<std::uintptr_t>(state_->map_targets_image));
     if (state_->wide_mountain_point_image)
         state_->mountain_points.attach(reinterpret_cast<std::uintptr_t>(state_->wide_mountain_point_image));
     for (auto& target : state_->images) target.manager->prepare("startup plugins", target.plans);

@@ -350,8 +350,8 @@ std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8
     return RONMODBASE_SIMULATION_SEND_QUEUED;
 }
 
-void drain_outbox(std::uintptr_t manager) noexcept {
-    if (!image_base || manager != image_base + command_outbox::manager_rva || outbox.draining) return;
+void drain_outbox() noexcept {
+    if (!image_base || outbox.draining) return;
     outbox.entered_turn = true;
     if (!live_plugin_commands || !outbox.count) return;
 

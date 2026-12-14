@@ -41,7 +41,7 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/game/ee2024/minimap_mountains.cpp src/game/ee2024/minimap_drag.cpp
   src/game/ee2024/minimap_projection.cpp
   src/game/ee2024/minimap_zoom.cpp src/game/ee2024/minimap_zoom_uv.cpp
-  src/game/ee2024/minimap_blip_filter.cpp
+  src/game/ee2024/minimap_blip_filter.cpp src/game/ee2024/map_target_input.cpp
   src/game/ee2024/minimap_lifecycle.cpp src/game/ee2024/minimap_selection.cpp
   src/game/ee2024/minimap_selection_candidates.cpp
   src/game/ee2024/selection_render.cpp

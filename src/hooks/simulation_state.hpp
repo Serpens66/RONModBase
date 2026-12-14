@@ -45,7 +45,7 @@ public:
     [[nodiscard]] std::vector<std::uint8_t> encode() const;
     bool decode(std::span<const std::uint8_t> payload, LoadKind kind = LoadKind::regular) const;
     std::uint32_t checksum() const noexcept;
-    void reset() const noexcept;
+    void reset(bool native_world_close = false) const noexcept;
     int save(void* native_save, void* stream, std::uintptr_t base) const noexcept;
     int load(void* native_load, void* stream, std::uintptr_t base,
              LoadKind kind = LoadKind::regular) const noexcept;

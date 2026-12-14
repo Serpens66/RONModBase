@@ -11,8 +11,10 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
 #include <new>
+#include <optional>
 #include <stdexcept>
 
 namespace rf {
@@ -705,6 +707,12 @@ std::uint64_t SimulationDispatch::read_building_generation(const RONModBaseGarri
         static_cast<std::uint16_t>(building->object_uid));
 }
 
+std::int32_t SimulationDispatch::read_player_owner(std::int32_t seat) noexcept {
+    const auto* frame = active_frame;
+    return live_world_frame(frame)
+        ? command_outbox::playing_owner(reinterpret_cast<std::uintptr_t>(frame->game), seat) : -1;
+}
+
 LocalSelectionScope::LocalSelectionScope(std::uintptr_t image) noexcept
     : enclosing_(local_selection_image) {
     local_selection_image = image;
@@ -712,48 +720,100 @@ LocalSelectionScope::LocalSelectionScope(std::uintptr_t image) noexcept
 
 LocalSelectionScope::~LocalSelectionScope() { local_selection_image = enclosing_; }
 
+namespace {
+
+struct LocalBuildingView {
+    FrameView view;
+    UnitList objects;
+    int seat;
+    int owner;
+};
+
+std::optional<LocalBuildingView> local_building_view() noexcept {
+    const auto base = local_selection_image;
+    if (!base) return {};
+    const auto* game = simulation_work::live_game(base);
+    if (!object_lifetimes::on_world_thread(game)) return {};
+    const auto local = command_outbox::local_session(base);
+    if (!local.game || !object_lifetimes::live_state().active()) return {};
+    const auto view = make_frame_view(base, game, reinterpret_cast<const void*>(local.world));
+    const auto* objects = *reinterpret_cast<const std::byte* const*>(base + 0x80618c);
+    if (!view.cells || !pointer_entry(objects) || field<int>(objects, 0x1f4) != 1) return {};
+    return LocalBuildingView{view, unit_list(objects + 4 + local.owner * owner_list_stride),
+        local.seat, local.owner};
+}
+
+std::optional<RONModBaseLocalSelectedBuildingV1> identify_local_building(
+    const LocalBuildingView& local, const void* object, int slot, int type_index) noexcept {
+    if (!active_object(object, local.owner, slot) || !is_mapped_building(local.view, object)) return {};
+    const auto* type = field<const void*>(object, 0x18);
+    if (!pointer_entry(type)) return {};
+    const auto index = field<std::int32_t>(type, 4);
+    if (index < 0 || (type_index >= 0 && index != type_index)) return {};
+    const auto uid = field<std::uint16_t>(object, 0x30);
+    const auto generation = object_lifetimes::live_state().generation(local.owner, slot, uid);
+    if (!generation) return {};
+    return RONModBaseLocalSelectedBuildingV1{slot, uid, generation, index};
+}
+
+}
+
 bool SimulationDispatch::read_local_selected_buildings(std::int32_t type_index,
     RONModBaseLocalSelectedBuildingV1* buildings, std::uint32_t capacity,
     RONModBaseLocalBuildingSelectionV1* selection) noexcept {
-    const auto base = local_selection_image;
-    if (!base || !selection || type_index < -1 || (!buildings && capacity)) return false;
-    const auto* game = simulation_work::live_game(base);
-    if (!object_lifetimes::on_world_thread(game)) return false;
+    if (!selection || type_index < -1 || (!buildings && capacity)) return false;
+    const auto local = local_building_view();
+    if (!local) return false;
 
-    const auto local = command_outbox::local_session(base);
-    const auto& lifetimes = object_lifetimes::live_state();
-    if (!local.game || !lifetimes.active()) return false;
-    const auto view = make_frame_view(base, game, reinterpret_cast<const void*>(local.world));
-    const auto* objects = *reinterpret_cast<const std::byte* const*>(base + 0x80618c);
-    if (!view.cells || !pointer_entry(objects) || field<int>(objects, 0x1f4) != 1) return false;
-
-    const auto* groups = reinterpret_cast<const void*>(base + 0xa8d434);
+    const auto* groups = reinterpret_cast<const void*>(local->view.base + 0xa8d434);
     const auto count = field<int>(groups, 4);
     const auto* data = field<const std::byte*>(groups, 0x10);
-    if (count <= local.seat || count > field<int>(groups, 8) || !pointer_entry(data)) return false;
-    const auto* group = data + local.seat * command_outbox::group_size;
+    if (count <= local->seat || count > field<int>(groups, 8) || !pointer_entry(data)) return false;
+    const auto* group = data + local->seat * command_outbox::group_size;
     const auto members = field<int>(group, 0x0c);
     if (members < 0 || members > static_cast<int>(command_outbox::group_capacity)) return false;
 
-    RONModBaseLocalBuildingSelectionV1 result{lifetimes.revision(), local.owner, 0};
-    if (members && field<std::uint8_t>(group, 0x4a) == local.owner) {
-        const auto list = unit_list(objects + 4 + local.owner * owner_list_stride);
+    RONModBaseLocalBuildingSelectionV1 result{object_lifetimes::live_state().revision(), local->owner, 0};
+    if (members && field<std::uint8_t>(group, 0x4a) == local->owner) {
         for (int i = 0; i < members; ++i) {
             const auto slot = field<std::int16_t>(group, 0x8cc + i * sizeof(std::int16_t));
-            const auto* object = object_entry(list, slot);
-            if (!active_object(object, local.owner, slot) || !is_mapped_building(view, object)) continue;
-            const auto* type = field<const void*>(object, 0x18);
-            if (!pointer_entry(type)) continue;
-            const auto index = field<std::int32_t>(type, 4);
-            if (index < 0 || (type_index >= 0 && index != type_index)) continue;
-            const auto uid = field<std::uint16_t>(object, 0x30);
-            const auto generation = lifetimes.generation(local.owner, slot, uid);
-            if (!generation) continue;
-            if (result.count < capacity) buildings[result.count] = {slot, uid, generation, index};
+            const auto candidate = identify_local_building(*local, object_entry(local->objects, slot), slot, type_index);
+            if (!candidate) continue;
+            if (result.count < capacity) buildings[result.count] = *candidate;
             ++result.count;
         }
     }
     *selection = result;
+    return true;
+}
+
+bool SimulationDispatch::find_local_building_near(std::int32_t type_index, std::int32_t world_x,
+    std::int32_t world_y, std::uint32_t maximum_distance, const RONModBaseLocalBuildingSelectionV1* origin,
+    RONModBaseLocalSelectedBuildingV1* building) noexcept {
+    if (!origin || !building || type_index < -1) return false;
+    const auto local = local_building_view();
+    if (!local || origin->owner != local->owner || origin->world_revision != object_lifetimes::live_state().revision() ||
+        !on_world_map(local->view, world_x, world_y)) return false;
+
+    auto best = static_cast<std::int64_t>(maximum_distance) + 1;
+    std::optional<RONModBaseLocalSelectedBuildingV1> nearest;
+    const int limit = std::min(local->objects.length, object_slots);
+    for (int slot = 0; slot < limit; ++slot) {
+        const auto* object = local->objects.table[slot];
+        const auto candidate = identify_local_building(*local, object, slot, type_index);
+        if (!candidate) continue;
+        constexpr std::uint32_t coord_mask = 0x63637;
+        const auto x = std::bit_cast<std::int32_t>(field<std::uint32_t>(object, 0x10) ^ coord_mask);
+        const auto y = std::bit_cast<std::int32_t>(field<std::uint32_t>(object, 0x14) ^ coord_mask);
+        const auto distance = std::abs(static_cast<std::int64_t>(x) - world_x) +
+                              std::abs(static_cast<std::int64_t>(y) - world_y);
+        if (distance >= best) continue;
+        best = distance;
+        nearest = candidate;
+        if (!distance) break;
+    }
+    if (!nearest) return false;
+    *building = *nearest;
     return true;
 }
 

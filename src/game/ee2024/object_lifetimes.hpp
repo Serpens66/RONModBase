@@ -17,6 +17,7 @@ public:
     void begin_world_initialization() noexcept;
     void finish_world_initialization(bool succeeded) noexcept;
     void invalidate() noexcept;
+    void close_world() noexcept;
     bool record(int owner, int slot, std::uint16_t uid) noexcept;
     std::uint64_t generation(int owner, int slot, std::uint16_t uid) const noexcept;
     std::uint32_t checksum() const noexcept;

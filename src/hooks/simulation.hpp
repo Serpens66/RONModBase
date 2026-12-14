@@ -55,9 +55,13 @@ public:
         const RONModBaseGarrisonObjectV1* building, std::uint32_t* incoming_cost) noexcept;
     static std::uint64_t read_building_generation(const RONModBaseGarrisonObjectV1* building,
         std::int32_t type_index) noexcept;
+    static std::int32_t read_player_owner(std::int32_t seat) noexcept;
     static bool read_local_selected_buildings(std::int32_t type_index,
         RONModBaseLocalSelectedBuildingV1* buildings, std::uint32_t capacity,
         RONModBaseLocalBuildingSelectionV1* selection) noexcept;
+    static bool find_local_building_near(std::int32_t type_index, std::int32_t world_x, std::int32_t world_y,
+        std::uint32_t maximum_distance, const RONModBaseLocalBuildingSelectionV1* origin,
+        RONModBaseLocalSelectedBuildingV1* building) noexcept;
     static std::uint32_t start_based_aircraft_patrol(const RONModBaseGarrisonObjectV1* aircraft,
         const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept;
     static std::uint32_t start_based_aircraft_transfer(const RONModBaseGarrisonObjectV1* aircraft,

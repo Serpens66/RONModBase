@@ -3,7 +3,10 @@
 
 #include <RoNFixes/hook_groups.h>
 
+#define RONMODBASE_REGISTER_MAP_TARGET_INPUT_V1_EXPORT "RoNModBaseRegisterMapTargetInputV1"
+#define RONMODBASE_FIND_LOCAL_BUILDING_NEAR_V1_EXPORT "RoNModBaseFindLocalBuildingNearV1"
 #define RONMODBASE_READ_LOCAL_SELECTED_BUILDINGS_V1_EXPORT "RoNModBaseReadLocalSelectedBuildingsV1"
+#define RONMODBASE_REGISTER_FLOATING_MINIMAP_CONTROL_V1_EXPORT "RoNModBaseRegisterFloatingMinimapControlV1"
 #define RONMODBASE_REGISTER_MINIMAP_CONTROL_V1_EXPORT "RoNModBaseRegisterMinimapControlV1"
 #define RONMODBASE_REGISTER_MINIMAP_BLIP_FILTER_V1_EXPORT "RoNModBaseRegisterMinimapBlipFilterV1"
 #define RONMODBASE_REQUEST_MINIMAP_BLIP_BUDGET_V1_EXPORT "RoNModBaseRequestMinimapBlipBudgetV1"
@@ -69,6 +72,41 @@ typedef struct RONModBaseMinimapControlV1 {
 typedef uint32_t (__stdcall *RONModBaseRegisterMinimapControlV1Fn)(
     const RONModBaseMinimapControlV1* control, RONModBaseHookConflictV1* conflict);
 
+/* Same descriptor and click rules as RegisterMinimapControlV1. Also routes an
+   custom button drawn outside the pane over the world view when the normal
+   mouse lookup would pick the active main map. Native buttons, modal windows
+   and mouse captures keep their normal priority.
+   The extra routing sites are reserved together with the ordinary control. */
+typedef RONModBaseRegisterMinimapControlV1Fn RONModBaseRegisterFloatingMinimapControlV1Fn;
+
+enum RONModBaseMapTargetSurface {
+    RONMODBASE_MAP_TARGET_MAIN = 1,
+    RONMODBASE_MAP_TARGET_MINIMAP = 2
+};
+
+typedef struct RONModBaseMapTargetInputV1 {
+    uint32_t size;
+    uint32_t surface;
+    int32_t world_x;
+    int32_t world_y;
+} RONModBaseMapTargetInputV1;
+
+typedef struct RONModBaseMapTargetListenerV1 {
+    uint32_t size;
+    void* context;
+    const char* (__stdcall *target)(void* context, const RONModBaseMapTargetInputV1* input);
+} RONModBaseMapTargetListenerV1;
+
+/* During prepare, register for right-button releases on the main map or
+   minimap after native mouse capture cleanup. Native options targeting and
+   right-click deselection retain priority. The borrowed input provides the
+   projected terrain point. Earlier listeners run first. Return NULL to pass,
+   or an ASCII message of up to 127 bytes to consume this gesture only.
+   An empty response consumes without showing text. A native hook conflict
+   rejects the whole registration and reports the earlier owner. Local only. */
+typedef uint32_t (__stdcall *RONModBaseRegisterMapTargetInputV1Fn)(
+    const RONModBaseMapTargetListenerV1* listener, RONModBaseHookConflictV1* conflict);
+
 typedef struct RONModBaseLocalSelectedBuildingV1 {
     int32_t object_slot;
     uint32_t object_uid;
@@ -82,7 +120,7 @@ typedef struct RONModBaseLocalBuildingSelectionV1 {
     uint32_t count;
 } RONModBaseLocalBuildingSelectionV1;
 
-/* During a named minimap click callback on the initialized game thread, copy
+/* During a named minimap click or map target callback on the initialized game thread, copy
    locally owned, active buildings in native selection order. Use type_index
    -1 for any building type. Selectable buildings without a tracked generation
    are skipped. The result count is the full number of matches. The buffer
@@ -94,6 +132,15 @@ typedef struct RONModBaseLocalBuildingSelectionV1 {
 typedef uint32_t (__stdcall *RONModBaseReadLocalSelectedBuildingsV1Fn)(int32_t type_index,
     RONModBaseLocalSelectedBuildingV1* buildings, uint32_t capacity,
     RONModBaseLocalBuildingSelectionV1* selection);
+
+/* Within the same kind of local callback, find a tracked building owned by
+   the same player in the same world as a previously captured selection.
+   Distance is Manhattan distance in world units, inclusive of the maximum.
+   The lowest native slot wins a tie. Use type_index -1 for any building.
+   A zero return leaves the result untouched. */
+typedef uint32_t (__stdcall *RONModBaseFindLocalBuildingNearV1Fn)(int32_t type_index,
+    int32_t world_x, int32_t world_y, uint32_t maximum_distance,
+    const RONModBaseLocalBuildingSelectionV1* origin, RONModBaseLocalSelectedBuildingV1* building);
 
 typedef struct RONModBaseMinimapBlipBudgetClaimV1 {
     uint32_t vertices_per_layer;

@@ -506,6 +506,10 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestObjectLifetimesV1(RONModBaseHoo
     return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
 }
 
+extern "C" std::int32_t WINAPI RoNModBaseReadSimulationPlayerOwnerV1(std::int32_t seat) noexcept {
+    return rf::SimulationDispatch::read_player_owner(seat);
+}
+
 extern "C" std::uint64_t WINAPI RoNModBaseReadBuildingGenerationV1(const RONModBaseGarrisonObjectV1* building,
     std::int32_t type_index) noexcept {
     return rf::SimulationDispatch::read_building_generation(building, type_index);
@@ -686,10 +690,35 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapBoxSelectionV1(RONModBas
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterMapTargetInputV1(const RONModBaseMapTargetListenerV1* listener,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.register_map_target_input(pending_fixes->image, listener, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseFindLocalBuildingNearV1(std::int32_t type_index, std::int32_t world_x,
+    std::int32_t world_y, std::uint32_t maximum_distance, const RONModBaseLocalBuildingSelectionV1* origin,
+    RONModBaseLocalSelectedBuildingV1* building) noexcept {
+    return rf::SimulationDispatch::find_local_building_near(type_index, world_x, world_y,
+        maximum_distance, origin, building);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadLocalSelectedBuildingsV1(std::int32_t type_index,
     RONModBaseLocalSelectedBuildingV1* buildings, std::uint32_t capacity,
     RONModBaseLocalBuildingSelectionV1* selection) noexcept {
     return rf::SimulationDispatch::read_local_selected_buildings(type_index, buildings, capacity, selection);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterFloatingMinimapControlV1(
+    const RONModBaseMinimapControlV1* control, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.register_minimap_control(pending_fixes->image, control, conflict, true); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseRegisterMinimapControlV1(const RONModBaseMinimapControlV1* control,

@@ -10,6 +10,7 @@
 #define RONMODBASE_READ_SIMULATION_UNITS_V1_EXPORT "RoNModBaseReadSimulationUnitsV1"
 #define RONMODBASE_READ_GARRISON_V1_EXPORT "RoNModBaseReadGarrisonV1"
 #define RONMODBASE_REQUEST_OBJECT_LIFETIMES_V1_EXPORT "RoNModBaseRequestObjectLifetimesV1"
+#define RONMODBASE_READ_SIMULATION_PLAYER_OWNER_V1_EXPORT "RoNModBaseReadSimulationPlayerOwnerV1"
 #define RONMODBASE_READ_BUILDING_GENERATION_V1_EXPORT "RoNModBaseReadBuildingGenerationV1"
 #define RONMODBASE_READ_BUILDING_GARRISON_ROOM_V1_EXPORT "RoNModBaseReadBuildingGarrisonRoomV1"
 #define RONMODBASE_CHECK_BUILDING_GARRISON_V1_EXPORT "RoNModBaseCheckBuildingGarrisonV1"
@@ -212,6 +213,11 @@ typedef uint32_t (__stdcall *RONModBaseRequestObjectLifetimesV1Fn)(RONModBaseHoo
    stale or unavailable. A saved generation is bound to the current world. */
 typedef uint64_t (__stdcall *RONModBaseReadBuildingGenerationV1Fn)(
     const RONModBaseGarrisonObjectV1* building, int32_t type_index);
+
+/* In a simulation callback, maps the native game/package seat to its active
+   player object owner in the current world. Returns -1 for an invalid,
+   inactive or unavailable seat. Does not read the local console identity. */
+typedef int32_t (__stdcall *RONModBaseReadSimulationPlayerOwnerV1Fn)(int32_t seat);
 
 enum RONModBaseCheckBuildingGarrisonResult {
     RONMODBASE_CHECK_GARRISON_OK = 0,

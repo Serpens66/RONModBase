@@ -238,8 +238,12 @@ void process_job(const ArtifactOutboxSlot& slot, bool write) noexcept {
 
 }
 
+bool ArtifactFileRevision::same_file_id(const ArtifactFileRevision& other) const noexcept {
+    return volume == other.volume && file_id == other.file_id;
+}
+
 bool ArtifactFileRevision::same_file(const ArtifactFileRevision& other) const noexcept {
-    return volume == other.volume && file_id == other.file_id && created == other.created;
+    return same_file_id(other) && created == other.created;
 }
 
 std::optional<ArtifactFileRevision> artifact_revision(HANDLE file) noexcept {

@@ -18,7 +18,8 @@ public:
     void add(const RONModBaseMinimapBlipFilterV1& filter);
     void remove_last() noexcept;
     const std::string* button_owner(std::wstring_view name) const noexcept;
-    void add_button(std::wstring_view name, const RONModBaseMinimapControlV1& control, std::string owner);
+    void add_button(std::wstring_view name, const RONModBaseMinimapControlV1& control, std::string owner,
+                    bool floating = false);
     void remove_button(std::wstring_view name) noexcept;
     bool click(void* pane, void* button, int direction) const noexcept;
     std::uintptr_t image() const noexcept { return image_; }
@@ -26,6 +27,8 @@ public:
     void apply(safetyhook::Context& context, std::uint32_t site, std::uint32_t category) const noexcept;
     static std::array<HookRequest, 10> plans();
     static std::array<HookRequest, 2> button_plans(std::uintptr_t base);
+    static std::array<HookRequest, 5> floating_button_plans(std::uintptr_t base);
+    void* pick_floating_button(int* x, int* y, int ignore_capture) const noexcept;
 
 private:
     std::uintptr_t image_{};
@@ -34,7 +37,9 @@ private:
         void* context;
         decltype(RONModBaseMinimapControlV1::click) click;
         std::string owner;
+        bool floating;
     };
+    const Button* find_button(void* pane, void* button) const noexcept;
     std::map<std::wstring, Button, std::less<>> buttons_;
 };
 

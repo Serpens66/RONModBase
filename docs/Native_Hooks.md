@@ -62,7 +62,11 @@ During plugin preparation, use `RoNModBaseRegisterMinimapBlipFilterV1` from [min
 
 Register an exact custom minimap button through `RoNModBaseRegisterMinimapControlV1` in the same header. The host routes left and right clicks by button name and reports the earlier owner on a competing name. A control can register a marker filter in the same transaction. Returning a notification consumes the click and rebuilds the marker buffers. Returning null passes the click to the game. The mod provides the XML button and any assets.
 
+Use `RoNModBaseRegisterFloatingMinimapControlV1` for an absolute XML button with `STYLE CHILD="0"` displayed over the main map. RONModBase runs the stock lookup first, then offers a world-view hit to registered, enabled floating buttons on the visible minimap. The native button uses its own coordinates and input capture. An earlier overlapping claim on the extra input routes rejects that floating registration and reports the owner. Regular minimap controls need only their original hooks.
+
 Inside the named click callback, `RoNModBaseReadLocalSelectedBuildingsV1` copies active, locally owned buildings in native selection order. The optional type filter and bounded output let a mod capture its own command recipients without changing selection. Keep the world revision with retained identities and discard them after a change. The local read requires an active shared object lifetime tracker on the initialized game thread. The tracker itself is covered by the multiplayer agreement. This query does not admit simulation writes.
+
+Use `RoNModBaseRegisterMapTargetInputV1` to receive the projected terrain point from the same local right-button release on the main map or minimap. Native options targeting and right-click deselection retain priority. The first listener to consume in plugin load order suppresses only that gesture. The native epilogue still completes mouse cleanup. Both hooks are reserved together and report the earlier owner on overlap. The same readonly callbacks expose `RoNModBaseFindLocalBuildingNearV1` for a typed, locally owned building with Manhattan distance and a stable slot tie-break. Its origin is the player and world revision of an earlier selection snapshot.
 
 ## Embark search radius
 
