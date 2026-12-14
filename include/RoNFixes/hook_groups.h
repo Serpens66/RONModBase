@@ -74,4 +74,49 @@ typedef struct RONModBaseHookGroupHostV1 {
 typedef uint32_t (__stdcall *RONModBasePrepareHookGroupsV1Fn)(
     const RoNFixesPluginHostV1* host, const RONModBaseHookGroupHostV1* groups);
 
+/* V2 is additive and startup-only. A V2 prepare export supersedes V1.
+   The V1 host remains available for existing operations, including late groups. */
+#define RONMODBASE_PREPARE_HOOK_GROUPS_V2_EXPORT "RoNModBasePrepareHookGroupsV2"
+
+enum RONModBaseHookGroupV2Flags {
+    RONMODBASE_HOOK_GROUP_SHARE_IDENTICAL_BYTES = 1u
+};
+
+typedef struct RONModBaseByteGuardV2 {
+    uint32_t size;
+    void* image;
+    uint32_t rva;
+    const char* name;
+    const char* feature_id;
+    const uint8_t* expected;
+    uint32_t byte_count;
+} RONModBaseByteGuardV2;
+
+typedef struct RONModBaseHookGroupV2 {
+    uint32_t size;
+    RONModBaseHookGroupV1 writes;
+    const RONModBaseByteGuardV2* guards;
+    uint32_t guard_count;
+    uint32_t flags;
+} RONModBaseHookGroupV2;
+
+typedef struct RONModBaseHookGroupHostV2 {
+    uint32_t size;
+    void* context;
+    /* Conflict candidate order: hooks, byte patches, then guards. A guard may
+       overlap another guard if their common bytes agree. A guard never writes.
+
+       If both groups enable SHARE_IDENTICAL_BYTES, byte patches with exactly
+       the same image, start, length, expected bytes and replacement share the
+       first physical claim. No new writer or callback is installed. Other
+       overlapping writes remain conflicts, including identical hook callbacks.
+       Sharing applies to startup plans, which live until process exit. */
+    uint32_t (__stdcall *try_submit_group)(void* context, const RONModBaseHookGroupV2* group,
+        RONModBaseHookConflictV1* conflict);
+} RONModBaseHookGroupHostV2;
+
+typedef uint32_t (__stdcall *RONModBasePrepareHookGroupsV2Fn)(
+    const RoNFixesPluginHostV1* host, const RONModBaseHookGroupHostV1* groups,
+    const RONModBaseHookGroupHostV2* groups_v2);
+
 #endif

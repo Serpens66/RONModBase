@@ -53,8 +53,7 @@ bool valid_format(command_framing::PacketFormat format) noexcept {
     // The writer accepts only representations produced by the native recording paths.
     if (format.encoding == Encoding::plaintext)
         return format.padding == Padding::none && format.seed == 0;
-    return format.encoding == Encoding::network_recording &&
-        (format.padding == Padding::vanilla || format.padding == Padding::mixed_multiply_high);
+    return format.encoding == Encoding::network_recording && command_framing::is_network_padding(format.padding);
 }
 
 bool valid_digest(std::string_view digest) noexcept {

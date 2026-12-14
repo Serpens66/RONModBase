@@ -94,9 +94,10 @@ struct GroupEntry {
     HookRequest request;
 };
 
-std::vector<GroupEntry> copy_group(const RONModBaseHookGroupV1* group, std::string_view owner) {
+std::vector<GroupEntry> copy_group(const RONModBaseHookGroupV1* group, std::string_view owner,
+                                   bool allow_empty = false) {
     if (!group || group->size != sizeof(*group) ||
-        (!group->hook_count && !group->patch_count) ||
+        (!allow_empty && !group->hook_count && !group->patch_count) ||
         (group->hook_count && !group->hooks) || (group->patch_count && !group->patches) ||
         group->hook_count > UINT32_MAX - group->patch_count)
         throw std::runtime_error(std::string(owner) + ": invalid native group descriptor");
@@ -114,6 +115,36 @@ std::vector<GroupEntry> copy_group(const RONModBaseHookGroupV1* group, std::stri
             std::string(owner), {patch.replacement, patch.replacement + patch.byte_count}}});
     }
     return entries;
+}
+
+std::vector<GroupEntry> copy_startup_group(const RONModBaseHookGroupV2* group, std::string_view owner) {
+    if (!group || group->size != sizeof(*group) ||
+        (group->flags & ~static_cast<std::uint32_t>(RONMODBASE_HOOK_GROUP_SHARE_IDENTICAL_BYTES)) ||
+        (group->guard_count && !group->guards))
+        throw std::runtime_error(std::string(owner) + ": invalid native group V2 descriptor");
+    auto entries = copy_group(&group->writes, owner, group->guard_count != 0);
+    if (entries.size() > UINT32_MAX - group->guard_count)
+        throw std::runtime_error(std::string(owner) + ": native group V2 exceeds index range");
+    entries.reserve(entries.size() + group->guard_count);
+    for (auto& entry : entries)
+        entry.request.allow_sharing = entry.request.kind == HookKind::bytes &&
+            (group->flags & RONMODBASE_HOOK_GROUP_SHARE_IDENTICAL_BYTES) != 0;
+    for (const auto& guard : std::span(group->guards, group->guard_count)) {
+        if (guard.size != sizeof(guard) || !guard.image || !guard.name || !*guard.name ||
+            !guard.expected || !guard.byte_count)
+            throw std::runtime_error(std::string(owner) + ": invalid byte guard descriptor");
+        entries.push_back({guard.image, {guard.name, guard.rva,
+            {guard.expected, guard.expected + guard.byte_count}, HookKind::guard, nullptr, nullptr,
+            guard.feature_id && *guard.feature_id ? std::string(guard.feature_id) : std::string(owner),
+            std::string(owner), {}, true}});
+    }
+    return entries;
+}
+
+bool shares_byte_patch(const HookRequest& request, const HookRequest& owner) {
+    return request.kind == HookKind::bytes && owner.kind == HookKind::bytes &&
+        request.allow_sharing && owner.allow_sharing && request.rva == owner.rva &&
+        request.expected == owner.expected && request.replacement == owner.replacement;
 }
 
 RONModBaseNativeHookV1 hook_record(const HookManager& manager, void* image, const HookRange& range,
@@ -205,6 +236,7 @@ struct NativePlugins::State {
         bool city_capture_subscribed{};
         bool city_capture_refusal_subscribed{};
         bool city_capture_policy{};
+        bool assimilation_upgrade_policy{};
         bool observes_building_completed{};
         bool construction_subscribed{};
         bool unit_training_subscribed{};
@@ -257,6 +289,8 @@ struct NativePlugins::State {
     bool xml_path_queued{};
     bool xml_exact_queued{};
     CityCaptureDispatch city_capture;
+    AssimilationUpgradeDispatch assimilation_upgrade;
+    void* assimilation_upgrade_image{};
     bool city_capture_queued{};
     bool city_capture_veto_queued{};
     BuildingDispatch buildings;
@@ -424,8 +458,8 @@ struct NativePlugins::State {
         return RONMODBASE_HOOK_GROUP_CONFLICT;
     }
 
-    static std::uint32_t __stdcall try_submit_group(void* context, const RONModBaseHookGroupV1* group,
-        RONModBaseHookConflictV1* conflict) noexcept {
+    template<typename Copy>
+    static std::uint32_t submit_startup_group(void* context, Copy copy, RONModBaseHookConflictV1* conflict) noexcept {
         auto& plugin = *static_cast<Loaded*>(context);
         auto& state = plugin.owner;
         if (!plugin.submitting) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
@@ -438,7 +472,7 @@ struct NativePlugins::State {
             }
         } discovery{state.images, state.images.size()};
         try {
-            auto entries = copy_group(group, plugin.id);
+            auto entries = copy(plugin.id);
             // Complete image discovery first so vector growth cannot invalidate the targets.
             for (const auto& entry : entries) state.image_for(entry.image);
             std::map<Image*, std::vector<HookRequest>> pending;
@@ -449,13 +483,23 @@ struct NativePlugins::State {
             for (std::uint32_t i = 0; i < entries.size(); ++i) {
                 auto& image = state.image_for(entries[i].image);
                 auto& request = entries[i].request;
+                bool borrowed = false;
                 for (const auto& plan : image.plans) {
                     if (!ranges_overlap(request.rva, request.expected.size(), plan.rva, plan.expected.size()))
                         continue;
+                    if (request.kind == HookKind::guard && request.allow_sharing &&
+                        plan.kind == HookKind::guard && plan.allow_sharing &&
+                        compatible_byte_guards(request.rva, request.expected, plan.rva, plan.expected))
+                        continue;
+                    if (shares_byte_patch(request, plan)) {
+                        borrowed = true;
+                        continue;
+                    }
                     const HookRange range{"", plan.rva, static_cast<std::uint32_t>(plan.expected.size()),
                         plan.name, plan.feature_id, plan.owner, plan.kind, 0};
                     return report_conflict(image, range, request, i, conflict, RONMODBASE_HOOK_PLANNED);
                 }
+                if (borrowed) continue;
                 if (request.original_out && !slots.insert(request.original_out).second)
                     throw std::runtime_error(plugin.id + ": original trampoline receiver used twice");
                 pending[&image].push_back(std::move(request));
@@ -472,6 +516,16 @@ struct NativePlugins::State {
         } catch (const std::exception& e) { runtime_event(e.what()); }
         catch (...) {}
         return RONMODBASE_HOOK_GROUP_REFUSED;
+    }
+
+    static std::uint32_t __stdcall try_submit_group(void* context, const RONModBaseHookGroupV1* group,
+        RONModBaseHookConflictV1* conflict) noexcept {
+        return submit_startup_group(context, [&](auto owner) { return copy_group(group, owner); }, conflict);
+    }
+
+    static std::uint32_t __stdcall try_submit_group_v2(void* context, const RONModBaseHookGroupV2* group,
+        RONModBaseHookConflictV1* conflict) noexcept {
+        return submit_startup_group(context, [&](auto owner) { return copy_startup_group(group, owner); }, conflict);
     }
 
     static std::uint32_t install_late_group(void* context, const RONModBaseHookGroupV1* group,
@@ -622,6 +676,7 @@ struct NativePlugins::State {
             plugin.configuration.append(xml_paths.fingerprint(plugin.id));
             if (plugin.object_lifetimes) plugin.configuration.append("engine:object_lifetimes=v1/optional\n");
             if (plugin.city_capture_policy) plugin.configuration.append("engine:city_capture_policy\n");
+            if (plugin.assimilation_upgrade_policy) plugin.configuration.append("engine:assimilation_upgrade_policy\n");
             if (plugin.construction_policy) plugin.configuration.append("engine:construction_check_policy\n");
             if (plugin.construction_work_policy) plugin.configuration.append("engine:construction_work_policy\n");
             if (plugin.income_policy) plugin.configuration.append("engine:leader_income_policy\n");
@@ -873,10 +928,10 @@ std::uint32_t NativePlugins::claim_simulation_command_sender(void* image, std::u
         std::ranges::move(turns, std::back_inserter(plans));
         plans.push_back({"native issue acceptance", command_outbox::check_accept_issue_rva,
             {0x80,0xb9,0x64,0x52,0x01,0x00,0x00,0x74,0x03,0x33,0xc0,0xc3}, HookKind::guard,
-            nullptr, nullptr, "command_outbox", "ronmodbase"});
+            nullptr, nullptr, "command_outbox", "ronmodbase", {}, true});
         plans.push_back({"native command append entry", 0x54bae0,
             {0x55,0x8b,0xec,0x83,0xe4,0xf8,0x56,0x8b,0xf1,0x57}, HookKind::guard,
-            nullptr, nullptr, "command_outbox", "ronmodbase"});
+            nullptr, nullptr, "command_outbox", "ronmodbase", {}, true});
         RONModBaseHookConflictV1 blocked{};
         const auto accepted = try_queue_shared_group(image, plans, &blocked);
         if (accepted == RONMODBASE_HOOK_GROUP_CONFLICT) {
@@ -1546,13 +1601,20 @@ std::uint32_t NativePlugins::request_caravan_search_budget(void* image, std::uin
 
 std::uint32_t NativePlugins::request_integer_random_mapping(void* image, std::uint32_t mapping,
                                                             RONModBaseHookConflictV1* conflict) {
-    if (mapping != RONMODBASE_INTEGER_RANDOM_MIXED_MULTIPLY_HIGH) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const bool cbp = mapping == RONMODBASE_INTEGER_RANDOM_CBP_ALPHA11;
+    if (!cbp && mapping != RONMODBASE_INTEGER_RANDOM_MIXED_MULTIPLY_HIGH)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
 
-    if (!state_->integer_random_mapping) {
-        auto plans = random_ranges::mixed_multiply_high_plans();
-        const auto result = try_queue_shared_group(image, plans, conflict);
+    if (state_->integer_random_mapping != mapping) {
+        const auto reserve = [&](auto plans) {
+            // Different policies both reserve the integer scaling instructions.
+            // Retain the first owner's plan and return its actual conflicting span.
+            return try_queue_shared_group(image, plans, conflict);
+        };
+        const auto result = cbp ? reserve(random_ranges::cbp_alpha11_plans())
+                                : reserve(random_ranges::mixed_multiply_high_plans());
         if (result != RONMODBASE_HOOK_GROUP_OK) return result;
         state_->integer_random_mapping = mapping;
     }
@@ -2222,6 +2284,9 @@ std::uint32_t NativePlugins::try_queue_shared_group(void* image, std::span<HookR
         const auto& hook = hooks[index];
         for (const auto& plan : target.plans) {
             if (!ranges_overlap(plan.rva, plan.expected.size(), hook.rva, hook.expected.size())) continue;
+            if (plan.kind == HookKind::guard && plan.allow_sharing &&
+                hook.kind == HookKind::guard && hook.allow_sharing &&
+                compatible_byte_guards(plan.rva, plan.expected, hook.rva, hook.expected)) continue;
             const HookRange range{"", plan.rva, static_cast<std::uint32_t>(plan.expected.size()),
                                   plan.name, plan.feature_id, plan.owner, plan.kind, 0};
             return State::report_conflict(target, range, hook, static_cast<std::uint32_t>(index),
@@ -2263,6 +2328,33 @@ std::uint32_t NativePlugins::claim_xml_paths(void* image, std::span<const RONMod
     return state_->xml_paths.claim((*current)->id, paths, conflict, [this, image] {
         return try_queue_xml_path(image, true);
     });
+}
+
+std::uint32_t NativePlugins::subscribe_assimilation_upgrade(void* image,
+    RONModBaseCheckAssimilationUpgradeV1Fn callback, RONModBaseHookConflictV1* conflict) {
+    if (!callback) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    auto& plugin = **current;
+    if (plugin.assimilation_upgrade_policy) return RONMODBASE_HOOK_GROUP_REFUSED;
+    auto& dispatch = state_->assimilation_upgrade;
+    dispatch.subscribe(callback);
+    if (!state_->assimilation_upgrade_image) {
+        try {
+            std::array plans{AssimilationUpgradeDispatch::plan(reinterpret_cast<std::uintptr_t>(image))};
+            const auto outcome = try_queue_shared_group(image, plans, conflict);
+            if (outcome != RONMODBASE_HOOK_GROUP_OK) {
+                dispatch.remove_last();
+                return outcome;
+            }
+        } catch (...) {
+            dispatch.remove_last();
+            throw;
+        }
+        state_->assimilation_upgrade_image = image;
+    }
+    plugin.assimilation_upgrade_policy = true;
+    return RONMODBASE_HOOK_GROUP_OK;
 }
 
 std::uint32_t NativePlugins::subscribe_city_capture_refusal(RONModBaseOnCityCaptureRefusedV1Fn callback) {
@@ -2780,7 +2872,11 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             GetProcAddress(plugin.library, RONMODBASE_PREPARE_HOOK_GROUPS_V1_EXPORT));
         const RONModBaseHookGroupHostV1 groups{sizeof(groups), &plugin,
             State::try_submit_group, State::try_install_late_group};
-        const auto result = grouped ? grouped(&host, &groups) : descriptor.prepare(&host);
+        const auto grouped_v2 = reinterpret_cast<RONModBasePrepareHookGroupsV2Fn>(
+            GetProcAddress(plugin.library, RONMODBASE_PREPARE_HOOK_GROUPS_V2_EXPORT));
+        const RONModBaseHookGroupHostV2 groups_v2{sizeof(groups_v2), &plugin, State::try_submit_group_v2};
+        const auto result = grouped_v2 ? grouped_v2(&host, &groups, &groups_v2)
+            : grouped ? grouped(&host, &groups) : descriptor.prepare(&host);
         plugin.submitting = false;
         if (result || plugin.rejected)
             throw std::runtime_error(plugin.id + ": prepare refused (status " + std::to_string(result) + ")");
@@ -2826,6 +2922,8 @@ void NativePlugins::start(Log& log) {
     unit_exit_placement::placement = state_->unit_exit_placement;
     if (state_->placement_sources) state_->placement_checks.attach();
     if (state_->city_capture_queued) state_->city_capture.attach();
+    if (state_->assimilation_upgrade_image)
+        state_->assimilation_upgrade.attach(reinterpret_cast<std::uintptr_t>(state_->assimilation_upgrade_image));
     if (state_->building_completed_queued || state_->construction_check_queued || state_->construction_work_queued ||
         state_->unit_training_queued)
         state_->buildings.attach();

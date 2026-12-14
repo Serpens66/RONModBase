@@ -312,6 +312,16 @@ extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCityCaptureV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeAssimilationUpgradeV1(
+    RONModBaseCheckAssimilationUpgradeV1Fn callback, RONModBaseHookConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.subscribe_assimilation_upgrade(pending_fixes->image, callback, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCityCaptureRefusalV1(
     RONModBaseOnCityCaptureRefusedV1Fn callback) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;

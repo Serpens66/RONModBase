@@ -267,7 +267,7 @@ bool collect(Source source, std::uintptr_t package) {
     if (network) {
         recorded.encoding = Encoding::network_recording;
         recorded.padding = random_ranges::network_padding(image);
-        if (recorded.padding != Padding::vanilla && recorded.padding != Padding::mixed_multiply_high) return false;
+        if (!command_framing::is_network_padding(recorded.padding)) return false;
         std::memcpy(&recorded.seed, reinterpret_cast<const void*>(game + game_seed_offset), sizeof(recorded.seed));
         std::array<char, multiplayer_fingerprint::simulation_digest_size> digest{};
         const std::string_view simulation =

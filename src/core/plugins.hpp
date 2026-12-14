@@ -130,6 +130,8 @@ public:
     std::uint32_t subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve);
     std::uint32_t claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
                                   RONModBaseXmlPathConflictV1* conflict);
+    std::uint32_t subscribe_assimilation_upgrade(void* image, RONModBaseCheckAssimilationUpgradeV1Fn callback,
+        RONModBaseHookConflictV1* conflict);
     std::uint32_t subscribe_city_capture_refusal(RONModBaseOnCityCaptureRefusedV1Fn callback);
     std::uint32_t subscribe_city_capture(void* image, const RONModBaseCityCaptureSubscriberV1& subscription);
     std::uint32_t subscribe_building_completed(void* image, RONModBaseOnBuildingCompletedV1Fn completed);

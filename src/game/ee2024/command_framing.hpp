@@ -21,7 +21,13 @@ struct HostRecord {
 std::optional<HostRecord> host_record(std::span<const std::uint8_t> bytes) noexcept;
 
 enum class Encoding : std::uint8_t { plaintext = 0, network_words = 1, network_recording = 2 };
-enum class Padding : std::uint8_t { none = 0, vanilla = 1, mixed_multiply_high = 2 };
+// These values are persisted in the replay archive header.
+enum class Padding : std::uint8_t { none = 0, vanilla = 1, mixed_multiply_high = 2, cbp_alpha11 = 3 };
+
+constexpr bool is_network_padding(Padding padding) noexcept {
+    return padding == Padding::vanilla || padding == Padding::mixed_multiply_high ||
+           padding == Padding::cbp_alpha11;
+}
 
 struct PacketFormat {
     Encoding encoding;

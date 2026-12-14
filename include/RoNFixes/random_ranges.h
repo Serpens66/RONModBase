@@ -6,7 +6,8 @@
 #define RONMODBASE_REQUEST_INTEGER_RANDOM_MAPPING_V1_EXPORT "RoNModBaseRequestIntegerRandomMappingV1"
 
 enum RONModBaseIntegerRandomMapping {
-    RONMODBASE_INTEGER_RANDOM_MIXED_MULTIPLY_HIGH = 1
+    RONMODBASE_INTEGER_RANDOM_MIXED_MULTIPLY_HIGH = 1,
+    RONMODBASE_INTEGER_RANDOM_CBP_ALPHA11 = 2
 };
 
 /* Call during prepare on the bootstrap thread. Equal requests share a patch
@@ -19,7 +20,14 @@ enum RONModBaseIntegerRandomMapping {
    both are equal. Equal bounds return without advancing the generator.
    After the native update, the mapping multiplies the range width by
    seed ^ (seed >> 16) and adds the upper 32 bits of the unsigned 64-bit product
-   to the lower bound. Floating-point draws keep their native behavior. */
+   to the lower bound. Floating-point draws keep their native behavior.
+
+   CBP_ALPHA11 keeps the native integer range diagnostic and uses the
+   upper 16 bits of the advanced seed. The 32-bit product is shifted
+   right by 16 and added to the lower bound. The integer draw, the
+   floating-point overload and BHS rand_real all use the same
+   update: seed * 69069 + 1 modulo 2^32. The floating-point mapping
+   stays native. Different modes cannot share this service. */
 typedef uint32_t (__stdcall *RONModBaseRequestIntegerRandomMappingV1Fn)(uint32_t mapping,
     RONModBaseHookConflictV1* conflict);
 

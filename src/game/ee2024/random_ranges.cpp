@@ -51,7 +51,7 @@ bool native_padding_calls(std::uintptr_t image) noexcept {
 command_framing::Padding integer_mapping(std::uintptr_t image) noexcept {
     using enum command_framing::Padding;
     constexpr unsigned first = 0x639d70;
-    constexpr unsigned last = 0x639ed4;
+    constexpr unsigned last = cbp_integer_rva + cbp_integer_tail.size();
     std::array<std::uint8_t, last - first> bytes;
     if (!image || !read(image + first, bytes)) return none;
 
@@ -75,14 +75,31 @@ command_framing::Padding integer_mapping(std::uintptr_t image) noexcept {
     };
     constexpr std::uint8_t epilogue[]{0x64,0x89,0x0d,0,0,0,0,0x59,0x5f,0x5e,0x5b,0x8b,0xe5,0x5d,0xc2,0x08,0};
     static_assert(sizeof(entry) == check_rva - first && sizeof(bounds) == 0x639db7 - (check_rva + stock_check.size()));
-    static_assert(sizeof(advance) == scale_rva - 0x639e83 && sizeof(epilogue) == last - (scale_rva + stock_scale.size()));
-    if (!matches(bytes.data(), entry) || !matches(bytes.data() + (0x639e83 - first), advance)) return none;
+    static_assert(sizeof(advance) == scale_rva - 0x639e83);
+    static_assert(sizeof(epilogue) + scale_rva + stock_scale.size() == last - 2);
+    if (!matches(bytes.data(), entry)) return none;
 
+    // Check the shared bounds and exit path before identifying a policy.
+    // The CBP tail starts immediately after the signed bound swap.
     const auto* check = bytes.data() + (check_rva - first);
     const auto* scale = bytes.data() + (scale_rva - first);
+    const auto* branch = bytes.data() + (0x639e83 - first);
+    const auto shares_stock_bounds =
+        matches(check, stock_check) && matches(check + stock_check.size(), bounds);
+    constexpr auto common_advance_size = cbp_integer_rva - 0x639e83;
+    if (shares_stock_bounds && std::equal(advance, advance + common_advance_size, branch) &&
+        matches(bytes.data() + (cbp_integer_rva - first), cbp_integer_tail)) {
+        auto actual_float = stock_float;
+        auto actual_script_float = stock_float;
+        return read(image + float_rva, actual_float) && actual_float == cbp_float &&
+               read(image + script_float_rva, actual_script_float) && actual_script_float == cbp_float
+            ? cbp_alpha11 : none;
+    }
+
+    if (!matches(branch, advance)) return none;
     if (matches(check, mixed_check) && matches(scale, mixed_scale)) return mixed_multiply_high;
-    if (matches(check, stock_check) && matches(check + stock_check.size(), bounds) &&
-        matches(scale, stock_scale) && matches(scale + stock_scale.size(), epilogue)) return vanilla;
+    if (shares_stock_bounds && matches(scale, stock_scale) &&
+        matches(scale + stock_scale.size(), epilogue)) return vanilla;
     return none;
 }
 

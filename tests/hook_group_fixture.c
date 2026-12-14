@@ -5,6 +5,7 @@
 
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
 #pragma comment(linker, "/EXPORT:RoNModBasePrepareHookGroupsV1=_RoNModBasePrepareHookGroupsV1@8")
+#pragma comment(linker, "/EXPORT:RoNModBasePrepareHookGroupsV2=_RoNModBasePrepareHookGroupsV2@12")
 #pragma comment(linker, "/EXPORT:HookGroupFixtureCheckLate=_HookGroupFixtureCheckLate@0")
 #pragma comment(linker, "/EXPORT:HookGroupFixtureRoster=_HookGroupFixtureRoster@0")
 
@@ -100,6 +101,41 @@ uint32_t __stdcall RoNModBasePrepareHookGroupsV1(const RoNFixesPluginHostV1* hos
         conflict.owner.flags != RONMODBASE_HOOK_PLANNED || conflict.owner.kind != RONMODBASE_HOOK_BYTES) return 6;
     group.patch_count = 0;
     return groups->try_submit_group(groups->context, &group, NULL);
+}
+
+uint32_t __stdcall RoNModBasePrepareHookGroupsV2(const RoNFixesPluginHostV1* host,
+        const RONModBaseHookGroupHostV1* groups, const RONModBaseHookGroupHostV2* v2) {
+    const uint32_t legacy = RoNModBasePrepareHookGroupsV1(host, groups);
+    if (legacy) return legacy;
+    if (!v2 || v2->size != sizeof(*v2)) return 20;
+    HMODULE image = GetModuleHandleW(NULL);
+    const uintptr_t target = (uintptr_t)GetProcAddress(image, "HookGroupFixtureV2");
+    if (!target) return 21;
+    const uint32_t rva = (uint32_t)(target - (uintptr_t)image);
+    const uint8_t expected[] = {42};
+    const uint8_t replacement[] = {43};
+    const uint8_t different[] = {44};
+    const uint8_t zeros[] = {0, 0};
+    const uint8_t zero_nop[] = {0, 0x90};
+    RONModBaseBytePatchV1 patch = {sizeof(patch), image, rva + 1,
+        "equivalent_value", PLUGIN_ID, expected, replacement, sizeof(expected)};
+    const RONModBaseByteGuardV2 guard = {sizeof(guard), image, rva + 2 + RON_HOOK_GROUP_FIXTURE_OWNER,
+        "shared_guard", PLUGIN_ID, RON_HOOK_GROUP_FIXTURE_OWNER == 1 ? zeros : zero_nop, sizeof(zeros)};
+    RONModBaseHookGroupV2 group = {
+        sizeof(group), {sizeof(RONModBaseHookGroupV1), NULL, 0, &patch, 1},
+        &guard, 1, RONMODBASE_HOOK_GROUP_SHARE_IDENTICAL_BYTES
+    };
+    if (v2->try_submit_group(v2->context, &group, NULL) != RONMODBASE_HOOK_GROUP_OK) return 22;
+    RONModBaseHookConflictV1 conflict = {~0u};
+    group.guard_count = 0;
+    patch.replacement = different;
+    if (v2->try_submit_group(v2->context, &group, &conflict) != RONMODBASE_HOOK_GROUP_CONFLICT ||
+        conflict.owner.kind != RONMODBASE_HOOK_BYTES || conflict.owner.rva != rva + 1) return 23;
+    patch.rva = rva + 4;
+    patch.expected = zeros;
+    if (v2->try_submit_group(v2->context, &group, &conflict) != RONMODBASE_HOOK_GROUP_CONFLICT ||
+        conflict.owner.kind != RONMODBASE_HOOK_GUARD || conflict.candidate_index != 0) return 24;
+    return 0;
 }
 
 static uint32_t __stdcall start(const RoNFixesPluginHostV1* host) {

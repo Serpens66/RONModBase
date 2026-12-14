@@ -26,6 +26,17 @@ public:
     int transfer(void* cities, const RONModBaseCityCaptureRequestV1& request, std::uintptr_t base = 0) const;
 };
 
+class AssimilationUpgradeDispatch {
+    std::vector<RONModBaseCheckAssimilationUpgradeV1Fn> callbacks_;
+public:
+    ~AssimilationUpgradeDispatch();
+    void subscribe(RONModBaseCheckAssimilationUpgradeV1Fn callback) { callbacks_.push_back(callback); }
+    void remove_last() noexcept { callbacks_.pop_back(); }
+    void attach(std::uintptr_t base) noexcept;
+    bool allows(std::int32_t original, std::int32_t target) const noexcept;
+    static HookRequest plan(std::uintptr_t base);
+};
+
 std::vector<HookRequest> city_capture_spell_name_plans(std::uintptr_t base);
 std::uint32_t building_room(std::uintptr_t base, std::int32_t player) noexcept;
 }

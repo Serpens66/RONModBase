@@ -142,6 +142,71 @@ void verify_integer_random_mapping(rf::HookManager& manager, std::uint8_t* image
     seed = 0;
     require(network_padding(base) == framing::Padding::vanilla &&
             get(&seed, 0, 65535) == 62302 && seed == 0x3c6ef35f, "Rollback changed the original range result");
+
+    const auto cbp = rf::random_ranges::cbp_alpha11_plans();
+    manager.install("partial CBP RNG", std::span(cbp).first<1>());
+    require(network_padding(base) == framing::Padding::none && manager.remove("partial CBP RNG"),
+            "CBP RNG must also patch the float and script seed updates");
+    manager.install("shared CBP RNG", cbp);
+    require(manager.count() == 3 && manager.recheck() == 0 &&
+            network_padding(base) == framing::Padding::cbp_alpha11,
+            "The three CBP RNG changes must install as a recognized policy");
+    verify_padding(framing::Padding::cbp_alpha11);
+    constexpr Vector cbp_vectors[]{
+        {0, 0, 65535, 0, 0x00000001},
+        {0, 65535, 0, 0, 0x00000001},
+        {0xffffffff, 42, -42, 41, 0xfffef234},
+        {0x1183ac29, -32768, -1, -20181, 0x6257f1d6},
+        {0, -9, -9, -9, 0},
+        {0xffffffff, 0, 1, 0, 0xfffef234},
+        {0xffffffff, -65535, 65535, -5, 0xfffef234},
+        {0x147ba3c5, -1000, 65535, 20336, 0x521825c2},
+    };
+    for (const auto& vector : cbp_vectors) {
+        seed = vector.seed;
+        require(get(&seed, vector.a, vector.b) == vector.result && seed == vector.next,
+                "Patched native RNG result or state differs from CBP Alpha 11");
+    }
+
+    // The engine float method returns in XMM0, while the script method returns through x87.
+    relocate_fixture_operand(image, 0x639d1a, 0xb695a8);
+    relocate_fixture_operand(image, 0x5e18b6, 0xc06184);
+    relocate_fixture_operand(image, 0x5e18e0, 0xb695a8);
+    const auto get_float = reinterpret_cast<std::uintptr_t>(image + 0x639cf0);
+    const auto script_real = reinterpret_cast<float(__cdecl*)()>(image + 0x5e18b0);
+    auto& script_game_random = *reinterpret_cast<std::uint32_t**>(image + 0x806184);
+    const auto saved_game_random = script_game_random;
+    script_game_random = &seed;
+    seed = 0x1183ac29;
+    const auto first = get(&seed, 0, 65535);
+    const auto after_first = seed;
+    float native_float{};
+    __asm {
+        lea ecx, seed
+        mov eax, get_float
+        call eax
+        movss native_float, xmm0
+    }
+    const auto after_float = seed;
+    const auto scripted = script_real();
+    const auto after_script = seed;
+    script_game_random = saved_game_random;
+    require(first == 25174 && after_first == 0x6257f1d6 &&
+            native_float == 689759.0f / 8388608.0f && after_float == 0x298a865f &&
+            scripted == 2059540.0f / 8388608.0f && after_script == 0xd31f6d14 &&
+            get(&seed, 0, 2) == 0 && seed == 0x15c85d05,
+            "Integer, float and script draws must advance the same CBP random stream");
+
+    bool refused = false;
+    try { manager.install_additional("competing mixed RNG", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && network_padding(base) == framing::Padding::cbp_alpha11 && manager.recheck() == 0,
+            "The mixed policy must leave the active CBP RNG intact");
+    require(manager.remove("shared CBP RNG") && manager.count() == 0 &&
+            network_padding(base) == framing::Padding::vanilla, "CBP RNG rollback failed");
+    for (const auto& hook : cbp)
+        require(std::equal(hook.expected.begin(), hook.expected.end(), image + hook.rva),
+                "CBP RNG rollback changed native bytes");
 }
 
 void verify_territory_border_opacity(rf::HookManager& manager, std::uint8_t* image) {

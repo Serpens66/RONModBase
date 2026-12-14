@@ -23,6 +23,7 @@ EXPORTS
     RoNModBaseRegisterSimulationCommandV1=_RoNModBaseRegisterSimulationCommandV1@8
     RoNModBaseClaimSimulationCommandSenderV1=_RoNModBaseClaimSimulationCommandSenderV1@16
     RoNModBaseSubscribeCityCaptureV1=_RoNModBaseSubscribeCityCaptureV1@4
+    RoNModBaseSubscribeAssimilationUpgradeV1=_RoNModBaseSubscribeAssimilationUpgradeV1@8
     RoNModBaseSubscribeCityCaptureRefusalV1=_RoNModBaseSubscribeCityCaptureRefusalV1@4
     RoNModBaseRequestCityCaptureSpellNamesV1=_RoNModBaseRequestCityCaptureSpellNamesV1@4
     RoNModBaseQueryBuildingRoomV1=_RoNModBaseQueryBuildingRoomV1@4

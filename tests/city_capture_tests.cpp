@@ -79,6 +79,30 @@ void __stdcall record_refusal(const RONModBaseCityCaptureRefusalV1* event, char*
 
 void __stdcall next_refusal(const RONModBaseCityCaptureRefusalV1*, char*, std::uint32_t) { calls.push_back(6); }
 
+std::uint32_t __stdcall restrict_to_small_city(const RONModBaseAssimilationUpgradeV1* event) {
+    calls.push_back(1);
+    check(event->size == sizeof(*event) && event->target_type == 0x19f, "Wrong assimilation event");
+    return event->original_type == 0x19e ? RONMODBASE_CITY_CAPTURE_ALLOW : RONMODBASE_CITY_CAPTURE_DENY;
+}
+
+std::uint32_t __stdcall observe_upgrade(const RONModBaseAssimilationUpgradeV1*) {
+    calls.push_back(2);
+    return RONMODBASE_CITY_CAPTURE_ALLOW;
+}
+
+void verify_assimilation_upgrade() {
+    rf::AssimilationUpgradeDispatch upgrade;
+    check(upgrade.allows(0x1a0, 0x19f), "Missing subscribers changed Vanilla behavior");
+    upgrade.subscribe(restrict_to_small_city);
+    upgrade.subscribe(observe_upgrade);
+    calls.clear();
+    check(upgrade.allows(0x19e, 0x19f) && calls == std::vector<int>{1, 2},
+          "Allow must reach every policy in registration order");
+    calls.clear();
+    check(!upgrade.allows(0x1a0, 0x19f) && calls == std::vector<int>{1},
+          "Deny must prevent the upgrade and stop policy dispatch");
+}
+
 void verify_building_room() {
     std::vector<std::byte> image(0x80619c);
     auto* bytes = image.data();
@@ -175,6 +199,7 @@ int main() try {
               "Unknown or already checked transfer received a second veto");
     }
     verify_building_room();
+    verify_assimilation_upgrade();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

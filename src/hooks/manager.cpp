@@ -135,6 +135,16 @@ bool ranges_overlap(std::uint32_t a, std::size_t an, std::uint32_t b, std::size_
            static_cast<std::uint64_t>(b) < static_cast<std::uint64_t>(a) + an;
 }
 
+bool compatible_byte_guards(std::uint32_t a, std::span<const std::uint8_t> first,
+                            std::uint32_t b, std::span<const std::uint8_t> second) {
+    if (!ranges_overlap(a, first.size(), b, second.size())) return true;
+    const auto start = std::max(a, b);
+    const auto end = std::min(static_cast<std::uint64_t>(a) + first.size(),
+                              static_cast<std::uint64_t>(b) + second.size());
+    const auto overlap = first.subspan(start - a, static_cast<std::size_t>(end - start));
+    return std::ranges::equal(overlap, second.subspan(start - b, overlap.size()));
+}
+
 void HookManager::validate(std::span<const HookRequest> requests) const {
     validate(requests, {});
 }
@@ -168,19 +178,23 @@ void HookManager::validate(std::span<const HookRequest> requests, std::string_vi
         for (const auto& other : requests.first(i)) {
             if (request.original_out && request.original_out == other.original_out)
                 throw std::runtime_error("Original trampoline receiver shared by " + request_location(other) + " and " + request_location(request));
-            if (ranges_overlap(request.rva, request.expected.size(), other.rva, other.expected.size()))
+            if (ranges_overlap(request.rva, request.expected.size(), other.rva, other.expected.size()) &&
+                !(guard && request.allow_sharing && other.kind == HookKind::guard && other.allow_sharing &&
+                  compatible_byte_guards(request.rva, request.expected, other.rva, other.expected)))
                 throw std::runtime_error("Overlapping requested hook contracts: " + request_location(other) + " and " + request_location(request) +
                     overlap_span(request.rva, request.expected.size(), other.rva, other.expected.size()));
         }
         for (const auto& previous : installed_) {
             const auto& range = previous.range;
-            if (ranges_overlap(request.rva, request.expected.size(), range.start, range.length))
+            if (ranges_overlap(request.rva, request.expected.size(), range.start, range.length) &&
+                !(guard && request.allow_sharing && range.kind == HookKind::guard && previous.allow_sharing &&
+                  compatible_byte_guards(request.rva, request.expected, range.start, previous.expected)))
                 throw std::runtime_error("Hook conflicts with installed hook: " + request_location(request) + " and " +
                     location(range.site, range.feature_id, range.start, range.owner == range.module ? "" : range.owner) +
                     overlap_span(request.rva, request.expected.size(), range.start, range.length));
         }
         auto* site = base_ + request.rva;
-        if (!readable_span(site, request.expected.size(), raw ? base_ : nullptr))
+        if (!readable_span(site, request.expected.size(), (raw || guard) ? base_ : nullptr))
             throw std::runtime_error("Hook target is outside committed memory of the required kind: " + request_location(request));
         if (std::memcmp(site, request.expected.data(), request.expected.size()))
             throw std::runtime_error("Instruction bytes differ: " + request_location(request) +
@@ -214,6 +228,7 @@ void HookManager::prepare(std::string_view module, std::span<const HookRequest> 
         item.observed.resize(checked_size);
         item.last_foreign.resize(checked_size);
         if (guard) {
+            item.allow_sharing = request.allow_sharing;
             item.patch = request.expected;
             item.patch_owned = true;
             prepared.push_back(std::move(item));

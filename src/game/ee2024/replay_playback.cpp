@@ -195,7 +195,7 @@ CheckedOffer inspect_offer(OfferKey key, std::vector<host_commands::Registration
 bool accepts_network_padding(command_framing::PacketFormat format) noexcept {
     using enum command_framing::Padding;
     const auto live = random_ranges::network_padding(image);
-    return live != none && (format.padding == none || format.padding == live);
+    return command_framing::is_network_padding(live) && (format.padding == none || format.padding == live);
 }
 
 ReplayOffer __stdcall offer_network_replay(const char* simulation, char* manifest) noexcept {
@@ -429,7 +429,10 @@ struct SoloAdmission {
         self.stage = std::make_unique<StagedFile>(false);
         self.stage->pin(playback);
         auto selection = read_native_selection(self.stage->name(), self.wide_mode, self.mode, self.metadata);
-        if (!selection) return false;
+        if (!selection) {
+            if (!self.metadata) runtime_event("REPLAY could not read the native package selection");
+            return false;
+        }
 
         const auto& inventory = *package_environment.gameplay_inventory;
         const mods::ActiveXmlLoader loader{package_environment.game_exe.parent_path(),
@@ -439,13 +442,19 @@ struct SoloAdmission {
             *selection, package_environment.additive_mods);
         const auto expected_packages = playback.selected_packages_sha256();
         if (expected_packages.empty()) {
-            if (projected.selected.game || projected.selected.scenario) return false;
+            if (projected.selected.game || projected.selected.scenario) {
+                if (!self.metadata) runtime_event("REPLAY archive has no fingerprint for the selected package");
+                return false;
+            }
         } else if (multiplayer_fingerprint::replay_packages_fingerprint(projected.selected, loader) != expected_packages) {
+            if (!self.metadata) runtime_event("REPLAY selected package differs from the archive");
             return false;
         }
         const auto contents = mods::active_packages_fingerprint(projected.effective.active, nullptr, &loader);
-        if (mods::effective_gameplay_fingerprint(inventory, projected.effective.registration, contents) != recorded_digest)
+        if (mods::effective_gameplay_fingerprint(inventory, projected.effective.registration, contents) != recorded_digest) {
+            if (!self.metadata) runtime_event("REPLAY projected gameplay fingerprint differs from the archive");
             return false;
+        }
         self.stage->expect_solo({std::move(*selection), std::string(recorded_digest), std::string(expected_packages)});
         return true;
     }
@@ -478,8 +487,14 @@ void* __cdecl open_stream(std::uintptr_t file, const wchar_t* name, const wchar_
         auto replay = replay_archive::admit(name, session, registrations, check, input_check, purpose);
         if (!replay) {
             if (replay.error() != replay_archive::Rejection::not_archive ||
-                (bound_network && expects_archive) || archive_extension(name))
+                (bound_network && expects_archive) || archive_extension(name)) {
+                if (!opening_metadata) {
+                    const std::string message = "REPLAY archive admission failed, reason " +
+                        std::to_string(static_cast<unsigned>(replay.error()));
+                    runtime_event(message);
+                }
                 return nullptr;
+            }
             const auto stream = invoke_gzip(name, wide_mode, mode, stack_name);
             if (stream && !opening_metadata) {
                 playing_file = file;
@@ -488,8 +503,12 @@ void* __cdecl open_stream(std::uintptr_t file, const wchar_t* name, const wchar_
             return stream;
         }
 
+        // A replay of network packets still uses the native padded reader in Solo playback.
+        // Metadata browsing does not run that reader.
+        if ((opening_network || (!opening_metadata &&
+             replay->packet_format().padding != command_framing::Padding::none)) &&
+            !accepts_network_padding(replay->packet_format())) return nullptr;
         if (opening_network) {
-            if (!accepts_network_padding(replay->packet_format())) return nullptr;
             const auto digest = replay->manifest_sha256();
             if (bound_network) {
                 if (!expects_archive || !cached_offer || cached_offer->manifest != digest)
@@ -513,6 +532,7 @@ void* __cdecl open_stream(std::uintptr_t file, const wchar_t* name, const wchar_
         }
         if (header) file_stage->stage_metadata(*header);
         const auto stream = invoke_gzip(file_stage->name(), wide_mode, mode, file_stage->name());
+        if (!stream && !opening_metadata) runtime_event("REPLAY native reader could not open the staged archive");
         if (stream && opening_metadata) {
             metadata_file = file;
             metadata_stage = std::move(file_stage);
@@ -525,6 +545,7 @@ void* __cdecl open_stream(std::uintptr_t file, const wchar_t* name, const wchar_
         }
         return stream;
     } catch (const std::exception&) {
+        if (!opening_metadata) runtime_event("REPLAY archive staging or verification failed");
         return nullptr;
     }
 }
@@ -593,6 +614,7 @@ int read_record(std::uintptr_t record, bool network) noexcept {
     }
     if (staged) {
         if (!staged->confirm_loaded_solo()) {
+            runtime_event("REPLAY loaded gameplay fingerprint differs from the archive");
             close_stream(file, nullptr);
             // Clear the active name as RecordGame::close does, without finalizing a recording.
             using Assign = NativeString* (__thiscall *)(NativeString*, const NativeString*);

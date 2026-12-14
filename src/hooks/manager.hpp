@@ -23,6 +23,7 @@ struct HookRequest {
     std::string feature_id{};
     std::string owner{};
     std::vector<std::uint8_t> replacement{};
+    bool allow_sharing{}; // Explicit opt-in for byte patches and read-only dependency guards.
 };
 struct HookRange {
     std::string module;
@@ -33,6 +34,8 @@ struct HookRange {
     std::uint32_t displaced{};
 };
 bool ranges_overlap(std::uint32_t a, std::size_t an, std::uint32_t b, std::size_t bn);
+bool compatible_byte_guards(std::uint32_t a, std::span<const std::uint8_t> first,
+                            std::uint32_t b, std::span<const std::uint8_t> second);
 class HookManager {
     using Hook = std::variant<safetyhook::InlineHook, safetyhook::MidHook>;
     struct PatchPage {
@@ -47,7 +50,7 @@ class HookManager {
         std::vector<std::uint8_t> expected;
         std::vector<std::uint8_t> patch, last_foreign, observed;
         std::vector<PatchPage> pages;
-        bool patch_owned{}, foreign_seen{}, foreign_readable{};
+        bool patch_owned{}, foreign_seen{}, foreign_readable{}, allow_sharing{};
     };
     std::uint8_t* base_;
     std::size_t size_;

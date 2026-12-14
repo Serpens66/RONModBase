@@ -41,10 +41,19 @@ bool terminated_utf16(std::span<const std::uint8_t> text) noexcept {
 
 std::size_t padding_size(Padding padding, std::uint32_t& seed) noexcept {
     if (padding == Padding::none) return 0;
+    if (padding == Padding::cbp_alpha11) {
+        seed = seed * 69069u + 1u;
+        // The native padding call uses [0, 2). CBP scales the high word.
+        return seed >> 31;
+    }
     seed = seed * 0x19660du + 0x3c6ef35fu;
     if (padding == Padding::vanilla) return ((seed & 0xffffu) * 2u) >> 16;
     const auto mixed = (seed >> 16) ^ seed;
     return static_cast<std::size_t>((std::uint64_t{mixed} * 2) >> 32);
+}
+
+constexpr bool valid_padding(Padding padding) noexcept {
+    return padding == Padding::none || is_network_padding(padding);
 }
 
 bool same_schema(host_commands::Schema left, host_commands::Schema right) noexcept {
@@ -124,7 +133,7 @@ std::optional<HostRecord> host_record(std::span<const std::uint8_t> bytes) noexc
 bool validate_packet(std::span<const std::uint8_t> wire, PacketFormat format,
                      std::span<const host_commands::Registration> installed,
                      std::span<const host_commands::Schema> declared) noexcept {
-    if (wire.size() > packet_capacity) return false;
+    if (wire.size() > packet_capacity || !valid_padding(format.padding)) return false;
     std::array<std::uint8_t, packet_capacity> copy;
     wire = packet_plaintext(wire, format, copy);
     while (!wire.empty()) {
@@ -138,7 +147,7 @@ bool validate_packet(std::span<const std::uint8_t> wire, PacketFormat format,
 
 std::optional<RecordedSchemas> recorded_schemas(std::span<const std::uint8_t> wire, PacketFormat format,
                                                std::span<const host_commands::Registration> installed) noexcept {
-    if (wire.size() > packet_capacity) return std::nullopt;
+    if (wire.size() > packet_capacity || !valid_padding(format.padding)) return std::nullopt;
     std::array<std::uint8_t, packet_capacity> copy;
     wire = packet_plaintext(wire, format, copy);
     RecordedSchemas result{};
@@ -162,7 +171,7 @@ std::optional<std::size_t> prepare_network_send(std::span<std::uint8_t> buffer, 
                      std::span<const host_commands::Registration> installed,
                      std::span<const host_commands::Schema> declared) noexcept {
     if (recorded_size > buffer.size() || recorded_size > packet_capacity ||
-        (live_padding != Padding::vanilla && live_padding != Padding::mixed_multiply_high))
+        !valid_padding(recorded.padding) || !is_network_padding(live_padding))
         return std::nullopt;
     if (recorded.encoding == Encoding::network_recording &&
         (recorded.padding != live_padding || recorded.seed != live_seed))

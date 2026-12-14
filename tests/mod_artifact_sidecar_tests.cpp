@@ -2,6 +2,7 @@
 #include "mods/replay_archive.hpp"
 #include "core/platform.hpp"
 #include <algorithm>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -57,6 +58,68 @@ rf::Handle new_file(const fs::path& path) {
     rf::Handle handle(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
     check(static_cast<bool>(handle), "Could not create unpublished replay fixture");
     return handle;
+}
+
+void verify_cbp_command_framing() {
+    namespace framing = rf::command_framing;
+    using framing::Encoding;
+    using framing::Padding;
+    constexpr std::uint32_t seed = 0x5100;
+    // The audited CBP generator yields 0, 1, 0, 1 padding bytes for this seed.
+    // 0xff is not a valid stock command and makes a misplaced pad observable.
+    const std::array<std::uint8_t, 6> plaintext{0x0c, 0x0c, 0xff, 0x0c, 0x0c, 0xff};
+    constexpr framing::PacketFormat cbp_plain{Encoding::plaintext, Padding::cbp_alpha11, seed};
+    check(framing::validate_packet(plaintext, cbp_plain, {}, {}) &&
+          !framing::validate_packet(plaintext, {Encoding::plaintext, Padding::vanilla, seed}, {}, {}) &&
+          !framing::validate_packet(plaintext, {Encoding::plaintext, Padding::mixed_multiply_high, seed}, {}, {}),
+          "CBP and stock RNG modes did not distinguish record boundaries");
+
+    // Protect the complete words in the same native wire representation.
+    const std::array<std::uint8_t, 6> wire{0x5d, 0x0c, 0xae, 0x0c, 0x5d, 0xff};
+    constexpr framing::PacketFormat cbp_wire{Encoding::network_recording, Padding::cbp_alpha11, seed};
+    check(framing::recorded_schemas(wire, cbp_wire, {}).has_value(),
+          "CBP network recording did not validate before publication");
+
+    auto outgoing = wire;
+    check(!framing::prepare_network_send(outgoing, outgoing.size(), cbp_wire, Padding::vanilla, seed, {}, {}) &&
+          outgoing == wire &&
+          !framing::prepare_network_send(outgoing, outgoing.size(), cbp_wire, Padding::cbp_alpha11, seed + 1, {}, {}) &&
+          outgoing == wire,
+          "Replay sending accepted a mismatched live RNG mode or seed");
+    check(framing::prepare_network_send(outgoing, outgoing.size(), cbp_wire, Padding::cbp_alpha11, seed, {}, {}) ==
+          plaintext.size() && outgoing == plaintext,
+          "CBP replay sending did not restore the padded plaintext for the native sender");
+
+    std::array<std::uint8_t, 6> from_solo{0x0c, 0x0c, 0x0c, 0x0c};
+    constexpr framing::PacketFormat solo{Encoding::plaintext, Padding::none, 0};
+    check(framing::prepare_network_send(from_solo, 4, solo, Padding::cbp_alpha11, seed, {}, {}) == plaintext.size() &&
+          (from_solo == std::array<std::uint8_t, 6>{0x0c, 0x0c, 0, 0x0c, 0x0c, 0}),
+          "Solo forwarding did not generate the live CBP pad sequence");
+    namespace host = rf::host_commands;
+    constexpr std::array<std::uint8_t, 1> body{0x42};
+    const auto handler = +[](const host::Context&, std::span<const std::uint8_t>) noexcept -> bool {
+        std::terminate();
+    };
+    const auto validator = +[](std::span<const std::uint8_t> bytes) noexcept {
+        return bytes.size() == 1 && bytes.front() == 0x42;
+    };
+    const std::array installed{host::Registration{3, 1, handler, validator}};
+    const std::array declared{host::Schema{3, 1}};
+    constexpr auto host_size = host::header_size + body.size();
+    std::array<std::uint8_t, host_size + 5> host_packet{0x0c};
+    check(host::encode(3, 1, body, std::span{host_packet}.subspan(1)) == host_size,
+          "Could not encode the fixture's registered command");
+    host_packet[host_size + 1] = 0xff;
+    host_packet[host_size + 2] = 0x0c;
+    host_packet[host_size + 3] = 0x0c;
+    host_packet[host_size + 4] = 0xff;
+    const auto recorded = framing::recorded_schemas(host_packet, cbp_plain, installed);
+    check(recorded && recorded->count == 1 && recorded->entries[0].kind == 3 && recorded->entries[0].version == 1 &&
+          framing::validate_packet(host_packet, cbp_plain, installed, declared) &&
+          !framing::validate_packet(host_packet, cbp_plain, installed, {}),
+          "CBP framing did not discover and gate the registered command at its record boundary");
+    check(!framing::validate_packet(plaintext, {Encoding::plaintext, static_cast<Padding>(255), seed}, {}, {}),
+          "Unknown padding identifiers must fail closed");
 }
 
 void verify_replay_admission(const fs::path& directory) {
@@ -115,6 +178,18 @@ void verify_replay_admission(const fs::path& directory) {
     const auto other_playback = replay::admit(other_format, recorded, installed);
     check(other_playback && other_playback->manifest_sha256() != playback->manifest_sha256(),
           "Changing the packet format did not change replay agreement identity");
+    const auto cbp_archive = directory / L"CBPAlpha11.ronreplay";
+    constexpr rf::command_framing::PacketFormat cbp_format{
+        Encoding::network_recording, Padding::cbp_alpha11, format.seed};
+    {
+        const auto output = new_file(cbp_archive);
+        replay::write(recording, output.get(), recorded, required, cbp_format);
+    }
+    const auto cbp_playback = replay::admit(cbp_archive, recorded, installed);
+    check(cbp_playback && cbp_playback->packet_format() == cbp_format &&
+          cbp_playback->manifest_sha256() != playback->manifest_sha256() &&
+          cbp_playback->manifest_sha256() != other_playback->manifest_sha256(),
+          "CBP padding mode did not round-trip as a distinct replay identity");
     const auto bound_archive = directory / L"SelectedPackages.ronreplay";
     {
         const auto output = new_file(bound_archive);
@@ -382,6 +457,7 @@ int main() try {
     check(fs::exists(queued_sidecar), "Launcher did not publish the committed report");
     check(process_artifact_sidecar(queued_job) == ArtifactSidecarResult::present, "Outbox changed the report");
 
+    verify_cbp_command_framing();
     verify_replay_admission(fixture.directory);
     std::cout << "Artifact sidecar identity and replay archive admission passed\n";
     return 0;

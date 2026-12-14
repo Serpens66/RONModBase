@@ -8,11 +8,14 @@
 #pragma comment(linker, "/EXPORT:HookGroupFixtureA=_HookGroupFixtureA@0")
 #pragma comment(linker, "/EXPORT:HookGroupFixtureB=_HookGroupFixtureB@0")
 #pragma comment(linker, "/EXPORT:HookGroupFixtureRaw=_HookGroupFixtureRaw@0")
+#pragma comment(linker, "/EXPORT:HookGroupFixtureV2=_HookGroupFixtureV2@0")
 
 extern "C" __declspec(naked) DWORD WINAPI HookGroupFixtureShared() { __asm { mov eax, 7 } __asm { ret } }
 extern "C" __declspec(naked) DWORD WINAPI HookGroupFixtureA() { __asm { mov eax, 10 } __asm { ret } }
 extern "C" __declspec(naked) DWORD WINAPI HookGroupFixtureB() { __asm { mov eax, 11 } __asm { ret } }
 extern "C" __declspec(naked) DWORD WINAPI HookGroupFixtureRaw() { __asm { mov eax, 20 } __asm { ret } }
+
+extern "C" __declspec(naked) DWORD WINAPI HookGroupFixtureV2() { __asm { mov eax, 42 } __asm { nop } __asm { ret } }
 
 namespace {
 using Call = DWORD (WINAPI*)();
@@ -47,11 +50,12 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
     const auto first = resolve(image, "HookGroupFixtureA");
     const auto second = resolve(image, "HookGroupFixtureB");
     const auto raw = resolve(image, "HookGroupFixtureRaw");
+    const auto shared_v2 = resolve(image, "HookGroupFixtureV2");
     {
         rf::NativePlugins plugins(rf::module_path(), directory / "hook-group.ini", directory,
                                   directory / "hook-group.log", 0, 0);
         plugins.prepare(config, snapshot, log, true, &plan);
-        require(shared() == 7 && first() == 10 && second() == 11 && raw() == 20, "Prepare touched fixture code");
+        require(shared() == 7 && first() == 10 && second() == 11 && raw() == 20 && shared_v2() == 42, "Prepare touched fixture code");
         require(snapshot.status("fixture_group_a_shared") == static_cast<std::uint32_t>(
                     prefer_second ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_ACTIVE),
             "First plugin reported wrong effective status");
@@ -59,6 +63,16 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
                     prefer_second ? RF_FEATURE_ACTIVE : RF_FEATURE_UNAVAILABLE),
             "Second plugin reported wrong effective status");
         plugins.start(log);
+        require(shared_v2() == 43, "Equivalent byte patch with overlapping guards was not installed");
+        const auto image_base = reinterpret_cast<std::uintptr_t>(image);
+        const auto v2_rva = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(shared_v2) - image_base);
+        RONModBaseNativeHookV1 records[4]{};
+        std::uint32_t record_count{};
+        require(plugins.query_hooks(image_base, v2_rva, 7, records, 4, record_count) == 0 && record_count == 3,
+                "Expected one writer and two independent compatible guards");
+        require(std::ranges::count(records, std::uint32_t{RONMODBASE_HOOK_BYTES}, &RONModBaseNativeHookV1::kind) == 1 &&
+                std::ranges::count(records, std::uint32_t{RONMODBASE_HOOK_GUARD}, &RONModBaseNativeHookV1::kind) == 2,
+                "Incorrect native ownership records for V2 plans");
         require(shared() == (prefer_second ? 207u : 107u), "Wrong plugin took the disputed site");
         require(raw() == (prefer_second ? 220u : 120u), "Raw patch went to the wrong plugin");
         require(first() == 110 && second() == 211, "One of the compatible sites was dropped");
@@ -83,7 +97,7 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
         require(resolve(prefer_second ? first_dll : second_dll, "HookGroupFixtureCheckLate")() == 0,
             "The late group did not report the installed owner");
     }
-    require(shared() == 7 && first() == 10 && second() == 11 && raw() == 20, "Host teardown failed to restore code");
+    require(shared() == 7 && first() == 10 && second() == 11 && raw() == 20 && shared_v2() == 42, "Host teardown failed to restore code");
 }
 }
 

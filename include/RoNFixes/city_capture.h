@@ -100,4 +100,23 @@ enum RONModBaseBuildingRoom {
    reserve a slot or guarantee later allocation success. */
 typedef uint32_t (__stdcall *RONModBaseQueryBuildingRoomV1Fn)(int32_t player);
 
+#define RONMODBASE_SUBSCRIBE_ASSIMILATION_UPGRADE_V1_EXPORT "RoNModBaseSubscribeAssimilationUpgradeV1"
+
+typedef struct RONModBaseAssimilationUpgradeV1 {
+    uint32_t size;
+    int32_t original_type;  /* BuildData's original type. */
+    int32_t target_type;    /* Engine's proposed upgrade. */
+} RONModBaseAssimilationUpgradeV1;
+
+/* During plugin preparation, register one policy for the stock Chinese
+   assimilation upgrade. Runs synchronously on the engine thread only when
+   stock has selected that upgrade. The event is borrowed. The first DENY in
+   priority order skips the upgrade and leaves the rest of assimilation intact.
+   ALLOW passes the stock request to later policies; it cannot force an upgrade.
+   Policy providers are multiplayer-required. Return RONModBaseHookGroupResult. */
+typedef uint32_t (__stdcall *RONModBaseCheckAssimilationUpgradeV1Fn)(
+    const RONModBaseAssimilationUpgradeV1* event);
+typedef uint32_t (__stdcall *RONModBaseSubscribeAssimilationUpgradeV1Fn)(
+    RONModBaseCheckAssimilationUpgradeV1Fn callback, RONModBaseHookConflictV1* conflict);
+
 #endif

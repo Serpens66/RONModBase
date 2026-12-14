@@ -266,3 +266,67 @@ std::uint32_t building_room(std::uintptr_t base, std::int32_t player) noexcept {
     return RONMODBASE_BUILDING_ROOM_FULL;
 }
 }
+
+namespace rf {
+namespace {
+AssimilationUpgradeDispatch* assimilation_upgrades{};
+std::uintptr_t upgrade_as_stock{}, skip_upgrade{};
+
+int __stdcall allow_assimilation_upgrade(std::int32_t original) noexcept {
+    return !assimilation_upgrades || assimilation_upgrades->allows(original, 0x19f);
+}
+
+__declspec(naked) void assimilation_upgrade_hook() {
+    __asm {
+        pushfd
+        push eax
+        push ecx
+        push edx
+        push dword ptr [eax + 06ch]
+        call allow_assimilation_upgrade
+        test eax, eax
+        jz denied
+        pop edx
+        pop ecx
+        pop eax
+        popfd
+        push 0
+        push 019fh
+        jmp dword ptr [upgrade_as_stock]
+    denied:
+        pop edx
+        pop ecx
+        pop eax
+        popfd
+        jmp dword ptr [skip_upgrade]
+    }
+}
+}
+
+AssimilationUpgradeDispatch::~AssimilationUpgradeDispatch() {
+    if (assimilation_upgrades == this) assimilation_upgrades = nullptr;
+}
+
+void AssimilationUpgradeDispatch::attach(std::uintptr_t base) noexcept {
+    upgrade_as_stock = base + 0x338f59;
+    skip_upgrade = base + 0x338f65;
+    assimilation_upgrades = this;
+}
+
+bool AssimilationUpgradeDispatch::allows(std::int32_t original, std::int32_t target) const noexcept {
+    const RONModBaseAssimilationUpgradeV1 event{sizeof(event), original, target};
+    for (const auto callback : callbacks_) {
+        if (callback(&event) == RONMODBASE_CITY_CAPTURE_DENY) return false;
+    }
+    return true;
+}
+
+HookRequest AssimilationUpgradeDispatch::plan(std::uintptr_t base) {
+    constexpr std::uint32_t rva = 0x338f52;
+    const auto relative = reinterpret_cast<std::uintptr_t>(assimilation_upgrade_hook) - (base + rva + 5);
+    std::vector<std::uint8_t> patch{0xe9, 0, 0, 0, 0, 0x90, 0x90};
+    std::memcpy(patch.data() + 1, &relative, sizeof(relative));
+    return {"assimilation_upgrade", rva, {0x6a,0x00,0x68,0x9f,0x01,0,0},
+        HookKind::bytes, nullptr, nullptr, "assimilation_upgrade", "ronmodbase", std::move(patch)};
+}
+}

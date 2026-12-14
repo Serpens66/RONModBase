@@ -30,10 +30,44 @@ inline std::array<HookRequest, 2> mixed_multiply_high_plans() {
     }};
 }
 
+inline constexpr unsigned cbp_integer_rva = 0x639ea5;
+inline constexpr unsigned float_rva = 0x639cf4;
+inline constexpr unsigned script_float_rva = 0x5e18ba;
+inline constexpr std::array<std::uint8_t, 49> stock_integer_tail{
+    0x69,0x08,0x0d,0x66,0x19,0,0x2b,0xfb,0x81,0xc1,0x5f,0xf3,0x6e,0x3c,0x89,0x08,
+    0x0f,0xb7,0xc1,0x0f,0xaf,0xc7,0xc1,0xe8,0x10,0x03,0xc3,0x8b,0x4d,0xf4,
+    0x64,0x89,0x0d,0,0,0,0,0x59,0x5f,0x5e,0x5b,0x8b,0xe5,0x5d,0xc2,0x08,0,0xcc,0xcc
+};
+inline constexpr std::array<std::uint8_t, 49> cbp_integer_tail{
+    0x69,0x08,0xcd,0x0d,0x01,0,0x2b,0xfb,0x81,0xc1,0x01,0,0,0,0x89,0x08,
+    0x89,0xc8,0xc1,0xe8,0x10,0x0f,0xaf,0xc7,0xc1,0xe8,0x10,0x03,0xc3,0x8b,0x4d,0xf4,
+    0x64,0x89,0x0d,0,0,0,0,0x59,0x5f,0x5e,0x5b,0x8b,0xe5,0x5d,0xc2,0x08,0
+};
+inline constexpr std::array<std::uint8_t, 11> stock_float{
+    0x69,0x01,0x0d,0x66,0x19,0,0x05,0x5f,0xf3,0x6e,0x3c
+};
+inline constexpr std::array<std::uint8_t, 11> cbp_float{
+    0x69,0x01,0xcd,0x0d,0x01,0,0x05,0x01,0,0,0
+};
+
+inline std::array<HookRequest, 3> cbp_alpha11_plans() {
+    return {{
+        // Upper-word scaling takes two more bytes than MOVZX AX. Keep the
+        // full SEH epilogue in the span and use its two trailing padding bytes.
+        {"cbp_integer_random", cbp_integer_rva, {stock_integer_tail.begin(), stock_integer_tail.end()},
+         HookKind::bytes, nullptr, nullptr, feature, "ronmodbase", {cbp_integer_tail.begin(), cbp_integer_tail.end()}},
+        // These paths can draw from the same state as the integer method.
+        {"cbp_float_random", float_rva, {stock_float.begin(), stock_float.end()},
+         HookKind::bytes, nullptr, nullptr, feature, "ronmodbase", {cbp_float.begin(), cbp_float.end()}},
+        {"cbp_script_float_random", script_float_rva, {stock_float.begin(), stock_float.end()},
+         HookKind::bytes, nullptr, nullptr, feature, "ronmodbase", {cbp_float.begin(), cbp_float.end()}},
+    }};
+}
+
 // Call only for the already validated EE 2024 image.
 command_framing::Padding integer_mapping(std::uintptr_t image) noexcept;
 
-// None means the live packet padding code matches neither supported rule.
+// None means the live packet padding code does not match a supported rule.
 command_framing::Padding network_padding(std::uintptr_t image) noexcept;
 
 }
