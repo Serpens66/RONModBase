@@ -98,6 +98,34 @@ Use `RoNModBaseRequestUnitSoftCollisionV1` from [shared_fixes.h](../include/RoNF
 
 Call `RoNModBaseRequestCommerceRateCeilingV1` from [shared_fixes.h](../include/RoNFixes/shared_fixes.h) during preparation. The host claims the nine native calculation, interest and display instructions together. The first accepted ceiling wins and enters the required multiplayer inventory. Equal requests share it. A competing value or already owned native instruction is reported to the requesting mod. Keep commerce technology tiers in the additive XML layer.
 
+## Army admission
+
+[Request either admission restriction](../include/RoNFixes/shared_fixes.h) during preparation. The unit-entry rule rejects fixed-wing aircraft. The local-search rule requires the native gathering status bit at all difficulty levels. The rules have independent owners and report an earlier native overlap. Successful requests enter the multiplayer inventory.
+
+## AI facilities and training batches
+
+[Request either training rule](../include/RoNFixes/shared_fixes.h) during preparation. The facility multiplier scales the native age term together for military trainers and docks. The batch setting caps the affordable quantity in the relevant military-training branch. Earlier claims win separately for the two rules. An incompatible request receives the accepted value and owner or the earlier native hook. Both effective settings enter the multiplayer inventory.
+
+## AI unit planning cap
+
+[Request a base and per-city-slot term](../include/RoNFixes/shared_fixes.h) during preparation. The host limits the population cap during the native AI unit planner and restores it before the production phase continues. The calculation uses the native city slot mark. Equal requests share ownership. Other requests report the earlier limits and owner, or the earlier native hook. Accepted limits enter the multiplayer inventory.
+
+## AI economic building score divisor
+
+[Request a divisor cap](../include/RoNFixes/shared_fixes.h) during preparation for the population component of native AI economic building scores. The host retains the native lower bound of one. `INT32_MAX` selects the native calculation. An incompatible cap reports the earlier owner and an overlap in the native calculation reports the earlier hook. Accepted caps enter the multiplayer inventory.
+
+## AI city spacing
+
+[Request a per-mille factor](../include/RoNFixes/shared_fixes.h) during preparation. The host applies it to the native AI city distance before regional relaxation. Stock uses 1000. Equal requests share ownership. An incompatible request returns the earlier accepted factor or the earlier hook owner. Accepted settings enter the multiplayer inventory.
+
+## City limits by civic level
+
+[Request a nine-entry table](../include/RoNFixes/shared_fixes.h) during preparation. Each entry supplies the city base before native bonuses for its civic level. Levels above eight use the last entry. Equal tables share the first accepted claim and an incompatible table reports its owner. An earlier native overlap reports the hook owner. The accepted table enters the multiplayer inventory.
+
+## Caravan capacity multiplier
+
+[Request a multiplier](../include/RoNFixes/shared_fixes.h) during preparation to scale the commerce-derived caravan base before native bonuses and limits. Stock uses 1. Equal values share the first owner's claim. An incompatible value reports that owner, and an earlier native overlap reports its hook owner. The accepted setting enters the multiplayer inventory.
+
 ## AI spy production ratio
 
 During preparation, call `RoNModBaseRequestAiSpyProductionRatioV1` from [shared_fixes.h](../include/RoNFixes/shared_fixes.h). The setting changes the native comparison between combat strength and the combined count of existing and queued spies. The first accepted value wins. Mods that request the same value share the decision site. A competing value returns its owner. An overlapping native reservation reports its hook rather than accepting a partial rule. The host includes the accepted ratio in the required multiplayer inventory.
@@ -220,7 +248,17 @@ The [simulation SDK](../include/RoNFixes/simulation.h) delivers the synchronized
 
 `RoNModBaseReadGarrisonV1` copies the direct occupants of an active building or transport during the same callback. Pass the container's owner, slot and current UID. Entries retain native list order and include the actual owner, slot, UID, type and domain. A null buffer reports the required count. The occupants include allied units and squad members, so the count differs from the native weighted room calculation. Use the existing frame adapter and declare any gameplay rule consuming the snapshot as multiplayer-required.
 
+`RoNModBaseReadSimulationPlayersV1` returns the active owners and active human owners as masks. Its enemy masks use both owners' current diplomacy. A second set of masks preserves each owner's outgoing war state. `RoNModBaseReadResidentUnitsV1` returns the exact unit identities and types for a regular owner, including verified contained units. Pass a movement domain to filter the results. Both queries run in the same live simulation callback.
+
+`RoNModBaseMatchResidentUnitTypeV1` checks an exact resident unit's family using the game's non-strict type match. It shares the verified native type lookup used by the aircraft order filter.
+
+`RoNModBaseReadCityBuildingsV1` reads a city by owner and city slot during the simulation callback. It returns the center identity, native city flags and race, followed by its buildings in native order. Building records contain their identities, types, coordinates, hit points in the current construction state and damage. A null building buffer queries the length. A short buffer receives no building entries.
+
+`RoNModBaseReadUnitGarrisonBuildingV1` follows the reciprocal passenger chain from an exact unit identity during the same callback. It returns the actual mapped building, including its identity, type and world coordinates. It works across allied passengers and leaves orders untouched. Filter the returned owner and type for the consuming rule.
+
 `RoNModBaseReadBuildingGarrisonRoomV1` returns the live capacity, weighted occupancy and remaining room for a building of a regular player. Uses the same callback and identity requirements. Use `RoNModBaseCheckBuildingGarrisonV1` in the same callback to check a specific unit against a specific building. Pass both object identities, including their UIDs. The result distinguishes ownership, state, type, duplicate and capacity failures. A successful check or capacity failure also reports the unit's weighted cost. The check is read-only and reserves no capacity.
+
+`RoNModBaseStartBasedAircraftPatrolV2` also accepts an explicit world-point anchor. It still verifies the physical launch building but stores a negative home slot. Native flight may select its own fallback base if fuel runs out. The source anchor selects V1 behavior.
 
 `RoNModBaseStartBasedAircraftPatrolV1` replaces the orders of one fixed-wing aircraft parked in a specified friendly building with the native single-point patrol. It runs in the same frame callback, validates both object identities and uses 768 coordinate units per world cell. The native simulation resolves takeoff, fuel and movement. A calling mod must supply the same admitted intent on all peers and declare a multiplayer-required feature.
 
@@ -341,7 +379,17 @@ Das [Simulations-SDK](../include/RoNFixes/simulation.h) meldet den synchronisier
 
 `RoNModBaseReadGarrisonV1` kopiert im selben Callback die direkten Insassen eines aktiven Gebäudes oder Transports. Die Abfrage verwendet Besitzer, Slot und aktuelle UID des Behälters. Die Einträge folgen der nativen Reihenfolge und enthalten Besitzer, Slot, UID, Typ und Domäne. Ein Nullpuffer ermittelt den Platzbedarf. Die Liste enthält auch verbündete Einheiten und einzelne Truppmitglieder. Für die freie Garnisonskapazität gilt die gewichtete Berechnung des Spiels. Spielregeln, die diesen Snapshot verwenden, müssen im Multiplayer übereinstimmen.
 
+`RoNModBaseReadSimulationPlayersV1` liefert aktive Besitzer und aktive menschliche Besitzer als Masken. Die Feindmasken berücksichtigen die Diplomatie beider Seiten. Ein zweiter Satz Masken liefert den ausgehenden Kriegsstatus jedes Besitzers. `RoNModBaseReadResidentUnitsV1` liefert die genauen Identitäten und Typen der Einheiten eines regulären Besitzers, einschließlich bestätigter Garnisonsinsassen. Die Abfrage kann nach Bewegungsdomäne filtern. Beide Abfragen stehen im laufenden Simulationscallback zur Verfügung.
+
+`RoNModBaseMatchResidentUnitTypeV1` prüft die Familie einer per Identität angegebenen Einheit über die nicht strikte Typabfrage des Spiels. Dafür verwendet sie dieselbe geprüfte native Routine wie der Flugbefehlsfilter.
+
+`RoNModBaseReadCityBuildingsV1` liest eine Stadt anhand von Besitzer und Stadtslot im Simulationscallback. Die Abfrage liefert Zentrum, native Stadtflags und `race` sowie die Gebäude in ihrer nativen Reihenfolge. Gebäude enthalten Identität, Typ, Koordinaten, Trefferpunkte im aktuellen Bauzustand und Schaden. Ein Nullpuffer ermittelt die benötigte Länge. Ein zu kleiner Puffer erhält keine Gebäudeeinträge.
+
+`RoNModBaseReadUnitGarrisonBuildingV1` folgt im selben Callback der gegenseitig bestätigten Insassenkette einer Einheit. Die Abfrage liefert Identität, Typ und Weltkoordinaten des tatsächlich belegten Gebäudes. Sie berücksichtigt auch verbündete Insassen. Laufende Befehle bleiben unverändert. Die aufrufende Spielregel kann nach Besitzer und Gebäudetyp filtern.
+
 `RoNModBaseReadBuildingGarrisonRoomV1` liefert im selben Callback Kapazität, gewichtete Belegung und Restplatz eines Gebäudes eines regulären Spielers. `RoNModBaseCheckBuildingGarrisonV1` prüft im selben Callback eine konkrete Einheit und ein konkretes Gebäude anhand ihrer Objektidentitäten einschließlich UIDs. Das Ergebnis unterscheidet Besitz, Zustand, Typ, doppelte Belegung und fehlenden Platz. Bei Erfolg oder Platzmangel wird zusätzlich der gewichtete Platzbedarf ausgegeben. Die Abfrage liest den aktuellen Zustand und reserviert keinen Platz.
+
+`RoNModBaseStartBasedAircraftPatrolV2` unterstützt zusätzlich einen Weltpunkt als Patrouillenanker. Der Aussteller prüft den tatsächlichen Startbehälter und speichert für diesen Modus einen negativen Heimatslot. Bei Treibstoffmangel kann Vanilla eine Ersatzbasis suchen. Der Basisanker entspricht dem Verhalten von V1.
 
 `RoNModBaseStartBasedAircraftPatrolV1` ersetzt im selben Callback die Aufträge eines einzelnen Festflüglers in einem angegebenen eigenen Gebäude durch die native Einpunktpatrouille. Das SDK prüft beide Objektidentitäten. Eine Weltzelle entspricht 768 Koordinateneinheiten. Abflug, Treibstoff und Bewegung verarbeitet die native Simulation. Die aufrufende Mod muss auf allen Teilnehmern dieselbe zugelassene Absicht verwenden und das Feature als mehrspielerpflichtig deklarieren.
 

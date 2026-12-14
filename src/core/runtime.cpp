@@ -230,6 +230,104 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestAiSpyProductionRatioV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestCaravanCapacityMultiplierV1(
+    std::uint32_t multiplier, RONModBaseCaravanCapacityMultiplierClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_caravan_capacity_multiplier(pending_fixes->image, multiplier, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestCityCapacityTableV1(
+    const RONModBaseCityCapacityTableV1* table, RONModBaseCityCapacityClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_city_capacity_table(pending_fixes->image, table, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAiCitySpacingV1(
+    std::uint32_t per_mille, RONModBaseAiCitySpacingClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_ai_city_spacing(pending_fixes->image, per_mille, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAiEconomyDivisorV1(
+    std::uint32_t cap, RONModBaseAiEconomyDivisorClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_ai_economy_divisor(pending_fixes->image, cap, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAiUnitPlanningV1(
+    const RONModBaseAiUnitPlanningLimitsV1* limits, RONModBaseAiUnitPlanningClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_ai_unit_planning(pending_fixes->image, limits, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAiTrainingLimitV1(
+    std::uint32_t rule, std::uint32_t value, RONModBaseAiTrainingLimitClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_ai_training_limit(pending_fixes->image, rule, value, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAiAircraftOrderFilterV1(
+    std::int32_t aircraft_line, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_ai_aircraft_order_filter(pending_fixes->image, aircraft_line, conflict); }
+    catch (...) { return RONMODBASE_HOOK_GROUP_REFUSED; }
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAiGatherPointFilterV1(
+    std::int32_t building_type, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_ai_gather_point_filter(pending_fixes->image, building_type, conflict); }
+    catch (...) { return RONMODBASE_HOOK_GROUP_REFUSED; }
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAutonomousTargetingV1(
+    std::uint32_t rule, RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_autonomous_targeting(pending_fixes->image, rule, conflict); }
+    catch (...) { return RONMODBASE_HOOK_GROUP_REFUSED; }
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestArmyTargetingV1(
+    const RONModBaseArmyTargetingSettingsV1* settings, RONModBaseArmyTargetingClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_army_targeting(pending_fixes->image, settings, claim); }
+    catch (...) { return RONMODBASE_HOOK_GROUP_REFUSED; }
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestArmyFlankingV1(
+    const RONModBaseArmyFlankingSettingsV1* settings, RONModBaseArmyFlankingClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_army_flanking(pending_fixes->image, settings, claim); }
+    catch (...) { return RONMODBASE_HOOK_GROUP_REFUSED; }
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestArmyAdmissionV1(
+    std::uint32_t rule, RONModBaseArmyAdmissionClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_army_admission(pending_fixes->image, rule, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRequestTerritoryBudgetV1(
     std::uint32_t blocks, std::uint32_t* accepted) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
@@ -525,9 +623,50 @@ extern "C" std::uint64_t WINAPI RoNModBaseReadBuildingGenerationV1(const RONModB
     return rf::SimulationDispatch::read_building_generation(building, type_index);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseMatchResidentUnitTypeV1(const RONModBaseGarrisonObjectV1* unit,
+    std::int32_t family, std::uint32_t* matched) noexcept {
+    return rf::SimulationDispatch::match_resident_unit_type(unit, family, matched);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadSimulationPlayersV1(
+    RONModBaseSimulationPlayersV1* players) noexcept {
+    return rf::SimulationDispatch::read_simulation_players(players);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadResidentUnitsV1(std::int32_t owner, std::int32_t domain,
+    RONModBaseGarrisonOccupantV1* units, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_resident_units(owner, domain, units, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadCityBuildingsV1(std::int32_t owner, std::int32_t city_slot,
+    RONModBaseCityBuildingsHeaderV1* city, RONModBaseCityBuildingV1* buildings,
+    std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_city_buildings(owner, city_slot, city, buildings, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadUnitGarrisonBuildingV1(
+    const RONModBaseGarrisonObjectV1* unit, RONModBaseUnitGarrisonBuildingV1* building) noexcept {
+    return rf::SimulationDispatch::read_unit_garrison_building(unit, building);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadAircraftFlightV1(
+    const RONModBaseGarrisonObjectV1* aircraft, RONModBaseAircraftFlightV1* flight) noexcept {
+    return rf::SimulationDispatch::read_aircraft_flight(aircraft, flight);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadAircraftFuelV1(
+    const RONModBaseGarrisonObjectV1* aircraft, RONModBaseAircraftFuelV1* fuel) noexcept {
+    return rf::SimulationDispatch::read_aircraft_fuel(aircraft, fuel);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftPatrolV1(const RONModBaseGarrisonObjectV1* aircraft,
     const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept {
     return rf::SimulationDispatch::start_based_aircraft_patrol(aircraft, source, x, y);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftPatrolV2(const RONModBaseGarrisonObjectV1* aircraft,
+    const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y, std::uint32_t anchor) noexcept {
+    return rf::SimulationDispatch::start_based_aircraft_patrol_v2(aircraft, source, x, y, anchor);
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftTransferV1(const RONModBaseGarrisonObjectV1* aircraft,

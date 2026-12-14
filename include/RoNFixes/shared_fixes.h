@@ -13,6 +13,18 @@
 #define RONMODBASE_REQUEST_UNIT_SOFT_COLLISION_V1_EXPORT "RoNModBaseRequestUnitSoftCollisionV1"
 #define RONMODBASE_REQUEST_COMMERCE_RATE_CEILING_V1_EXPORT "RoNModBaseRequestCommerceRateCeilingV1"
 #define RONMODBASE_REQUEST_AI_SPY_PRODUCTION_RATIO_V1_EXPORT "RoNModBaseRequestAiSpyProductionRatioV1"
+#define RONMODBASE_REQUEST_CARAVAN_CAPACITY_MULTIPLIER_V1_EXPORT "RoNModBaseRequestCaravanCapacityMultiplierV1"
+#define RONMODBASE_REQUEST_CITY_CAPACITY_TABLE_V1_EXPORT "RoNModBaseRequestCityCapacityTableV1"
+#define RONMODBASE_REQUEST_AI_CITY_SPACING_V1_EXPORT "RoNModBaseRequestAiCitySpacingV1"
+#define RONMODBASE_REQUEST_AI_ECONOMY_DIVISOR_V1_EXPORT "RoNModBaseRequestAiEconomyDivisorV1"
+#define RONMODBASE_REQUEST_AI_UNIT_PLANNING_V1_EXPORT "RoNModBaseRequestAiUnitPlanningV1"
+#define RONMODBASE_REQUEST_AI_TRAINING_LIMIT_V1_EXPORT "RoNModBaseRequestAiTrainingLimitV1"
+#define RONMODBASE_REQUEST_AI_AIRCRAFT_ORDER_FILTER_V1_EXPORT "RoNModBaseRequestAiAircraftOrderFilterV1"
+#define RONMODBASE_REQUEST_AI_GATHER_POINT_FILTER_V1_EXPORT "RoNModBaseRequestAiGatherPointFilterV1"
+#define RONMODBASE_REQUEST_AUTONOMOUS_TARGETING_V1_EXPORT "RoNModBaseRequestAutonomousTargetingV1"
+#define RONMODBASE_REQUEST_ARMY_FLANKING_V1_EXPORT "RoNModBaseRequestArmyFlankingV1"
+#define RONMODBASE_REQUEST_ARMY_TARGETING_V1_EXPORT "RoNModBaseRequestArmyTargetingV1"
+#define RONMODBASE_REQUEST_ARMY_ADMISSION_V1_EXPORT "RoNModBaseRequestArmyAdmissionV1"
 #define RONMODBASE_REQUEST_TERRITORY_BUDGET_V1_EXPORT "RoNModBaseRequestTerritoryBudgetV1"
 
 typedef struct RONModBaseEmbarkSearchRadiusClaimV1 {
@@ -71,6 +83,192 @@ typedef struct RONModBaseAiSpyProductionRatioClaimV1 {
    Successful requests enter the host's required multiplayer inventory. */
 typedef uint32_t (__stdcall *RONModBaseRequestAiSpyProductionRatioV1Fn)(
     uint32_t combat_per_spy, RONModBaseAiSpyProductionRatioClaimV1* claim);
+
+typedef struct RONModBaseCaravanCapacityMultiplierClaimV1 {
+    uint32_t multiplier;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseCaravanCapacityMultiplierClaimV1;
+
+/* During prepare, request 1 to 99 times the native commerce base, before
+   bonuses and caps. Stock uses 1. Equal requests share the first setting.
+   A competing multiplier reports its owner. A native overlap reports
+   hook_conflict. Accepted settings are required in multiplayer. */
+typedef uint32_t (__stdcall *RONModBaseRequestCaravanCapacityMultiplierV1Fn)(
+    uint32_t multiplier, RONModBaseCaravanCapacityMultiplierClaimV1* claim);
+
+enum { RONMODBASE_CITY_CAPACITY_LEVELS_V1 = 9 };
+
+typedef struct RONModBaseCityCapacityTableV1 {
+    uint16_t base_by_civics[RONMODBASE_CITY_CAPACITY_LEVELS_V1];
+} RONModBaseCityCapacityTableV1;
+
+typedef struct RONModBaseCityCapacityClaimV1 {
+    RONModBaseCityCapacityTableV1 effective;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseCityCapacityClaimV1;
+
+/* During prepare, request nonzero city bases for civic levels 0 through 8.
+   Higher levels use the last entry. Native bonus checks still run.
+   Equal tables share the first owner. Conflicts report that owner or the
+   earlier native hook. Accepted settings are required in multiplayer. */
+typedef uint32_t (__stdcall *RONModBaseRequestCityCapacityTableV1Fn)(
+    const RONModBaseCityCapacityTableV1* table, RONModBaseCityCapacityClaimV1* claim);
+
+typedef struct RONModBaseAiCitySpacingClaimV1 {
+    uint32_t per_mille;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseAiCitySpacingClaimV1;
+
+/* During prepare, request 1 to 65535 per mille for the native AI city
+   spacing. Stock uses 1000. Regional relaxation still runs afterwards.
+   Equal requests share ownership. An incompatible request reports the
+   accepted factor or the earlier native hook. Multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseRequestAiCitySpacingV1Fn)(
+    uint32_t per_mille, RONModBaseAiCitySpacingClaimV1* claim);
+
+typedef struct RONModBaseAiEconomyDivisorClaimV1 {
+    uint32_t cap;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseAiEconomyDivisorClaimV1;
+
+/* During prepare, cap the divisor used for the population component of
+   AI economic building scores. Valid caps range from 1 to INT32_MAX.
+   INT32_MAX selects stock behaviour. Equal caps share the first owner.
+   Conflicts report the effective cap and owner or an earlier native hook.
+   Accepted settings are required in multiplayer. */
+typedef uint32_t (__stdcall *RONModBaseRequestAiEconomyDivisorV1Fn)(
+    uint32_t cap, RONModBaseAiEconomyDivisorClaimV1* claim);
+
+typedef struct RONModBaseAiUnitPlanningLimitsV1 {
+    uint32_t base;
+    uint32_t per_city_slot;
+} RONModBaseAiUnitPlanningLimitsV1;
+
+typedef struct RONModBaseAiUnitPlanningClaimV1 {
+    RONModBaseAiUnitPlanningLimitsV1 effective;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseAiUnitPlanningClaimV1;
+
+/* During prepare, request an upper cap for native AI unit planning only:
+   base + per_city_slot * max(city slot high-water mark, 1).
+   Both terms are in 0..INT32_MAX. The native cap can be lower and the
+   host restores it when the planner returns. Equal requests share.
+   A conflict reports the earlier owner. Multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseRequestAiUnitPlanningV1Fn)(
+    const RONModBaseAiUnitPlanningLimitsV1* limits, RONModBaseAiUnitPlanningClaimV1* claim);
+
+enum RONModBaseAiTrainingRuleV1 {
+    RONMODBASE_AI_TRAINER_COUNT_MULTIPLIER = 0,
+    RONMODBASE_AI_TRAINING_BATCH_SIZE = 1
+};
+
+typedef struct RONModBaseAiTrainingLimitClaimV1 {
+    uint32_t effective;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseAiTrainingLimitClaimV1;
+
+/* During prepare, request an age multiplier for military trainers and docks,
+   or a maximum affordable AI training batch size. Values are 1 to 65535.
+   Stock uses 1 and 7 respectively. Each rule has independent ownership.
+   Equal requests share. Conflicts report the earlier owner or native hook.
+   Both rules are multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseRequestAiTrainingLimitV1Fn)(
+    uint32_t rule, uint32_t value, RONModBaseAiTrainingLimitClaimV1* claim);
+
+/* During prepare, filter new native patrol/strafe orders for the requested
+   AI fixed-wing type lineage. Aircraft continuations, return orders and
+   explicit supported host orders still pass. Different lineages compose.
+   The requested lineages enter the multiplayer agreement. */
+typedef uint32_t (__stdcall *RONModBaseRequestAiAircraftOrderFilterV1Fn)(
+    int32_t aircraft_line, RONModBaseHookConflictV1* conflict);
+
+/* During prepare, prevent adding gather points to the exact building type
+   for active AI owners. Different types compose and equal requests share.
+   Existing gather points and the native clear operation are unaffected.
+   Accepted type IDs enter the multiplayer agreement. */
+typedef uint32_t (__stdcall *RONModBaseRequestAiGatherPointFilterV1Fn)(
+    int32_t building_type, RONModBaseHookConflictV1* conflict);
+
+enum RONModBaseAutonomousTargetingRuleV1 {
+    RONMODBASE_AUTONOMOUS_TARGETING_SUPPRESS_AI_FIXED_WING = 1
+};
+
+/* During prepare, request an autonomous attack-decision rule. The fixed-wing
+   rule bypasses Unit::think_attack for actively owned AI fixed-wing units.
+   Explicit orders and the other Unit::think branches retain native behavior.
+   Equal requests share. The rule is required in multiplayer. */
+typedef uint32_t (__stdcall *RONModBaseRequestAutonomousTargetingV1Fn)(
+    uint32_t rule, RONModBaseHookConflictV1* conflict);
+
+enum RONModBaseArmyTargetingFlagsV1 {
+    RONMODBASE_ARMY_TARGETING_RESERVE_FLANKS = 1
+};
+
+typedef struct RONModBaseArmyTargetingSettingsV1 {
+    uint32_t radius_tiles;
+    uint32_t flags;
+} RONModBaseArmyTargetingSettingsV1;
+
+typedef struct RONModBaseArmyTargetingClaimV1 {
+    RONModBaseArmyTargetingSettingsV1 effective;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseArmyTargetingClaimV1;
+
+/* During prepare, request weighted target coordination for nearby allied AI
+   land armies. The radius is 1 to 4096 map tiles. RESERVE_FLANKS leaves
+   every third slot to specialty orders if its AI has three land armies with
+   at least 20 units each and the slot itself qualifies. Equal requests share.
+   The earlier owner and settings are reported on disagreement. This policy
+   changes the simulation and is required in multiplayer. */
+typedef uint32_t (__stdcall *RONModBaseRequestArmyTargetingV1Fn)(
+    const RONModBaseArmyTargetingSettingsV1* settings, RONModBaseArmyTargetingClaimV1* claim);
+
+typedef struct RONModBaseArmyFlankingSettingsV1 {
+    uint32_t cooldown_frames;
+    uint32_t defender_radius_tiles;
+    uint32_t first_building_type;
+    uint32_t weight_count;
+    const uint16_t* weights;
+    uint32_t fallback_weight;
+} RONModBaseArmyFlankingSettingsV1;
+
+typedef struct RONModBaseArmyFlankingClaimV1 {
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseArmyFlankingClaimV1;
+
+/* During prepare, request regional flanking for the same eligible slots as
+   RESERVE_FLANKS. Takes precedence over nearby-army coordination for those
+   slots. The host copies up to 1024 building weights. A zero weight is
+   allowed. The defender radius is 1 to 4096 tiles and the cooldown is
+   1 to 864000 simulation frames. Cooldowns are kept with the saved game.
+   Equal requests share. Disagreement or a native overlap reports its owner.
+   All settings and weights are required in multiplayer. */
+typedef uint32_t (__stdcall *RONModBaseRequestArmyFlankingV1Fn)(
+    const RONModBaseArmyFlankingSettingsV1* settings, RONModBaseArmyFlankingClaimV1* claim);
+
+enum RONModBaseArmyAdmissionRuleV1 {
+    RONMODBASE_ARMY_ADMISSION_EXCLUDE_FIXED_WING = 0,
+    RONMODBASE_ARMY_ADMISSION_LOCAL_GATHERING_ONLY = 1
+};
+
+typedef struct RONModBaseArmyAdmissionClaimV1 {
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseArmyAdmissionClaimV1;
+
+/* During prepare, request one independent restriction on the native unit
+   join path. Equal requests share the hook. An earlier native overlap
+   returns its owner. The restrictions are required in multiplayer. */
+typedef uint32_t (__stdcall *RONModBaseRequestArmyAdmissionV1Fn)(
+    uint32_t rule, RONModBaseArmyAdmissionClaimV1* claim);
 
 enum RONModBaseUnitSoftCollisionRelationship {
     RONMODBASE_UNIT_SOFT_COLLISION_SAME_GROUP = 1,

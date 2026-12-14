@@ -13,7 +13,18 @@
 #include "hooks/context_dispatch.hpp"
 #include "hooks/renderer_module.hpp"
 #include "game/ee2024/territory_budget.hpp"
+#include "game/ee2024/ai_city_spacing.hpp"
+#include "game/ee2024/ai_economy_divisor.hpp"
 #include "game/ee2024/ai_spy_production.hpp"
+#include "game/ee2024/ai_training_limits.hpp"
+#include "game/ee2024/ai_unit_planning.hpp"
+#include "game/ee2024/army_admission.hpp"
+#include "game/ee2024/army_targeting.hpp"
+#include "game/ee2024/autonomous_targeting.hpp"
+#include "game/ee2024/ai_gather_points.hpp"
+#include "game/ee2024/aircraft_orders.hpp"
+#include "game/ee2024/caravan_capacity.hpp"
+#include "game/ee2024/city_capacity.hpp"
 #include "game/ee2024/commerce_rate_ceiling.hpp"
 #include "game/ee2024/embark_search.hpp"
 #include "game/ee2024/unit_soft_collision.hpp"
@@ -209,6 +220,18 @@ struct NativePlugins::State {
         bool world_coordinate_capacity{};
         std::uint32_t territory_budget{};
         std::uint32_t ai_spy_ratio{};
+        std::uint32_t caravan_capacity_multiplier{};
+        bool city_capacity_enabled{};
+        std::uint32_t ai_city_spacing_factor{};
+        std::uint32_t ai_economy_divisor_cap{};
+        bool ai_unit_planning_enabled{};
+        std::array<std::uint32_t, 2> ai_training_values{};
+        std::array<bool, 2> army_admission_rules{};
+        bool army_targeting_enabled{};
+        bool army_flanking_enabled{};
+        bool ai_fixed_wing_autonomous_targeting{};
+        std::vector<std::int32_t> ai_gather_point_filters;
+        std::vector<std::int32_t> ai_aircraft_order_filters;
         std::uint32_t commerce_ceiling{};
         std::uint32_t embark_radius{};
         std::uint32_t embark_retry{};
@@ -318,6 +341,26 @@ struct NativePlugins::State {
     std::uint32_t territory_budget{};
     std::uint32_t ai_spy_ratio{};
     std::string_view ai_spy_ratio_owner;
+    std::uint32_t caravan_capacity_multiplier{};
+    std::string_view caravan_capacity_owner;
+    city_capacity::Table city_capacity_table{};
+    std::string_view city_capacity_owner;
+    std::uint32_t ai_city_spacing_factor{};
+    std::string_view ai_city_spacing_owner;
+    std::uint32_t ai_economy_divisor_cap{};
+    std::string_view ai_economy_divisor_owner;
+    std::optional<RONModBaseAiUnitPlanningLimitsV1> ai_unit_planning_limits;
+    std::string_view ai_unit_planning_owner;
+    std::array<std::uint32_t, 2> ai_training_values{};
+    std::array<std::string_view, 2> ai_training_owners{};
+    std::array<std::string_view, 2> army_admission_owners{};
+    std::optional<RONModBaseArmyTargetingSettingsV1> army_targeting_settings;
+    std::string_view army_targeting_owner;
+    std::string_view army_flanking_owner;
+    bool autonomous_targeting_queued{};
+    bool ai_gather_point_filter_queued{};
+    bool ai_aircraft_order_filter_queued{};
+    std::string army_flanking_configuration;
     std::uint32_t commerce_ceiling{};
     std::string_view commerce_ceiling_owner;
     std::uint32_t embark_radius{};
@@ -720,6 +763,46 @@ struct NativePlugins::State {
                 plugin.configuration.append("engine:commerce_rate_ceiling=" + std::to_string(plugin.commerce_ceiling) + "\n");
             if (plugin.ai_spy_ratio)
                 plugin.configuration.append("engine:ai_spy_production_ratio=" + std::to_string(plugin.ai_spy_ratio) + "\n");
+            if (plugin.caravan_capacity_multiplier)
+                plugin.configuration.append("engine:caravan_capacity_multiplier=" +
+                    std::to_string(plugin.caravan_capacity_multiplier) + "\n");
+            if (plugin.ai_city_spacing_factor)
+                plugin.configuration.append("engine:ai_city_spacing=" +
+                    std::to_string(plugin.ai_city_spacing_factor) + "\n");
+            if (plugin.ai_economy_divisor_cap)
+                plugin.configuration.append("engine:ai_economy_divisor_cap=" +
+                    std::to_string(plugin.ai_economy_divisor_cap) + "\n");
+            if (plugin.ai_unit_planning_enabled)
+                plugin.configuration.append("engine:ai_unit_planning_limits=" +
+                    std::to_string(ai_unit_planning_limits->base) + ":" +
+                    std::to_string(ai_unit_planning_limits->per_city_slot) + "\n");
+            if (const auto value = plugin.ai_training_values[RONMODBASE_AI_TRAINER_COUNT_MULTIPLIER])
+                plugin.configuration.append("engine:ai_training_facility_multiplier=" + std::to_string(value) + "\n");
+            if (const auto value = plugin.ai_training_values[RONMODBASE_AI_TRAINING_BATCH_SIZE])
+                plugin.configuration.append("engine:ai_training_batch_limit=" + std::to_string(value) + "\n");
+            for (const auto line : plugin.ai_aircraft_order_filters)
+                plugin.configuration.append("engine:ai_aircraft_order_filter=" + std::to_string(line) + "\n");
+            for (const auto type : plugin.ai_gather_point_filters)
+                plugin.configuration.append("engine:ai_gather_point_filter=" + std::to_string(type) + "\n");
+            if (plugin.ai_fixed_wing_autonomous_targeting)
+                plugin.configuration.append("engine:ai_fixed_wing_autonomous_targeting\n");
+            if (plugin.army_flanking_enabled) plugin.configuration.append(army_flanking_configuration);
+            if (plugin.army_targeting_enabled)
+                plugin.configuration.append("engine:army_target_coordination=" +
+                    std::to_string(army_targeting_settings->radius_tiles) + ":" +
+                    std::to_string(army_targeting_settings->flags) + "\n");
+            if (plugin.army_admission_rules[RONMODBASE_ARMY_ADMISSION_EXCLUDE_FIXED_WING])
+                plugin.configuration.append("engine:army_admission_fixed_wing\n");
+            if (plugin.army_admission_rules[RONMODBASE_ARMY_ADMISSION_LOCAL_GATHERING_ONLY])
+                plugin.configuration.append("engine:army_admission_local_gathering\n");
+            if (plugin.city_capacity_enabled) {
+                plugin.configuration.append("engine:city_capacity_by_civics=");
+                for (const auto base : city_capacity_table) {
+                    plugin.configuration.append(std::to_string(base));
+                    plugin.configuration.push_back(',');
+                }
+                plugin.configuration.back() = '\n';
+            }
             if (plugin.river_search_budget)
                 plugin.configuration.append("engine:river_search_budget=" +
                     std::to_string(plugin.river_search_budget) + "\n");
@@ -1346,6 +1429,378 @@ std::uint32_t NativePlugins::request_ai_spy_production_ratio(void* image, std::u
         return RONMODBASE_HOOK_GROUP_CONFLICT;
     }
     (*current)->ai_spy_ratio = ratio;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_caravan_capacity_multiplier(void* image, std::uint32_t multiplier,
+    RONModBaseCaravanCapacityMultiplierClaimV1* claim) {
+    if (claim) *claim = {};
+    if (!multiplier || multiplier > caravan_capacity::maximum_multiplier) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& effective = state_->caravan_capacity_multiplier;
+    if (!effective) {
+        auto plans = caravan_capacity::plans(multiplier);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = multiplier;
+        caravan_capacity::commerce_multiplier = multiplier;
+        state_->caravan_capacity_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->multiplier = effective;
+        state_->caravan_capacity_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != multiplier) {
+        try { runtime_event(std::format("{} requested caravan capacity multiplier {}; {} owns multiplier {}",
+                                        (*current)->id, multiplier, state_->caravan_capacity_owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->caravan_capacity_multiplier = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_city_capacity_table(void* image, const RONModBaseCityCapacityTableV1* request,
+    RONModBaseCityCapacityClaimV1* claim) {
+    city_capacity::Table table{};
+    if (request) std::ranges::copy(request->base_by_civics, table.begin());
+    if (claim) *claim = {};
+    if (std::ranges::find(table, 0) != table.end()) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& effective = state_->city_capacity_table;
+    if (!effective.front()) {
+        auto plans = city_capacity::plans();
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = table;
+        city_capacity::base_limits = table;
+        state_->city_capacity_owner = (*current)->id;
+    }
+    if (claim) {
+        std::ranges::copy(effective, claim->effective.base_by_civics);
+        state_->city_capacity_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != table) {
+        try { runtime_event(std::format("{} requested a different civic city capacity table owned by {}",
+                                        (*current)->id, state_->city_capacity_owner)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->city_capacity_enabled = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_ai_city_spacing(void* image, std::uint32_t factor,
+    RONModBaseAiCitySpacingClaimV1* claim) {
+    if (claim) *claim = {};
+    if (!factor || factor > ai_city_spacing::maximum_per_mille) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& effective = state_->ai_city_spacing_factor;
+    if (!effective) {
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        auto plans = ai_city_spacing::plans(base, factor);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = factor;
+        ai_city_spacing::image = base;
+        ai_city_spacing::per_mille = factor;
+        state_->ai_city_spacing_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->per_mille = effective;
+        state_->ai_city_spacing_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != factor) {
+        try { runtime_event(std::format("{} requested AI city spacing {}; {} owns factor {}",
+                                        (*current)->id, factor, state_->ai_city_spacing_owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->ai_city_spacing_factor = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_ai_economy_divisor(void* image, std::uint32_t cap,
+    RONModBaseAiEconomyDivisorClaimV1* claim) {
+    if (claim) *claim = {};
+    if (!cap || cap > ai_economy_divisor::stock_cap) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& effective = state_->ai_economy_divisor_cap;
+    if (!effective) {
+        auto plans = ai_economy_divisor::plans(cap);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = cap;
+        ai_economy_divisor::cap = cap;
+        state_->ai_economy_divisor_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->cap = effective;
+        state_->ai_economy_divisor_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != cap) {
+        try { runtime_event(std::format("{} requested AI economy divisor cap {}; {} owns cap {}",
+                                        (*current)->id, cap, state_->ai_economy_divisor_owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->ai_economy_divisor_cap = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_ai_unit_planning(void* image, const RONModBaseAiUnitPlanningLimitsV1* request,
+    RONModBaseAiUnitPlanningClaimV1* claim) {
+    const auto limits = request ? *request : RONModBaseAiUnitPlanningLimitsV1{};
+    if (claim) *claim = {};
+    if (!request || limits.base > INT32_MAX || limits.per_city_slot > INT32_MAX)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& effective = state_->ai_unit_planning_limits;
+    if (!effective) {
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        auto plans = ai_unit_planning::plans(base);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = limits;
+        ai_unit_planning::limits = limits;
+        ai_unit_planning::native_planner = reinterpret_cast<ai_unit_planning::Planner>(
+            base + ai_unit_planning::planner_rva);
+        state_->ai_unit_planning_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->effective = *effective;
+        state_->ai_unit_planning_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective->base != limits.base || effective->per_city_slot != limits.per_city_slot) {
+        try { runtime_event(std::format("{} requested different AI unit planning limits owned by {}",
+                                        (*current)->id, state_->ai_unit_planning_owner)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->ai_unit_planning_enabled = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_ai_training_limit(void* image, std::uint32_t rule, std::uint32_t value,
+    RONModBaseAiTrainingLimitClaimV1* claim) {
+    if (claim) *claim = {};
+    if (rule >= state_->ai_training_values.size() || !value || value > UINT16_MAX)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    const bool facility = rule == RONMODBASE_AI_TRAINER_COUNT_MULTIPLIER;
+    auto& effective = state_->ai_training_values[rule];
+    auto& owner = state_->ai_training_owners[rule];
+    if (!effective) {
+        auto plans = facility ? ai_training_limits::facility_plans(value) : ai_training_limits::batch_plans(value);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        effective = value;
+        if (facility) ai_training_limits::facility_multiplier = value;
+        owner = (*current)->id;
+    }
+    if (claim) {
+        claim->effective = effective;
+        owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective != value) {
+        try { runtime_event(std::format("{} requested {} {}; {} owns value {}", (*current)->id,
+                                        facility ? "AI facility multiplier" : "AI training batch size",
+                                        value, owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->ai_training_values[rule] = effective;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_ai_aircraft_order_filter(void* image, std::int32_t aircraft_line,
+    RONModBaseHookConflictV1* conflict) {
+    if (conflict) *conflict = {};
+    if (aircraft_line < 0 || aircraft_line > UINT16_MAX) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& local = (*current)->ai_aircraft_order_filters;
+    if (std::ranges::binary_search(local, aircraft_line)) return RONMODBASE_HOOK_GROUP_OK;
+    auto& filtered = aircraft_orders::filtered_aircraft_lines;
+    const bool already_filtered = std::ranges::binary_search(filtered, aircraft_line);
+    local.reserve(local.size() + 1);
+    if (!already_filtered) filtered.reserve(filtered.size() + 1);
+    if (!state_->ai_aircraft_order_filter_queued) {
+        auto plans = aircraft_orders::plans();
+        const auto result = try_queue_shared_group(image, plans, conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        aircraft_orders::image = reinterpret_cast<std::uintptr_t>(image);
+        state_->ai_aircraft_order_filter_queued = true;
+    }
+    if (!already_filtered) filtered.insert(std::ranges::lower_bound(filtered, aircraft_line), aircraft_line);
+    local.insert(std::ranges::lower_bound(local, aircraft_line), aircraft_line);
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_ai_gather_point_filter(void* image, std::int32_t building_type,
+    RONModBaseHookConflictV1* conflict) {
+    if (conflict) *conflict = {};
+    if (building_type < 0) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& local = (*current)->ai_gather_point_filters;
+    if (std::ranges::binary_search(local, building_type)) return RONMODBASE_HOOK_GROUP_OK;
+    auto& blocked = ai_gather_points::blocked_types;
+    const bool already_blocked = std::ranges::binary_search(blocked, building_type);
+    local.reserve(local.size() + 1);
+    if (!already_blocked) blocked.reserve(blocked.size() + 1);
+    if (!state_->ai_gather_point_filter_queued) {
+        auto plan = ai_gather_points::plan();
+        const auto result = try_queue_shared_group(image, std::span(&plan, 1), conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        ai_gather_points::image = reinterpret_cast<std::uintptr_t>(image);
+        state_->ai_gather_point_filter_queued = true;
+    }
+    if (!already_blocked) blocked.insert(std::ranges::lower_bound(blocked, building_type), building_type);
+    local.insert(std::ranges::lower_bound(local, building_type), building_type);
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_autonomous_targeting(void* image, std::uint32_t rule,
+    RONModBaseHookConflictV1* conflict) {
+    if (conflict) *conflict = {};
+    if (rule != RONMODBASE_AUTONOMOUS_TARGETING_SUPPRESS_AI_FIXED_WING) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!state_->autonomous_targeting_queued) {
+        auto plan = autonomous_targeting::plan();
+        const auto result = try_queue_shared_group(image, std::span(&plan, 1), conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        autonomous_targeting::image = reinterpret_cast<std::uintptr_t>(image);
+        state_->autonomous_targeting_queued = true;
+    }
+    (*current)->ai_fixed_wing_autonomous_targeting = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_army_targeting(void* image, const RONModBaseArmyTargetingSettingsV1* request,
+    RONModBaseArmyTargetingClaimV1* claim) {
+    const auto settings = request ? *request : RONModBaseArmyTargetingSettingsV1{};
+    if (claim) *claim = {};
+    if (!settings.radius_tiles || settings.radius_tiles > army_targeting::maximum_radius_tiles ||
+        (settings.flags & ~static_cast<std::uint32_t>(RONMODBASE_ARMY_TARGETING_RESERVE_FLANKS)))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& effective = state_->army_targeting_settings;
+    if (!effective) {
+        if (state_->army_flanking_owner.empty()) {
+            auto plans = army_targeting::plans();
+            const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+            if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        }
+        effective = settings;
+        army_targeting::image = reinterpret_cast<std::uintptr_t>(image);
+        army_targeting::settings = settings;
+        state_->army_targeting_owner = (*current)->id;
+    }
+    if (claim) {
+        claim->effective = *effective;
+        state_->army_targeting_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (effective->radius_tiles != settings.radius_tiles || effective->flags != settings.flags) {
+        try { runtime_event(std::format("{} requested different army targeting settings owned by {}",
+                                        (*current)->id, state_->army_targeting_owner)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    (*current)->army_targeting_enabled = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_army_flanking(void* image, const RONModBaseArmyFlankingSettingsV1* request,
+    RONModBaseArmyFlankingClaimV1* claim) {
+    if (claim) *claim = {};
+    if (!request || !request->cooldown_frames || request->cooldown_frames > 864000 ||
+        !request->defender_radius_tiles || request->defender_radius_tiles > army_targeting::maximum_radius_tiles ||
+        request->first_building_type > INT32_MAX || request->fallback_weight > UINT16_MAX ||
+        request->weight_count > 1024 || (request->weight_count && !request->weights))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    army_targeting::FlankingSettings requested{request->cooldown_frames, request->defender_radius_tiles,
+        request->first_building_type, request->fallback_weight, {}};
+    if (request->weight_count) requested.weights.assign(request->weights, request->weights + request->weight_count);
+    auto& owner = state_->army_flanking_owner;
+    if (owner.empty()) {
+        auto configuration = std::format("engine:army_flanking={}:{}:{}:{}", requested.cooldown_frames,
+            requested.defender_radius_tiles, requested.first_building_type, requested.fallback_weight);
+        for (const auto weight : requested.weights) configuration.append(":" + std::to_string(weight));
+        configuration.push_back('\n');
+
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        std::vector<HookRequest> plans;
+        const auto append = [&](auto group) {
+            for (auto& plan : group) plans.push_back(std::move(plan));
+        };
+        if (!state_->army_targeting_settings) append(army_targeting::plans());
+        if (!state_->simulation_state_queued) append(state_->simulation_state.plans(base));
+        state_->simulation_state.subscribe(army_targeting::flanking_state_id, army_targeting::flanking_state);
+        std::uint32_t result{};
+        try { result = plans.empty() ? RONMODBASE_HOOK_GROUP_OK :
+                try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr); }
+        catch (...) {
+            state_->simulation_state.remove_last();
+            throw;
+        }
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            state_->simulation_state.remove_last();
+            return result;
+        }
+        state_->simulation_state_queued = true;
+        army_targeting::image = base;
+        army_targeting::flanking = std::move(requested);
+        state_->army_flanking_configuration = std::move(configuration);
+        owner = (*current)->id;
+    } else if (army_targeting::flanking != requested) {
+        if (claim) owner.copy(claim->owner, sizeof(claim->owner) - 1);
+        try { runtime_event(std::format("{} requested different army flanking settings owned by {}",
+                                        (*current)->id, owner)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    if (claim) owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    (*current)->army_flanking_enabled = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_army_admission(void* image, std::uint32_t rule,
+    RONModBaseArmyAdmissionClaimV1* claim) {
+    if (claim) *claim = {};
+    if (rule >= state_->army_admission_owners.size()) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& owner = state_->army_admission_owners[rule];
+    if (owner.empty()) {
+        auto plans = army_admission::plans(rule);
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        owner = (*current)->id;
+    }
+    if (claim) owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    (*current)->army_admission_rules[rule] = true;
     return RONMODBASE_HOOK_GROUP_OK;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "game/ee2024/aircraft_orders.hpp"
 #include "hooks/manager.hpp"
 #include <RoNFixes/shared_fixes.h>
 
@@ -10,7 +11,7 @@
 
 namespace rf::garrison_rules {
 inline constexpr std::uint32_t airbase = 447;
-inline constexpr std::uint32_t strafe_order = 0x1e48c0;
+inline constexpr std::uint32_t strafe_order = aircraft_orders::strafe_rva;
 
 struct Rule {
     std::uint32_t building;
@@ -56,8 +57,9 @@ inline void __fastcall airbase_exit(void* unit, void*, int target, int target_ow
     if (!type || read<std::uint32_t>(type, 0x218) != RONMODBASE_GARRISON_AIR) return;
 
     // This CALL is reached only after a successful exit from a native airbase.
-    using Order = void(__thiscall*)(void*, int, int, int, int, int, int, int);
-    reinterpret_cast<Order>(image + strafe_order)(unit, target, target_owner, home, home_owner, force, queue, mode);
+    const auto order = aircraft_orders::original_strafe ? aircraft_orders::trusted_strafe(image) :
+        reinterpret_cast<aircraft_orders::Strafe>(image + strafe_order);
+    if (order) order(unit, target, target_owner, home, home_owner, force, queue, mode);
 }
 
 inline HookRequest eligibility_plan() {

@@ -1,6 +1,17 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
+#include "game/ee2024/ai_city_spacing.hpp"
+#include "game/ee2024/ai_gather_points.hpp"
+#include "game/ee2024/aircraft_orders.hpp"
+#include "game/ee2024/ai_economy_divisor.hpp"
 #include "game/ee2024/ai_spy_production.hpp"
+#include "game/ee2024/ai_training_limits.hpp"
+#include "game/ee2024/ai_unit_planning.hpp"
+#include "game/ee2024/army_admission.hpp"
+#include "game/ee2024/army_targeting.hpp"
+#include "game/ee2024/autonomous_targeting.hpp"
+#include "game/ee2024/caravan_capacity.hpp"
+#include "game/ee2024/city_capacity.hpp"
 #include "game/ee2024/air_garrison_roster.hpp"
 #include "game/ee2024/command_framing.hpp"
 #include "game/ee2024/boat_collision.hpp"
@@ -562,6 +573,915 @@ __declspec(naked) void reject_ai_spy() {
         xor eax, eax
         ret
     }
+}
+
+int __fastcall caravan_wonder(void*, void*, int wonder) {
+    return wonder == 0x20f;
+}
+
+int __fastcall no_caravan_bonus(void*, void*, int) {
+    return 0;
+}
+
+void verify_caravan_capacity(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr std::uint32_t constants_slot = 0x8061e4;
+    alignas(4) std::array<std::uint8_t, 0x6eec> leader{};
+    alignas(4) std::array<std::uint8_t, 0xf4> encrypted{};
+    alignas(4) std::array<std::uint8_t, 0x8f0> constants{};
+    write(leader.data(), 0x6eb8, encrypted.data());
+    write(leader.data(), 0x3f8, 3);
+    write(constants.data(), 0x440, 2);
+    const auto saved_constants = *reinterpret_cast<std::uintptr_t*>(image + constants_slot);
+    write(image, constants_slot, constants.data());
+    relocate_fixture_operand(image, 0x2dca7b, 0xc061e4);
+    relocate_fixture_operand(image, 0x2dca93, 0xc061e4);
+    const std::array probes{
+        layout_probe(image, 0x2ebc10, 5, reinterpret_cast<std::uintptr_t>(caravan_wonder)),
+        layout_probe(image, 0x2e1370, 5, reinterpret_cast<std::uintptr_t>(no_caravan_bonus)),
+        layout_probe(image, 0x2db810, 5, reinterpret_cast<std::uintptr_t>(no_caravan_bonus)),
+    };
+    manager.install("caravan capacity fixture", probes);
+    using Native = int (__thiscall *)(void*, int);
+    const auto limit = reinterpret_cast<Native>(image + 0x2dca50);
+    const auto set_commerce = [&](std::uint32_t level) {
+        write(encrypted.data(), 0xf0, level ^ rf::caravan_capacity::epoch_key);
+    };
+    set_commerce(2);
+    require(limit(leader.data(), 0) == 5 && limit(leader.data(), 1) == 3,
+            "Stock caravan limit must add the wonder bonus and respect three city pairs");
+
+    const auto plans = rf::caravan_capacity::plans(3);
+    manager.install("earlier commerce writer", std::span(plans).first<1>());
+    bool refused{};
+    try { manager.install_additional("shared caravan capacity", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared caravan capacity") &&
+            limit(leader.data(), 0) == 5 && manager.remove("earlier commerce writer"),
+            "A competing commerce writer must leave the entire stock rule intact");
+
+    rf::caravan_capacity::commerce_multiplier = 3;
+    manager.install("shared caravan capacity", plans);
+    require(limit(leader.data(), 0) == 11 && limit(leader.data(), 1) == 3,
+            "The multiplier belongs before the wonder bonus and the pair limit");
+    set_commerce(40);
+    require(limit(leader.data(), 0) == 99 && limit(leader.data(), 1) == 3,
+            "The native absolute and route limits must still apply");
+    require(manager.recheck() == 0 && manager.remove("shared caravan capacity"),
+            "The caravan capacity hook must roll back");
+    rf::caravan_capacity::commerce_multiplier = rf::caravan_capacity::stock_multiplier;
+    set_commerce(2);
+    require(limit(leader.data(), 0) == 5 && manager.remove("caravan capacity fixture"),
+            "Rollback must restore the stock commerce base");
+    write(image, constants_slot, saved_constants);
+}
+
+int __fastcall city_has_pyramids(void*, void*, int wonder) {
+    return wonder == 0x20e;
+}
+
+int __fastcall city_has_bantu_bonus(void*, void*, int bonus) {
+    return bonus == 3;
+}
+
+void verify_civic_city_capacity(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr std::uint32_t constants_slot = 0x8061e4;
+    alignas(4) std::array<std::uint8_t, 0x6eec> leader{};
+    alignas(4) std::array<std::uint8_t, 0xf0> encrypted{};
+    alignas(4) std::array<std::uint8_t, 0x5a8> constants{};
+    write(leader.data(), 0x6eb8, encrypted.data());
+    write(constants.data(), 0x5a4, 3);
+    write(constants.data(), 0x42c, 2);
+    const auto saved_constants = *reinterpret_cast<std::uintptr_t*>(image + constants_slot);
+    write(image, constants_slot, constants.data());
+    relocate_fixture_operand(image, 0x2d615c, 0xc061e4);
+    relocate_fixture_operand(image, 0x2d617b, 0xc061e4);
+
+    const std::array probes{
+        layout_probe(image, 0x2ebc10, 5, reinterpret_cast<std::uintptr_t>(city_has_pyramids)),
+        layout_probe(image, 0x2e1370, 5, reinterpret_cast<std::uintptr_t>(city_has_bantu_bonus)),
+    };
+    manager.install("city capacity fixture", probes);
+    using Native = int (__thiscall *)(void*);
+    const auto limit = reinterpret_cast<Native>(image + 0x2d6130);
+    const auto at_civics = [&](int level) {
+        write(encrypted.data(), 0xec, static_cast<std::uint32_t>(level) ^ rf::city_capacity::epoch_key);
+        return limit(leader.data());
+    };
+    require(at_civics(0) == 3 && at_civics(1) == 7 && at_civics(-1) == 5,
+            "Stock city limits must apply the Bantu and Pyramids bonuses only at their native conditions");
+
+    const auto plans = rf::city_capacity::plans();
+    manager.install("earlier city epoch writer", std::span(plans).first<1>());
+    bool refused{};
+    try { manager.install_additional("shared civic city capacity", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared civic city capacity") &&
+            at_civics(1) == 7 && manager.remove("earlier city epoch writer"),
+            "An earlier civic writer must keep the original city rule intact");
+
+    rf::city_capacity::base_limits = {1, 4, 7, 11, 14, 17, 21, 24, 24};
+    manager.install("shared civic city capacity", plans);
+    require(at_civics(0) == 3 && at_civics(1) == 9 && at_civics(3) == 16 &&
+            at_civics(7) == 29 && at_civics(8) == 29 && at_civics(40) == 29 && at_civics(-1) == 5,
+            "The z38 civic table must preserve both bonuses, clamp high civics and leave negative civics alone");
+    require(manager.recheck() == 0 && manager.remove("shared civic city capacity") &&
+            at_civics(1) == 7 && manager.remove("city capacity fixture"),
+            "Rollback must restore the stock civic city rule");
+    rf::city_capacity::base_limits = {};
+    write(image, constants_slot, saved_constants);
+}
+
+__declspec(naked) int invoke_ai_city_spacing(void*, void*, void*) {
+    __asm {
+        push ebp
+        mov ebp, [esp+12]
+        mov eax, [esp+16]
+        jmp dword ptr [esp+8]
+    }
+}
+
+__declspec(naked) void capture_ai_city_spacing() {
+    __asm {
+        mov eax, [ebp-8]
+        pop ebp
+        ret
+    }
+}
+
+void verify_ai_city_spacing(rf::HookManager& manager, std::uint8_t* image) {
+    namespace spacing = rf::ai_city_spacing;
+    constexpr auto ai_player = 3;
+    constexpr auto human_player = 6;
+    constexpr auto ai_flags = spacing::leaders_rva + ai_player * spacing::leader_stride;
+    constexpr auto human_flags = spacing::leaders_rva + human_player * spacing::leader_stride;
+    const auto saved_ai = *reinterpret_cast<const std::uint32_t*>(image + ai_flags);
+    const auto saved_human = *reinterpret_cast<const std::uint32_t*>(image + human_flags);
+    write(image, ai_flags, std::uint32_t{1});
+    write(image, human_flags, std::uint32_t{1 | spacing::human_flag});
+    relocate_fixture_operand(image, 0x2378fb, 0xc061e4);
+    const auto probe = layout_probe(image, 0x23790f, 10, reinterpret_cast<std::uintptr_t>(capture_ai_city_spacing));
+    manager.install("AI city spacing fixture", std::span(&probe, 1));
+    alignas(4) std::array<std::uint8_t, 0x24> frame{};
+    alignas(4) std::array<std::uint8_t, 0x13c> constants{};
+    const auto distance = [&](int player, int native_radius) {
+        write(frame.data(), 0x20, player);
+        write(constants.data(), 0x138, native_radius);
+        return invoke_ai_city_spacing(image + 0x2378ff, frame.data() + 8, constants.data());
+    };
+    require(distance(ai_player, 24) == 24 && distance(human_player, 24) == 24,
+            "The original placement store must use the loaded city radius");
+
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto plans = spacing::plans(base, 1375);
+    manager.install("earlier city spacing reader", std::span(plans).first<1>());
+    bool refused{};
+    try { manager.install_additional("shared AI city spacing", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared AI city spacing") &&
+            distance(ai_player, 24) == 24 && manager.remove("earlier city spacing reader"),
+            "A competing constants reader must leave the entire stock rule intact");
+
+    spacing::image = base;
+    spacing::per_mille = 1375;
+    manager.install("shared AI city spacing", plans);
+    require(distance(ai_player, 24) == 33 && distance(ai_player, 25) == 34 &&
+            distance(ai_player, -25) == -34 && distance(human_player, 24) == 24 &&
+            distance(-1, 24) == 24 && distance(8, 24) == 24,
+            "W54 must scale native AI distances by 11/8 and preserve humans and invalid players");
+    require(distance(ai_player, INT32_MAX) == INT32_MAX,
+            "An unrepresentable result must preserve the native distance");
+    require(manager.recheck() == 0 && manager.remove("shared AI city spacing") &&
+            distance(ai_player, 25) == 25 && manager.remove("AI city spacing fixture"),
+            "Rollback must restore the original placement store");
+    spacing::image = 0;
+    spacing::per_mille = spacing::stock_per_mille;
+    write(image, ai_flags, saved_ai);
+    write(image, human_flags, saved_human);
+}
+
+__declspec(naked) int invoke_ai_economy_term(void*, void*) {
+    __asm {
+        push ebx
+        mov ebx, [esp+12]
+        jmp dword ptr [esp+8]
+    }
+}
+
+__declspec(naked) void capture_ai_economy_term() {
+    __asm {
+        pop ebx
+        ret
+    }
+}
+
+void verify_ai_economy_divisor(rf::HookManager& manager, std::uint8_t* image) {
+    namespace divisor = rf::ai_economy_divisor;
+    const auto probe = layout_probe(image, 0x2c226b, 7, reinterpret_cast<std::uintptr_t>(capture_ai_economy_term));
+    manager.install("AI economy divisor fixture", std::span(&probe, 1));
+    alignas(4) std::array<std::uint8_t, 0x960> leader{};
+    const auto term = [&](int cities, int villages, int population) {
+        write(leader.data(), 0x3f8, cities);
+        write(leader.data(), 0x3fc, villages);
+        write(leader.data(), 0x95c, population);
+        return invoke_ai_economy_term(image + 0x2c2248, leader.data());
+    };
+    require(term(0, 0, 1) == 7000 && term(5, 11, 1) == 437,
+            "The stock division must count villages and keep a nonzero denominator");
+
+    const auto plans = divisor::plans(8);
+    manager.install("earlier AI population division", std::span(plans).last<1>());
+    bool refused{};
+    try { manager.install_additional("shared AI economy divisor", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared AI economy divisor") &&
+            term(5, 11, 1) == 437 && manager.remove("earlier AI population division"),
+            "A competing division owner must preserve the untouched score");
+
+    divisor::cap = 8;
+    manager.install("shared AI economy divisor", plans);
+    require(term(0, 0, 1) == 7000 && term(-3, 0, 1) == 7000 && term(3, 4, 1) == 1000 &&
+            term(5, 3, 1) == 875 && term(5, 11, 1) == 875 && term(5, 11, -1) == -875,
+            "W58 must cap cities plus villages without replacing the native signed division");
+    require(manager.recheck() == 0 && manager.remove("shared AI economy divisor") &&
+            term(5, 11, 1) == 437 && manager.remove("AI economy divisor fixture"),
+            "Rollback must restore the original economy term");
+    divisor::cap = divisor::stock_cap;
+}
+
+std::int32_t observed_planning_cap{};
+
+void __fastcall inspect_unit_planning_cap(void* leader, void*) {
+    observed_planning_cap = *reinterpret_cast<const std::int32_t*>(
+        static_cast<const std::byte*>(leader) + rf::ai_unit_planning::cap_offset);
+    write(leader, rf::ai_unit_planning::cap_offset, std::int32_t{-23});
+}
+
+void verify_ai_unit_planning(rf::HookManager& manager, std::uint8_t* image) {
+    namespace planning = rf::ai_unit_planning;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const std::array probes{
+        layout_probe(image, planning::planner_rva, 9, reinterpret_cast<std::uintptr_t>(inspect_unit_planning_cap)),
+        rf::HookRequest{"return from production phase fixture", 0x2c1b3a, {0xeb, 0xa8},
+                        rf::HookKind::bytes, nullptr, nullptr, "ai_unit_planning_fixture", "fixture", {0xc3, 0x90}},
+    };
+    manager.install("AI unit planning fixture", probes);
+    alignas(4) std::array<std::uint8_t, 0x7e8> leader{};
+    using Native = void (__thiscall *)(void*);
+    const auto invoke = reinterpret_cast<Native>(image + planning::call_rva);
+    const auto run = [&](std::int32_t city_mark, std::int32_t native_cap) {
+        write(leader.data(), planning::city_mark_offset, city_mark);
+        write(leader.data(), planning::cap_offset, native_cap);
+        invoke(leader.data());
+        std::int32_t current{};
+        std::memcpy(&current, leader.data() + planning::cap_offset, sizeof(current));
+        return std::pair{observed_planning_cap, current};
+    };
+    require(run(2, 900) == std::pair{900, -23}, "The original caller must forward without a temporary cap");
+
+    const auto plans = planning::plans(base);
+    const rf::HookRequest competing{"earlier planner owner", planning::call_rva, {0xe8, 0x66, 0x25, 0, 0},
+                                    rf::HookKind::guard, nullptr, nullptr, "other_planning_rule", "fixture"};
+    manager.install("earlier AI planner", std::span(&competing, 1));
+    bool refused{};
+    try { manager.install_additional("shared AI unit planning", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared AI unit planning") &&
+            run(2, 900) == std::pair{900, -23} && manager.remove("earlier AI planner"),
+            "The earlier planner owner must preserve the native caller");
+
+    planning::limits = {100, 150};
+    planning::native_planner = reinterpret_cast<planning::Planner>(image + planning::planner_rva);
+    manager.install("shared AI unit planning", plans);
+    require(run(0, 900) == std::pair{250, 900} && run(-1, 900) == std::pair{250, 900} &&
+            run(1, 200) == std::pair{200, 200} && run(4, 900) == std::pair{700, 900} &&
+            run(INT32_MAX, 900) == std::pair{900, 900},
+            "The W58 cap must use the slot mark, preserve the lower native cap and restore it");
+    require(manager.recheck() == 0 && manager.remove("shared AI unit planning") &&
+            run(2, 900) == std::pair{900, -23} && manager.remove("AI unit planning fixture"),
+            "Rollback must restore the original production call");
+    planning::native_planner = nullptr;
+    planning::limits = {};
+}
+
+__declspec(naked) std::uint64_t invoke_ai_trainer_age(void*, void*, int, int) {
+    __asm {
+        push esi
+        push edi
+        mov eax, [esp+16]
+        mov esi, [esp+20]
+        mov edi, [esp+24]
+        jmp dword ptr [esp+12]
+    }
+}
+
+__declspec(naked) void capture_ai_trainer_age() {
+    __asm {
+        mov eax, edi
+        mov edx, ecx
+        pop edi
+        pop esi
+        ret
+    }
+}
+
+__declspec(naked) int invoke_ai_dock_age(void*, void*, int) {
+    __asm {
+        mov eax, [esp+8]
+        mov ecx, [esp+12]
+        jmp dword ptr [esp+4]
+    }
+}
+
+__declspec(naked) void accept_ai_dock() {
+    __asm {
+        mov eax, 1
+        ret
+    }
+}
+
+__declspec(naked) void reject_ai_dock() {
+    __asm {
+        xor eax, eax
+        ret
+    }
+}
+
+__declspec(naked) int invoke_ai_training_batch(void*, int) {
+    __asm {
+        mov eax, [esp+8]
+        jmp dword ptr [esp+4]
+    }
+}
+
+__declspec(naked) void capture_ai_training_batch() {
+    __asm {
+        mov eax, ecx
+        ret
+    }
+}
+
+void verify_ai_training_limits(rf::HookManager& manager, std::uint8_t* image) {
+    namespace training = rf::ai_training_limits;
+    const std::array probes{
+        layout_probe(image, 0x2c30d6, 5, reinterpret_cast<std::uintptr_t>(capture_ai_trainer_age)),
+        layout_probe(image, 0x2c3240, 6, reinterpret_cast<std::uintptr_t>(accept_ai_dock)),
+        layout_probe(image, 0x2c3fbe, 5, reinterpret_cast<std::uintptr_t>(reject_ai_dock)),
+        layout_probe(image, 0x2cba5d, 10, reinterpret_cast<std::uintptr_t>(capture_ai_training_batch)),
+    };
+    manager.install("AI training fixtures", probes);
+    alignas(4) std::array<std::uint8_t, 0xe0> encrypted{};
+    write(encrypted.data(), 0xdc, std::uint32_t{2} ^ training::age_key);
+    const auto trainer = [&](int count) {
+        const auto result = invoke_ai_trainer_age(image + 0x2c30bb, encrypted.data(), count, 10);
+        return std::pair{static_cast<std::uint32_t>(result >> 32), static_cast<std::uint32_t>(result)};
+    };
+    const auto dock = [&](int count) { return invoke_ai_dock_age(image + 0x2c322d, encrypted.data(), count); };
+    const auto batch = [&](int affordable) { return invoke_ai_training_batch(image + 0x2cbb9d, affordable); };
+    require(trainer(1) == std::pair{2U, 1000U} && trainer(2) == std::pair{2U, 10U} &&
+            dock(2) == 1 && dock(3) == 0 && batch(30) == 7,
+            "The native trainer preference, dock threshold and batch ceiling must remain testable");
+
+    const auto facilities = training::facility_plans(3);
+    manager.install("earlier AI dock owner", std::span(facilities).last<1>());
+    bool refused{};
+    try { manager.install_additional("shared AI training facilities", facilities); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared AI training facilities") &&
+            trainer(2) == std::pair{2U, 10U}, "A dock conflict must leave both facility sites native");
+
+    manager.install("shared AI training batches", training::batch_plans(21));
+    require(batch(0) == 0 && batch(5) == 5 && batch(16) == 16 && batch(30) == 21,
+            "The independent batch limit must retain the native affordability minimum");
+    require(manager.remove("earlier AI dock owner"), "The earlier dock owner must remain removable");
+
+    training::facility_multiplier = 3;
+    manager.install("shared AI training facilities", facilities);
+    require(trainer(3) == std::pair{6U, 1000U} && trainer(4) == std::pair{6U, 10U} &&
+            dock(6) == 1 && dock(7) == 0 && batch(30) == 21,
+            "Both facility paths must triple the age operand without changing the batch rule");
+    require(manager.recheck() == 0 && manager.remove("shared AI training facilities") &&
+            trainer(2) == std::pair{2U, 10U} && dock(3) == 0 && batch(30) == 21 &&
+            manager.remove("shared AI training batches") && batch(30) == 7 &&
+            manager.remove("AI training fixtures"), "Each training rule must roll back independently");
+    training::facility_multiplier = training::stock_facility_multiplier;
+}
+
+__declspec(naked) void complete_army_join_fixture() {
+    __asm {
+        pop esi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        mov eax, 37
+        ret
+    }
+}
+
+__declspec(naked) int invoke_local_army_filter(void*, void*, int) {
+    __asm {
+        push esi
+        mov esi, [esp+12]
+        mov eax, [esp+16]
+        jmp dword ptr [esp+8]
+    }
+}
+
+__declspec(naked) void accept_local_army_fixture() {
+    __asm {
+        pop esi
+        mov eax, 1
+        ret
+    }
+}
+
+__declspec(naked) void reject_local_army_fixture() {
+    __asm {
+        pop esi
+        xor eax, eax
+        ret
+    }
+}
+
+void verify_army_admission(rf::HookManager& manager, std::uint8_t* image) {
+    namespace admission = rf::army_admission;
+    const std::array probes{
+        layout_probe(image, 0x1f7746, 8, reinterpret_cast<std::uintptr_t>(complete_army_join_fixture)),
+        layout_probe(image, 0x2f33d4, 6, reinterpret_cast<std::uintptr_t>(accept_local_army_fixture)),
+        layout_probe(image, 0x2f34c4, 5, reinterpret_cast<std::uintptr_t>(reject_local_army_fixture)),
+    };
+    manager.install("army admission fixtures", probes);
+    alignas(4) std::array<std::uint8_t, 0x1c> unit{};
+    alignas(4) std::array<std::uint8_t, 0x2b8> type{};
+    alignas(4) std::array<std::uint8_t, 8> army{};
+    const auto join = reinterpret_cast<admission::Join>(image + admission::join_rva);
+    const auto aircraft = [&](std::uint32_t domain, std::uint32_t flags) {
+        write(unit.data(), rf::unit_domains::object_type_offset, type.data());
+        write(type.data(), rf::unit_domains::domain_offset, domain);
+        write(type.data(), rf::unit_domains::unit_flags_offset, flags);
+        return join(unit.data());
+    };
+    const auto local = [&](int difficulty, std::uint32_t status) {
+        write(army.data(), 4, status);
+        return invoke_local_army_filter(image + 0x2f33c5, army.data(), difficulty);
+    };
+    require(aircraft(rf::unit_domains::air_domain, 0) == 37 && local(2, 0) == 0 &&
+            local(3, 0) == 1 && local(2, 1) == 1,
+            "The native fixture must expose the original join and local difficulty bypass");
+
+    const auto air = admission::plans(RONMODBASE_ARMY_ADMISSION_EXCLUDE_FIXED_WING);
+    const auto gathering = admission::plans(RONMODBASE_ARMY_ADMISSION_LOCAL_GATHERING_ONLY);
+    const rf::HookRequest competing{"earlier unit join owner", admission::join_rva,
+        {0x55, 0x8b, 0xec, 0x51, 0x53, 0x56}, rf::HookKind::guard, nullptr, nullptr, "other_unit_join", "fixture"};
+    manager.install("earlier army admission", std::span(&competing, 1));
+    bool refused{};
+    try { manager.install_additional("shared fixed-wing restriction", air); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared fixed-wing restriction") && !admission::original_join &&
+            aircraft(rf::unit_domains::air_domain, 0) == 37, "A competing unit join owner must preserve the native entry");
+
+    manager.install("shared local gathering", gathering);
+    require(local(2, 0) == 0 && local(3, 0) == 0 && local(4, 2) == 0 && local(4, 3) == 1,
+            "The local search must always require bit zero of the army status");
+    require(manager.remove("earlier army admission"), "The earlier unit join claim must remain removable");
+
+    manager.install("shared fixed-wing restriction", air);
+    require(admission::original_join && aircraft(rf::unit_domains::air_domain, 0) == -1 &&
+            aircraft(rf::unit_domains::air_domain, rf::unit_domains::helicopter_flag) == 37 &&
+            aircraft(0, 0) == 37 && aircraft(1, 0) == 37,
+            "The fixed-wing restriction must preserve helicopter, land and naval join calls");
+    write(unit.data(), rf::unit_domains::object_type_offset, std::uintptr_t{0});
+    require(join(unit.data()) == 37 && manager.recheck() == 0,
+            "The missing-type path must still use the original entry");
+    require(manager.remove("shared fixed-wing restriction") && !admission::original_join &&
+            aircraft(rf::unit_domains::air_domain, 0) == 37 && local(4, 0) == 0 &&
+            manager.remove("shared local gathering") && local(4, 0) == 1 &&
+            manager.remove("army admission fixtures"),
+            "Each army admission rule must roll back independently");
+}
+
+void* observed_ai_gather_building{};
+int observed_ai_gather_x{}, observed_ai_gather_y{}, observed_ai_gather_action{}, observed_ai_gather_queue{};
+
+__declspec(naked) void complete_gather_point_fixture() {
+    __asm {
+        mov observed_ai_gather_building, ecx
+        mov eax, [ebp + 8]
+        mov observed_ai_gather_x, eax
+        mov eax, [ebp + 0x0c]
+        mov observed_ai_gather_y, eax
+        mov eax, [ebp + 0x10]
+        mov observed_ai_gather_action, eax
+        mov eax, [ebp + 0x14]
+        mov observed_ai_gather_queue, eax
+        mov esp, ebp
+        pop ebp
+        ret 16
+    }
+}
+
+void verify_ai_gather_points(rf::HookManager& manager, std::uint8_t* image) {
+    namespace gather = rf::ai_gather_points;
+    const auto plan = gather::plan();
+    const auto probe = layout_probe(image, gather::add_point_rva + 5, 5,
+        reinterpret_cast<std::uintptr_t>(complete_gather_point_fixture));
+    manager.install("stock gather point fixture", std::span(&probe, 1));
+    alignas(4) std::array<std::uint8_t, 0x1c> building{};
+    alignas(4) std::array<std::uint8_t, 8> type{};
+    const auto run = reinterpret_cast<gather::AddPoint>(image + gather::add_point_rva);
+    constexpr auto leader = 0xa3a390;
+    const auto previous_flags = *reinterpret_cast<const std::uint32_t*>(image + leader);
+    const auto order = [&](std::uint32_t flags, std::uint8_t owner, int type_id, int queue) {
+        write(image, leader, flags);
+        write(building.data(), 9, owner);
+        write(building.data(), 0x18, type_id < 0 ? nullptr : type.data());
+        write(type.data(), 4, type_id);
+        observed_ai_gather_building = nullptr;
+        run(building.data(), 100, -205, 3, queue);
+        if (!observed_ai_gather_building) return false;
+        require(observed_ai_gather_building == building.data() && observed_ai_gather_x == 100 &&
+                observed_ai_gather_y == -205 && observed_ai_gather_action == 3 && observed_ai_gather_queue == queue,
+                "Non-filtered gather points must preserve their building and all four stack arguments");
+        return true;
+    };
+    require(order(1, 0, 447, 2), "The native fixture must accept an AI Airbase before installing the filter");
+
+    auto earlier = plan;
+    earlier.destination = nullptr;
+    earlier.original_out = nullptr;
+    earlier.kind = rf::HookKind::guard;
+    earlier.owner = "fixture";
+    manager.install("earlier gather point owner", std::span(&earlier, 1));
+    bool refused{};
+    try { manager.install_additional("shared gather point filter", std::span(&plan, 1)); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !gather::original_add_point && order(1, 0, 447, 2) &&
+            manager.remove("earlier gather point owner"), "A prior hook claim must leave native gather points active");
+
+    gather::image = reinterpret_cast<std::uintptr_t>(image);
+    gather::blocked_types = {447, 1000};
+    manager.install("shared gather point filter", std::span(&plan, 1));
+    require(!order(1, 0, 447, 0) && !order(1, 0, 447, 2) && !order(1, 0, 1000, 2) &&
+            order(5, 0, 447, 2) && order(0, 0, 447, 2) && order(1, 8, 447, 2) &&
+            order(1, 0, 446, 2) && order(1, 0, -1, 2),
+            "Only the configured building types of active AI owners must bypass new gather points");
+    require(manager.recheck() == 0 && manager.remove("shared gather point filter") && !gather::original_add_point &&
+            order(1, 0, 447, 2) && manager.remove("stock gather point fixture"),
+            "Removing the filter must restore the original gather point entry");
+    write(image, leader, previous_flags);
+    gather::blocked_types.clear();
+    gather::image = 0;
+}
+
+__declspec(naked) void complete_think_attack_fixture() {
+    __asm {
+        mov esp, ebp
+        pop ebp
+        mov eax, 37
+        ret
+    }
+}
+
+void verify_autonomous_targeting(rf::HookManager& manager, std::uint8_t* image) {
+    namespace targeting = rf::autonomous_targeting;
+    namespace domains = rf::unit_domains;
+    const auto plan = targeting::plan();
+    const auto finish = reinterpret_cast<std::uintptr_t>(complete_think_attack_fixture);
+    const auto probe = layout_probe(image, targeting::think_attack_rva + 6, 11, finish);
+    manager.install("stock think attack fixture", std::span(&probe, 1));
+    alignas(4) std::array<std::uint8_t, 0x1c> unit{};
+    alignas(4) std::array<std::uint8_t, 0x2b8> type{};
+    const auto run = reinterpret_cast<targeting::ThinkAttack>(image + targeting::think_attack_rva);
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto previous_flags = *reinterpret_cast<const std::uint32_t*>(image + targeting::leaders_rva);
+    const auto aircraft = [&](std::uint32_t leader_flags, std::uint8_t owner, std::uint32_t domain, std::uint32_t flags) {
+        write(image, targeting::leaders_rva, leader_flags);
+        write(unit.data(), 9, owner);
+        write(unit.data(), domains::object_type_offset, type.data());
+        write(type.data(), domains::domain_offset, domain);
+        write(type.data(), domains::unit_flags_offset, flags);
+        return run(unit.data());
+    };
+    require(aircraft(1, 0, domains::air_domain, 0) == 37, "The original attacker must return its own result");
+
+    auto earlier = plan;
+    earlier.destination = nullptr;
+    earlier.original_out = nullptr;
+    earlier.kind = rf::HookKind::guard;
+    earlier.owner = "fixture";
+    manager.install("earlier autonomous attack owner", std::span(&earlier, 1));
+    bool refused{};
+    try { manager.install_additional("shared autonomous targeting", std::span(&plan, 1)); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !targeting::original_think_attack && aircraft(1, 0, domains::air_domain, 0) == 37 &&
+            manager.remove("earlier autonomous attack owner"), "A prior hook claim must leave stock targeting active");
+
+    targeting::image = base;
+    manager.install("shared autonomous targeting", std::span(&plan, 1));
+    require(aircraft(1, 0, domains::air_domain, 0) == 0 && aircraft(5, 0, domains::air_domain, 0) == 37 &&
+            aircraft(0, 0, domains::air_domain, 0) == 37 && aircraft(1, 8, domains::air_domain, 0) == 37 &&
+            aircraft(1, 0, domains::air_domain, domains::helicopter_flag) == 37 &&
+            aircraft(1, 0, 1, 0) == 37 && aircraft(1, 0, 0, 0) == 37,
+            "Only fixed-wing units of active AI owners must bypass the native decision");
+    aircraft(1, 0, domains::air_domain, 0);
+    write(unit.data(), domains::object_type_offset, std::uintptr_t{0});
+    require(run(unit.data()) == 37 && manager.recheck() == 0 &&
+            manager.remove("shared autonomous targeting") && !targeting::original_think_attack &&
+            aircraft(1, 0, domains::air_domain, 0) == 37 && manager.remove("stock think attack fixture"),
+            "The missing-type and rollback paths must preserve original targeting");
+    write(image, targeting::leaders_rva, previous_flags);
+    targeting::image = 0;
+}
+
+__declspec(naked) int invoke_army_target_fixture(void*, rf::army_targeting::Target*, void*, std::uintptr_t, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x60
+        mov eax, [ebp + 4]
+        mov [ebp - 0x5c], eax
+        mov eax, [ebp + 0x14]
+        mov [ebp + 4], eax
+        mov eax, [ebp + 0x0c]
+        mov edx, [eax]
+        mov [ebp - 0x34], edx
+        mov edx, [eax + 4]
+        mov [ebp - 0x28], edx
+        mov eax, [ebp + 0x18]
+        mov [ebp - 0x58], eax
+        mov eax, [ebp + 0x10]
+        mov [ebp - 4], eax
+        jmp dword ptr [ebp + 8]
+    }
+}
+
+__declspec(naked) void finish_army_target_fixture() {
+    __asm {
+        mov ecx, [ebp + 0x0c]
+        mov edx, [ebp - 0x34]
+        mov [ecx], edx
+        mov edx, [ebp - 0x28]
+        mov [ecx + 4], edx
+        mov edx, [ebp - 0x5c]
+        mov [ebp + 4], edx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void accept_army_target_fixture() {
+    __asm {
+        mov eax, 1
+        jmp finish_army_target_fixture
+    }
+}
+
+__declspec(naked) void retry_army_target_fixture() {
+    __asm {
+        xor eax, eax
+        jmp finish_army_target_fixture
+    }
+}
+
+int __fastcall fixture_army_target_hits(void*, void*, int) {
+    return 100;
+}
+
+void verify_army_targeting(rf::HookManager& manager, std::uint8_t* image) {
+    namespace targeting = rf::army_targeting;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const std::array probes{
+        layout_probe(image, 0x2f8234, 7, reinterpret_cast<std::uintptr_t>(accept_army_target_fixture)),
+        layout_probe(image, 0x2f820d, 7, reinterpret_cast<std::uintptr_t>(retry_army_target_fixture)),
+    };
+    manager.install("army target fixture", probes);
+
+    alignas(4) std::array<std::uint8_t, 0x138> world{};
+    alignas(4) std::array<std::uint8_t, 0x200> objects{};
+    alignas(4) std::array<std::uint8_t, 64 * 0x1c> tiles{};
+    alignas(4) std::array<std::array<std::uint8_t, 0x9d4>, 2> groups{};
+    alignas(4) std::array<std::array<std::uint8_t, 0xa0>, 2> armies{};
+    alignas(4) std::array<std::array<std::uint8_t, 0x80>, 5> entries{};
+    const std::array source_armies{armies[0].data()};
+    const std::array allied_armies{armies[1].data()};
+    const auto source_army = source_armies.front();
+    const auto allied_army = allied_armies.front();
+    const std::array<std::uint8_t*, 1> source_entries{entries[0].data()};
+    const std::array<std::uint8_t*, 1> allied_entries{entries[1].data()};
+    const std::array<std::uint8_t*, 4> enemy_entries{entries[4].data(), nullptr, entries[2].data(), entries[3].data()};
+
+    auto bind = [](auto* descriptor, int count, const void* table) {
+        write(descriptor, 4, count);
+        write(descriptor, 8, count);
+        write(descriptor, 0x10, table);
+    };
+    bind(objects.data() + 4, 1, source_entries.data());
+    bind(objects.data() + 4 + 0x1c, 1, allied_entries.data());
+    bind(objects.data() + 4 + 0x38, 4, enemy_entries.data());
+    std::array<std::uint8_t, 0x38> saved_army_lists{};
+    std::array<std::uint8_t, 0x1c> saved_group_list{};
+    std::memcpy(saved_army_lists.data(), image + 0x809700, saved_army_lists.size());
+    std::memcpy(saved_group_list.data(), image + 0xa85f10, saved_group_list.size());
+    bind(image + 0x809700, 1, source_armies.data());
+    bind(image + 0x80971c, 1, allied_armies.data());
+    bind(image + 0xa85f10, 2, groups.data());
+
+    const auto old_world = targeting::read<std::uintptr_t>(base + 0x8061d0);
+    const auto old_objects = targeting::read<std::uintptr_t>(base + 0x80618c);
+    const auto old_first_building = targeting::read<int>(base + 0x8ab300);
+    const auto old_object_end = targeting::read<int>(base + 0x8ab304);
+    write(image, 0x8061d0, world.data());
+    write(image, 0x80618c, objects.data());
+    write(image, 0x8ab300, 2);
+    write(image, 0x8ab304, 4);
+    write(world.data(), 0, 64);
+    write(world.data(), 4, 1);
+    write(world.data(), 0x134, tiles.data());
+    const auto set_army = [&](int owner, int count) {
+        auto* army = armies[owner].data();
+        write(army, 0, std::int16_t{1});
+        write(army, 0x10, count);
+        write(army, 0x54, owner);
+        write(army, 0x94, static_cast<std::int16_t>(owner));
+        write(army, 0x96, std::int16_t{1});
+        write(groups[owner].data(), 0xc, 1);
+    };
+    set_army(0, 10);
+    set_army(1, 30);
+    write(allied_army, 0x30, 3);
+    write(allied_army, 0x34, 2);
+
+    const auto set_position = [&](int entry, int x) { write(entries[entry].data(), 0x10, x ^ 0x63637); };
+    const auto set_entry = [&](int entry, int owner, int slot, int x) {
+        write(entries[entry].data(), 8, std::uint8_t{1});
+        write(entries[entry].data(), 9, static_cast<std::uint8_t>(owner));
+        write(entries[entry].data(), 0xa, static_cast<std::int16_t>(slot));
+        set_position(entry, x);
+        write(entries[entry].data(), 0x14, 0x63637);
+    };
+    set_entry(0, 0, 0, 0);
+    set_entry(1, 1, 0, 40 * targeting::tile_size);
+    set_entry(2, 2, 2, 4 * targeting::tile_size);
+    set_entry(3, 2, 3, 5 * targeting::tile_size);
+    const auto old_leader = targeting::read<int>(base + 0xa3a390);
+    const auto old_ally = targeting::read<int>(base + 0xa4127c);
+    const auto old_diplo = targeting::read<int>(base + 0xa3a408);
+    const auto old_enemy = targeting::read<int>(base + 0xa3a40c);
+    write(image, 0xa3a390, 1);
+    write(image, 0xa4127c, 1);
+    write(image, 0xa3a408, 2);
+    write(image, 0xa3a40c, 0);
+    targeting::image = base;
+    targeting::settings = {40, 0};
+
+    using targeting::Target;
+    const auto branch = [&](Target proposed, int accepted, Target expected, unsigned caller, int pass = 0) {
+        return invoke_army_target_fixture(image + targeting::choice_rva, &proposed, source_army, base + caller, pass) ==
+            accepted && proposed == expected;
+    };
+    constexpr Target stock{2, 2};
+    constexpr Target coordinated{2, 3};
+    constexpr Target none{-1, -1};
+    const auto march = targeting::march_return_rva;
+    const auto transport = targeting::transport_return_rva;
+    require(branch(stock, 1, stock, march) && branch(none, 0, none, march, 1),
+            "Stock target acceptance and search fallback must be visible before installing targeting");
+
+    const auto plans = targeting::plans();
+    auto competing = plans[2];
+    competing.kind = rf::HookKind::guard;
+    competing.destination = nullptr;
+    competing.owner = "fixture";
+    competing.feature_id = "earlier_army_targeting";
+    manager.install("earlier army target owner", std::span(&competing, 1));
+    bool refused{};
+    try { manager.install_additional("shared army targeting", plans); }
+    catch (const std::runtime_error&) { refused = true; }
+    require(refused && !manager.has_group("shared army targeting") && branch(stock, 1, stock, march) &&
+            manager.remove("earlier army target owner"), "The earlier target owner must preserve the native result");
+
+    manager.install("shared army targeting", plans);
+    require(branch(stock, 1, coordinated, march) && branch(stock, 1, coordinated, transport),
+            "Both native callers must take the native acceptance branch with the weighted target at 40 tiles");
+    require(branch(stock, 1, stock, march + 1) && branch(none, 0, none, march) &&
+            branch(none, 1, coordinated, march, 1),
+            "Unknown callers and the first search failure must fall through, with coordination after the final search");
+    set_position(1, 41 * targeting::tile_size);
+    require(branch(stock, 1, stock, march), "A distant army must leave the native target unchanged");
+    set_position(1, 40 * targeting::tile_size);
+    write(tiles.data(), 5 * 0x1c + 4, std::int16_t{1});
+    require(branch(stock, 1, stock, march) && branch(none, 0, none, march, 1),
+            "A winning target in a different region must preserve the native result");
+    write(tiles.data(), 5 * 0x1c + 4, std::int16_t{0});
+    write(allied_army, 0x10, 10);
+    require(branch(stock, 1, stock, march), "Equal weights must keep the first candidate in scan order");
+    write(allied_army, 0x10, 30);
+    write(allied_army, 0x30, 0);
+    require(branch(stock, 1, stock, march), "Unit slots cannot be committed as building targets");
+    write(allied_army, 0x30, 3);
+    write(entries[3].data(), 8, std::uint8_t{0});
+    require(branch(stock, 1, stock, march), "An inactive target must preserve the original choice");
+    write(entries[3].data(), 8, std::uint8_t{1});
+    write(source_army, 0x10, 20);
+    auto left = armies[0];
+    auto right = armies[0];
+    const std::array flank_armies{left.data(), right.data(), source_army};
+    bind(image + 0x809700, 3, flank_armies.data());
+    targeting::settings.flags = RONMODBASE_ARMY_TARGETING_RESERVE_FLANKS;
+    require(branch(stock, 1, stock, march), "A qualified third-slot army must keep its own target when reserved");
+    targeting::settings.flags = 0;
+    require(branch(stock, 1, coordinated, march), "Without a reservation the third slot must coordinate");
+
+    alignas(4) std::array<std::uint8_t, 0x848> game{};
+    alignas(4) std::array<std::uint8_t, 0x2cc> type{};
+    alignas(4) std::array<std::uint8_t, 0x120> vtable{};
+    alignas(4) std::array<std::array<std::uint8_t, 0x60>, 2> cities{};
+    const std::array city_entries{cities[0].data(), cities[1].data()};
+    const std::array defender_entries{entries[4].data()};
+    const auto old_game = targeting::read<std::uintptr_t>(base + 0x8061ec);
+    const auto enemy_leader = 0xa3a390 + 2 * 0x6eec;
+    const auto old_enemy_flags = targeting::read<int>(base + enemy_leader);
+    const auto old_city_mark = targeting::read<int>(base + enemy_leader + 0x408);
+    std::array<std::uint8_t, 0x1c> saved_enemy_cities{}, saved_enemy_units{};
+    auto* const enemy_cities = image + 0x809960 + 2 * 0x1c;
+    auto* const enemy_units = image + 0x80aeb0 + 2 * 0x1c;
+    std::memcpy(saved_enemy_cities.data(), enemy_cities, saved_enemy_cities.size());
+    std::memcpy(saved_enemy_units.data(), enemy_units, saved_enemy_units.size());
+
+    bind(enemy_cities, 2, city_entries.data());
+    bind(enemy_units, 1, defender_entries.data());
+    write(image, 0x8061ec, game.data());
+    write(image, enemy_leader, 5);
+    write(image, enemy_leader + 0x408, 2);
+    write(objects.data(), 0x15c + 8, 1);
+    write(type.data(), 4, 414);
+    write(type.data(), 0x2c8, 0x10000u);
+    write(vtable.data(), 0x11c, reinterpret_cast<std::uintptr_t>(fixture_army_target_hits));
+    set_entry(2, 2, 2, 0);
+    set_entry(3, 2, 3, 40 * targeting::tile_size);
+    set_entry(4, 2, 0, 12 * targeting::tile_size);
+    write(entries[4].data(), 0x18, type.data());
+    for (int i = 0; i < 2; ++i) {
+        write(cities[i].data(), 4, std::uint16_t{1});
+        write(cities[i].data(), 8, static_cast<std::int16_t>(i + 2));
+        write(cities[i].data(), 0x0c, i * 40 * targeting::tile_size);
+        write(cities[i].data(), 0x5e, std::int8_t{2});
+        write(cities[i].data(), 0x5f, std::int8_t{2});
+        write(entries[i + 2].data(), 0, vtable.data());
+        write(entries[i + 2].data(), 0x18, type.data());
+        write(entries[i + 2].data(), 0x74, std::int16_t{-1});
+    }
+    targeting::flanking = {900, 12, 414, 20, {30}};
+    rf::SimulationStateDispatch state;
+    state.subscribe(targeting::flanking_state_id, targeting::flanking_state);
+    write(game.data(), 0x550, 899);
+    write(game.data(), 0x844, 900000);
+    require(branch(stock, 1, stock, march), "Flank cooldown must ignore the graphics clock before frame 900");
+    write(game.data(), 0x550, 900);
+    write(game.data(), 0x844, 0);
+    require(branch(stock, 1, coordinated, transport),
+            "At frame 900 a flank must choose the city with fewer defenders, including the square boundary");
+    const auto saved = state.encode();
+    state.reset();
+    require(targeting::flank_attempts[2] == 0 && state.decode(saved) && targeting::flank_attempts[2] == 900,
+            "Named state must reset on world close and restore the cooldown on load");
+
+    write(game.data(), 0x550, 1799);
+    require(branch(stock, 1, stock, march), "A restored cooldown must preserve the native target before expiry");
+    write(game.data(), 0x550, 1800);
+    set_position(4, 12 * targeting::tile_size + 1);
+    require(branch(coordinated, 1, stock, march),
+            "Just beyond the defender boundary, tied cities must use the first city slot");
+    write(game.data(), 0x550, 2700);
+    write(entries[2].data(), 0x24, 70);
+    require(branch(stock, 1, coordinated, march), "A city centre at exactly 30 percent does not contribute value");
+    write(game.data(), 0x550, 3600);
+    write(left.data(), 0x30, 3);
+    write(left.data(), 0x34, 2);
+    require(branch(stock, 1, stock, march) && targeting::flank_attempts[2] == 3600,
+            "A city taken by another own army is excluded and an unsuccessful attempt still starts the cooldown");
+
+    state.reset();
+    targeting::flanking = {};
+    write(image, 0x8061ec, old_game);
+    write(image, enemy_leader, old_enemy_flags);
+    write(image, enemy_leader + 0x408, old_city_mark);
+    std::memcpy(enemy_cities, saved_enemy_cities.data(), saved_enemy_cities.size());
+    std::memcpy(enemy_units, saved_enemy_units.data(), saved_enemy_units.size());
+    require(manager.recheck() == 0 && manager.remove("shared army targeting") &&
+            branch(stock, 1, stock, march) && manager.remove("army target fixture"), "Targeting must roll back cleanly");
+
+    targeting::image = 0;
+    write(image, 0xa3a390, old_leader);
+    write(image, 0xa4127c, old_ally);
+    write(image, 0xa3a408, old_diplo);
+    write(image, 0xa3a40c, old_enemy);
+    write(image, 0x8061d0, old_world);
+    write(image, 0x80618c, old_objects);
+    write(image, 0x8ab300, old_first_building);
+    write(image, 0x8ab304, old_object_end);
+    std::memcpy(image + 0x809700, saved_army_lists.data(), saved_army_lists.size());
+    std::memcpy(image + 0xa85f10, saved_group_list.data(), saved_group_list.size());
 }
 
 void verify_ai_spy_production(rf::HookManager& manager, std::uint8_t* image) {
@@ -2363,10 +3283,11 @@ void verify_unit_snapshot(std::uint8_t* image) {
 }
 
 struct GarrisonFixture {
+    std::uint8_t* image{};
     std::array<void*, 2> relations{};
-    std::array<std::byte, 0x74> building{}, destination{};
+    std::array<std::byte, 0x78> building{}, destination{};
     std::array<std::byte, 0x34> first{}, second{}, subordinate{};
-    std::array<std::byte, 0xe0> first_data{}, second_data{}, subordinate_data{};
+    std::array<std::byte, 0xe4> first_data{}, second_data{}, subordinate_data{};
     std::array<std::byte, 0x2f4> land_type{}, air_type{}, building_type{};
     std::array<std::uintptr_t, 0x100 / sizeof(std::uintptr_t)> building_type_vtable{}, passenger_vtable{},
         soldier_vtable{}, hero_vtable{}, subordinate_vtable{};
@@ -2421,6 +3342,239 @@ int __fastcall garrison_false(const void*, void*) { return 0; }
 int __fastcall garrison_other_building_type(const void*, void*, int, int) { return 0; }
 const void* __fastcall garrison_special_order(const void* order, void*) { return order; }
 
+void verify_aircraft_fuel_in_frame(GarrisonFixture& fixture, const RONModBaseGarrisonObjectV1& aircraft) {
+    auto* const image = fixture.image;
+    constexpr int space_program = 542;
+    std::array<std::byte, 0xad8> constants{};
+    std::array<std::byte, 0xf0> encrypted{};
+    std::array<std::byte, 8> wonder{};
+    std::array<std::uintptr_t, 0x20 / sizeof(std::uintptr_t)> wonder_vtable{};
+    std::array<const void*, space_program + 1> types{};
+    types[space_program] = wonder.data();
+    write(wonder_vtable.data(), 0x1c, garrison_true);
+    write(wonder.data(), 0, wonder_vtable.data());
+    write(wonder.data(), 4, space_program);
+
+    const auto constant_owner = 0xa3a390 + 4 * 0x6eec;
+    auto* const leader = image + constant_owner;
+    auto* const descriptor = image + 0xa85dcc;
+    std::array<std::uint8_t, 0x1c> saved_descriptor{};
+    std::memcpy(saved_descriptor.data(), descriptor, saved_descriptor.size());
+    const auto read_pointer = [](const void* at) {
+        std::uintptr_t value{};
+        std::memcpy(&value, at, sizeof value);
+        return value;
+    };
+    const auto old_rules = read_pointer(image + 0x8061f0);
+    const auto old_const_rules = read_pointer(image + 0x8061e4);
+    const auto old_encrypted = read_pointer(leader + 0x6eb8);
+    const auto old_conquest_flag = leader[0x6d76];
+    const auto old_wonder_mark = *reinterpret_cast<const int*>(leader + 0x424);
+    const auto old_object_flags = static_cast<std::uint8_t>(fixture.first[8]);
+    write(descriptor, 4, space_program + 1);
+    write(descriptor, 8, space_program + 1);
+    write(descriptor, 0x10, types.data());
+    write(image, 0x8061e4, constants.data());
+    write(image, 0x8061f0, constants.data());
+    write(leader, 0x6eb8, encrypted.data());
+    write(leader, 0x424, 0);
+    write(leader, 0x6d76, std::uint8_t{0});
+    write(constants.data(), 0xa0, 6);
+    write(constants.data(), 0x55c, 25);
+    write(constants.data(), 0xad4, 2);
+    write(encrypted.data(), 0xec, 3 ^ 0x63187);
+    write(fixture.land_type.data(), 0x2ec, 4000);
+    write(fixture.first_data.data(), 0x96, std::int16_t{1500});
+
+    const auto read = rf::SimulationDispatch::read_aircraft_fuel;
+    RONModBaseAircraftFuelV1 fuel{};
+    require(read(&aircraft, &fuel) == RONMODBASE_READ_AIRCRAFT_FUEL_OK &&
+            fuel.capacity == 4000 && fuel.consumed == 1500 && fuel.remaining == 2500 && fuel.air_recharge_per_frame == 6,
+            "The live fuel query must use the native tank, consumed frames and effective recharge rule");
+    write(leader, 0x6d76, std::uint8_t{1});
+    write(fixture.first.data(), 8, std::uint8_t{0});
+    require(read(&aircraft, &fuel) == RONMODBASE_READ_AIRCRAFT_FUEL_OK &&
+            fuel.capacity == 5000 && fuel.remaining == 3500,
+            "A contained aircraft must include the native Space Program range bonus");
+    RONModBaseAircraftFlightV1 flight{};
+    const auto read_flight = rf::SimulationDispatch::read_aircraft_flight;
+    require(read_flight(&aircraft, &flight) == RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE &&
+            flight.fuel.capacity == 0 && flight.speed == 0,
+            "An unverified speed implementation must clear the full flight sample");
+    const auto original_unit = fixture.first_data;
+    write(fixture.first_data.data(), 0, image + 0x7417d0);
+    write(fixture.first_data.data(), 0x9a, std::int16_t{96});
+    write(fixture.first_data.data(), 0x68, std::uint32_t{0x40000});
+    require(read_flight(&aircraft, &flight) == RONMODBASE_READ_AIRCRAFT_FUEL_OK && flight.speed == 96 &&
+            flight.fuel.capacity == 5000 && flight.fuel.remaining == 3500,
+            "The speed and fuel should use the current fixed-wing aircraft in the same frame");
+    std::array<std::byte, 0x10> tail{}, head{}, tail_order{}, head_order{};
+    const auto* head_native = head_order.data() + 4;
+    const auto* tail_native = tail_order.data() + 4;
+    write(tail.data(), 4, head.data());
+    write(head.data(), 4, tail.data());
+    write(tail.data(), 8, tail_native);
+    write(head.data(), 8, head_native);
+    write(tail_order.data(), 4, image + 0x747628);
+    write(head_order.data(), 4, image + 0x749608);
+    write(fixture.first_data.data(), 0xcc, std::uintptr_t{17});
+    write(fixture.first_data.data(), 0xd0, std::uint8_t{7});
+    write(fixture.first_data.data(), 0xd4, std::uintptr_t{31});
+    write(fixture.first_data.data(), 0xdc, tail.data());
+    const auto saved_unit = fixture.first_data;
+    require(read_flight(&aircraft, &flight) == RONMODBASE_READ_AIRCRAFT_FUEL_OK && flight.speed == 108 &&
+            fixture.first_data == saved_unit,
+            "The native lookup must skip form-up, use the attack speed, and leave the entire live record intact");
+    write(tail_order.data(), 4, image + 0x7498f4);
+    require(read_flight(&aircraft, &flight) == RONMODBASE_READ_AIRCRAFT_FUEL_OK && flight.speed == 120 &&
+            fixture.first_data == saved_unit, "Guard speed must use its native flag multiplier without changing the order cursor");
+    fixture.first_data = original_unit;
+
+    write(fixture.first_data.data(), 0x96, std::int16_t{6000});
+    require(read(&aircraft, &fuel) == RONMODBASE_READ_AIRCRAFT_FUEL_OK && fuel.remaining == 0,
+            "Zero remaining fuel must clamp as in Vanilla");
+    const RONModBaseGarrisonObjectV1 stale{aircraft.owner, aircraft.object_slot, 1};
+    require(read(&stale, &fuel) == RONMODBASE_READ_AIRCRAFT_FUEL_AIRCRAFT_MISSING &&
+            fuel.capacity == 0 && fuel.remaining == 0, "A stale identity must not read the new unit's fuel");
+    write(fixture.land_type.data(), 0x218, 0);
+    require(read(&aircraft, &fuel) == RONMODBASE_READ_AIRCRAFT_FUEL_UNSUPPORTED_TYPE && fuel.capacity == 0,
+            "The aircraft fuel query must not interpret a land unit's mana as aircraft fuel");
+    write(fixture.land_type.data(), 0x218, 2);
+    write(fixture.first_data.data(), 0x96, std::int16_t{0});
+    write(fixture.land_type.data(), 0x2ec, 0);
+    write(fixture.first.data(), 8, old_object_flags);
+    write(leader, 0x424, old_wonder_mark);
+    write(leader, 0x6d76, old_conquest_flag);
+    write(leader, 0x6eb8, old_encrypted);
+    write(image, 0x8061f0, old_rules);
+    write(image, 0x8061e4, old_const_rules);
+    std::memcpy(descriptor, saved_descriptor.data(), saved_descriptor.size());
+}
+
+void check_simulation_city_buildings(GarrisonFixture& fixture) {
+    auto* const image = fixture.image;
+    auto* const city_descriptor = image + 0x809960 + 4 * 0x1c;
+    auto* const city_mark = image + 0xa3a390 + 4 * 0x6eec + 0x408;
+    std::array<std::byte, 0x1c> saved_descriptor{};
+    std::array<std::byte, 8> saved_bounds{};
+    std::memcpy(saved_descriptor.data(), city_descriptor, saved_descriptor.size());
+    std::memcpy(saved_bounds.data(), image + 0x8ab300, saved_bounds.size());
+    const auto saved_mark = *reinterpret_cast<const int*>(city_mark);
+    relocate_fixture_operand(image, 0x742174 + 0x11c, 0x62e740);
+    relocate_fixture_operand(image, 0x742174 + 0x4c, 0x472350);
+
+    std::array<std::byte, 0x60> city_record{};
+    const std::array<const void*, 2> cities{nullptr, city_record.data()};
+    write(city_descriptor, 4, 2);
+    write(city_descriptor, 8, 2);
+    write(city_descriptor, 0x10, cities.data());
+    write(city_mark, 0, 2);
+    write(image, 0x8ab300, 1);
+    write(image, 0x8ab304, 3);
+    write(city_record.data(), 4, std::uint16_t{0x1003});
+    write(city_record.data(), 6, std::int16_t{1});
+    write(city_record.data(), 8, std::int16_t{1});
+    write(city_record.data(), 0x5e, std::int8_t{4});
+    write(city_record.data(), 0x5f, std::int8_t{3});
+    auto* const center = fixture.building.data();
+    auto* const neighbor = fixture.destination.data();
+    write(center, 0x74, std::int16_t{2});
+    write(neighbor, 0x72, std::int16_t{1});
+    write(neighbor, 0x74, std::int16_t{-1});
+    write(center, 0x54, 1000);
+    write(neighbor, 0x54, 450);
+    write(neighbor, 0x24, 50);
+
+    const auto read = rf::SimulationDispatch::read_city_buildings;
+    RONModBaseCityBuildingsHeaderV1 city{};
+    std::array<RONModBaseCityBuildingV1, 2> buildings{};
+    std::uint32_t count{};
+    require(read(4, 1, &city, nullptr, 0, &count) == RONMODBASE_READ_CITY_BUILDINGS_OK &&
+            count == 2 && city.center.object_uid == 200 && city.flags == 0x1003 && city.race == 3,
+        "Read native city identity, flags, and assimilation inputs");
+    buildings[0].identity.owner = -1;
+    require(read(4, 1, &city, buildings.data(), 1, &count) == RONMODBASE_READ_CITY_BUILDINGS_BUFFER_TOO_SMALL &&
+            count == 2 && buildings[0].identity.owner == -1, "A short buffer must not receive a partial city chain");
+    require(read(4, 1, &city, buildings.data(), 2, &count) == RONMODBASE_READ_CITY_BUILDINGS_OK &&
+            buildings[0].identity.object_uid == 200 && buildings[0].world_x == 128 && buildings[0].world_y == 384 &&
+            buildings[0].hits == 1000 && buildings[1].identity.object_uid == 201 && buildings[1].type_index == 447 &&
+            buildings[1].hits == 450 && buildings[1].damage == 50 && buildings[1].active,
+        "Preserve the native chain and sample each building's live hit points and damage");
+    write(neighbor, 8, std::uint8_t{0});
+    require(read(4, 1, &city, buildings.data(), 2, &count) == RONMODBASE_READ_CITY_BUILDINGS_OK &&
+            !buildings[1].active && !buildings[1].hits, "Inactive chain entries remain identifiable");
+    write(neighbor, 0x74, std::int16_t{1});
+    require(read(4, 1, &city, buildings.data(), 2, &count) == RONMODBASE_READ_CITY_BUILDINGS_INVALID_CHAIN &&
+            count == 0 && city.center.object_uid == 0, "A repeated building slot must refuse the chain");
+    require(read(4, 0, &city, nullptr, 0, &count) == RONMODBASE_READ_CITY_BUILDINGS_CITY_MISSING &&
+            count == 0, "An empty city slot is distinct from an unavailable world");
+
+    write(center, 0x74, std::int16_t{-1});
+    write(center, 0x54, 0);
+    write(neighbor, 0x24, 0);
+    write(neighbor, 0x54, 0);
+    write(neighbor, 8, std::uint8_t{1});
+    write(neighbor, 0x72, std::int16_t{-1});
+    write(neighbor, 0x74, std::int16_t{-1});
+    write(city_mark, 0, saved_mark);
+    std::memcpy(image + 0x8ab300, saved_bounds.data(), saved_bounds.size());
+    std::memcpy(city_descriptor, saved_descriptor.data(), saved_descriptor.size());
+}
+
+void check_simulation_raid_inputs(GarrisonFixture& fixture) {
+    auto* const image = fixture.image;
+    auto* const opponent = image + 0xa3a390 + 5 * 0x6eec;
+    const auto previous_flags = *reinterpret_cast<const int*>(opponent);
+    write(opponent, 0, 5);
+    write(fixture.relations[1], 0, 1);
+    RONModBaseSimulationPlayersV1 players{};
+    require(rf::SimulationDispatch::read_simulation_players(&players) == RONMODBASE_SIMULATION_UNITS_OK &&
+            players.active_mask == ((1u << 4) | (1u << 5)) && players.human_mask == (1u << 5) &&
+            players.enemy_mask[4] == (1u << 5) && players.enemy_mask[5] == (1u << 4) &&
+            !players.outgoing_enemy_mask[4] && players.outgoing_enemy_mask[5] == (1u << 4),
+        "Use native AI ownership and either side's war while preserving the original directional relation");
+    write(fixture.relations[0], 0, 1);
+    require(rf::SimulationDispatch::read_simulation_players(&players) == RONMODBASE_SIMULATION_UNITS_OK &&
+            !players.enemy_mask[4] && !players.enemy_mask[5], "Mutual peace is not war");
+    write(opponent, 0, previous_flags);
+    write(fixture.relations[0], 0, 0);
+    write(fixture.relations[1], 0, 0);
+
+    const auto read = rf::SimulationDispatch::read_resident_units;
+    std::uint32_t count{};
+    RONModBaseGarrisonOccupantV1 unit{};
+    require(read(5, 2, nullptr, 0, &count) == RONMODBASE_SIMULATION_UNITS_OK && count == 1 &&
+            read(5, 2, &unit, 1, &count) == RONMODBASE_SIMULATION_UNITS_OK &&
+            unit.owner == 5 && unit.object_slot == 0 && unit.object_uid == 50 && unit.type_index == 388,
+        "An aircraft absent from the terrain lists can still be a verified resident");
+    require(read(5, 0, &unit, 1, &count) == RONMODBASE_SIMULATION_UNITS_OK && count == 0,
+        "An exact movement filter must omit other domains");
+    unit.owner = -1;
+    require(read(4, -1, &unit, 0, &count) == RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL &&
+            count == 1 && unit.owner == -1, "A short buffer must not receive results");
+    write(fixture.second_data.data(), 0x30, std::uint16_t{51});
+    require(read(5, 2, &unit, 1, &count) == RONMODBASE_SIMULATION_UNITS_OK && count == 0,
+        "Disagreeing object and unit UIDs must not enter the candidate list");
+    write(fixture.second_data.data(), 0x30, std::uint16_t{50});
+
+    constexpr std::array<std::uint16_t, 2> families{287, 310};
+    write(fixture.air_type.data(), 0, fixture.building_type_vtable.data());
+    write(fixture.air_type.data(), 0x280, static_cast<int>(families.size()));
+    write(fixture.air_type.data(), 0x28c, families.data());
+    const RONModBaseGarrisonObjectV1 aircraft{5, 0, 50}, stale{5, 0, 51};
+    const auto match = rf::SimulationDispatch::match_resident_unit_type;
+    std::uint32_t matched{};
+    require(match(&aircraft, 287, &matched) == RONMODBASE_READ_GARRISON_OK && matched == 1 &&
+            match(&aircraft, 304, &matched) == RONMODBASE_READ_GARRISON_OK && matched == 0 &&
+            match(&aircraft, 388, &matched) == RONMODBASE_READ_GARRISON_OK && matched == 1,
+        "An exact resident must match its native family and its own index, without matching an unrelated family");
+    require(match(&stale, 287, &matched) == RONMODBASE_READ_GARRISON_UNIT_MISSING && matched == 0,
+        "A recycled aircraft slot must not report its new type family");
+    write(fixture.air_type.data(), 0x28c, static_cast<const void*>(nullptr));
+    write(fixture.air_type.data(), 0x280, 0);
+    write(fixture.air_type.data(), 0, static_cast<const void*>(nullptr));
+}
+
 void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
     std::uint32_t count{};
     const auto read = rf::SimulationDispatch::read_garrison;
@@ -2438,6 +3592,8 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
     require(read(4, 1, 201, occupants.data(), 2, &count) == RONMODBASE_READ_GARRISON_CONTAINER_MISSING &&
         count == 0, "An object with another UID is not the container");
     auto& fixture = *garrison_fixture;
+    check_simulation_city_buildings(fixture);
+    check_simulation_raid_inputs(fixture);
     const auto read_room = rf::SimulationDispatch::read_building_garrison_room;
     RONModBaseBuildingGarrisonRoomV1 room{};
     require(read_room(4, 0, 0xfffc, &room) == RONMODBASE_READ_GARRISON_CONTAINER_MISSING,
@@ -2446,6 +3602,37 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
         room.capacity == 150 && room.occupied == 6 && room.remaining == 144,
         "Use the original limit and native weights, including the government hero");
     const RONModBaseGarrisonObjectV1 soldier{4, 0, 0xfffc}, aircraft{5, 0, 50}, source{4, 1, 200}, destination{4, 2, 201};
+    const auto garrison_building = rf::SimulationDispatch::read_unit_garrison_building;
+    RONModBaseUnitGarrisonBuildingV1 holder{};
+    require(garrison_building(&soldier, &holder) == RONMODBASE_READ_GARRISON_OK &&
+            holder.identity.owner == 4 && holder.identity.object_slot == 1 && holder.identity.object_uid == 200 &&
+            holder.type_index == 447 && holder.world_x == 128 && holder.world_y == 384,
+        "An exact direct passenger resolves to the current mapped building");
+    require(garrison_building(&aircraft, &holder) == RONMODBASE_READ_GARRISON_OK &&
+            holder.identity.object_slot == 1 && holder.identity.owner == 4,
+        "A previous passenger from another owner and domain still leads to the same building");
+    const RONModBaseGarrisonObjectV1 stale_passenger{5, 0, 51};
+    require(garrison_building(&stale_passenger, &holder) == RONMODBASE_READ_GARRISON_UNIT_MISSING &&
+            holder.identity.object_uid == 0 && holder.type_index == 0,
+        "A reused passenger slot must clear the result and refuse the query");
+    write(fixture.first_data.data(), 0x82, std::int16_t{-1});
+    write(fixture.first.data(), 8, std::uint8_t{1});
+    require(garrison_building(&soldier, &holder) == RONMODBASE_READ_GARRISON_CONTAINER_MISSING &&
+            garrison_building(&aircraft, &holder) == RONMODBASE_READ_GARRISON_NOT_BUILDING,
+        "A free unit has no holder and a free transport is not a mapped building");
+    write(fixture.first_data.data(), 0x82, std::int16_t{0});
+    write(fixture.first_data.data(), 0xb4, std::int8_t{5});
+    require(garrison_building(&aircraft, &holder) == RONMODBASE_READ_GARRISON_INVALID_CHAIN,
+        "A missing forward link must fail the reverse lookup");
+    write(fixture.second.data(), 0x28, std::int16_t{0});
+    write(fixture.second.data(), 0x3e, std::int8_t{4});
+    require(garrison_building(&aircraft, &holder) == RONMODBASE_READ_GARRISON_INVALID_CHAIN,
+        "A reciprocal cycle must also fail the reverse lookup");
+    write(fixture.second.data(), 0x28, std::int16_t{-1});
+    write(fixture.second.data(), 0x3e, std::int8_t{0});
+    write(fixture.first.data(), 8, std::uint8_t{0});
+    write(fixture.first_data.data(), 0x82, std::int16_t{1});
+    write(fixture.first_data.data(), 0xb4, std::int8_t{4});
     const auto check_entry = rf::SimulationDispatch::check_building_garrison;
     std::uint32_t cost{};
     require(check_entry(&soldier, &destination, &cost) == RONMODBASE_CHECK_GARRISON_OK && cost == 5,
@@ -2492,6 +3679,7 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
     require(patrol(&soldier, &source, 200, 300) == RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE,
         "The fixed-wing issuer must reject a land unit");
     write(fixture.land_type.data(), 0x218, 2);
+    write(fixture.land_type.data(), 4, 304);
     write(fixture.soldier_vtable.data(), 0xe8, garrison_false);
     require(patrol(&soldier, &source, 200, 300) == RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE,
         "Do not issue the patrol to a subordinate aircraft slot");
@@ -2506,6 +3694,25 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
         aircraft_patrol_call.calls == 1 && aircraft_patrol_call.aircraft == fixture.first_data.data() &&
         aircraft_patrol_call.args == std::array{200, 300, 1, 4, 1, 0},
         "Forward only the identified plane, patrol point, based slot, owner and native option arguments");
+    const auto world_patrol = rf::SimulationDispatch::start_based_aircraft_patrol_v2;
+    constexpr auto world_anchor = RONMODBASE_AIRCRAFT_PATROL_ANCHOR_WORLD_POINT;
+    write(fixture.first.data(), 8, std::uint8_t{0});
+    require(world_patrol(&soldier, &source, 200, 300, RONMODBASE_AIRCRAFT_PATROL_ANCHOR_SOURCE) ==
+                RONMODBASE_AIRCRAFT_PATROL_AIRCRAFT_MISSING &&
+            world_patrol(&soldier, &source, 200, 300, 2) == RONMODBASE_AIRCRAFT_PATROL_INVALID_ARGUMENT &&
+            world_patrol(&soldier, &stale_source, 200, 300, world_anchor) == RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING &&
+            world_patrol(&soldier, &destination, 200, 300, world_anchor) == RONMODBASE_AIRCRAFT_PATROL_NOT_PARKED &&
+            aircraft_patrol_call.calls == 1, "Require a valid anchor and the exact physical launch building");
+    write(fixture.soldier_vtable.data(), 0xe8, garrison_false);
+    require(world_patrol(&soldier, &source, 200, 300, world_anchor) == RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE &&
+            aircraft_patrol_call.calls == 1, "Vanilla would redirect a subordinate's launch to its captain");
+    write(fixture.soldier_vtable.data(), 0xe8, garrison_true);
+    require(world_patrol(&soldier, &source, 200, 300, world_anchor) == RONMODBASE_AIRCRAFT_PATROL_ORDERED &&
+            aircraft_patrol_call.calls == 2 && aircraft_patrol_call.aircraft == fixture.first_data.data() &&
+            aircraft_patrol_call.args == std::array{200, 300, -1, 4, 1, 0},
+        "The verified parked aircraft receives a world-point patrol through the shared native issuer");
+    write(fixture.first.data(), 8, std::uint8_t{1});
+    verify_aircraft_fuel_in_frame(fixture, soldier);
     const auto transfer = rf::SimulationDispatch::start_based_aircraft_transfer;
     const RONModBaseGarrisonObjectV1 stale_destination{4, 2, 202};
     require(transfer(&soldier, &source, &source) == RONMODBASE_AIRCRAFT_TRANSFER_INVALID_ARGUMENT &&
@@ -2524,6 +3731,7 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
         aircraft_transfer_call.aircraft == fixture.first_data.data() &&
         aircraft_transfer_call.args == std::array{-1, -1, 2, 4, 1, 2, 1},
         "Only the identified aircraft receives a fresh native move order to the identified building");
+    write(fixture.land_type.data(), 4, 62);
     write(fixture.land_type.data(), 0x218, 0);
     write(fixture.first.data(), 8, std::uint8_t{0});
 
@@ -2613,8 +3821,126 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
         "Existing destination occupants retain their order");
 }
 
+__declspec(naked) void finish_aircraft_continuation_fixture() {
+    __asm ret
+}
+
+__declspec(naked) void invoke_patrol_continuation_fixture(void*, void*) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push offset patrol_fixture_return
+        push 0
+        push 1
+        push 4
+        push 2
+        push 300
+        push 200
+        mov ecx, [ebp + 0x0c]
+        jmp dword ptr [ebp + 8]
+    patrol_fixture_return:
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void invoke_strafe_continuation_fixture(void*, void*) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push offset strafe_fixture_return
+        push 0
+        push 2
+        push 1
+        push 4
+        push 1
+        push 5
+        push 20
+        mov ecx, [ebp + 0x0c]
+        jmp dword ptr [ebp + 8]
+    strafe_fixture_return:
+        pop ebp
+        ret
+    }
+}
+
+void verify_aircraft_filters(rf::HookManager& manager, std::uint8_t* image, GarrisonFixture& fixture) {
+    namespace orders = rf::aircraft_orders;
+    auto* const unit = fixture.first_data.data();
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto finish = reinterpret_cast<std::uintptr_t>(finish_aircraft_continuation_fixture);
+    const std::array continuations{
+        layout_probe(image, 0x1eaeab, 10, finish),
+        layout_probe(image, 0x1ea9a1, 5, finish),
+    };
+    manager.install("aircraft continuation fixtures", continuations);
+    auto plans = orders::plans();
+
+    auto prior = plans[0];
+    prior.kind = rf::HookKind::guard;
+    prior.destination = nullptr;
+    prior.original_out = nullptr;
+    prior.owner = "fixture";
+    manager.install("prior patrol owner", std::span(&prior, 1));
+    bool conflicted{};
+    try { manager.install_additional("aircraft order filters", plans); }
+    catch (const std::runtime_error&) { conflicted = true; }
+    require(conflicted && !orders::original_patrol && !orders::original_strafe && manager.remove("prior patrol owner"),
+            "A competing patrol owner must preserve both original issuers");
+
+    // The existing boat rule has the same read dependency on the type matcher.
+    auto boat_type_guard = rf::boat_collision::plans(base)[1];
+    manager.install("boat matcher fixture", std::span(&boat_type_guard, 1));
+    manager.install("aircraft order filters", plans);
+    require(manager.remove("boat matcher fixture"), "Matching read-only type guards must coexist");
+    orders::image = base;
+    orders::filtered_aircraft_lines = {304};
+    const auto patrol = reinterpret_cast<orders::Patrol>(image + orders::patrol_rva);
+    const auto strafe = reinterpret_cast<orders::Strafe>(image + orders::strafe_rva);
+    require(orders::trusted_patrol(base) == reinterpret_cast<orders::Patrol>(orders::original_patrol) &&
+            orders::trusted_strafe(base) == reinterpret_cast<orders::Strafe>(orders::original_strafe),
+            "Only the installed host relays may resolve to the original code");
+
+    write(fixture.land_type.data(), 0x218, 2);
+    write(fixture.land_type.data(), 4, 304);
+    patrol(unit, 100, 200, 1, 4, 1, 0);
+    strafe(unit, 20, 5, 1, 4, 1, 2, 0);
+    require(aircraft_patrol_call.calls == 0 && aircraft_transfer_call.orders == 0,
+            "An unapproved new patrol or target strafe must not reach an AI bomber");
+    strafe(unit, -1, -1, 1, 4, 1, 2, 0);
+    require(aircraft_transfer_call.orders == 1, "The return-to-base order must still reach Vanilla");
+
+    invoke_patrol_continuation_fixture(image + 0x1eaea6, unit);
+    invoke_strafe_continuation_fixture(image + 0x1ea99c, unit);
+    require(aircraft_patrol_call.calls == 1 && aircraft_patrol_call.args == std::array{200, 300, 2, 4, 1, 0} &&
+            aircraft_transfer_call.orders == 2 && aircraft_transfer_call.args == std::array{20, 5, 1, 4, 1, 2, 0},
+            "Both audited native continuation calls must reach their original issuer");
+
+    const auto previous_garrison_image = rf::garrison_rules::image;
+    rf::garrison_rules::image = base;
+    rf::garrison_rules::airbase_exit(unit, nullptr, 20, 5, 1, 4, 1, 2, 0);
+    rf::garrison_rules::image = previous_garrison_image;
+    require(aircraft_transfer_call.orders == 3 && aircraft_transfer_call.args == std::array{20, 5, 1, 4, 1, 2, 0},
+            "The host ejection path must forward the order even when its caller is outside the native allow list");
+    auto* owner_flags = image + 0xa3a390 + 4 * 0x6eec;
+    write(owner_flags, 0, 5);
+    patrol(unit, 100, 200, 1, 4, 1, 0);
+    require(aircraft_patrol_call.calls == 2, "A human-owned bomber must retain normal patrol orders");
+    write(owner_flags, 0, 1);
+    write(fixture.land_type.data(), 0x2b4, 0x20u);
+    patrol(unit, 100, 200, 1, 4, 1, 0);
+    require(aircraft_patrol_call.calls == 3, "Helicopters must retain normal patrol orders");
+    write(fixture.land_type.data(), 0x2b4, 0u);
+    write(fixture.land_type.data(), 0x218, 0);
+    write(fixture.land_type.data(), 4, 62);
+    aircraft_patrol_call = {};
+    aircraft_transfer_call = {};
+    require(manager.remove("aircraft continuation fixtures"), "Native continuation fixtures must remain removable");
+}
+
 void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
     GarrisonFixture fixture;
+    fixture.image = image;
     garrison_fixture = &fixture;
     const auto identity = [](void* entry, std::uint8_t owner, std::int16_t slot, std::uint16_t uid) {
         write(entry, 9, owner);
@@ -2772,15 +4098,37 @@ void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
         rf::HookRequest{"transfer issuer probe", after_strafe_prologue, {0x8b,0x5d,0x08,0x56,0x8b,0xf1,0x57,0x8b,0x7d,0x0c},
             rf::HookKind::bytes, nullptr, nullptr, "transfer_fixture", "fixture", std::move(strafe_redirect)}};
     manager.install("transfer fixture", transfer_redirects);
+    auto* owner_flags = image + 0xa3a390 + 4 * 0x6eec;
+    const auto original_flags = *reinterpret_cast<const int*>(owner_flags);
+    write(owner_flags, 0, 1);
+    verify_aircraft_filters(manager, image, fixture);
     rf::SimulationDispatch simulation;
     simulation.subscribe(check_simulation_garrison);
     simulation.frame(reinterpret_cast<std::uintptr_t>(image), game.data());
+    require(manager.recheck() == 0 && manager.remove("aircraft order filters") &&
+            !rf::aircraft_orders::original_patrol && !rf::aircraft_orders::original_strafe,
+            "The shared filter must roll back both issuers");
+    rf::aircraft_orders::image = 0;
+    rf::aircraft_orders::filtered_aircraft_lines.clear();
+    write(owner_flags, 0, original_flags);
+
+    auto foreign = layout_probe(image, rf::aircraft_orders::patrol_rva, 6,
+        reinterpret_cast<std::uintptr_t>(finish_aircraft_continuation_fixture));
+    manager.install("foreign patrol fixture", std::span(&foreign, 1));
+    require(!rf::aircraft_orders::trusted_patrol(reinterpret_cast<std::uintptr_t>(image)) &&
+            manager.remove("foreign patrol fixture"), "A foreign entry must not be used by validated host orders");
     require(manager.remove("transfer fixture"), "Could not restore the mapped aircraft transfer entries");
     require(manager.remove("patrol fixture"), "Could not restore the mapped aircraft order issuer");
     std::uint32_t count{1};
     require(rf::SimulationDispatch::read_garrison(4, 1, 200, nullptr, 0, &count) ==
         RONMODBASE_READ_GARRISON_UNAVAILABLE && count == 0, "Require the live frame callback");
     const RONModBaseGarrisonObjectV1 plane{4, 0, 0xfffc}, base{4, 1, 200};
+    RONModBaseUnitGarrisonBuildingV1 holder{};
+    require(rf::SimulationDispatch::read_unit_garrison_building(&plane, &holder) ==
+        RONMODBASE_READ_GARRISON_UNAVAILABLE, "A physical garrison read requires the frame callback");
+    RONModBaseAircraftFuelV1 fuel{};
+    require(rf::SimulationDispatch::read_aircraft_fuel(&plane, &fuel) == RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE,
+            "A fuel read must also require a live frame callback");
     require(rf::SimulationDispatch::start_based_aircraft_patrol(&plane, &base, 200, 300) ==
         RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE, "Aircraft patrol requires a live frame callback");
     garrison_fixture = nullptr;
@@ -4365,6 +5713,16 @@ int wmain(int argc, wchar_t** argv) {
             require(std::equal(plan.expected.begin(), plan.expected.end(), image.get() + plan.rva),
                     "Rollback must restore both territory instructions");
         verify_ai_spy_production(manager, image.get());
+        verify_caravan_capacity(manager, image.get());
+        verify_civic_city_capacity(manager, image.get());
+        verify_ai_city_spacing(manager, image.get());
+        verify_ai_economy_divisor(manager, image.get());
+        verify_ai_unit_planning(manager, image.get());
+        verify_ai_training_limits(manager, image.get());
+        verify_army_admission(manager, image.get());
+        verify_autonomous_targeting(manager, image.get());
+        verify_ai_gather_points(manager, image.get());
+        verify_army_targeting(manager, image.get());
         verify_commerce_rate_ceiling(manager, image.get());
         verify_embark_search(manager, image.get());
         verify_unit_soft_collision(manager, image.get());

@@ -1,4 +1,5 @@
 #include "hooks/simulation.hpp"
+#include "game/ee2024/aircraft_orders.hpp"
 #include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/gather_edge_refresh.hpp"
 #include "core/platform.hpp"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -632,11 +634,13 @@ bool on_world_map(const FrameView& frame, int x, int y) noexcept {
     return x >= 0 && y >= 0 && x < 768LL * frame.width && y < 768LL * frame.height;
 }
 
+std::int32_t building_coordinate(const void* building, std::size_t offset) noexcept {
+    return std::bit_cast<std::int32_t>(field<std::uint32_t>(building, offset) ^ 0x63637u);
+}
+
 bool is_mapped_building(const FrameView& frame, const void* object) noexcept {
-    constexpr std::uint32_t coord_mask = 0x63637;
     return field<std::uintptr_t>(object, 0) == frame.base + 0x742174 &&
-        on_world_map(frame, std::bit_cast<std::int32_t>(field<std::uint32_t>(object, 0x10) ^ coord_mask),
-            std::bit_cast<std::int32_t>(field<std::uint32_t>(object, 0x14) ^ coord_mask));
+        on_world_map(frame, building_coordinate(object, 0x10), building_coordinate(object, 0x14));
 }
 
 using NativeObjectPredicate = int (__thiscall *)(const void*);
@@ -665,7 +669,7 @@ const void* garrison_unit_record(const GarrisonView& view, int owner, int slot) 
 }
 
 RONModBaseAircraftPatrolResult find_parked_aircraft(const FrameView& frame, const RONModBaseGarrisonObjectV1& aircraft,
-    const RONModBaseGarrisonObjectV1& source, GarrisonUnit& unit) noexcept {
+    const RONModBaseGarrisonObjectV1& source, GarrisonUnit& unit, bool require_active = true) noexcept {
     GarrisonView view{};
     const auto status = garrison_view(source.owner, source.object_slot, source.object_uid, view);
     if (status == RONMODBASE_READ_GARRISON_CONTAINER_MISSING) return RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING;
@@ -673,7 +677,7 @@ RONModBaseAircraftPatrolResult find_parked_aircraft(const FrameView& frame, cons
     if (!is_mapped_building(frame, view.container)) return RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING;
 
     unit = resident_unit(view, aircraft);
-    if (!unit.data || !active_object(unit.object, aircraft.owner, aircraft.object_slot))
+    if (!unit.data || (require_active && !active_object(unit.object, aircraft.owner, aircraft.object_slot)))
         return RONMODBASE_AIRCRAFT_PATROL_AIRCRAFT_MISSING;
     const auto type = field<const void*>(unit.data, 0x18);
     const auto vtable = field<const void*>(unit.data, 0);
@@ -817,25 +821,336 @@ bool SimulationDispatch::find_local_building_near(std::int32_t type_index, std::
     return true;
 }
 
+namespace {
+bool native_aircraft_speed(std::uintptr_t base, const void* unit, std::int32_t& result) noexcept {
+    const auto vtable = field<const void*>(unit, 0);
+    const auto get_speed = base + 0x208720;
+    if (!pointer_entry(vtable) || field<std::uintptr_t>(vtable, 0x17c) != get_speed) return false;
+
+    constexpr std::uint8_t speed_entry[]{0x55,0x8b,0xec,0x51,0x53,0x57,0x8b,0xd9,0xe8,0xb3,0x23,0,0};
+    constexpr std::uint8_t base_speed_entry[]{0x53,0x57,0x8b,0xf9,0x8b,0x4f,0x18,0x0f,0xbf,0x9f,0x9a,0,0,0};
+    constexpr std::uint8_t action_entry[]{0x56,0x8b,0xf1,0x83,0xbe,0xdc,0,0,0,0};
+    if (std::memcmp(reinterpret_cast<const void*>(get_speed), speed_entry, sizeof speed_entry) ||
+        std::memcmp(reinterpret_cast<const void*>(base + 0x20aae0), base_speed_entry, sizeof base_speed_entry) ||
+        std::memcmp(reinterpret_cast<const void*>(base + 0x208450), action_entry, sizeof action_entry))
+        return false;
+
+    // Air mode bypasses land modifiers. Mode 1 bypasses the group speed cap.
+    // The order lookup writes only to the copied cursor fields through +0xd4.
+    alignas(4) std::array<std::byte, 0xe4> snapshot;
+    std::memcpy(snapshot.data(), unit, snapshot.size());
+    using NativeSpeed = int (__thiscall *)(void*, int, int, int);
+    result = reinterpret_cast<NativeSpeed>(get_speed)(snapshot.data(), 0, 0, 1);
+    return result >= 3;
+}
+
+std::uint32_t read_aircraft_sample(const RONModBaseGarrisonObjectV1* aircraft,
+    RONModBaseAircraftFuelV1* fuel, std::int32_t* speed) noexcept {
+    if (!fuel) return RONMODBASE_READ_AIRCRAFT_FUEL_INVALID_ARGUMENT;
+    *fuel = {};
+    if (!regular_garrison_id(aircraft)) return RONMODBASE_READ_AIRCRAFT_FUEL_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE;
+
+    const auto objects = *reinterpret_cast<const std::byte* const*>(frame->base + 0x80618c);
+    const auto constants = *reinterpret_cast<const void* const*>(frame->base + 0x8061f0);
+    if (!pointer_entry(objects) || !pointer_entry(constants) || field<int>(objects, 0x1f4) != 1)
+        return RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE;
+    const GarrisonView view{frame->base, objects, reinterpret_cast<const std::byte*>(frame->base + 0x80aeb0), nullptr};
+    const auto unit = resident_unit(view, *aircraft);
+    if (!unit.data) return RONMODBASE_READ_AIRCRAFT_FUEL_AIRCRAFT_MISSING;
+    const auto type = field<const void*>(unit.data, 0x18);
+    if (!pointer_entry(type) || field<const void*>(unit.object, 0x18) != type || field<int>(type, 0x218) != 2)
+        return RONMODBASE_READ_AIRCRAFT_FUEL_UNSUPPORTED_TYPE;
+
+    const auto consumed = field<std::int16_t>(unit.data, 0x96);
+    const auto recharge = field<int>(constants, 0xa0);
+    if (consumed < 0 || recharge < 0) return RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE;
+    constexpr int space_program_type = 542;
+    const auto types = unit_list(reinterpret_cast<const void*>(frame->base + 0xa85dcc));
+    const auto wonder_type = object_entry(types, space_program_type);
+    const auto leaders = *reinterpret_cast<const void* const*>(frame->base + 0x8061e0);
+    const auto constants_view = *reinterpret_cast<const void* const*>(frame->base + 0x8061e4);
+    if (field<int>(type, 0x2ec) != 0 &&
+        (!pointer_entry(leaders) || !pointer_entry(constants_view) || !pointer_entry(wonder_type) ||
+         !pointer_entry(field<const void*>(wonder_type, 0))))
+        return RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE;
+
+    constexpr std::uint8_t mana_entry[]{0x56,0x57,0x8b,0xf9,0x8b,0x4f,0x18,0x8b,0xb1,0xec,0x02,0,0};
+    const auto mana = frame->base + 0x209a50;
+    if (std::memcmp(reinterpret_cast<const void*>(mana), mana_entry, sizeof mana_entry))
+        return RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE;
+    using NativeMana = int (__thiscall *)(const void*);
+    const auto capacity = reinterpret_cast<NativeMana>(mana)(unit.data);
+    if (capacity < 0) return RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE;
+    std::int32_t speed_value{};
+    if (speed && !native_aircraft_speed(frame->base, unit.data, speed_value))
+        return RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE;
+    *fuel = {capacity, consumed, std::max(0, capacity - consumed), recharge};
+    if (speed) *speed = speed_value;
+    return RONMODBASE_READ_AIRCRAFT_FUEL_OK;
+}
+}
+
+std::uint32_t SimulationDispatch::match_resident_unit_type(const RONModBaseGarrisonObjectV1* unit,
+    std::int32_t family, std::uint32_t* matched) noexcept {
+    if (matched) *matched = 0;
+    if (!matched || !regular_garrison_id(unit) || family < 0 || family > 0xffff)
+        return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    const auto objects = *reinterpret_cast<const std::byte* const*>(frame->base + 0x80618c);
+    if (!pointer_entry(objects) || field<int>(objects, 0x1f4) != 1)
+        return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+
+    const GarrisonView view{frame->base, objects, reinterpret_cast<const std::byte*>(frame->base + 0x80aeb0), nullptr};
+    const auto occupant = resident_unit(view, *unit);
+    if (!occupant.data) return RONMODBASE_READ_GARRISON_UNIT_MISSING;
+    const auto* type = field<const void*>(occupant.data, 0x18);
+    if (!pointer_entry(type) || !pointer_entry(field<const void*>(type, 0)))
+        return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    const auto target = frame->base + aircraft_orders::type_is_rva;
+    const auto& entry = aircraft_orders::type_is_entry;
+    if (std::memcmp(reinterpret_cast<const void*>(target), entry.data(), entry.size()))
+        return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    using NativeTypeMatch = int (__thiscall *)(const void*, int, int);
+    *matched = reinterpret_cast<NativeTypeMatch>(target)(type, family, 0) != 0;
+    return RONMODBASE_READ_GARRISON_OK;
+}
+
+std::uint32_t SimulationDispatch::read_simulation_players(RONModBaseSimulationPlayersV1* players) noexcept {
+    if (!players) return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
+    *players = {};
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    const auto leaders = reinterpret_cast<const std::byte*>(frame->base + 0xa3a390);
+    const auto leaders_view = *reinterpret_cast<const std::byte* const*>(frame->base + 0x8061e0);
+    if (!pointer_entry(leaders_view)) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+
+    constexpr std::size_t leader_stride = 0x6eec;
+    RONModBaseSimulationPlayersV1 snapshot{};
+    for (int owner = 0; owner < 8; ++owner) {
+        const auto* leader = leaders + owner * leader_stride;
+        const auto flags = field<std::uint32_t>(leader, 0);
+        if (!(flags & 1)) continue;
+        if (field<int>(leader, 8) != owner) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+        snapshot.active_mask |= 1u << owner;
+        if (flags & 4) snapshot.human_mask |= 1u << owner;
+    }
+    for (int owner = 0; owner < 8; ++owner) {
+        if (!(snapshot.active_mask & (1u << owner))) continue;
+        const auto* leader = leaders + owner * leader_stride;
+        for (int other = 0; other < 8; ++other) {
+            const auto bit = 1u << other;
+            if (owner == other || !(snapshot.active_mask & bit)) continue;
+            const auto* opponent = leaders_view + other * leader_stride;
+            const auto outgoing = field<int>(leader, 0x74 + other * sizeof(int)) == 0;
+            if (outgoing) snapshot.outgoing_enemy_mask[owner] |= bit;
+            if (outgoing || field<int>(opponent, 0x74 + owner * sizeof(int)) == 0)
+                snapshot.enemy_mask[owner] |= bit;
+        }
+    }
+    *players = snapshot;
+    return RONMODBASE_SIMULATION_UNITS_OK;
+}
+
+std::uint32_t SimulationDispatch::read_resident_units(std::int32_t owner, std::int32_t domain,
+    RONModBaseGarrisonOccupantV1* units, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    if (count) *count = 0;
+    if (!count || owner < 0 || owner >= 8 || domain < -1) return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    const auto objects = *reinterpret_cast<const std::byte* const*>(frame->base + 0x80618c);
+    if (!pointer_entry(objects) || field<int>(objects, 0x1f4) != 1)
+        return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+
+    const GarrisonView view{frame->base, objects, reinterpret_cast<const std::byte*>(frame->base + 0x80aeb0), nullptr};
+    const auto object_list = unit_list(view.objects + 4 + owner * owner_list_stride);
+    const auto data_list = unit_list(view.units + owner * owner_list_stride);
+    const auto limit = std::min({field<int>(objects, 0x15c + owner * sizeof(int)),
+        object_list.length, data_list.length, object_slots});
+    const auto visit = [&](auto accept) {
+        for (int slot = 0; slot < limit; ++slot) {
+            const auto* data = data_list.table[slot];
+            if (!object_identity(data, owner, slot)) continue;
+            const auto* type = field<const void*>(data, 0x18);
+            if (!pointer_entry(type)) continue;
+            const auto movement = field<int>(type, 0x218);
+            if (domain >= 0 && movement != domain) continue;
+            const auto uid = field<std::uint16_t>(data, 0x30);
+            if (resident_unit(view, {owner, slot, uid}).data)
+                accept(RONModBaseGarrisonOccupantV1{owner, slot, uid, field<int>(type, 4), movement});
+        }
+    };
+    visit([&](const auto&) { ++*count; });
+    if (!units) return RONMODBASE_SIMULATION_UNITS_OK;
+    if (capacity < *count) return RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL;
+    std::uint32_t index{};
+    visit([&](const auto& unit) { units[index++] = unit; });
+    return RONMODBASE_SIMULATION_UNITS_OK;
+}
+
+std::uint32_t SimulationDispatch::read_city_buildings(std::int32_t owner, std::int32_t city_slot,
+    RONModBaseCityBuildingsHeaderV1* city, RONModBaseCityBuildingV1* buildings,
+    std::uint32_t capacity, std::uint32_t* count) noexcept {
+    if (city) *city = {};
+    if (count) *count = 0;
+    if (!city || !count || owner < 0 || owner >= 8 || city_slot < 0 || city_slot >= object_slots)
+        return RONMODBASE_READ_CITY_BUILDINGS_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_READ_CITY_BUILDINGS_UNAVAILABLE;
+
+    const auto base = frame->base;
+    const auto* leader = reinterpret_cast<const void*>(base + 0xa3a390 + owner * 0x6eec);
+    const auto city_list = unit_list(reinterpret_cast<const void*>(base + 0x809960 + owner * owner_list_stride));
+    const auto* record = object_entry(city_list, city_slot);
+    if (!(field<std::uint32_t>(leader, 0) & 1) || city_slot >= field<int>(leader, 0x408) ||
+        !pointer_entry(record) || field<std::int8_t>(record, 0x5e) != owner ||
+        field<std::int16_t>(record, 6) != city_slot || !(field<std::uint16_t>(record, 4) & 1))
+        return RONMODBASE_READ_CITY_BUILDINGS_CITY_MISSING;
+
+    const auto objects = *reinterpret_cast<const std::byte* const*>(base + 0x80618c);
+    const auto first_building = *reinterpret_cast<const int*>(base + 0x8ab300);
+    const auto end_building = *reinterpret_cast<const int*>(base + 0x8ab304);
+    if (!pointer_entry(objects) || field<int>(objects, 0x1f4) != 1 ||
+        first_building < 0 || end_building <= first_building || end_building > object_slots)
+        return RONMODBASE_READ_CITY_BUILDINGS_UNAVAILABLE;
+
+    const auto list = unit_list(objects + 4 + owner * owner_list_stride);
+    const auto center_slot = field<std::int16_t>(record, 8);
+    if (center_slot < 0) return RONMODBASE_READ_CITY_BUILDINGS_INVALID_CHAIN;
+    unsigned required = 0;
+    std::bitset<object_slots> seen;
+    // Vanilla follows city_down through Build objects in this owner's object table.
+    for (int slot = center_slot; slot >= 0;) {
+        if (slot < first_building || slot >= end_building || seen[slot])
+            return RONMODBASE_READ_CITY_BUILDINGS_INVALID_CHAIN;
+        const auto* object = object_entry(list, slot);
+        if (!object_identity(object, owner, slot) || field<std::uintptr_t>(object, 0) != base + 0x742174 ||
+            !pointer_entry(field<const void*>(object, 0x18)) ||
+            (slot != center_slot && field<std::int16_t>(object, 0x72) != city_slot))
+            return RONMODBASE_READ_CITY_BUILDINGS_INVALID_CHAIN;
+        seen.set(slot);
+        ++required;
+        slot = field<std::int16_t>(object, 0x74);
+    }
+
+    constexpr std::uint8_t hits_entry[]{0x55,0x8b,0xec,0x83,0x7d,0x08,0x00,0x56,0x57,0x8b,0xf1};
+    const auto* vtable = reinterpret_cast<const void*>(base + 0x742174);
+    const auto hits = base + 0x22e740;
+    if (buildings && capacity >= required &&
+        (field<std::uintptr_t>(vtable, 0x11c) != hits ||
+         field<std::uintptr_t>(vtable, 0x4c) != base + 0x72350 ||
+         std::memcmp(reinterpret_cast<const void*>(hits), hits_entry, sizeof hits_entry)))
+        return RONMODBASE_READ_CITY_BUILDINGS_UNAVAILABLE;
+
+    const auto* center = object_entry(list, center_slot);
+    *city = {field<std::uint16_t>(record, 4), field<std::int8_t>(record, 0x5f),
+        {owner, center_slot, field<std::uint16_t>(center, 0x30)}};
+    *count = required;
+    if (!buildings) return RONMODBASE_READ_CITY_BUILDINGS_OK;
+    if (capacity < required) return RONMODBASE_READ_CITY_BUILDINGS_BUFFER_TOO_SMALL;
+
+    using Hits = int (__thiscall *)(const void*, int);
+    int slot = center_slot;
+    for (unsigned index = 0; index < required; ++index) {
+        const auto* object = object_entry(list, slot);
+        const auto* type = field<const void*>(object, 0x18);
+        const auto active = (field<std::uint8_t>(object, 8) & 1u);
+        buildings[index] = {{owner, slot, field<std::uint16_t>(object, 0x30)},
+            building_coordinate(object, 0x10), building_coordinate(object, 0x14),
+            field<int>(type, 4), active ? reinterpret_cast<Hits>(hits)(object, 0) : 0,
+            field<int>(object, 0x24), active};
+        slot = field<std::int16_t>(object, 0x74);
+    }
+    return RONMODBASE_READ_CITY_BUILDINGS_OK;
+}
+
+std::uint32_t SimulationDispatch::read_unit_garrison_building(const RONModBaseGarrisonObjectV1* unit,
+    RONModBaseUnitGarrisonBuildingV1* building) noexcept {
+    if (!building) return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    *building = {};
+    if (!regular_garrison_id(unit)) return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    const auto objects = *reinterpret_cast<const std::byte* const*>(frame->base + 0x80618c);
+    if (!pointer_entry(objects) || field<int>(objects, 0x1f4) != 1)
+        return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+
+    const GarrisonView view{frame->base, objects, reinterpret_cast<const std::byte*>(frame->base + 0x80aeb0), nullptr};
+    const auto resident = resident_unit(view, *unit);
+    auto* data = resident.data;
+    if (!data) return RONMODBASE_READ_GARRISON_UNIT_MISSING;
+    auto owner = unit->owner;
+    auto slot = unit->object_slot;
+    while (true) {
+        const auto previous_slot = field<std::int16_t>(data, 0x82);
+        if (previous_slot < 0)
+            return owner == unit->owner && slot == unit->object_slot
+                ? RONMODBASE_READ_GARRISON_CONTAINER_MISSING : RONMODBASE_READ_GARRISON_NOT_BUILDING;
+        const auto previous_owner = field<std::int8_t>(data, 0xb4);
+        // A reciprocal chain has one successor per node. A cycle can only close at the queried unit.
+        if (previous_owner < 0 || previous_owner >= object_owners ||
+            (previous_owner == unit->owner && previous_slot == unit->object_slot))
+            return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+        const auto* previous = garrison_object_record(view, previous_owner, previous_slot);
+        if (!object_identity(previous, previous_owner, previous_slot) ||
+            field<std::int16_t>(previous, 0x28) != slot || field<std::int8_t>(previous, 0x3e) != owner)
+            return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+        const auto uid = field<std::uint16_t>(previous, 0x30);
+        if (is_mapped_building(*frame, previous)) {
+            const auto* type = field<const void*>(previous, 0x18);
+            if (!active_object(previous, previous_owner, previous_slot) || !pointer_entry(type) || field<int>(type, 4) < 0)
+                return RONMODBASE_READ_GARRISON_CONTAINER_MISSING;
+            *building = {{previous_owner, previous_slot, uid}, field<int>(type, 4),
+                building_coordinate(previous, 0x10), building_coordinate(previous, 0x14)};
+            return RONMODBASE_READ_GARRISON_OK;
+        }
+        if (previous_slot >= field<int>(objects, 0x15c + previous_owner * sizeof(int)))
+            return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+        data = garrison_unit_record(view, previous_owner, previous_slot);
+        if (!object_identity(data, previous_owner, previous_slot) || field<std::uint16_t>(data, 0x30) != uid)
+            return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+        owner = previous_owner;
+        slot = previous_slot;
+    }
+}
+
+std::uint32_t SimulationDispatch::read_aircraft_fuel(const RONModBaseGarrisonObjectV1* aircraft,
+    RONModBaseAircraftFuelV1* fuel) noexcept {
+    return read_aircraft_sample(aircraft, fuel, nullptr);
+}
+
+std::uint32_t SimulationDispatch::read_aircraft_flight(const RONModBaseGarrisonObjectV1* aircraft,
+    RONModBaseAircraftFlightV1* flight) noexcept {
+    if (!flight) return RONMODBASE_READ_AIRCRAFT_FUEL_INVALID_ARGUMENT;
+    *flight = {};
+    return read_aircraft_sample(aircraft, &flight->fuel, &flight->speed);
+}
+
 std::uint32_t SimulationDispatch::start_based_aircraft_patrol(const RONModBaseGarrisonObjectV1* aircraft,
     const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept {
-    if (!regular_garrison_id(aircraft) || !regular_garrison_id(source) || aircraft->owner != source->owner || x < 0 || y < 0)
+    return start_based_aircraft_patrol_v2(aircraft, source, x, y, RONMODBASE_AIRCRAFT_PATROL_ANCHOR_SOURCE);
+}
+
+std::uint32_t SimulationDispatch::start_based_aircraft_patrol_v2(const RONModBaseGarrisonObjectV1* aircraft,
+    const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y, std::uint32_t anchor) noexcept {
+    if ((anchor != RONMODBASE_AIRCRAFT_PATROL_ANCHOR_SOURCE && anchor != RONMODBASE_AIRCRAFT_PATROL_ANCHOR_WORLD_POINT) ||
+        !regular_garrison_id(aircraft) || !regular_garrison_id(source) || aircraft->owner != source->owner || x < 0 || y < 0)
         return RONMODBASE_AIRCRAFT_PATROL_INVALID_ARGUMENT;
     const auto* frame = active_frame;
     if (!live_world_frame(frame)) return RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE;
     if (!on_world_map(*frame, x, y)) return RONMODBASE_AIRCRAFT_PATROL_INVALID_ARGUMENT;
 
     GarrisonUnit unit{};
-    const auto status = find_parked_aircraft(*frame, *aircraft, *source, unit);
+    const auto anchored = anchor == RONMODBASE_AIRCRAFT_PATROL_ANCHOR_SOURCE;
+    const auto status = find_parked_aircraft(*frame, *aircraft, *source, unit, anchored);
     if (status != RONMODBASE_AIRCRAFT_PATROL_ORDERED) return status;
 
-    constexpr std::uint8_t entry[]{0x55, 0x8b, 0xec, 0x83, 0xec, 0x0c, 0x53, 0x8b, 0xd9, 0x56, 0x57};
-    const auto issuer = frame->base + 0x1e4350;
-    if (std::memcmp(reinterpret_cast<const void*>(issuer), entry, sizeof entry) != 0)
-        return RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE;
-    using NativePatrol = void (__thiscall *)(void*, int, int, int, int, int, int);
+    const auto issuer = aircraft_orders::trusted_patrol(frame->base);
+    if (!issuer) return RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE;
     // The fixed-wing branch takes one point and replaces the order list. It ignores the queue argument.
-    reinterpret_cast<NativePatrol>(issuer)(const_cast<void*>(unit.data), x, y, source->object_slot, source->owner, 1, 0);
+    issuer(const_cast<void*>(unit.data), x, y, anchored ? source->object_slot : -1, source->owner, 1, 0);
     return RONMODBASE_AIRCRAFT_PATROL_ORDERED;
 }
 
@@ -865,11 +1180,9 @@ std::uint32_t SimulationDispatch::start_based_aircraft_transfer(const RONModBase
         return RONMODBASE_AIRCRAFT_TRANSFER_UNAVAILABLE;
 
     constexpr std::uint8_t carry_entry[]{0x55,0x8b,0xec,0x8b,0x55,0x08,0x57,0x8b,0xf9};
-    constexpr std::uint8_t strafe_entry[]{0x55,0x8b,0xec,0x83,0xe4,0xf8,0x51,0x53};
     const auto can_carry = target.image + 0x2483c0;
-    const auto strafe = target.image + 0x1e48c0;
-    if (std::memcmp(reinterpret_cast<const void*>(can_carry), carry_entry, sizeof carry_entry) ||
-        std::memcmp(reinterpret_cast<const void*>(strafe), strafe_entry, sizeof strafe_entry))
+    const auto strafe = aircraft_orders::trusted_strafe(target.image);
+    if (std::memcmp(reinterpret_cast<const void*>(can_carry), carry_entry, sizeof carry_entry) || !strafe)
         return RONMODBASE_AIRCRAFT_TRANSFER_UNAVAILABLE;
 
     using NativeCanCarry = int (__thiscall *)(const void*, int, int);
@@ -877,9 +1190,7 @@ std::uint32_t SimulationDispatch::start_based_aircraft_transfer(const RONModBase
         return RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_REFUSED;
 
     // MOVE_TO's fresh order has no attack target and uses the destination as its home base.
-    using NativeStrafe = void (__thiscall *)(void*, int, int, int, int, int, int, int);
-    reinterpret_cast<NativeStrafe>(strafe)(const_cast<void*>(unit.data), -1, -1,
-        destination->object_slot, destination->owner, 1, 2, 1);
+    strafe(const_cast<void*>(unit.data), -1, -1, destination->object_slot, destination->owner, 1, 2, 1);
     return RONMODBASE_AIRCRAFT_TRANSFER_ORDERED;
 }
 

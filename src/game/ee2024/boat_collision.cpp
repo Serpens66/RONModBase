@@ -43,7 +43,7 @@ std::array<HookRequest, 2> plans(std::uintptr_t base) {
         {"detect_boat_collision", 0x1fa8b0, {0x55,0x8b,0xec,0x83,0xe4,0xf8}, HookKind::inline_hook,
          reinterpret_cast<void*>(detect), &original, feature, "ronmodbase"},
         {"native_boat_type_match", static_cast<std::uint32_t>(native_type_is), {0x55,0x8b,0xec,0x8b,0xd1,0x56},
-         HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
+         HookKind::guard, nullptr, nullptr, feature, "ronmodbase", {}, true},
     }};
 }
 

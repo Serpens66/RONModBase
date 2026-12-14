@@ -62,8 +62,24 @@ public:
     static bool find_local_building_near(std::int32_t type_index, std::int32_t world_x, std::int32_t world_y,
         std::uint32_t maximum_distance, const RONModBaseLocalBuildingSelectionV1* origin,
         RONModBaseLocalSelectedBuildingV1* building) noexcept;
+    static std::uint32_t match_resident_unit_type(const RONModBaseGarrisonObjectV1* unit,
+        std::int32_t family, std::uint32_t* matched) noexcept;
+    static std::uint32_t read_simulation_players(RONModBaseSimulationPlayersV1* players) noexcept;
+    static std::uint32_t read_resident_units(std::int32_t owner, std::int32_t domain,
+        RONModBaseGarrisonOccupantV1* units, std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t read_city_buildings(std::int32_t owner, std::int32_t city_slot,
+        RONModBaseCityBuildingsHeaderV1* city, RONModBaseCityBuildingV1* buildings,
+        std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t read_unit_garrison_building(const RONModBaseGarrisonObjectV1* unit,
+        RONModBaseUnitGarrisonBuildingV1* building) noexcept;
+    static std::uint32_t read_aircraft_flight(const RONModBaseGarrisonObjectV1* aircraft,
+        RONModBaseAircraftFlightV1* flight) noexcept;
+    static std::uint32_t read_aircraft_fuel(const RONModBaseGarrisonObjectV1* aircraft,
+        RONModBaseAircraftFuelV1* fuel) noexcept;
     static std::uint32_t start_based_aircraft_patrol(const RONModBaseGarrisonObjectV1* aircraft,
         const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept;
+    static std::uint32_t start_based_aircraft_patrol_v2(const RONModBaseGarrisonObjectV1* aircraft,
+        const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y, std::uint32_t anchor) noexcept;
     static std::uint32_t start_based_aircraft_transfer(const RONModBaseGarrisonObjectV1* aircraft,
         const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* destination) noexcept;
     static std::uint32_t read_ground_garrison_squad(const RONModBaseGarrisonObjectV1* captain,

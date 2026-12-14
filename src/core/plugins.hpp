@@ -78,6 +78,26 @@ public:
         RONModBaseCommerceRateCeilingClaimV1* claim);
     std::uint32_t request_ai_spy_production_ratio(void* image, std::uint32_t combat_per_spy,
         RONModBaseAiSpyProductionRatioClaimV1* claim);
+    std::uint32_t request_caravan_capacity_multiplier(void* image, std::uint32_t multiplier,
+        RONModBaseCaravanCapacityMultiplierClaimV1* claim);
+    std::uint32_t request_city_capacity_table(void* image, const RONModBaseCityCapacityTableV1* table,
+        RONModBaseCityCapacityClaimV1* claim);
+    std::uint32_t request_ai_city_spacing(void* image, std::uint32_t factor,
+        RONModBaseAiCitySpacingClaimV1* claim);
+    std::uint32_t request_ai_economy_divisor(void* image, std::uint32_t cap,
+        RONModBaseAiEconomyDivisorClaimV1* claim);
+    std::uint32_t request_ai_unit_planning(void* image, const RONModBaseAiUnitPlanningLimitsV1* limits,
+        RONModBaseAiUnitPlanningClaimV1* claim);
+    std::uint32_t request_ai_training_limit(void* image, std::uint32_t rule, std::uint32_t value,
+        RONModBaseAiTrainingLimitClaimV1* claim);
+    std::uint32_t request_ai_aircraft_order_filter(void* image, std::int32_t aircraft_line, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_ai_gather_point_filter(void* image, std::int32_t building_type, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_autonomous_targeting(void* image, std::uint32_t rule, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_army_targeting(void* image, const RONModBaseArmyTargetingSettingsV1* settings,
+                                        RONModBaseArmyTargetingClaimV1* claim);
+    std::uint32_t request_army_flanking(void* image, const RONModBaseArmyFlankingSettingsV1* settings,
+                                        RONModBaseArmyFlankingClaimV1* claim);
+    std::uint32_t request_army_admission(void* image, std::uint32_t rule, RONModBaseArmyAdmissionClaimV1* claim);
     std::uint32_t request_territory_budget(void* image, std::uint32_t blocks, std::uint32_t* accepted);
     std::uint32_t request_river_search_budget(void* image, std::uint32_t budget, RONModBaseRiverSearchClaimV1* claim);
     std::uint32_t request_path_tree_cache(void* image, RONModBaseHookConflictV1* conflict);

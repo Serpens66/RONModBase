@@ -7,14 +7,22 @@
 
 #define RONMODBASE_SUBSCRIBE_SIMULATION_FRAME_V1_EXPORT "RoNModBaseSubscribeSimulationFrameV1"
 #define RONMODBASE_READ_TERRITORY_SNAPSHOT_V1_EXPORT "RoNModBaseReadTerritorySnapshotV1"
+#define RONMODBASE_READ_CITY_BUILDINGS_V1_EXPORT "RoNModBaseReadCityBuildingsV1"
 #define RONMODBASE_READ_SIMULATION_UNITS_V1_EXPORT "RoNModBaseReadSimulationUnitsV1"
+#define RONMODBASE_READ_SIMULATION_PLAYERS_V1_EXPORT "RoNModBaseReadSimulationPlayersV1"
+#define RONMODBASE_READ_RESIDENT_UNITS_V1_EXPORT "RoNModBaseReadResidentUnitsV1"
+#define RONMODBASE_MATCH_RESIDENT_UNIT_TYPE_V1_EXPORT "RoNModBaseMatchResidentUnitTypeV1"
 #define RONMODBASE_READ_GARRISON_V1_EXPORT "RoNModBaseReadGarrisonV1"
+#define RONMODBASE_READ_UNIT_GARRISON_BUILDING_V1_EXPORT "RoNModBaseReadUnitGarrisonBuildingV1"
 #define RONMODBASE_REQUEST_OBJECT_LIFETIMES_V1_EXPORT "RoNModBaseRequestObjectLifetimesV1"
 #define RONMODBASE_READ_SIMULATION_PLAYER_OWNER_V1_EXPORT "RoNModBaseReadSimulationPlayerOwnerV1"
 #define RONMODBASE_READ_BUILDING_GENERATION_V1_EXPORT "RoNModBaseReadBuildingGenerationV1"
 #define RONMODBASE_READ_BUILDING_GARRISON_ROOM_V1_EXPORT "RoNModBaseReadBuildingGarrisonRoomV1"
 #define RONMODBASE_CHECK_BUILDING_GARRISON_V1_EXPORT "RoNModBaseCheckBuildingGarrisonV1"
+#define RONMODBASE_READ_AIRCRAFT_FLIGHT_V1_EXPORT "RoNModBaseReadAircraftFlightV1"
+#define RONMODBASE_READ_AIRCRAFT_FUEL_V1_EXPORT "RoNModBaseReadAircraftFuelV1"
 #define RONMODBASE_START_BASED_AIRCRAFT_PATROL_V1_EXPORT "RoNModBaseStartBasedAircraftPatrolV1"
+#define RONMODBASE_START_BASED_AIRCRAFT_PATROL_V2_EXPORT "RoNModBaseStartBasedAircraftPatrolV2"
 #define RONMODBASE_START_BASED_AIRCRAFT_TRANSFER_V1_EXPORT "RoNModBaseStartBasedAircraftTransferV1"
 #define RONMODBASE_READ_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseReadGroundGarrisonSquadV1"
 #define RONMODBASE_MOVE_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseMoveGroundGarrisonSquadV1"
@@ -163,6 +171,25 @@ typedef struct RONModBaseGarrisonOccupantV1 {
     int32_t domain; /* Native domain, including 0 land, 1 sea and 2 air. */
 } RONModBaseGarrisonOccupantV1;
 
+/* During a live simulation frame, read one regular owner's active and verified
+   contained units in native slot order. Use domain -1 for all movement domains.
+   Uses RONModBaseSimulationUnitsResult and the same count/buffer convention as
+   ReadSimulationUnitsV1. The returned identities apply to the current frame. */
+typedef uint32_t (__stdcall *RONModBaseReadResidentUnitsV1Fn)(int32_t owner, int32_t domain,
+    RONModBaseGarrisonOccupantV1* units, uint32_t capacity, uint32_t* count);
+
+typedef struct RONModBaseSimulationPlayersV1 {
+    uint32_t active_mask;
+    uint32_t human_mask;             /* Active humans. Other active leaders are AI. */
+    uint32_t enemy_mask[8];          /* Either side's state is war, as in LeaderData::is_enemy. */
+    uint32_t outgoing_enemy_mask[8]; /* This owner's own diplomatic state is war. */
+} RONModBaseSimulationPlayersV1;
+
+/* During a live simulation frame, read the regular owners (bits 0 through 7).
+   Masks omit inactive owners and each owner's own slot. Uses
+   RONModBaseSimulationUnitsResult. Clears the output on failure. */
+typedef uint32_t (__stdcall *RONModBaseReadSimulationPlayersV1Fn)(RONModBaseSimulationPlayersV1* players);
+
 enum RONModBaseReadGarrisonResult {
     RONMODBASE_READ_GARRISON_OK = 0,
     RONMODBASE_READ_GARRISON_BUFFER_TOO_SMALL = 1,
@@ -171,7 +198,8 @@ enum RONModBaseReadGarrisonResult {
     RONMODBASE_READ_GARRISON_CONTAINER_MISSING = 4,
     RONMODBASE_READ_GARRISON_INVALID_CHAIN = 5,
     RONMODBASE_READ_GARRISON_NOT_BUILDING = 6,
-    RONMODBASE_READ_GARRISON_SQUAD_UNAVAILABLE = 7
+    RONMODBASE_READ_GARRISON_SQUAD_UNAVAILABLE = 7,
+    RONMODBASE_READ_GARRISON_UNIT_MISSING = 8
 };
 
 /* Only during a simulation-frame callback. Reads the direct occupants of a
@@ -202,6 +230,61 @@ typedef struct RONModBaseGarrisonObjectV1 {
     int32_t object_slot;
     uint32_t object_uid;
 } RONModBaseGarrisonObjectV1;
+
+/* During a live simulation frame, check the exact resident unit's native type
+   family (non-strict ObjectTypeData::is). Uses RONModBaseReadGarrisonResult.
+   On success matched is zero or one. Otherwise it is cleared. */
+typedef uint32_t (__stdcall *RONModBaseMatchResidentUnitTypeV1Fn)(
+    const RONModBaseGarrisonObjectV1* unit, int32_t family, uint32_t* matched);
+
+typedef struct RONModBaseUnitGarrisonBuildingV1 {
+    RONModBaseGarrisonObjectV1 identity;
+    int32_t type_index;
+    int32_t world_x;
+    int32_t world_y;
+} RONModBaseUnitGarrisonBuildingV1;
+
+typedef struct RONModBaseCityBuildingsHeaderV1 {
+    uint32_t flags; /* Native unsigned CityData flags. */
+    int32_t race;   /* Native CityData race, which can differ from the current owner. */
+    RONModBaseGarrisonObjectV1 center;
+} RONModBaseCityBuildingsHeaderV1;
+
+typedef struct RONModBaseCityBuildingV1 {
+    RONModBaseGarrisonObjectV1 identity;
+    int32_t world_x;
+    int32_t world_y;
+    int32_t type_index;
+    int32_t hits;   /* Native base for damage in the current construction state. */
+    int32_t damage;
+    uint32_t active;
+} RONModBaseCityBuildingV1;
+
+enum RONModBaseReadCityBuildingsResult {
+    RONMODBASE_READ_CITY_BUILDINGS_OK = 0,
+    RONMODBASE_READ_CITY_BUILDINGS_BUFFER_TOO_SMALL = 1,
+    RONMODBASE_READ_CITY_BUILDINGS_UNAVAILABLE = 2,
+    RONMODBASE_READ_CITY_BUILDINGS_INVALID_ARGUMENT = 3,
+    RONMODBASE_READ_CITY_BUILDINGS_CITY_MISSING = 4,
+    RONMODBASE_READ_CITY_BUILDINGS_INVALID_CHAIN = 5
+};
+
+/* During a live simulation frame, read the current city by owner and city
+   slot. Results follow the native building chain, with the center first.
+   Pass NULL buildings to query length. Header and count are required and
+   cleared on failure, except that a short buffer reports both and leaves
+   the building buffer untouched. Inactive records have zero hits. */
+typedef uint32_t (__stdcall *RONModBaseReadCityBuildingsV1Fn)(
+    int32_t owner, int32_t city_slot, RONModBaseCityBuildingsHeaderV1* city,
+    RONModBaseCityBuildingV1* buildings, uint32_t capacity, uint32_t* count);
+
+/* During a live simulation frame, follow the physical garrison list back to
+   its first mapped building. Passengers may have different owners. Does not
+   consult orders or treat a stand-alone transport as a building. Uses
+   RONModBaseReadGarrisonResult. CONTAINER_MISSING means no current physical
+   holder. Clears the output on failure. */
+typedef uint32_t (__stdcall *RONModBaseReadUnitGarrisonBuildingV1Fn)(
+    const RONModBaseGarrisonObjectV1* unit, RONModBaseUnitGarrisonBuildingV1* building);
 
 /* Request the shared, simulation-checked object lifetime tracker during
    prepare. Older saves without a lifetime block still load. Strong identities
@@ -274,6 +357,38 @@ typedef uint32_t (__stdcall *RONModBaseMoveGroundGarrisonSquadV1Fn)(
     const RONModBaseGarrisonObjectV1* captain, const RONModBaseGarrisonObjectV1* source,
     const RONModBaseGarrisonObjectV1* destination, uint32_t* moved_count);
 
+enum RONModBaseReadAircraftFuelResult {
+    RONMODBASE_READ_AIRCRAFT_FUEL_OK = 0,
+    RONMODBASE_READ_AIRCRAFT_FUEL_UNAVAILABLE = 1,
+    RONMODBASE_READ_AIRCRAFT_FUEL_INVALID_ARGUMENT = 2,
+    RONMODBASE_READ_AIRCRAFT_FUEL_AIRCRAFT_MISSING = 3,
+    RONMODBASE_READ_AIRCRAFT_FUEL_UNSUPPORTED_TYPE = 4
+};
+
+typedef struct RONModBaseAircraftFuelV1 {
+    int32_t capacity;                /* Effective native mana, including the owner's bonuses. */
+    int32_t consumed;
+    int32_t remaining;
+    int32_t air_recharge_per_frame;   /* Effective rules value for the native contained-aircraft path. */
+} RONModBaseAircraftFuelV1;
+
+/* During a live simulation frame, read fuel for an exact aircraft identity.
+   Both airborne aircraft and verified contained aircraft can be read.
+   Clears the output on failure. Does not advance or replace orders. */
+typedef uint32_t (__stdcall *RONModBaseReadAircraftFuelV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, RONModBaseAircraftFuelV1* fuel);
+
+typedef struct RONModBaseAircraftFlightV1 {
+    RONModBaseAircraftFuelV1 fuel;
+    int32_t speed; /* Native coordinate units per simulation frame, without the group cap. */
+} RONModBaseAircraftFlightV1;
+
+/* During a live simulation frame, extend the fuel read with current airspeed.
+   Uses RONModBaseReadAircraftFuelResult. Clears the output on failure.
+   The native order lookup uses a private cursor and does not advance orders. */
+typedef uint32_t (__stdcall *RONModBaseReadAircraftFlightV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, RONModBaseAircraftFlightV1* flight);
+
 enum RONModBaseAircraftPatrolResult {
     RONMODBASE_AIRCRAFT_PATROL_ORDERED = 0,
     RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE = 1,
@@ -294,6 +409,19 @@ enum RONModBaseAircraftPatrolResult {
 typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftPatrolV1Fn)(
     const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
     int32_t coord_x, int32_t coord_y);
+
+enum RONModBaseAircraftPatrolAnchor {
+    RONMODBASE_AIRCRAFT_PATROL_ANCHOR_SOURCE = 0,
+    RONMODBASE_AIRCRAFT_PATROL_ANCHOR_WORLD_POINT = 1
+};
+
+/* The source anchor is identical to V1. A world-point patrol stores no home
+   slot. The source still identifies the owned building from which the plane
+   must launch. This mode also accepts off-terrain aircraft whose physical
+   membership is verified. Native launch and fuel fallback still apply. */
+typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftPatrolV2Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    int32_t coord_x, int32_t coord_y, uint32_t anchor);
 
 enum RONModBaseAircraftTransferResult {
     RONMODBASE_AIRCRAFT_TRANSFER_ORDERED = RONMODBASE_AIRCRAFT_PATROL_ORDERED,
