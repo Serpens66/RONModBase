@@ -12,6 +12,8 @@ EXPORTS
     RoNModBaseRequestEmbarkSearchRadiusV1=_RoNModBaseRequestEmbarkSearchRadiusV1@8
     RoNModBaseRequestEmbarkRetryV1=_RoNModBaseRequestEmbarkRetryV1@8
     RoNModBaseRequestUnitExitPlacementV1=_RoNModBaseRequestUnitExitPlacementV1@8
+    RoNModBaseRequestAirGarrisonRosterV1=_RoNModBaseRequestAirGarrisonRosterV1@8
+    RoNModBaseRequestGarrisonRuleV1=_RoNModBaseRequestGarrisonRuleV1@16
     RoNModBaseRequestBoatCollisionRuleV1=_RoNModBaseRequestBoatCollisionRuleV1@12
     RoNModBaseRequestUnitSoftCollisionV1=_RoNModBaseRequestUnitSoftCollisionV1@8
     RoNModBaseSubscribeXmlPathV1=_RoNModBaseSubscribeXmlPathV1@4

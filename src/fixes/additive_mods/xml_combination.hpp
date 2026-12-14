@@ -36,7 +36,9 @@ struct XmlCombination {
     std::map<std::filesystem::path, std::string> files;
 };
 
+inline constexpr auto combination_asset_manifest = L"ronmodbase-combination-assets.xml";
 bool valid_xml_combination_path(const std::filesystem::path& relative);
+bool valid_combination_asset_path(const std::filesystem::path& relative);
 bool is_presentation_xml_path(const std::filesystem::path& relative);
 bool has_xml_combination_inputs(const std::filesystem::path& game_root,
                                 const std::filesystem::path& package_dir);

@@ -58,6 +58,10 @@ public:
     std::uint32_t request_embark_retry(void* image, std::uint32_t frames, RONModBaseEmbarkRetryClaimV1* claim);
     std::uint32_t request_unit_exit_placement(void* image, std::uint32_t radius,
         RONModBaseUnitExitPlacementClaimV1* claim);
+    std::uint32_t request_air_garrison_roster(void* image, std::uint32_t aircraft,
+        RONModBaseAirGarrisonRosterClaimV1* claim);
+    std::uint32_t request_garrison_rule(void* image, std::uint32_t building, std::uint32_t domain,
+        std::uint32_t behavior, RONModBaseGarrisonClaimV1* claim);
     std::uint32_t request_boat_collision_rule(void* image, std::uint32_t type, std::uint32_t behavior,
                                                RONModBaseBoatCollisionClaimV1* claim);
     std::uint32_t request_unit_soft_collision(void* image, std::uint32_t relationship,

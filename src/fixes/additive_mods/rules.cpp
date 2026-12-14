@@ -464,22 +464,27 @@ path save_xml_files(const path& mods_root, std::wstring_view name,
     std::filesystem::create_directory(stage / L"Data");
     const Apartment apartment;
     std::string listed;
+    std::string asset_entries;
     std::uint64_t total_size = 0;
     for (const auto& [relative, bytes] : files) {
-        require(valid_xml_combination_path(relative),
-            "Invalid XML combination output path");
+        const bool asset = !legacy && valid_combination_asset_path(relative);
+        require(asset || valid_xml_combination_path(relative), "Invalid combination output path");
         const auto generated = stage / relative;
         std::filesystem::create_directories(generated.parent_path());
         write_new_file(generated, bytes);
-        auto check_doc = read_xml(generated);
-        auto check_root = root_of(*check_doc);
-        if (legacy) {
-            require(node_name(*check_root) == L"ROOT", "Invalid root in generated rules");
-            named_child(*check_root, L"CONSTANTS", true);
+        if (!asset) {
+            auto check_doc = read_xml(generated);
+            auto check_root = root_of(*check_doc);
+            if (legacy) {
+                require(node_name(*check_root) == L"ROOT", "Invalid root in generated rules");
+                named_child(*check_root, L"CONSTANTS", true);
+            }
         }
         total_size += bytes.size();
         auto manifest_path = relative;
-        listed += "    <FILE path=\"" + xml_escape(manifest_path.make_preferred().wstring()) +
+        const auto escaped_path = xml_escape(manifest_path.make_preferred().wstring());
+        if (asset) asset_entries += "  <FILE path=\"" + escaped_path + "\"/>\r\n";
+        listed += "    <FILE path=\"" + escaped_path +
             "\" size=\"" + std::to_string(bytes.size()) + "\" directory=\"0\"/>\r\n";
     }
     const auto summary = legacy ? "RoNFixes rules combination" : "RONModBase XML combination";
@@ -490,8 +495,10 @@ path save_xml_files(const path& mods_root, std::wstring_view name,
         "  <INFO name=\"" + xml_escape(name) + "\" description=\"" + std::string(summary) + "\" version=\"1\"/>\r\n"
         "  <FILES size=\"" + size + "\" complete=\"1\">\r\n"
         "    <FILE path=\"Data\" size=\"0\" directory=\"1\"/>\r\n"
-        + listed +
+        + (asset_entries.empty() ? "" : "    <FILE path=\"art\" size=\"0\" directory=\"1\"/>\r\n") + listed +
         "  </FILES>\r\n</ROOT>\r\n";
+    if (!asset_entries.empty())
+        write_new_file(stage / combination_asset_manifest, "<ASSETS>\r\n" + asset_entries + "</ASSETS>\r\n");
     write_new_file(stage / L"info.xml", manifest);
     require(MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH),
             "Could not save combination " + rf::utf8(name) + ". Check for an existing package with that name.");

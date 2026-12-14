@@ -1,8 +1,10 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/ai_spy_production.hpp"
+#include "game/ee2024/air_garrison_roster.hpp"
 #include "game/ee2024/command_framing.hpp"
 #include "game/ee2024/boat_collision.hpp"
+#include "game/ee2024/garrison_rules.hpp"
 #include "game/ee2024/gather_edge_refresh.hpp"
 #include "game/ee2024/caravan_search_budget.hpp"
 #include "game/ee2024/caravan_search_resume.hpp"
@@ -3284,6 +3286,167 @@ void verify_boat_collision_rules(rf::HookManager& manager, std::uint8_t* image) 
             "Boat collision hooks did not restore native execution");
 }
 
+std::array<int, 7> observed_airbase_order{};
+void* observed_airbase_unit{};
+int observed_airbase_order_count{};
+
+void __fastcall inspect_airbase_strafe(void* unit, void*, int a, int b, int c, int d, int e, int f, int g) {
+    observed_airbase_unit = unit;
+    observed_airbase_order = {a,b,c,d,e,f,g};
+    ++observed_airbase_order_count;
+}
+
+void verify_airbase_garrison(rf::HookManager& manager, std::uint8_t* executable) {
+    using namespace rf::garrison_rules;
+    const auto base = reinterpret_cast<std::uintptr_t>(executable);
+    const auto plans = std::array{eligibility_plan(), ejection_plan(base)};
+    const rf::HookRequest guard{"earlier exit owner", plans[1].rva, plans[1].expected, rf::HookKind::guard};
+    manager.install("earlier exit owner", std::span(&guard, 1));
+    bool refused{};
+    try { manager.install_additional("airbase garrison", plans); }
+    catch (const std::exception&) { refused = true; }
+    require(refused && manager.count() == 1 && !original, "A reserved ejection call must refuse the initial garrison group");
+    require(manager.remove("earlier exit owner"), "The prior owner must be removable from the fixture");
+
+    const rf::HookRequest strafe{"inspect original airbase strafe call", strafe_order, {0x55,0x8b,0xec,0x83,0xe4,0xf8},
+        rf::HookKind::inline_hook, reinterpret_cast<void*>(inspect_airbase_strafe)};
+    manager.install("airbase strafe fixture", std::span(&strafe, 1));
+    manager.install_additional("airbase garrison", plans);
+    require(manager.count() == 3 && manager.recheck() == 0, "Garrison eligibility and ejection must be installed intact");
+    image = base;
+
+    std::array<std::byte, 0x300> type{};
+    std::array<std::byte, 0x34> unit{};
+    write(unit.data(), 0x18, type.data());
+    write(type.data(), 0x40, 439);
+    using Eligibility = int(__thiscall*)(void*, int);
+    const auto eligible = reinterpret_cast<Eligibility>(executable + plans[0].rva);
+    const std::array<Rule, 2> accepted{{
+        {airbase, RONMODBASE_GARRISON_LAND, RONMODBASE_GARRISON_ALLOW, "new_worlds"},
+        {442, RONMODBASE_GARRISON_SEA, RONMODBASE_GARRISON_ALLOW, "another_mod"}
+    }};
+    require(eligible(type.data(), airbase) == 0 && eligible(type.data(), 439) == 1,
+            "The original eligibility flags and type match must run with no rule");
+    rules = accepted;
+    require(eligible(type.data(), airbase) == 1 && eligible(type.data(), 439) == 1 &&
+            eligible(type.data(), 442) == 0 && eligible(type.data(), -1) == 0,
+            "An Airbase land rule must leave the other native queries intact");
+
+    std::uintptr_t displacement{};
+    std::memcpy(&displacement, executable + plans[1].rva + 1, sizeof(displacement));
+    using Exit = void(__fastcall*)(void*, void*, int, int, int, int, int, int, int);
+    const auto exit = reinterpret_cast<Exit>(base + plans[1].rva + 5 + displacement);
+    require(executable[plans[1].rva] == 0xe8 && exit == airbase_exit, "Native ejection call did not target the adapter");
+    observed_airbase_order_count = 0;
+    exit(unit.data(), nullptr, -1, -2, 19, 3, 1, 2, 0);
+    write(type.data(), 0x218, 1);
+    write(type.data(), 0x2b4, 0x10u);
+    require(eligible(type.data(), airbase) == 0 && eligible(type.data(), 442) == 1,
+            "A distinct sea rule must compose with the Airbase land rule");
+    exit(unit.data(), nullptr, -1, -2, 19, 3, 1, 2, 0);
+    require(observed_airbase_order_count == 0, "Non-air occupants must not receive the ejection strafe order");
+    write(type.data(), 0x218, 2);
+    exit(unit.data(), nullptr, -1, -2, 19, 3, 1, 2, 0);
+    require(observed_airbase_order_count == 1 && observed_airbase_unit == unit.data() &&
+            observed_airbase_order == std::array<int, 7>{-1,-2,19,3,1,2,0},
+            "Air occupants must receive the original order and all seven arguments");
+
+    rules = {};
+    image = 0;
+    write(type.data(), 0x218, 0);
+    write(type.data(), 0x2b4, 0);
+    require(manager.remove("airbase garrison") && !original && eligible(type.data(), airbase) == 0 &&
+            std::equal(plans[1].expected.begin(), plans[1].expected.end(), executable + plans[1].rva) &&
+            manager.remove("airbase strafe fixture") && manager.count() == 0, "Airbase rules must restore the original calls");
+}
+
+int roster_native_clicks{};
+void __fastcall inspect_roster_click(void*, void*, void*) { ++roster_native_clicks; }
+
+void verify_air_garrison_roster(rf::HookManager& manager, std::uint8_t* executable) {
+    using namespace rf::air_garrison_roster;
+    const auto base = reinterpret_cast<std::uintptr_t>(executable);
+    relocate_fixture_operand(executable, 0x3fb085, 0xe863e0);
+    const auto filter = filter_plans();
+    const auto fallback = fallback_plans(base);
+    manager.install("air roster filter", filter);
+    manager.install_additional("air roster fallback", fallback);
+    require(manager.count() == 5 && manager.recheck() == 0, "Air roster native group did not install intact");
+    image = base;
+    fallback_type = 388;
+
+    std::array<std::byte, 0x78> stack{};
+    std::array<std::byte, 0x4b8> panel{};
+    std::array<std::byte, 0x300> type{};
+    std::array<std::byte, 0x100> unit{};
+    write(unit.data(), 0x18, type.data());
+    auto* entry = unit.data();
+    const auto panel_address = reinterpret_cast<std::uintptr_t>(panel.data());
+    write(stack.data(), 8, panel_address);
+    write(stack.data(), 0x1c, 0x38u);
+
+    const auto scan = [&] {
+        safetyhook::Context context{};
+        context.edi = reinterpret_cast<std::uintptr_t>(&entry);
+        context.eip = 7;
+        context.esp = reinterpret_cast<std::uintptr_t>(stack.data());
+        before_classification(context);
+        return context;
+    };
+    const auto finish = [&] {
+        safetyhook::Context context{};
+        context.esp = reinterpret_cast<std::uintptr_t>(stack.data());
+        context.edi = panel_address;
+        context.esi = 1;
+        after_classification(context);
+        return context.esi;
+    };
+
+    const auto ground = scan();
+    require(ground.eip == base + next_occupant && ground.esi == 0x38 && ground.edi == panel_address &&
+            finish() == 0, "Ground occupants must skip native fuel reads and leave an empty roster");
+    write(type.data(), 0x218, 2);
+    write(type.data(), 4, 310);
+    require(scan().eip == 7, "An ordinary aircraft must run the original classification");
+    write(type.data(), 4, 388);
+
+    {
+        Counts counts;
+        require(scan().eip == base + next_occupant && counts.fuel[0] == 1, "The fallback type must use its own full-fuel count");
+        write(unit.data(), 0x96, std::int16_t{-1});
+        require(scan().eip == base + next_occupant && counts.fuel[1] == 1, "The fallback type must track the other fuel column");
+        {
+            Counts nested;
+            require(nested.fuel[0] == 0 && nested.fuel[1] == 0 && finish() == 0,
+                    "Nested refresh must start with an empty fallback count");
+        }
+        write(stack.data(), 0x60, 2);
+        require(finish() == 1 && read<int>(reinterpret_cast<std::uintptr_t>(stack.data()) + 0x60) == 2 &&
+                read<int>(panel_address + 0x49c) == 0, "Helicopters must keep the third row and hidden counts must not mark status");
+        write(stack.data(), 0x60, 0);
+        require(finish() == 1 && read<int>(reinterpret_cast<std::uintptr_t>(stack.data()) + 0x4c) == 388 &&
+                read<int>(reinterpret_cast<std::uintptr_t>(stack.data()) + 0x60) == 1 &&
+                read<int>(reinterpret_cast<std::uintptr_t>(stack.data()) + 0x64) == 1 &&
+                read<int>(panel_address + 0x498) == 1 && read<int>(panel_address + 0x49c) == 1,
+                "The empty third row must display both fallback fuel counts");
+    }
+
+    require(manager.remove("air roster fallback") && manager.remove("air roster filter") &&
+            manager.count() == 0 && !original_click && !original_refresh, "Roster groups did not roll back");
+    original_click = reinterpret_cast<void*>(inspect_roster_click);
+    std::array<std::byte, 0x374> button{};
+    write(button.data(), 0x370, 388);
+    roster_native_clicks = 0;
+    click(panel.data(), nullptr, button.data());
+    require(roster_native_clicks == 0, "Clicking the display-only fallback must not execute a native command");
+    write(button.data(), 0x370, 310);
+    click(panel.data(), nullptr, button.data());
+    require(roster_native_clicks == 1, "An ordinary aircraft button must keep its native click");
+    original_click = nullptr;
+    fallback_type = 0;
+    image = 0;
+}
+
 RONModBaseUnitTrainingV1 native_training_event{};
 void __stdcall observe_native_training(const RONModBaseUnitTrainingV1* event, char*, std::uint32_t) {
     native_training_event = *event;
@@ -3719,6 +3882,8 @@ int wmain(int argc, wchar_t** argv) {
         verify_caravan_search_resumes(manager, image.get());
         verify_gather_edge_refresh(manager, image.get());
         verify_boat_collision_rules(manager, image.get());
+        verify_airbase_garrison(manager, image.get());
+        verify_air_garrison_roster(manager, image.get());
         verify_native_training(manager, image.get());
         verify_unit_exit_placement(manager, image.get());
         verify_unit_snapshot(image.get());

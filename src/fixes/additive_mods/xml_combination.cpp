@@ -9,6 +9,7 @@
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <set>
 
 namespace rf::additive_mods {
 namespace {
@@ -71,7 +72,7 @@ std::optional<SourceName> source_name(std::wstring_view name) {
     return SourceName{std::wstring(name), std::wstring(stem) + L".patch.xml", false};
 }
 
-bool valid_output_path(const path& relative) {
+bool clean_relative_path(const path& relative) {
     if (relative.has_root_path()) return false;
     for (const auto& part : relative) {
         const auto text = part.wstring();
@@ -79,11 +80,17 @@ bool valid_output_path(const path& relative) {
             text.find_first_of(L"<>:\"/\\|?*") != std::wstring::npos ||
             std::ranges::any_of(text, [](wchar_t ch) { return ch < L' '; })) return false;
     }
+    return !relative.empty();
+}
+
+bool valid_output_path(const path& relative) {
+    if (!clean_relative_path(relative)) return false;
     const auto name = lower_ascii(relative.filename().wstring());
     const auto parent = lower_ascii(relative.parent_path().generic_wstring());
     const auto variant = source_name(name);
     if (!variant) return false;
-    if (parent.empty()) return variant->target != L"info.xml" && variant->target != L"ronfixes-info.xml";
+    if (parent.empty()) return variant->target != L"info.xml" && variant->target != L"ronfixes-info.xml" &&
+        variant->target != combination_asset_manifest;
     return std::ranges::any_of(categories, [&](const auto& category) {
         if (category.path.empty()) return false;
         const auto key = lower_ascii(std::wstring(category.path));
@@ -112,7 +119,7 @@ std::vector<std::pair<path, path>> source_files(const path& package) {
 
 std::string read_bytes(const path& file) {
     constexpr auto max_size = 32u * 1024u * 1024u;
-    require(std::filesystem::file_size(file) <= max_size, "XML file exceeds 32 MiB: " + location(file));
+    require(std::filesystem::file_size(file) <= max_size, "Combination input exceeds 32 MiB: " + location(file));
     std::ifstream input(file, std::ios::binary);
     require(input.good(), "Cannot read " + location(file));
     std::string bytes{std::istreambuf_iterator<char>(input), {}};
@@ -129,6 +136,32 @@ struct SourceFile {
     path fragment;
 };
 using Sources = std::map<std::size_t, SourceFile>;
+
+std::vector<std::pair<path, path>> declared_assets(const path& package) {
+    const auto manifest = package / combination_asset_manifest;
+    if (!plain_directory(package) || !regular_file(manifest)) return {};
+    const auto doc = read_xml(manifest);
+    const auto root = root_of(*doc);
+    require(node_name(*root) == L"ASSETS", "Invalid combination asset manifest: " + location(manifest));
+    std::set<path> seen;
+    std::vector<std::pair<path, path>> result;
+    for (const auto& entry : elements(*root)) {
+        require(node_name(*entry) == L"FILE", "Expected FILE in " + location(manifest));
+        const path source_path(attribute(*entry, L"path"));
+        require(valid_combination_asset_path(source_path), "Invalid combination asset path: " + location(source_path));
+        const path relative(lower_ascii(source_path.generic_wstring()));
+        require(seen.insert(relative).second, "Duplicate combination asset: " + location(relative));
+        auto parent = package;
+        for (const auto& part : source_path.parent_path()) {
+            parent /= part;
+            require(plain_directory(parent), "Invalid combination asset directory: " + location(parent));
+        }
+        const auto source = package / source_path;
+        require(regular_file(source), "Missing or invalid combination asset: " + location(source));
+        result.emplace_back(relative, source);
+    }
+    return result;
+}
 
 XmlAlternative alternative(std::optional<std::wstring> value) {
     if (!value) return {L"absent", {}, {}, false};
@@ -350,7 +383,7 @@ std::string merge_rule_patches(const path& relative, const path& stock, const So
 void merge_file(const path& relative, const path& stock, const Sources& sources,
                 const XmlCombinationChoices& choices, XmlCombination& result) {
     const auto name = relative.filename().wstring();
-    const auto variant = source_name(name).value();
+    const auto variant = source_name(name);
     const bool has_stock = regular_file(stock);
     XmlConflict conflict{relative.generic_wstring() + L":file", relative, name,
         {{L"base:file", {}, {}, has_stock}}, 0, 0, true, has_stock};
@@ -364,8 +397,8 @@ void merge_file(const path& relative, const path& stock, const Sources& sources,
             continue;
         }
         auto bytes = read_bytes(source.full);
-        // Keep full replacements byte-for-byte, including entries intentionally omitted from the original.
-        read_xml(source.full);
+        // Keep full replacements byte-for-byte. Declared art files are binary.
+        if (variant) read_xml(source.full);
         auto key = L"file:" + digest(bytes);
         candidates.try_emplace(key, std::move(bytes));
         offer(conflict, {std::move(key), {}, {}, true}, index);
@@ -396,13 +429,21 @@ void merge_file(const path& relative, const path& stock, const Sources& sources,
         patch = merge_generic_patches(relative, stock, sources, choices, result);
         if (key == patch_key && !patch.empty()) validate_combined_generic_xml_patch(stock, patch);
     }
-    if (key == patch_key && !patch.empty()) result.files.emplace(relative.parent_path() / variant.patch, std::move(patch));
+    if (key == patch_key && !patch.empty()) result.files.emplace(relative.parent_path() / variant->patch, std::move(patch));
 }
 
 } // namespace
 
 bool valid_xml_combination_path(const path& relative) {
     return valid_output_path(relative);
+}
+
+bool valid_combination_asset_path(const path& relative) {
+    if (!clean_relative_path(relative)) return false;
+    const auto parent = lower_ascii(relative.parent_path().generic_wstring());
+    const auto extension = lower_ascii(relative.extension().wstring());
+    return (parent == L"art" || parent.starts_with(L"art/")) &&
+        (extension == L".bh3" || extension == L".tga");
 }
 
 bool is_presentation_xml_path(const path& relative) {
@@ -416,7 +457,8 @@ bool is_presentation_xml_path(const path& relative) {
 }
 
 bool has_xml_combination_inputs(const path&, const path& package_dir) {
-    return !source_files(package_dir).empty();
+    return !source_files(package_dir).empty() ||
+        (plain_directory(package_dir) && regular_file(package_dir / combination_asset_manifest));
 }
 
 XmlCombination merge_xml_combination(const path& game_root, std::span<const path> package_dirs,
@@ -431,6 +473,8 @@ XmlCombination merge_xml_combination(const path& game_root, std::span<const path
             require(slot.empty(), "Duplicate case-insensitive XML combination path " + location(file));
             slot = file;
         }
+        for (const auto& [relative, file] : declared_assets(package_dirs[index]))
+            files[relative][index].full = file;
     }
     XmlCombination result;
     for (const auto& [relative, sources] : files)

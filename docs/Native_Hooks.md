@@ -72,6 +72,14 @@ Use `RoNModBaseRequestEmbarkRetryV1` from the same header to request a cooldown 
 
 [Subscribe during preparation](../include/RoNFixes/buildings.h) to receive the outcome of each native building training call. The event includes the source building's identity and position, the requested unit type, the original return value and the unit slot when known. A unit that remains garrisoned can still be a successful result. A discard is identified from the original death branch after an exit attempt. The entry and discard sites form one optional reservation. Observers share that reservation and run in plugin priority order after the original trainer returns. Local messages follow the first valid text for the owning console. An earlier native reservation reports its owner.
 
+## Airbase aircraft roster
+
+[Request the local aircraft roster](../include/RoNFixes/shared_fixes.h) during preparation. The shared filter keeps only aircraft. A nonzero aircraft type can use the third row as a display-only replacement while no helicopters occupy it. The first accepted nonzero type owns that row. The service reports the owning plugin on a disagreement, and the aircraft-only filter can still be requested separately. The chosen type must have a stable icon identity across upgrades. This service leaves simulation and multiplayer agreement unchanged.
+
+## Building garrison types
+
+[Request a garrison rule](../include/RoNFixes/shared_fixes.h) during preparation for an exact building type and movement domain. Equal requests share one reservation. A different behavior returns the accepted owner, and an overlapping native reservation reports its owner. An allowance for ground or sea units at an Airbase also reserves its aircraft-only exit order. The original owner, capacity and command checks still apply. The effective rule enters the multiplayer agreement.
+
 ## Unit exit placement
 
 [Request a fallback radius](../include/RoNFixes/shared_fixes.h) during plugin preparation. The host claims the last native placement search along each of three unit exit paths together. The original search runs first. On failure, a positive radius requests a deterministic search of the active terrain grid. The search prefers clear land, retains separate sea and air rules and leaves the native failure and output coordinates if no candidate qualifies. Zero reserves the original calls without overwriting them. Equal radii share the reservation. A different radius or another native reservation reports the earlier owner. The effective radius enters multiplayer agreement.

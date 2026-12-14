@@ -104,10 +104,10 @@ void combine_xml(std::span<wchar_t*> arguments) {
     std::vector<fs::path> packages;
     for (const auto* argument : arguments.subspan(3)) packages.push_back(rf::host_path(argument));
     const auto combined = additive::merge_xml_combination(rf::host_path(arguments[0]), packages);
-    if (combined.files.empty()) throw std::runtime_error("No XML changes relative to the selected game directory");
+    if (combined.files.empty()) throw std::runtime_error("No package changes relative to the selected game directory");
     const auto output = additive::save_xml_combination(rf::host_path(arguments[1]), arguments[2], combined);
     std::cout << rf::utf8(output.wstring()) << '\n'
-              << combined.files.size() << " XML files written, " << combined.conflicts.size()
+              << combined.files.size() << " package files written, " << combined.conflicts.size()
               << " conflicts resolved in load order.\n";
 }
 

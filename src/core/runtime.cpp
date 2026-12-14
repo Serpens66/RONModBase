@@ -176,6 +176,24 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestUnitExitPlacementV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestAirGarrisonRosterV1(
+    std::uint32_t aircraft, RONModBaseAirGarrisonRosterClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_air_garrison_roster(pending_fixes->image, aircraft, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestGarrisonRuleV1(std::uint32_t building, std::uint32_t domain,
+    std::uint32_t behavior, RONModBaseGarrisonClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_garrison_rule(pending_fixes->image, building, domain, behavior, claim); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRequestBoatCollisionRuleV1(std::uint32_t type, std::uint32_t behavior,
     RONModBaseBoatCollisionClaimV1* claim) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;

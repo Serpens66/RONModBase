@@ -420,6 +420,34 @@ int wmain(int argc, wchar_t** argv) try {
 
     verify_xml_path_resolution();
     verify_xml_path_claims(fixture.root);
+
+    const auto assets = fixture.root / L"assets";
+    const auto stock = assets / L"game";
+    const auto first = assets / L"first";
+    const auto second = assets / L"second";
+    const auto art = fs::path(L"art/transport.bh3");
+    const auto descriptor = "<ASSETS><FILE path=\"art/transport.bh3\"/></ASSETS>";
+    const std::string first_bytes{"mode\0l", 6};
+    write(first / combination_asset_manifest, descriptor);
+    write(second / combination_asset_manifest, descriptor);
+    write(first / art, first_bytes);
+    write(second / art, "replacement");
+    write(first / L"art/undeclared.tga", "keep this only in the source package");
+    check(has_xml_combination_inputs(stock, first), "Declared assets are not selectable");
+    const auto merged = merge_xml_combination(stock, std::array{first, second});
+    check(merged.files.size() == 1 && merged.files.at(art) == "replacement" && merged.conflicts.size() == 1,
+          "Asset choices did not follow load order or included undeclared files");
+    const auto& row = merged.conflicts.front();
+    const auto selected = merge_xml_combination(stock, std::array{first, second},
+        {{row.key, row.alternatives.at(1).key}});
+    const auto saved = save_xml_combination(assets / L"mods", L"transport", selected);
+    check(read(saved / art) == first_bytes && read(saved / L"info.xml").contains("art\\transport.bh3"),
+          "Saved asset or native package manifest differs");
+    const auto combined_again = merge_xml_combination(stock, std::array{saved});
+    check(combined_again.files == selected.files, "Saved asset declaration could not be combined again");
+    check(!valid_combination_asset_path(L"art/../outside.tga") &&
+          !valid_combination_asset_path(L"Data/rules.tga") &&
+          !valid_combination_asset_path(L"art/tool.exe"), "Non-asset path accepted");
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

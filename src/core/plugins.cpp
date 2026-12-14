@@ -15,6 +15,8 @@
 #include "game/ee2024/embark_search.hpp"
 #include "game/ee2024/unit_soft_collision.hpp"
 #include "game/ee2024/boat_collision.hpp"
+#include "game/ee2024/garrison_rules.hpp"
+#include "game/ee2024/air_garrison_roster.hpp"
 #include "game/ee2024/unit_exit_placement.hpp"
 #include "game/ee2024/placement_checks.hpp"
 #include "game/ee2024/territory_border.hpp"
@@ -177,6 +179,7 @@ struct NativePlugins::State {
         std::uint32_t embark_retry{};
         std::uint32_t unit_soft_collision{};
         std::vector<std::uint32_t> boat_collision_types;
+        std::vector<std::uint32_t> garrison_keys;
         bool unit_exit_placement{};
         std::uint32_t river_search_budget{};
         bool path_tree_cache{};
@@ -278,6 +281,12 @@ struct NativePlugins::State {
     std::uint32_t unit_soft_collision{};
     std::string_view unit_soft_collision_owner;
     std::vector<boat_collision::Rule> boat_collision_rules;
+    std::vector<garrison_rules::Rule> garrison_rules;
+    std::uintptr_t garrison_image{};
+    bool garrison_ejection_queued{};
+    std::uintptr_t air_garrison_image{};
+    std::uint32_t air_garrison_aircraft{};
+    std::string_view air_garrison_owner;
     std::string_view unit_exit_placement_owner;
     unit_exit_placement::Placement unit_exit_placement;
     RiverSearch river_search;
@@ -601,6 +610,11 @@ struct NativePlugins::State {
                     plugin.configuration.append(std::format("engine:boat_collision_rule=v1/{}/{}/{}\n",
                                                              index, rule.type, rule.behavior));
             }
+            for (const auto& rule : garrison_rules) {
+                if (std::ranges::contains(plugin.garrison_keys, rf::garrison_rules::key(rule.building, rule.domain)))
+                    plugin.configuration.append(std::format("engine:garrison_rule=v1/{}/{}/{}\n",
+                                                             rule.building, rule.domain, rule.behavior));
+            }
             if (plugin.unit_exit_placement)
                 plugin.configuration.append("engine:unit_exit_placement_v1=" +
                     std::to_string(unit_exit_placement.radius) + "\n");
@@ -921,6 +935,101 @@ std::uint32_t NativePlugins::request_unit_exit_placement(void* image, std::uint3
         return RONMODBASE_HOOK_GROUP_CONFLICT;
     }
     (*current)->unit_exit_placement = true;
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_air_garrison_roster(void* image, std::uint32_t aircraft,
+    RONModBaseAirGarrisonRosterClaimV1* claim) {
+    if (aircraft > UINT16_MAX) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& effective = state_->air_garrison_aircraft;
+    auto& owner = state_->air_garrison_owner;
+    const auto report = [&] {
+        if (!claim) return;
+        claim->fallback_aircraft = effective;
+        owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    };
+    if (aircraft && effective && aircraft != effective) {
+        report();
+        try { runtime_event(std::format("{} requested air garrison type {}; {} owns type {}",
+                                        (*current)->id, aircraft, owner, effective)); }
+        catch (...) {}
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    std::vector<HookRequest> plans;
+    const auto append = [&](auto sites) {
+        plans.insert(plans.end(), std::make_move_iterator(sites.begin()), std::make_move_iterator(sites.end()));
+    };
+    if (!state_->air_garrison_image) append(air_garrison_roster::filter_plans());
+    if (aircraft && !effective) append(air_garrison_roster::fallback_plans(base));
+    if (!plans.empty()) {
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->air_garrison_image = base;
+        if (aircraft) {
+            effective = aircraft;
+            owner = (*current)->id;
+        }
+    }
+    report();
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+std::uint32_t NativePlugins::request_garrison_rule(void* image, std::uint32_t building, std::uint32_t domain,
+    std::uint32_t behavior, RONModBaseGarrisonClaimV1* claim) {
+    if (building > UINT16_MAX || domain > RONMODBASE_GARRISON_AIR ||
+        (behavior != RONMODBASE_GARRISON_NATIVE && behavior != RONMODBASE_GARRISON_ALLOW))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+
+    auto& plugin = **current;
+    auto& rules = state_->garrison_rules;
+    const auto key = garrison_rules::key(building, domain);
+    const auto existing = std::ranges::find_if(rules, [&](const auto& rule) {
+        return rule.building == building && rule.domain == domain;
+    });
+    const auto report = [&](const garrison_rules::Rule& rule) {
+        if (!claim) return;
+        claim->building_type = rule.building;
+        claim->domain = rule.domain;
+        claim->behavior = rule.behavior;
+        rule.owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    };
+    if (existing != rules.end()) {
+        report(*existing);
+        if (existing->behavior != behavior) {
+            try { runtime_event(std::format("{} requested garrison rule {} for {}/{}; {} owns behavior {}",
+                plugin.id, behavior, building, domain, existing->owner, existing->behavior)); }
+            catch (...) {}
+            return RONMODBASE_HOOK_GROUP_CONFLICT;
+        }
+    } else {
+        const garrison_rules::Rule requested{building, domain, behavior, plugin.id};
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        const auto needs_ejection = !state_->garrison_ejection_queued && garrison_rules::needs_airbase_ejection(requested);
+        plugin.garrison_keys.reserve(plugin.garrison_keys.size() + 1);
+        rules.reserve(rules.size() + 1);
+        std::vector<HookRequest> plans;
+        if (rules.empty()) plans.push_back(garrison_rules::eligibility_plan());
+        if (needs_ejection) plans.push_back(garrison_rules::ejection_plan(base));
+        if (!plans.empty()) {
+            const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+            if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        }
+        state_->garrison_image = base;
+        state_->garrison_ejection_queued |= needs_ejection;
+        rules.push_back(requested);
+        std::ranges::sort(rules, {}, [](const auto& rule) { return garrison_rules::key(rule.building, rule.domain); });
+        report(requested);
+    }
+    if (!std::ranges::contains(plugin.garrison_keys, key)) plugin.garrison_keys.push_back(key);
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
@@ -2540,6 +2649,10 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
 void NativePlugins::start(Log& log) {
     state_->xml_paths.attach();
     boat_collision::attach(state_->boat_collision_rules);
+    garrison_rules::rules = state_->garrison_rules;
+    air_garrison_roster::image = state_->air_garrison_image;
+    air_garrison_roster::fallback_type = state_->air_garrison_aircraft;
+    garrison_rules::image = state_->garrison_image;
     unit_exit_placement::placement = state_->unit_exit_placement;
     if (state_->placement_sources) state_->placement_checks.attach();
     if (state_->city_capture_queued) state_->city_capture.attach();

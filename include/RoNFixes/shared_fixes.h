@@ -7,6 +7,8 @@
 #define RONMODBASE_REQUEST_EMBARK_SEARCH_RADIUS_V1_EXPORT "RoNModBaseRequestEmbarkSearchRadiusV1"
 #define RONMODBASE_REQUEST_EMBARK_RETRY_V1_EXPORT "RoNModBaseRequestEmbarkRetryV1"
 #define RONMODBASE_REQUEST_BOAT_COLLISION_RULE_V1_EXPORT "RoNModBaseRequestBoatCollisionRuleV1"
+#define RONMODBASE_REQUEST_AIR_GARRISON_ROSTER_V1_EXPORT "RoNModBaseRequestAirGarrisonRosterV1"
+#define RONMODBASE_REQUEST_GARRISON_RULE_V1_EXPORT "RoNModBaseRequestGarrisonRuleV1"
 #define RONMODBASE_REQUEST_UNIT_EXIT_PLACEMENT_V1_EXPORT "RoNModBaseRequestUnitExitPlacementV1"
 #define RONMODBASE_REQUEST_UNIT_SOFT_COLLISION_V1_EXPORT "RoNModBaseRequestUnitSoftCollisionV1"
 #define RONMODBASE_REQUEST_COMMERCE_RATE_CEILING_V1_EXPORT "RoNModBaseRequestCommerceRateCeilingV1"
@@ -148,5 +150,49 @@ typedef struct RONModBaseUnitExitPlacementClaimV1 {
    native reservation reports hook_conflict. Multiplayer-required. */
 typedef uint32_t (__stdcall *RONModBaseRequestUnitExitPlacementV1Fn)(
     uint32_t radius_path_cells, RONModBaseUnitExitPlacementClaimV1* claim);
+
+enum RONModBaseGarrisonDomain {
+    RONMODBASE_GARRISON_LAND = 0,
+    RONMODBASE_GARRISON_SEA = 1,
+    RONMODBASE_GARRISON_AIR = 2,
+};
+
+enum RONModBaseGarrisonBehavior {
+    RONMODBASE_GARRISON_NATIVE = 1,
+    RONMODBASE_GARRISON_ALLOW = 2,
+};
+
+typedef struct RONModBaseGarrisonClaimV1 {
+    uint32_t building_type;
+    uint32_t domain;
+    uint32_t behavior;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseGarrisonClaimV1;
+
+/* During prepare, register native or enabled type eligibility for an exact
+   building TypeIndex and native movement domain. The first request at each
+   key wins. Equal rules share the reservation. A different rule reports the
+   accepted owner and a native overlap reports hook_conflict. Native capacity,
+   ownership and other order checks still apply. Enabling a land or sea rule
+   for Airbase also reserves its post-ejection aircraft-only order fix in the
+   same request. Successful requests enter multiplayer agreement. */
+typedef uint32_t (__stdcall *RONModBaseRequestGarrisonRuleV1Fn)(
+    uint32_t building_type, uint32_t domain, uint32_t behavior, RONModBaseGarrisonClaimV1* claim);
+
+typedef struct RONModBaseAirGarrisonRosterClaimV1 {
+    uint32_t fallback_aircraft;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseAirGarrisonRosterClaimV1;
+
+/* During prepare, request an aircraft-only Airbase roster. A nonzero exact
+   aircraft TypeIndex selects a display-only replacement for the empty third
+   column. Use a display type without a native upgrade that changes its icon
+   identity. Normal helicopters take precedence. Zero just requests the
+   shared filter. The first nonzero type wins; a different type reports its
+   owner and a native overlap reports hook_conflict. This service is local. */
+typedef uint32_t (__stdcall *RONModBaseRequestAirGarrisonRosterV1Fn)(
+    uint32_t fallback_aircraft, RONModBaseAirGarrisonRosterClaimV1* claim);
 
 #endif

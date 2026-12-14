@@ -10,6 +10,8 @@ An ordinary XML file is a complete replacement. If two packages supply distinct 
 
 Each conflict row shows the file, setting, base value, values contributed by the visible mods, and the result. Browse the mod columns in groups and filter by file, search term or automatic suggestion. Use the details for the selected row to see every distinct value and its contributing mods, including mods on other pages. Choose the base value or any contribution. The last contributing mod supplies the automatic suggestion. Saving applies the results across all pages and filters. The combination covers XML admitted by the game’s mod directories, including supported language suffixes. See the [German section](#deutsch) for patch examples.
 
+For accompanying models and textures, add a root-level `ronmodbase-combination-assets.xml` with entries such as `<ASSETS><FILE path="art/example.bh3"/><FILE path="art/example.tga"/></ASSETS>`. The combiner carries the declared `.bh3` and `.tga` files under `art` into the saved mod and records them for subsequent combinations. Different bytes at the same path use the ordinary file conflict row. Each input can be up to 32 MiB.
+
 ## Author a Workshop package
 
 See the [manifest and validator](Mod_Packages.md) for mode, identity and dependency conventions.
@@ -67,6 +69,8 @@ The module uses the shared EE-2024 executable identity and hook transaction. The
 `additive_mods=true` unter `[fixes]` in der RONModBase-INI setzen und EE Juni 2024 (Steam-Build `14787288`) über den Launcher starten. Im Workshop-Modmanager mit **Kombination erstellen** aktivierte Mods auswählen und sortieren. Vollständige XML-Dateien und explizite `*.patch.xml`-Fragmente können gemeinsam verwendet werden. Danach **Assets neu laden** und die Kombination in der Solo-Schnellschlacht unter **Spiele-Mods** auswählen. Einzelne Teilmods lassen sich dort ebenfalls direkt auswählen.
 
 Eine normale XML-Datei ersetzt die entsprechende Spieldatei vollständig. Verschiedene vollständige Dateien für denselben Pfad und dasselbe Sprachsuffix erscheinen als Dateikonflikt. Explizite `*.patch.xml`-Fragmente werden additiv kombiniert. Treffen verschiedene Beiträge denselben Eintrag oder überlappen sich Änderungen, erscheint eine Konfliktzeile. Eine vollständige Datei konkurriert mit dem Ergebnis der Patches für diese Datei.
+
+Für zugehörige Modelle und Texturen kann das Paket im Stammordner `ronmodbase-combination-assets.xml` mit beispielsweise `<ASSETS><FILE path="art/beispiel.bh3"/><FILE path="art/beispiel.tga"/></ASSETS>` enthalten. Der Kombinierer übernimmt diese `.bh3`- und `.tga`-Dateien aus `art` und merkt sie für spätere Kombinationen vor. Unterschiedliche Inhalte am gleichen Pfad erscheinen als Dateikonflikt. Jede Eingabedatei darf bis zu 32 MiB groß sein.
 
 Die Konflikttabelle zeigt Datei, Einstellung, Basiswert, Werte der sichtbaren Mods und Ergebnis nebeneinander. Blättere bei vielen Mods durch die Spalten. Filtere nach Datei, suche nach einer Einstellung oder zeige nur automatische Vorschläge. Unter der ausgewählten Zeile siehst du alle unterschiedlichen Werte mit ihren Mods, auch von anderen Seiten. Du kannst einen dieser Werte oder den Basiswert wählen. Die letzte beitragende Mod liefert den automatischen Vorschlag. Beim Speichern gelten alle Ergebnisse, auch auf anderen Seiten oder in ausgefilterten Zeilen. Die Kombination erfasst XML-Dateien in den vom Spiel unterstützten Modverzeichnissen einschließlich Sprachsuffix. Die gespeicherte Kombination behält die gewählte Dateiform bei.
 
