@@ -1,4 +1,5 @@
 #include "selection_orders.hpp"
+#include "command_outbox.hpp"
 #include "selection_spell.hpp"
 #include "selection_unit_kind.hpp"
 
@@ -18,23 +19,19 @@ constexpr std::uintptr_t objects_rva = 0x80618c;
 constexpr std::uintptr_t units_rva = 0x80aeb0;
 constexpr std::uintptr_t groups_rva = 0xa8d434;
 constexpr std::uintptr_t manager_rva = 0xa8ff60;
-constexpr std::uintptr_t stamp_rva = 0xa8ff84;
-constexpr std::uintptr_t package_rva = 0xa8ff88;
 constexpr std::uintptr_t check_accept_issue_rva = 0x540a70;
-constexpr std::uintptr_t add_group_rva = 0x54bb60;
-constexpr std::uintptr_t add_command_rva = 0x54bae0;
+using command_outbox::stamp_rva;
+using command_outbox::package_rva;
+using command_outbox::group_size;
+using command_outbox::count_offset;
+using command_outbox::data_offset;
+using command_outbox::data_capacity;
 
 constexpr int seat_count = 8;
 constexpr std::size_t maximum_jobs = 16;
 constexpr std::size_t maximum_recipients = 4096;
-constexpr std::size_t native_group_count = 128;
+constexpr std::size_t native_group_count = command_outbox::group_capacity;
 constexpr std::size_t slot_count = 32768;
-constexpr std::size_t group_size = 0x9f0;
-constexpr std::size_t package_size = 536;
-constexpr std::size_t data_offset = 0x12;
-constexpr std::size_t count_offset = 0x10;
-constexpr int data_capacity = 512;
-constexpr int turn_metadata_reserve = 92;
 constexpr std::uint8_t spell_opcode = 0x17;
 constexpr std::uint8_t build_opcode = 0x19;
 constexpr int build_size = 25;
@@ -193,28 +190,6 @@ std::size_t receiver_slot_count(std::uintptr_t image, const Recipient& captain) 
     // A chain with no end within one native group is too large or cyclic.
     return 0;
 }
-
-struct OutboxSnapshot {
-    std::array<std::uint8_t, package_size> package;
-    std::array<std::int16_t, native_group_count> slots;
-    std::array<std::uint16_t, native_group_count> uids;
-    int owner;
-    std::uint8_t count;
-
-    explicit OutboxSnapshot(std::uintptr_t image) noexcept
-        : package(read<decltype(package)>(image + package_rva)),
-          slots(read<decltype(slots)>(image + 0x8bfeb0)),
-          uids(read<decltype(uids)>(image + 0x8bffb0)),
-          owner(read<int>(image + 0x806354)), count(read<std::uint8_t>(image + 0x8ae5fb)) {}
-
-    void restore(std::uintptr_t image) const noexcept {
-        write(image + package_rva, package);
-        write(image + 0x8bfeb0, slots);
-        write(image + 0x8bffb0, uids);
-        write(image + 0x806354, owner);
-        write(image + 0x8ae5fb, count);
-    }
-};
 
 }
 
@@ -553,44 +528,19 @@ DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, I
 
     const auto length = order.length_;
     const auto payload = order.payload_;
-    // Leave room for turn metadata as well as native group/command padding.
-    const auto required = static_cast<int>(count) * 2 + 3 + length + 4 + turn_metadata_reserve;
-    if (required > data_capacity || read<std::int16_t>(package + count_offset) != 0 ||
-        epoch != current_epoch(image, world_generation))
+    using command_outbox::AppendResult;
+    const auto result = command_outbox::append(image, epoch.owner, std::span(slots).first(count),
+        std::span(payload).first(static_cast<std::size_t>(length)), [&] {
+            return revision == revision_ && epoch == current_epoch(image, world_generation);
+        });
+    if (result == AppendResult::waiting)
         return DrainResult::waiting;
-
-    alignas(4) std::array<std::uint8_t, group_size> stock{};
-    const auto group = reinterpret_cast<std::uintptr_t>(stock.data());
-    write(group + 0x0c, static_cast<int>(count));
-    write(group + 0x4a, static_cast<std::uint8_t>(epoch.owner));
-    std::memcpy(stock.data() + 0x8cc, slots.data(), count * sizeof(slots.front()));
-
-    const auto stamp = read<std::uint32_t>(image + stamp_rva);
-    const auto package_stamp = read<std::uint32_t>(package);
-    const OutboxSnapshot before(image);
-    const auto can_restore = [&] {
-        return revision == revision_ && epoch == current_epoch(image, world_generation) &&
-               stamp == read<std::uint32_t>(image + stamp_rva) &&
-               package_stamp == read<std::uint32_t>(package);
-    };
-    using AddGroup = int (__thiscall *)(std::uintptr_t, std::uintptr_t);
-    using AddCommand = int (__thiscall *)(std::uintptr_t, const std::uint8_t*, std::int16_t);
-    bool appended = false;
-    try {
-        const auto grouped = reinterpret_cast<AddGroup>(image + add_group_rva)(package, group);
-        if (grouped && can_restore())
-            appended = reinterpret_cast<AddCommand>(image + add_command_rva)(package, payload.data(), length) != 0;
-    } catch (...) {
-        // Restore only within the still-open, unsent native package.
-    }
-
-    if (!can_restore()) {
+    if (result == AppendResult::closed || result == AppendResult::appended_before_close) {
         if (revision == revision_)
             reset();
-        return appended ? DrainResult::appended : DrainResult::discarded;
+        return result == AppendResult::appended_before_close ? DrainResult::appended : DrainResult::discarded;
     }
-    if (!appended) {
-        before.restore(image);
+    if (result == AppendResult::rejected) {
         queue_.pop_front();
         return DrainResult::discarded;
     }

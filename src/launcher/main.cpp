@@ -1,6 +1,7 @@
 #include "core/api.hpp"
 #include "core/config.hpp"
 #include "core/platform.hpp"
+#include "core/xml_temp.hpp"
 #include "game/ee2024/build.hpp"
 #include "mods/artifact_sidecar.hpp"
 #include "manager_ui.hpp"
@@ -39,6 +40,7 @@ struct Child {
                 }
             }
             WaitForSingleObject(info.hProcess,1000);
+            rf::xml_temp::cleanup_completed(info.hProcess);
         }
         if(info.hThread) CloseHandle(info.hThread);
         if(info.hProcess) CloseHandle(info.hProcess);
@@ -237,6 +239,8 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
     require(WaitForSingleObject(child.info.hProcess,INFINITE)==WAIT_OBJECT_0,"Wait application");
     DWORD exit{}; require(GetExitCodeProcess(child.info.hProcess,&exit)!=FALSE,"Get application exit");
     child.finished=true;
+    if (const auto removed = rf::xml_temp::cleanup_completed(child.info.hProcess))
+        logger.write("XML_TEMP_DIRECTORIES_REMOVED=" + std::to_string(removed));
     if (artifacts) rf::mods::drain_artifact_outbox(*artifacts);
     const auto length = restart ? restart->length : 0;
     if (length == 0) {

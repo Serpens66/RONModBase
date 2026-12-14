@@ -36,6 +36,10 @@ EXPORTS
     RoNModBaseSubscribeSimulationFrameV1=_RoNModBaseSubscribeSimulationFrameV1@4
     RoNModBaseSubscribeSimulationRulesV1=_RoNModBaseSubscribeSimulationRulesV1@8
     RoNModBaseReadTerritorySnapshotV1=_RoNModBaseReadTerritorySnapshotV1@24
+    RoNModBaseReadGarrisonV1=_RoNModBaseReadGarrisonV1@24
+    RoNModBaseReadBuildingGarrisonRoomV1=_RoNModBaseReadBuildingGarrisonRoomV1@16
+    RoNModBaseCheckBuildingGarrisonV1=_RoNModBaseCheckBuildingGarrisonV1@12
+    RoNModBaseStartBasedAircraftPatrolV1=_RoNModBaseStartBasedAircraftPatrolV1@16
     RoNModBaseReadSimulationUnitsV1=_RoNModBaseReadSimulationUnitsV1@16
     RoNModBaseReadRegionClampDiagnosticsV1=_RoNModBaseReadRegionClampDiagnosticsV1@8
     RoNModBaseQueueSimulationMessageV1=_RoNModBaseQueueSimulationMessageV1@12

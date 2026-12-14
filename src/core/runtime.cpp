@@ -446,6 +446,26 @@ extern "C" std::uint32_t WINAPI RoNModBaseReadSimulationUnitsV1(std::uint32_t fl
     return rf::SimulationDispatch::read_units(flags, units, capacity, count);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseReadGarrisonV1(std::int32_t owner, std::int32_t slot, std::uint32_t uid,
+    RONModBaseGarrisonOccupantV1* occupants, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_garrison(owner, slot, uid, occupants, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadBuildingGarrisonRoomV1(std::int32_t owner, std::int32_t slot,
+    std::uint32_t uid, RONModBaseBuildingGarrisonRoomV1* room) noexcept {
+    return rf::SimulationDispatch::read_building_garrison_room(owner, slot, uid, room);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseCheckBuildingGarrisonV1(const RONModBaseGarrisonObjectV1* unit,
+    const RONModBaseGarrisonObjectV1* building, std::uint32_t* incoming_cost) noexcept {
+    return rf::SimulationDispatch::check_building_garrison(unit, building, incoming_cost);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftPatrolV1(const RONModBaseGarrisonObjectV1* aircraft,
+    const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept {
+    return rf::SimulationDispatch::start_based_aircraft_patrol(aircraft, source, x, y);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadRegionClampDiagnosticsV1(
     RONModBaseRegionClampDiagnosticsV1* snapshot, std::uint32_t size) noexcept {
     if (!snapshot || size != sizeof(*snapshot)) return 0;

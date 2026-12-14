@@ -109,6 +109,8 @@ T field(const void* ptr, std::size_t offset) noexcept {
 
 struct FrameView {
     std::uintptr_t base;
+    const void* game;
+    const void* world;
     const std::byte* cells;
     std::uint32_t count;
     int width;
@@ -163,9 +165,145 @@ UnitList unit_list(const void* descriptor) noexcept {
     return {table, length};
 }
 
-bool active_unit(const void* entry, int owner, int slot) noexcept {
-    return pointer_entry(entry) && (field<std::uint8_t>(entry, 8) & 1) &&
-        field<std::uint8_t>(entry, 9) == owner && field<std::int16_t>(entry, 0xa) == slot;
+bool object_identity(const void* entry, int owner, int slot) noexcept {
+    return pointer_entry(entry) && field<std::uint8_t>(entry, 9) == owner &&
+        field<std::int16_t>(entry, 0xa) == slot;
+}
+
+bool active_object(const void* entry, int owner, int slot) noexcept {
+    return object_identity(entry, owner, slot) && (field<std::uint8_t>(entry, 8) & 1);
+}
+
+constexpr int object_owners = 10;
+constexpr int object_slots = 32768;
+constexpr std::size_t owner_list_stride = 0x1c;
+
+bool regular_garrison_id(const RONModBaseGarrisonObjectV1* id) noexcept {
+    return id && id->owner >= 0 && id->owner < 8 && id->object_slot >= 0 && id->object_slot < object_slots &&
+        id->object_uid <= 0xffff;
+}
+
+const void* object_entry(const UnitList& list, int slot) noexcept {
+    return slot >= 0 && slot < list.length ? list.table[slot] : nullptr;
+}
+
+struct GarrisonView {
+    std::uintptr_t image;
+    const std::byte* objects;
+    const std::byte* units;
+    const void* container;
+};
+
+RONModBaseReadGarrisonResult garrison_view(int owner, int slot, std::uint32_t uid, GarrisonView& view) noexcept {
+    if (owner < 0 || owner >= object_owners || slot < 0 || slot >= object_slots || uid > 0xffff)
+        return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!frame || !frame->cells) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    const auto objects = *reinterpret_cast<const std::byte* const*>(frame->base + 0x80618c);
+    if (!pointer_entry(objects) || field<int>(objects, 0x1f4) != 1) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    const auto container = object_entry(unit_list(objects + 4 + owner * owner_list_stride), slot);
+    if (!active_object(container, owner, slot) || field<std::uint16_t>(container, 0x30) != uid)
+        return RONMODBASE_READ_GARRISON_CONTAINER_MISSING;
+    view = {frame->base, objects, reinterpret_cast<const std::byte*>(frame->base + 0x80aeb0), container};
+    return RONMODBASE_READ_GARRISON_OK;
+}
+
+template<class Visit>
+bool walk_garrison(const GarrisonView& view, int container_owner, int container_slot, Visit visit) noexcept {
+    const void* previous = view.container;
+    int previous_owner = container_owner;
+    int previous_slot = container_slot;
+    for (int visited = 0; visited < object_owners * object_slots; ++visited) {
+        const auto slot = field<std::int16_t>(previous, 0x28);
+        if (slot < 0) return true;
+        const auto owner = field<std::int8_t>(previous, 0x3e);
+        if (owner < 0 || owner >= object_owners || (owner == container_owner && slot == container_slot) ||
+            slot >= field<int>(view.objects, 0x15c + owner * sizeof(int))) return false;
+        const auto object = object_entry(unit_list(view.objects + 4 + owner * owner_list_stride), slot);
+        const auto unit = object_entry(unit_list(view.units + owner * owner_list_stride), slot);
+        if (!object_identity(object, owner, slot) || !object_identity(unit, owner, slot)) return false;
+        const auto uid = field<std::uint16_t>(object, 0x30);
+        // A contained member can be absent from the terrain lists. The links,
+        // both slot identities and the shared UID identify its unit record.
+        if (field<std::uint16_t>(unit, 0x30) != uid || field<std::int16_t>(unit, 0x82) != previous_slot ||
+            field<std::int8_t>(unit, 0xb4) != previous_owner) return false;
+        const auto type = field<const void*>(unit, 0x18);
+        if (!pointer_entry(type)) return false;
+        visit(RONModBaseGarrisonOccupantV1{owner, slot, uid, field<int>(type, 4), field<int>(type, 0x218)});
+        previous = object;
+        previous_owner = owner;
+        previous_slot = slot;
+    }
+    return false;
+}
+
+using NativeGarrisonQuery = int (__thiscall *)(const void*, int);
+
+struct GarrisonUnit {
+    const void* object;
+    const void* data;
+};
+
+GarrisonUnit resident_unit(const GarrisonView& view, const RONModBaseGarrisonObjectV1& id) noexcept {
+    if (id.object_slot >= field<int>(view.objects, 0x15c + id.owner * sizeof(int))) return {};
+    const auto object = object_entry(unit_list(view.objects + 4 + id.owner * owner_list_stride), id.object_slot);
+    const auto unit = object_entry(unit_list(view.units + id.owner * owner_list_stride), id.object_slot);
+    if (!object_identity(object, id.owner, id.object_slot) || !object_identity(unit, id.owner, id.object_slot) ||
+        field<std::uint16_t>(object, 0x30) != id.object_uid || field<std::uint16_t>(unit, 0x30) != id.object_uid)
+        return {};
+    if (field<std::uint8_t>(object, 8) & 1) return {object, unit};
+
+    // Transport cargo may still belong to its source garrison despite being off the terrain lists.
+    const auto parent_slot = field<std::int16_t>(unit, 0x82);
+    const auto parent_owner = field<std::int8_t>(unit, 0xb4);
+    if (parent_owner < 0 || parent_owner >= object_owners) return {};
+    const auto parent = object_entry(unit_list(view.objects + 4 + parent_owner * owner_list_stride), parent_slot);
+    if (!object_identity(parent, parent_owner, parent_slot) || field<std::int16_t>(parent, 0x28) != id.object_slot ||
+        field<std::int8_t>(parent, 0x3e) != id.owner) return {};
+    return {object, unit};
+}
+
+bool blocks_garrison_entry(const void* unit) noexcept {
+    const auto head = field<const void*>(unit, 0xdc);
+    if (!head) return false;
+    if (!pointer_entry(head)) return true;
+    const auto tail = field<const void*>(head, 4);
+    if (!pointer_entry(tail)) return true;
+    const auto order = field<const void*>(tail, 8);
+    if (!order) return false;
+    if (!pointer_entry(order)) return true;
+    const auto vtable = field<const void*>(order, 0);
+    if (!pointer_entry(vtable)) return true;
+    using SpecialOrder = const void* (__thiscall *)(const void*);
+    const auto query = field<SpecialOrder>(vtable, 0x11c);
+    if (!query) return true;
+    // The native check moves the order-list cursor to the tail first. Read the tail directly.
+    const auto special = query(order);
+    return special && (!pointer_entry(special) || field<std::uint32_t>(special, 8) <= 1);
+}
+
+bool permits_garrison_owner(std::uintptr_t base, int unit_owner, int building_owner) noexcept {
+    constexpr std::size_t leader_stride = 0x6eec;
+    const auto leaders = reinterpret_cast<const std::byte*>(base + 0xa3a390);
+    const auto actor = leaders + unit_owner * leader_stride;
+    const auto actor_id = field<int>(actor, 8);
+    if (actor_id < 0 || actor_id >= 8) return false;
+    if (actor_id == building_owner) return true;
+    const auto leaders_view = *reinterpret_cast<const std::byte* const*>(base + 0x8061e0);
+    return pointer_entry(leaders_view) &&
+        field<int>(actor, 0x74 + building_owner * sizeof(int)) == 2 &&
+        field<int>(leaders_view + building_owner * leader_stride, 0x74 + actor_id * sizeof(int)) == 2;
+}
+
+bool permits_garrison_city(const GarrisonView& view, int owner, const void* building_type) noexcept {
+    const auto city_slot = field<std::int16_t>(view.container, 0x72);
+    if (city_slot < 0) return true;
+    const auto cities = *reinterpret_cast<const std::byte* const*>(view.image + 0x8061d4);
+    if (!pointer_entry(cities)) return false;
+    const auto city = object_entry(unit_list(cities + owner * owner_list_stride), city_slot);
+    if (!pointer_entry(city)) return false;
+    return field<std::int8_t>(city, 0x5f) == owner ||
+        (!(field<std::uint8_t>(view.container, 8) & 0x20) && (field<std::uint32_t>(building_type, 0x2c0) & 0x10));
 }
 
 template<class Visit>
@@ -184,11 +322,11 @@ void visit_units(const FrameView& view, const std::byte* objects, bool off_map_o
         const auto limit = std::min({mark, object_list.length, units_list.length, slot_limit});
         for (int slot = 0; slot < limit; ++slot) {
             const auto object = object_list.table[slot];
-            if (!active_unit(object, owner, slot)) continue;
+            if (!active_object(object, owner, slot)) continue;
             const auto unit = units_list.table[slot];
             const auto uid = field<std::uint16_t>(object, 0x30);
             // Recycled slots may hold free-list links. A separate unit entry must match the object identity.
-            if (unit != object && (!active_unit(unit, owner, slot) || field<std::uint16_t>(unit, 0x30) != uid))
+            if (unit != object && (!active_object(unit, owner, slot) || field<std::uint16_t>(unit, 0x30) != uid))
                 continue;
             const auto x = std::bit_cast<std::int32_t>(field<std::uint32_t>(object, 0x10) ^ coord_mask);
             const auto y = std::bit_cast<std::int32_t>(field<std::uint32_t>(object, 0x14) ^ coord_mask);
@@ -283,7 +421,7 @@ void SimulationDispatch::frame(std::uintptr_t base, const void* game) const noex
     const auto game_frame = field<std::int32_t>(game, 0x550);
     if (gather_edge_interval_ && ready && !simulation_work::editing(static_cast<const std::byte*>(game)))
         gather_edge_refresh::on_frame(base, world, width, height, game_frame, gather_edge_interval_);
-    FrameView view{base, ready ? cells : nullptr, ready ? static_cast<std::uint32_t>(count) : 0,
+    FrameView view{base, game, world, ready ? cells : nullptr, ready ? static_cast<std::uint32_t>(count) : 0,
                    ready ? width : 0, ready ? height : 0};
     const RONModBaseSimulationFrameV1 event{sizeof(event), game_frame,
         ready ? width : 0, ready ? height : 0};
@@ -340,6 +478,157 @@ std::uint32_t SimulationDispatch::read_units(std::uint32_t flags, RONModBaseSimu
         units[index++] = {owner, slot, uid, pointer_entry(type) ? field<int>(type, 4) : -1, x, y, outside};
     });
     return RONMODBASE_SIMULATION_UNITS_OK;
+}
+
+std::uint32_t SimulationDispatch::read_garrison(std::int32_t owner, std::int32_t slot, std::uint32_t uid,
+    RONModBaseGarrisonOccupantV1* occupants, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    if (!count) return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    *count = 0;
+    GarrisonView view{};
+    const auto status = garrison_view(owner, slot, uid, view);
+    if (status != RONMODBASE_READ_GARRISON_OK) return status;
+    std::uint32_t length{};
+    if (!walk_garrison(view, owner, slot, [&](const auto&) { ++length; }))
+        return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+    *count = length;
+    if (occupants && capacity < length) return RONMODBASE_READ_GARRISON_BUFFER_TOO_SMALL;
+    if (occupants) walk_garrison(view, owner, slot, [&](const auto& occupant) {
+        *occupants++ = occupant;
+    });
+    return RONMODBASE_READ_GARRISON_OK;
+}
+
+std::uint32_t SimulationDispatch::read_building_garrison_room(std::int32_t owner, std::int32_t slot,
+    std::uint32_t uid, RONModBaseBuildingGarrisonRoomV1* room) noexcept {
+    if (!room || owner < 0 || owner >= 8) return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    GarrisonView view{};
+    const auto status = garrison_view(owner, slot, uid, view);
+    if (status != RONMODBASE_READ_GARRISON_OK) return status;
+    if (field<std::uintptr_t>(view.container, 0) != view.image + 0x742174)
+        return RONMODBASE_READ_GARRISON_NOT_BUILDING;
+    const auto type = field<const void*>(view.container, 0x18);
+    // The native counter follows the global Objects table, not a passed-in list.
+    if (!pointer_entry(type) || reinterpret_cast<std::uintptr_t>(view.objects) != view.image + 0x80ab70)
+        return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    if (!walk_garrison(view, owner, slot, [](const auto&) {})) return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+
+    const auto capacity = reinterpret_cast<NativeGarrisonQuery>(view.image + 0x233f50)(type, owner);
+    const auto occupied = reinterpret_cast<NativeGarrisonQuery>(view.image + 0x246d50)(view.container, 0);
+    if (capacity < 0 || occupied < 0) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    *room = {static_cast<std::uint32_t>(capacity), static_cast<std::uint32_t>(occupied),
+             static_cast<std::uint32_t>(std::max(0, capacity - occupied))};
+    return RONMODBASE_READ_GARRISON_OK;
+}
+
+std::uint32_t SimulationDispatch::check_building_garrison(const RONModBaseGarrisonObjectV1* candidate,
+    const RONModBaseGarrisonObjectV1* building, std::uint32_t* incoming_cost) noexcept {
+    if (!incoming_cost) return RONMODBASE_CHECK_GARRISON_INVALID_ARGUMENT;
+    *incoming_cost = 0;
+    if (!regular_garrison_id(candidate) || !regular_garrison_id(building)) return RONMODBASE_CHECK_GARRISON_INVALID_ARGUMENT;
+
+    GarrisonView view{};
+    const auto status = garrison_view(building->owner, building->object_slot, building->object_uid, view);
+    if (status == RONMODBASE_READ_GARRISON_CONTAINER_MISSING) return RONMODBASE_CHECK_GARRISON_BUILDING_MISSING;
+    if (status != RONMODBASE_READ_GARRISON_OK) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    if (field<std::uintptr_t>(view.container, 0) != view.image + 0x742174)
+        return RONMODBASE_CHECK_GARRISON_BUILDING_MISSING;
+    if (!permits_garrison_owner(view.image, candidate->owner, building->owner))
+        return RONMODBASE_CHECK_GARRISON_OWNERSHIP;
+
+    const auto building_type = field<const void*>(view.container, 0x18);
+    if (!pointer_entry(building_type)) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    if (!permits_garrison_city(view, building->owner, building_type)) return RONMODBASE_CHECK_GARRISON_BUILDING_STATE;
+    const auto unit = resident_unit(view, *candidate);
+    if (!unit.data) return RONMODBASE_CHECK_GARRISON_UNIT_MISSING;
+    const auto type = field<const void*>(unit.data, 0x18);
+    const auto vtable = field<const void*>(unit.object, 0);
+    if (!pointer_entry(type) || !pointer_entry(vtable)) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    using ObjectPredicate = int (__thiscall *)(const void*);
+    const auto is_unit = field<ObjectPredicate>(vtable, 8);
+    const auto eligible_object = field<ObjectPredicate>(vtable, 0xbc);
+    if (!is_unit || !is_unit(unit.object) || !eligible_object || !eligible_object(unit.object) ||
+        blocks_garrison_entry(unit.data))
+        return RONMODBASE_CHECK_GARRISON_UNIT_STATE;
+    if (field<int>(type, 0x218) == 2 && !(field<std::uint8_t>(type, 0x2b4) & 0x20))
+        return RONMODBASE_CHECK_GARRISON_UNIT_TYPE;
+
+    const auto target_type = field<int>(building_type, 4);
+    const auto buildtypes = unit_list(reinterpret_cast<const void*>(view.image + 0x80aa90));
+    if (!pointer_entry(object_entry(buildtypes, target_type))) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    if (!reinterpret_cast<NativeGarrisonQuery>(view.image + 0x21d7d0)(type, target_type))
+        return RONMODBASE_CHECK_GARRISON_UNIT_TYPE;
+
+    bool already_inside{};
+    if (!walk_garrison(view, building->owner, building->object_slot, [&](const auto& member) {
+            already_inside |= member.owner == candidate->owner && member.object_slot == candidate->object_slot &&
+                member.object_uid == candidate->object_uid;
+        })) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    if (already_inside) return RONMODBASE_CHECK_GARRISON_ALREADY_INSIDE;
+
+    RONModBaseBuildingGarrisonRoomV1 room{};
+    if (read_building_garrison_room(building->owner, building->object_slot, building->object_uid, &room) !=
+        RONMODBASE_READ_GARRISON_OK) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    if (!room.capacity) return RONMODBASE_CHECK_GARRISON_BUILDING_STATE;
+    const auto cost = (field<std::uint8_t>(unit.data, 0x68) & 1) ? 0 : field<int>(type, 0x2f0);
+    if (cost < 0) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    *incoming_cost = static_cast<std::uint32_t>(cost);
+    return static_cast<std::uint64_t>(room.occupied) + *incoming_cost <= room.capacity
+        ? RONMODBASE_CHECK_GARRISON_OK : RONMODBASE_CHECK_GARRISON_NO_ROOM;
+}
+
+std::uint32_t SimulationDispatch::start_based_aircraft_patrol(const RONModBaseGarrisonObjectV1* aircraft,
+    const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept {
+    if (!regular_garrison_id(aircraft) || !regular_garrison_id(source) || aircraft->owner != source->owner || x < 0 || y < 0)
+        return RONMODBASE_AIRCRAFT_PATROL_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!frame || !frame->cells || simulation_work::live_game(frame->base) != frame->game ||
+        *reinterpret_cast<const void* const*>(frame->base + 0x806188) != frame->world ||
+        simulation_work::editing(static_cast<const std::byte*>(frame->game)))
+        return RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE;
+    const auto on_map = [frame](int coord_x, int coord_y) {
+        return coord_x >= 0 && coord_y >= 0 && coord_x < 768LL * frame->width && coord_y < 768LL * frame->height;
+    };
+    if (!on_map(x, y)) return RONMODBASE_AIRCRAFT_PATROL_INVALID_ARGUMENT;
+
+    GarrisonView view{};
+    const auto status = garrison_view(source->owner, source->object_slot, source->object_uid, view);
+    if (status == RONMODBASE_READ_GARRISON_CONTAINER_MISSING) return RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING;
+    if (status != RONMODBASE_READ_GARRISON_OK) return RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE;
+    if (field<std::uintptr_t>(view.container, 0) != view.image + 0x742174)
+        return RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING;
+    constexpr std::uint32_t coord_mask = 0x63637;
+    if (!on_map(std::bit_cast<std::int32_t>(field<std::uint32_t>(view.container, 0x10) ^ coord_mask),
+                std::bit_cast<std::int32_t>(field<std::uint32_t>(view.container, 0x14) ^ coord_mask)))
+        return RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING;
+
+    const auto unit = resident_unit(view, *aircraft);
+    if (!unit.data || !active_object(unit.object, aircraft->owner, aircraft->object_slot))
+        return RONMODBASE_AIRCRAFT_PATROL_AIRCRAFT_MISSING;
+    const auto type = field<const void*>(unit.data, 0x18);
+    const auto vtable = field<const void*>(unit.data, 0);
+    if (!pointer_entry(type) || !pointer_entry(vtable) || field<int>(type, 0x218) != 2 ||
+        (field<std::uint8_t>(type, 0x2b4) & 0x20) ||
+        (field<std::uint32_t>(type, 0x1e4) & 0x8000000))
+        return RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE;
+    using IsCaptain = int (__thiscall *)(const void*);
+    const auto is_captain = field<IsCaptain>(vtable, 0xe8);
+    if (!is_captain || !is_captain(unit.data)) return RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE;
+
+    bool parked{};
+    if (!walk_garrison(view, source->owner, source->object_slot, [&](const auto& member) {
+            parked |= member.owner == aircraft->owner && member.object_slot == aircraft->object_slot &&
+                member.object_uid == aircraft->object_uid;
+        })) return RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE;
+    if (!parked || blocks_garrison_entry(unit.data)) return RONMODBASE_AIRCRAFT_PATROL_NOT_PARKED;
+
+    constexpr std::uint8_t entry[]{0x55, 0x8b, 0xec, 0x83, 0xec, 0x0c, 0x53, 0x8b, 0xd9, 0x56, 0x57};
+    const auto issuer = view.image + 0x1e4350;
+    if (std::memcmp(reinterpret_cast<const void*>(issuer), entry, sizeof entry) != 0)
+        return RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE;
+    using NativePatrol = void (__thiscall *)(void*, int, int, int, int, int, int);
+    // The fixed-wing branch takes one point and replaces the order list. It ignores the queue argument.
+    reinterpret_cast<NativePatrol>(issuer)(const_cast<void*>(unit.data), x, y, source->object_slot, source->owner, 1, 0);
+    return RONMODBASE_AIRCRAFT_PATROL_ORDERED;
 }
 
 std::uint32_t SimulationDispatch::read_territory(RONModBaseTerritoryCellV1* cells, std::uint32_t cell_capacity,

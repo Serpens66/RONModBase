@@ -1,5 +1,6 @@
 #include "fixes/additive_mods/generic_xml_patch.hpp"
 #include "fixes/additive_mods/xml_combination.hpp"
+#include "core/xml_temp.hpp"
 #include "hooks/xml_path.hpp"
 #include "mods/tooltip_bindings.hpp"
 #include "mods/tooltip_xml.hpp"
@@ -42,6 +43,48 @@ public:
     Fixture() { check(fs::create_directory(root), "Cannot create XML combination fixture"); }
     ~Fixture() { std::error_code error; fs::remove_all(root, error); }
 };
+
+void verify_launcher_xml_cleanup(const fs::path& root) {
+    const auto exe = rf::module_path();
+    auto command = rf::quote_argument(exe) + L" --xml-temp-child";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION process{};
+    check(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                         nullptr, nullptr, &startup, &process) != FALSE, "Cannot start XML cleanup test child");
+    const rf::Handle child(process.hProcess), thread(process.hThread);
+    struct FinishChild {
+        HANDLE process;
+        ~FinishChild() {
+            if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT) {
+                TerminateProcess(process, 1);
+                WaitForSingleObject(process, 5000);
+            }
+        }
+    } finish{child.get()};
+
+    const auto prefix = rf::xml_temp::prefix(child.get());
+    check(!prefix.empty(), "Test child has no usable process identity");
+    const auto owned = root / (prefix + L"0");
+    const auto unexpected = root / (prefix + L"1");
+    const auto foreign = root / (prefix + L"other");
+    const auto old_pid = root / (L"RoNModBase-XML-" + std::to_wstring(process.dwProcessId) + L"-0000000000000000-0");
+    write(owned / L"0.xml", "generated XML");
+    write(owned / L".ronfixes-{01234567-89ab-cdef-0123-456789abcdef}.tmp", "interrupted stage");
+    write(unexpected / L"0.xml", "retain the whole folder");
+    write(unexpected / L"subfolder" / L"1.xml", "do not descend");
+    write(foreign / L"0.xml", "unmatched suffix");
+    write(old_pid / L"0.xml", "same PID, earlier creation time");
+    check(!rf::xml_temp::cleanup_completed(child.get(), root) && fs::exists(owned / L"0.xml"),
+          "Launcher must not clean XML for a live game");
+    check(ResumeThread(thread.get()) != DWORD(-1) && WaitForSingleObject(child.get(), 5000) == WAIT_OBJECT_0,
+          "XML cleanup test child did not exit");
+    check(rf::xml_temp::cleanup_completed(child.get(), root) == 1 && !fs::exists(owned),
+          "Only the exited game's generated XML and incomplete stage should be removed");
+    check(fs::exists(old_pid / L"0.xml") && fs::exists(foreign / L"0.xml") &&
+          fs::exists(unexpected / L"0.xml") && fs::exists(unexpected / L"subfolder" / L"1.xml"),
+          "Cleanup must retain unrelated files and refuse subdirectories");
+}
 
 void verify_tooltip_migration(const fs::path& data, const fs::path& package) {
     namespace tooltips = rf::tooltip_xml;
@@ -397,6 +440,7 @@ void verify_xml_path_claims(const fs::path& root) {
 }
 
 int wmain(int argc, wchar_t** argv) try {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--xml-temp-child") return 0;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--tooltip-migration") {
         verify_tooltip_migration(argv[2], argv[3]);
         return 0;
@@ -406,6 +450,7 @@ int wmain(int argc, wchar_t** argv) try {
         return 0;
     }
     const Fixture fixture;
+    verify_launcher_xml_cleanup(fixture.root);
     for (const auto* category : {L"full", L"rules", L"text", L"generic"}) {
         const auto group = fixture.root / category;
         const auto game = group / L"game";
@@ -420,6 +465,34 @@ int wmain(int argc, wchar_t** argv) try {
 
     verify_xml_path_resolution();
     verify_xml_path_claims(fixture.root);
+
+    const auto overlay_base = fixture.root / L"overlay-base.xml";
+    const auto overlay_patch = fixture.root / L"overlay-patch.xml";
+    write(overlay_base, "<ROOT><VALUE>1</VALUE><KEEP>A</KEEP></ROOT>");
+    write(overlay_patch, "<PATCH><SET select=\"/ROOT/VALUE\">2</SET></PATCH>");
+    fs::path overlay_directory;
+    {
+        rf::XmlOverlayFiles overlays;
+        bool reused{};
+        const auto first = overlays.prepare_generic(overlay_base, overlay_patch, reused);
+        overlay_directory = first.parent_path();
+        check(!reused && read(first).contains("<VALUE>2</VALUE>"), "Initial XML revision was not prepared");
+        check(overlays.prepare_generic(overlay_base, overlay_patch, reused) == first && reused,
+              "Identical XML inputs did not reuse the prepared file");
+        const auto base_time = fs::last_write_time(overlay_base);
+        write(overlay_base, "<ROOT><VALUE>1</VALUE><KEEP>B</KEEP></ROOT>");
+        fs::last_write_time(overlay_base, base_time);
+        const auto changed_base = overlays.prepare_generic(overlay_base, overlay_patch, reused);
+        check(!reused && changed_base != first && read(changed_base).contains("<KEEP>B</KEEP>"),
+              "Equal-sized base edit with preserved timestamp reused an old result");
+        const auto patch_time = fs::last_write_time(overlay_patch);
+        write(overlay_patch, "<PATCH><SET select=\"/ROOT/VALUE\">3</SET></PATCH>");
+        fs::last_write_time(overlay_patch, patch_time);
+        const auto changed_patch = overlays.prepare_generic(overlay_base, overlay_patch, reused);
+        check(!reused && changed_patch != changed_base && read(changed_patch).contains("<VALUE>3</VALUE>") &&
+              read(first).contains("<VALUE>2</VALUE>"), "Patch edit mutated or reused an older result");
+    }
+    check(!fs::exists(overlay_directory), "Temporary overlay directory survived cleanup");
 
     const auto assets = fixture.root / L"assets";
     const auto stock = assets / L"game";

@@ -2,6 +2,7 @@
 
 #include "game/ee2024/host_commands.hpp"
 #include "game/ee2024/command_framing.hpp"
+#include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/selection_orders.hpp"
 #include "game/ee2024/selection_spell_command.hpp"
@@ -23,6 +24,7 @@ int group_calls, command_calls;
 int last_captain_count;
 int represented;
 bool reject_group, reject_command, reject_issue;
+bool replace_outbox_on_command;
 int stale_index = -1;
 constexpr int recipient_count = 129;
 constexpr std::uintptr_t game_rva = 0x8061ec;
@@ -96,6 +98,12 @@ int __fastcall add_command(std::uintptr_t package, void*, const std::uint8_t* pa
     require(size >= 5 && size + length + 92 <= 512, "metadata room");
     std::memcpy(reinterpret_cast<void*>(package + 0x12 + size), payload, length);
     write(package + 0x10, static_cast<std::int16_t>(size + length));
+    if (replace_outbox_on_command) {
+        write(base + rf::command_outbox::stamp_rva, std::uint32_t{11});
+        write(package, std::uint32_t{11});
+        write(package + 0x10, std::int16_t{0});
+        write(package + 0x214, std::uint32_t{567});
+    }
     return !reject_command;
 }
 
@@ -939,6 +947,21 @@ int main() {
     test_named_spell_receive(fixture);
     test_object_checkpoint();
     test_replay_command_framing();
+    using rf::command_outbox::AppendResult;
+    expected_command = halt;
+    constexpr std::array<std::int16_t, 1> slots{3};
+    for (const bool native_accepted : {false, true}) {
+        fixture.next_frame();
+        reject_command = !native_accepted;
+        replace_outbox_on_command = true;
+        write(base + rf::command_outbox::stamp_rva, std::uint32_t{10});
+        write(fixture.package, std::uint32_t{10});
+        const auto result = rf::command_outbox::append(base, 0, slots, halt, [] { return true; });
+        require(result == (native_accepted ? AppendResult::appended_before_close : AppendResult::closed) &&
+                read<std::uint32_t>(fixture.package) == 11 &&
+                read<std::int16_t>(fixture.package + 0x10) == 0 &&
+                read<std::uint32_t>(fixture.package + 0x214) == 567, "new outbox was not rolled back");
+    }
     std::puts("PASS selection orders, receiver capacity, build placement and per-unit spells");
 }
 

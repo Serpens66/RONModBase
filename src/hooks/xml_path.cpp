@@ -1,5 +1,6 @@
 #include "hooks/xml_path.hpp"
 #include "core/platform.hpp"
+#include "core/xml_temp.hpp"
 #include "hooks/preserve_thread_state.hpp"
 #include "fixes/additive_mods/generic_xml_patch.hpp"
 #include "fixes/additive_mods/rules.hpp"
@@ -75,39 +76,6 @@ fs::path selected_package(std::uintptr_t base, const fs::path& game) {
     if (storage == 0 && path.is_absolute()) return path;
     return {};
 }
-
-class OverlayFiles {
-    std::mutex mutex_;
-    fs::path directory_;
-    std::vector<fs::path> files_;
-public:
-    ~OverlayFiles() {
-        for (const auto& file : files_) DeleteFileW(file.c_str());
-        if (!directory_.empty()) RemoveDirectoryW(directory_.c_str());
-    }
-
-    fs::path write(std::string_view xml) {
-        const std::lock_guard lock(mutex_);
-        if (directory_.empty()) {
-            const auto temp = std::filesystem::temp_directory_path();
-            for (unsigned attempt = 0; attempt < 8; ++attempt) {
-                auto candidate = temp / std::format(L"RoNModBase-XML-{}-{}-{}", GetCurrentProcessId(),
-                                                    GetTickCount64(), attempt);
-                if (std::filesystem::create_directory(candidate)) {
-                    directory_ = std::move(candidate);
-                    break;
-                }
-            }
-            if (directory_.empty()) throw std::runtime_error("Could not create XML working directory");
-        }
-        auto file = directory_ / (std::to_wstring(files_.size()) + L".xml");
-        if (file.native().size() >= MAX_PATH)
-            throw std::runtime_error("XML working path exceeds the native filename limit");
-        files_.push_back(file);
-        additive_mods::write_immutable_content(file, xml);
-        return file;
-    }
-};
 
 bool permits_gameplay_patch(const fs::path& root) {
     const auto manifest = root / L"ronfixes-info.xml";
@@ -190,24 +158,25 @@ void overlay(safetyhook::Context& context) noexcept {
         if (!fs::is_regular_file(final_path)) return;
 
         const auto started = std::chrono::steady_clock::now();
-        std::string xml;
+        static XmlOverlayFiles working;
+        fs::path output;
+        bool reused = false;
         if (presentation && text_file && !text_file->patch) {
-            xml = tooltip_xml::prepare(final_path, patch, text_file->kind);
+            output = working.write(tooltip_xml::prepare(final_path, patch, text_file->kind));
         } else {
             if (patch.empty() || (!presentation && !permits_gameplay_patch(package))) return;
             if (equal_path(relative.parent_path().native(), L"data") && equal_path(relative.filename().native(), L"rules.xml")) {
                 const std::array patches{additive_mods::load_rule_patch(patch, patch.parent_path().parent_path().filename().wstring())};
-                xml = additive_mods::merge_rules(final_path, patches).xml;
+                output = working.write(additive_mods::merge_rules(final_path, patches).xml);
             } else {
-                xml = additive_mods::apply_generic_xml_patch(final_path, patch);
+                output = working.prepare_generic(final_path, patch, reused);
             }
         }
-        static OverlayFiles working;
-        const auto output = working.write(xml);
         assign_filename(image, target, output);
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started);
-        runtime_event(std::format("XML patches: prepared {} in {} ms", utf8(relative.native()), elapsed.count()));
+        runtime_event(std::format("XML patches: {} {} in {} ms", reused ? "reused" : "prepared",
+                                  utf8(relative.native()), elapsed.count()));
     } catch (const std::exception& error) {
         runtime_event(error.what());
     } catch (...) {
@@ -247,6 +216,63 @@ void exact_filename(safetyhook::Context& context) noexcept {
 
 std::filesystem::path active_xml_package() {
     return selected_package(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)), game_install_path());
+}
+
+XmlOverlayFiles::~XmlOverlayFiles() {
+    for (const auto& file : files_) DeleteFileW(file.c_str());
+    if (!directory_.empty()) RemoveDirectoryW(directory_.c_str());
+}
+
+fs::path XmlOverlayFiles::write_locked(std::string_view xml) {
+    if (directory_.empty()) {
+        const auto temp = fs::temp_directory_path();
+        const auto owner_prefix = xml_temp::prefix(GetCurrentProcess());
+        if (owner_prefix.empty()) throw std::runtime_error("Could not identify XML working directory owner");
+        for (unsigned attempt = 0; attempt < 8; ++attempt) {
+            auto candidate = temp / (owner_prefix + std::to_wstring(attempt));
+            if (fs::create_directory(candidate)) {
+                directory_ = std::move(candidate);
+                break;
+            }
+        }
+        if (directory_.empty()) throw std::runtime_error("Could not create XML working directory");
+    }
+    auto file = directory_ / (std::to_wstring(files_.size()) + L".xml");
+    if (file.native().size() >= MAX_PATH)
+        throw std::runtime_error("XML working path exceeds the native filename limit");
+    files_.push_back(file);
+    additive_mods::write_immutable_content(file, xml);
+    return file;
+}
+
+fs::path XmlOverlayFiles::write(std::string_view xml) {
+    const std::lock_guard lock(mutex_);
+    return write_locked(xml);
+}
+
+fs::path XmlOverlayFiles::prepare_generic(const fs::path& base, const fs::path& patch, bool& reused) {
+    reused = false;
+    const auto pin = [](const fs::path& path) {
+        return Handle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    };
+    // Keep both inputs stable until the parser has read the same revision we hashed.
+    const auto base_input = pin(base);
+    const auto patch_input = pin(patch);
+    if (!base_input || !patch_input || GetFileType(base_input.get()) != FILE_TYPE_DISK ||
+        GetFileType(patch_input.get()) != FILE_TYPE_DISK)
+        return write(additive_mods::apply_generic_xml_patch(base, patch));
+
+    auto revision = file_handle_sha256(base_input.get()) + file_handle_sha256(patch_input.get());
+    const std::lock_guard lock(mutex_);
+    const auto existing = generic_revisions_.find(revision);
+    if (existing != generic_revisions_.end() && fs::is_regular_file(existing->second)) {
+        reused = true;
+        return existing->second;
+    }
+    auto output = write_locked(additive_mods::apply_generic_xml_patch(base, patch));
+    generic_revisions_.insert_or_assign(std::move(revision), output);
+    return output;
 }
 
 XmlPathDispatch::~XmlPathDispatch() {

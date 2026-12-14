@@ -8,6 +8,10 @@
 #define RONMODBASE_SUBSCRIBE_SIMULATION_FRAME_V1_EXPORT "RoNModBaseSubscribeSimulationFrameV1"
 #define RONMODBASE_READ_TERRITORY_SNAPSHOT_V1_EXPORT "RoNModBaseReadTerritorySnapshotV1"
 #define RONMODBASE_READ_SIMULATION_UNITS_V1_EXPORT "RoNModBaseReadSimulationUnitsV1"
+#define RONMODBASE_READ_GARRISON_V1_EXPORT "RoNModBaseReadGarrisonV1"
+#define RONMODBASE_READ_BUILDING_GARRISON_ROOM_V1_EXPORT "RoNModBaseReadBuildingGarrisonRoomV1"
+#define RONMODBASE_CHECK_BUILDING_GARRISON_V1_EXPORT "RoNModBaseCheckBuildingGarrisonV1"
+#define RONMODBASE_START_BASED_AIRCRAFT_PATROL_V1_EXPORT "RoNModBaseStartBasedAircraftPatrolV1"
 #define RONMODBASE_QUEUE_SIMULATION_MESSAGE_V1_EXPORT "RoNModBaseQueueSimulationMessageV1"
 #define RONMODBASE_SUBSCRIBE_SIMULATION_RULES_V1_EXPORT "RoNModBaseSubscribeSimulationRulesV1"
 
@@ -132,5 +136,95 @@ enum RONModBaseSimulationUnitsResult {
    leaves entries untouched if capacity is insufficient. */
 typedef uint32_t (__stdcall *RONModBaseReadSimulationUnitsV1Fn)(uint32_t flags,
     RONModBaseSimulationUnitV1* units, uint32_t capacity, uint32_t* count);
+
+typedef struct RONModBaseGarrisonOccupantV1 {
+    int32_t owner;
+    int32_t object_slot;
+    uint32_t object_uid;
+    int32_t type_index;
+    int32_t domain; /* Native domain, including 0 land, 1 sea and 2 air. */
+} RONModBaseGarrisonOccupantV1;
+
+enum RONModBaseReadGarrisonResult {
+    RONMODBASE_READ_GARRISON_OK = 0,
+    RONMODBASE_READ_GARRISON_BUFFER_TOO_SMALL = 1,
+    RONMODBASE_READ_GARRISON_UNAVAILABLE = 2,
+    RONMODBASE_READ_GARRISON_INVALID_ARGUMENT = 3,
+    RONMODBASE_READ_GARRISON_CONTAINER_MISSING = 4,
+    RONMODBASE_READ_GARRISON_INVALID_CHAIN = 5,
+    RONMODBASE_READ_GARRISON_NOT_BUILDING = 6
+};
+
+/* Only during a simulation-frame callback. Reads the direct occupants of a
+   active building or transport in native list order, including allied passengers.
+   This is a list of object slots, not the native weighted room calculation.
+   A NULL buffer queries the length. The required count is returned on success
+   or insufficient capacity. Errors leave the supplied entries untouched.
+   The unsigned UID identifies the sampled slot only; do not keep it as a
+   substitute for a world-bound object generation across callbacks. */
+typedef uint32_t (__stdcall *RONModBaseReadGarrisonV1Fn)(int32_t owner, int32_t slot, uint32_t uid,
+    RONModBaseGarrisonOccupantV1* occupants, uint32_t capacity, uint32_t* count);
+
+typedef struct RONModBaseBuildingGarrisonRoomV1 {
+    uint32_t capacity;
+    uint32_t occupied; /* Native weighted occupancy. May exceed capacity. */
+    uint32_t remaining; /* Zero when full or already over capacity. */
+} RONModBaseBuildingGarrisonRoomV1;
+
+/* Only during a simulation-frame callback. Reads native room for a building
+   of a regular player (0..7). Returns a RONModBaseReadGarrisonResult. The
+   result is a snapshot, not an admission decision or a reservation. The
+   caller still applies the current unit eligibility and incoming cost. */
+typedef uint32_t (__stdcall *RONModBaseReadBuildingGarrisonRoomV1Fn)(int32_t owner, int32_t slot, uint32_t uid,
+    RONModBaseBuildingGarrisonRoomV1* room);
+
+typedef struct RONModBaseGarrisonObjectV1 {
+    int32_t owner;
+    int32_t object_slot;
+    uint32_t object_uid;
+} RONModBaseGarrisonObjectV1;
+
+enum RONModBaseCheckBuildingGarrisonResult {
+    RONMODBASE_CHECK_GARRISON_OK = 0,
+    RONMODBASE_CHECK_GARRISON_UNAVAILABLE = 1,
+    RONMODBASE_CHECK_GARRISON_INVALID_ARGUMENT = 2,
+    RONMODBASE_CHECK_GARRISON_UNIT_MISSING = 3,
+    RONMODBASE_CHECK_GARRISON_BUILDING_MISSING = 4,
+    RONMODBASE_CHECK_GARRISON_OWNERSHIP = 5,
+    RONMODBASE_CHECK_GARRISON_BUILDING_STATE = 6,
+    RONMODBASE_CHECK_GARRISON_UNIT_STATE = 7,
+    RONMODBASE_CHECK_GARRISON_UNIT_TYPE = 8,
+    RONMODBASE_CHECK_GARRISON_NO_ROOM = 9,
+    RONMODBASE_CHECK_GARRISON_ALREADY_INSIDE = 10
+};
+
+/* In a simulation-frame callback, preflight one unit of a regular player
+   (0..7) for a specific building. Returns the candidate's native cost for a
+   successful preflight or a no-room result. This checks immediate entry
+   eligibility; caller-owned orders, reservations and future availability are
+   outside its scope. It neither mutates the unit nor reserves space. */
+typedef uint32_t (__stdcall *RONModBaseCheckBuildingGarrisonV1Fn)(const RONModBaseGarrisonObjectV1* unit,
+    const RONModBaseGarrisonObjectV1* building, uint32_t* incoming_cost);
+
+enum RONModBaseAircraftPatrolResult {
+    RONMODBASE_AIRCRAFT_PATROL_ORDERED = 0,
+    RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE = 1,
+    RONMODBASE_AIRCRAFT_PATROL_INVALID_ARGUMENT = 2,
+    RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING = 3,
+    RONMODBASE_AIRCRAFT_PATROL_AIRCRAFT_MISSING = 4,
+    RONMODBASE_AIRCRAFT_PATROL_NOT_PARKED = 5,
+    RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE = 6
+};
+
+/* In a simulation-frame callback, give one fixed-wing aircraft parked in
+   its owner's identified building a native single-point patrol. Coordinates
+   use 768 units per world cell. This replaces the aircraft's orders. ORDERED
+   means the native issuer ran; the simulation handles takeoff and fuel.
+   This is a synchronized-state operation, not a way to send a local UI order.
+   The caller supplies the same admitted intent on each peer and declares a
+   required feature. Object identities must be validated for that intent. */
+typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftPatrolV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    int32_t coord_x, int32_t coord_y);
 
 #endif
