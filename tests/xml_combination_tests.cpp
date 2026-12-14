@@ -1,6 +1,7 @@
 #include "fixes/additive_mods/generic_xml_patch.hpp"
 #include "fixes/additive_mods/xml_combination.hpp"
 #include "hooks/xml_path.hpp"
+#include "mods/tooltip_bindings.hpp"
 #include "mods/tooltip_xml.hpp"
 #include <windows.h>
 #include <algorithm>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -70,6 +72,35 @@ void verify_tooltip_migration(const fs::path& data, const fs::path& package) {
         check(entries(help, "TRIBE11").contains("$NUMBER8"), "Missing dynamic British fishing boats");
         check(entries(help, "TRIBE18").contains("$NUMBER1"), "Missing dynamic Iroquois health");
         check(entries(help, "TRIBE20").contains("$NUMBER8"), "Missing dynamic American upgrade discount");
+        const auto localized_values = mod_data / (std::wstring(L"tooltip_values.xml") + std::wstring(suffix));
+        const auto bindings = rf::tooltip_bindings::read(fs::is_regular_file(localized_values) ?
+            localized_values : mod_data / L"tooltip_values.xml");
+        const auto expect_rule = [&](std::wstring_view key, std::string_view entry_name, std::wstring_view rule,
+                                     std::optional<std::size_t> index = std::nullopt) {
+            const auto* slots = bindings.find(key);
+            check(slots, "Migrated entry has no XML value binding");
+            const auto found = std::ranges::find_if(slots->numbers, [&](const auto& number) {
+                return number && number->rule == rule && number->entry == index;
+            });
+            check(found != slots->numbers.end(), "Migrated entry is missing its rule");
+            const auto token = "$NUMBER" + std::to_string(7 + (found - slots->numbers.begin()));
+            check(entries(help, entry_name).contains(token), "Migrated language did not use its bound rule");
+        };
+        expect_rule(L"UNITS/THECEO", "THECEO", L"THECEO_UNIT_RANGE");
+        expect_rule(L"UNITS/THECEO", "THECEO", L"THECEO_UNIT_LOS");
+        const bool has_city_bindings = bindings.find(L"BUILDINGS/VILLAGE") != nullptr;
+        if (has_city_bindings) {
+            for (const std::wstring_view city : {L"VILLAGE", L"CITY", L"METROPOLIS"}) {
+                const auto key = std::wstring(L"BUILDINGS/") + std::wstring(city);
+                for (auto index : std::array<std::size_t, 3>{2, 3, 4}) {
+                    expect_rule(key, rf::utf8(city), L"CITY_GATHER", index);
+                }
+            }
+        } else {
+            expect_rule(L"UNITS/THESENATOR", "THESENATOR", L"THESENATOR_BUILD_ARMOR");
+            expect_rule(L"UNITS/THEMONARCH", "THEMONARCH", L"THEMONARCH_CAV_ARMOR");
+        }
+
         const auto rules = prepare(Kind::rules_lookup);
         const auto category = rules.find("<CAT hash=\"3630095\"");
         const auto oil = rules.find("<STRING hash=\"500231088\" hash_i=\"505352868\"", category);
@@ -77,6 +108,14 @@ void verify_tooltip_migration(const fs::path& data, const fs::path& package) {
         check(oil != rules.npos && end != rules.npos &&
             std::string_view(rules).substr(oil, end - oil).contains("$NUMBER0") &&
             std::string_view(rules).substr(oil, end - oil).contains("$NUMBER1"), "Missing stable Capitalism template");
+        if (!has_city_bindings) {
+            const auto garrison = rules.find("<STRING hash=\"173011261\" hash_i=\"177803927\"");
+            const auto garrison_end = rules.find("</STRING>", garrison);
+            check(garrison != rules.npos && garrison_end != rules.npos, "Missing CBP garrison template");
+            const auto entry = std::string_view(rules).substr(garrison, garrison_end - garrison);
+            check(entry.contains("$NUMBER0") && entry.contains("$NUMBER1") && !entry.contains("+2"),
+                "CBP garrison template must use both native slots");
+        }
     }
     for (const auto& file : fs::directory_iterator(mod_data)) {
         const auto name = file.path().filename().wstring();

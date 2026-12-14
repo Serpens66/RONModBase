@@ -33,6 +33,8 @@ EXPORTS
     RoNModBaseRequestWideBorderCacheV1=_RoNModBaseRequestWideBorderCacheV1@4
     RoNModBaseRequestWideBorderMorphV1=_RoNModBaseRequestWideBorderMorphV1@4
     RoNModBaseRequestWideBorderGeometryV1=_RoNModBaseRequestWideBorderGeometryV1@4
+    RoNModBaseRequestMinimapZoomV1=_RoNModBaseRequestMinimapZoomV1@8
+    RoNModBaseRequestMinimapZoomProjectionV1=_RoNModBaseRequestMinimapZoomProjectionV1@4
     RoNModBaseRequestMinimapDragCenterV1=_RoNModBaseRequestMinimapDragCenterV1@4
     RoNModBaseRequestMinimapMountainStyleV1=_RoNModBaseRequestMinimapMountainStyleV1@8
     RoNModBaseRequestFastMountainPlacementV1=_RoNModBaseRequestFastMountainPlacementV1@4

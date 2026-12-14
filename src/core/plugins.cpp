@@ -21,6 +21,8 @@
 #include "game/ee2024/path_tree_cache.hpp"
 #include "game/ee2024/minimap_mountains.hpp"
 #include "game/ee2024/minimap_drag.hpp"
+#include "game/ee2024/minimap_projection.hpp"
+#include "game/ee2024/minimap_zoom.hpp"
 #include "game/ee2024/mountain_placement.hpp"
 #include "game/ee2024/mountain_point_indices.hpp"
 #include "game/ee2024/terrain_picking.hpp"
@@ -231,6 +233,9 @@ struct NativePlugins::State {
     bool rectangular_terrain_surface{};
     bool flat_minimap_mountains{};
     bool minimap_drag_center{};
+    bool minimap_zoom_projection{};
+    std::uint32_t minimap_zoom_limit{};
+    std::string minimap_zoom_owner;
     bool fast_mountain_placement{};
     TerrainTransitionBudget terrain_transition;
     MountainPointIndices mountain_points;
@@ -838,6 +843,44 @@ std::uint32_t NativePlugins::request_minimap_drag_center(void* image, RONModBase
     auto plans = minimap_drag::plans(reinterpret_cast<std::uintptr_t>(image));
     const auto result = try_queue_shared_group(image, plans, conflict);
     state_->minimap_drag_center = result == RONMODBASE_HOOK_GROUP_OK;
+    return result;
+}
+
+std::uint32_t NativePlugins::request_minimap_zoom(void* image, std::uint32_t maximum_zoom,
+                                               RONModBaseMinimapZoomClaimV1* claim) {
+    if (maximum_zoom != 2 && maximum_zoom != 4 && maximum_zoom != 8) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (claim) *claim = {};
+    if (!state_->minimap_zoom_limit) {
+        std::string owner = (*current)->id;
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        auto zoom_plans = minimap_zoom::plans(base, maximum_zoom);
+        std::vector<HookRequest> plans;
+        plans.reserve(zoom_plans.size() + 2);
+        for (auto& plan : zoom_plans) plans.push_back(std::move(plan));
+        if (!state_->minimap_zoom_projection) {
+            for (auto& plan : minimap_projection::plans(base)) plans.push_back(std::move(plan));
+        }
+        const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->minimap_zoom_projection = true;
+        state_->minimap_zoom_limit = maximum_zoom;
+        state_->minimap_zoom_owner = std::move(owner);
+    }
+    if (claim) {
+        claim->maximum_zoom = state_->minimap_zoom_limit;
+        state_->minimap_zoom_owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    return state_->minimap_zoom_limit == maximum_zoom ? RONMODBASE_HOOK_GROUP_OK : RONMODBASE_HOOK_GROUP_CONFLICT;
+}
+
+std::uint32_t NativePlugins::request_minimap_zoom_projection(void* image, RONModBaseHookConflictV1* conflict) {
+    if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->minimap_zoom_projection) return RONMODBASE_HOOK_GROUP_OK;
+    auto plans = minimap_projection::plans(reinterpret_cast<std::uintptr_t>(image));
+    const auto result = try_queue_shared_group(image, plans, conflict);
+    state_->minimap_zoom_projection = result == RONMODBASE_HOOK_GROUP_OK;
     return result;
 }
 

@@ -56,6 +56,8 @@ public:
     std::uint32_t request_wide_border_morph(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_wide_border_geometry(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_drag_center(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_minimap_zoom(void* image, std::uint32_t maximum_zoom, RONModBaseMinimapZoomClaimV1* claim);
+    std::uint32_t request_minimap_zoom_projection(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_mountain_style(void* image, std::uint32_t style, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_fast_mountain_placement(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_wide_mountain_point_indices(void* image, RONModBaseHookConflictV1* conflict);

@@ -36,6 +36,8 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/hooks/simulation_state.cpp
   src/hooks/river_search.cpp
   src/game/ee2024/minimap_mountains.cpp src/game/ee2024/minimap_drag.cpp
+  src/game/ee2024/minimap_projection.cpp
+  src/game/ee2024/minimap_zoom.cpp src/game/ee2024/minimap_zoom_uv.cpp
   src/game/ee2024/mountain_placement.cpp src/game/ee2024/terrain_transition_budget.cpp
   src/game/ee2024/terrain_surface.cpp src/game/ee2024/terrain_picking.cpp
   src/game/ee2024/world_coordinates.cpp src/game/ee2024/path_search_budget.cpp
@@ -216,6 +218,14 @@ if(BUILD_TESTING)
     target_link_libraries(MinimapDragTests PRIVATE RONModBase::SDK)
     add_test(NAME minimap_drag_native COMMAND MinimapDragTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
     set_tests_properties(minimap_drag_native PROPERTIES LABELS "game")
+    add_executable(MinimapProjectionTests tests/minimap_projection_tests.cpp)
+    target_link_libraries(MinimapProjectionTests PRIVATE RONModBase::SDK)
+    add_test(NAME minimap_zoom_projection_native COMMAND MinimapProjectionTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(minimap_zoom_projection_native PROPERTIES LABELS "game")
+    add_executable(MinimapZoomTests tests/minimap_zoom_tests.cpp)
+    target_link_libraries(MinimapZoomTests PRIVATE RONModBase::SDK)
+    add_test(NAME minimap_zoom_native COMMAND MinimapZoomTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(minimap_zoom_native PROPERTIES LABELS "game")
     add_executable(PathSearchBudgetTests tests/path_search_budget_tests.cpp)
     target_link_libraries(PathSearchBudgetTests PRIVATE RONModBase::SDK)
     add_test(NAME path_search_budget_native COMMAND PathSearchBudgetTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
