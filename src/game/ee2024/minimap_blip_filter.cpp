@@ -1,6 +1,7 @@
 #include "game/ee2024/minimap_blip_filter.hpp"
 #include "game/ee2024/local_game_message.hpp"
 #include "hooks/preserve_thread_state.hpp"
+#include "hooks/simulation.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -91,7 +92,10 @@ bool Dispatch::click(void* pane, void* button, int direction) const noexcept {
     if (!name) return false;
     const auto found = buttons_.find(std::wstring_view(name, length));
     if (found == buttons_.end()) return false;
-    const auto* message = found->second.click(found->second.context, direction);
+    const auto* message = [&] {
+        const LocalSelectionScope selection{image_};
+        return found->second.click(found->second.context, direction);
+    }();
     if (!message) return false;
     if (direction == 1) {
         using Play = int(__thiscall*)(void*, int);

@@ -20,6 +20,7 @@ constexpr std::uintptr_t native_game_init = 0x18c480;
 constexpr std::uint32_t saved_world_call = 0x184b52;
 constexpr std::uint32_t fresh_world_call = 0x184db6;
 constexpr std::uint32_t call_size = 5;
+thread_local const void* initialized_game{};
 
 std::uint64_t mix(std::uint64_t value) noexcept {
     // SplitMix64 finalizer. The checksum is a diagnostic, not a file integrity proof.
@@ -57,6 +58,7 @@ __declspec(noinline) int __fastcall initialize_world(void* game, void*, int load
     const auto base = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - Site - call_size;
     auto& state = live_state();
     const bool fresh = Site == fresh_world_call && loading == 0;
+    initialized_game = nullptr;
     {
         const PreserveThreadState preserve;
         if (fresh)
@@ -68,6 +70,7 @@ __declspec(noinline) int __fastcall initialize_world(void* game, void*, int load
     const int result = reinterpret_cast<Init>(base + native_game_init)(game, loading, scenario, editor);
     if (fresh)
         state.finish_world_initialization(result == 0);
+    if (!result && !editor) initialized_game = game;
     return result;
 }
 
@@ -197,6 +200,10 @@ bool State::restore_snapshot(std::span<const std::uint8_t> input) noexcept {
 State& live_state() noexcept {
     static State state;
     return state;
+}
+
+bool on_world_thread(const void* game) noexcept {
+    return game && initialized_game == game;
 }
 
 std::array<HookRequest, 6> world_start_plans(std::uintptr_t base) {

@@ -1,6 +1,7 @@
 #include "selection_orders_service.hpp"
 
 #include "selection_build_capture.hpp"
+#include "host_commands.hpp"
 #include "selection_call.hpp"
 #include "selection_order_capture.hpp"
 #include "selection_orders.hpp"
@@ -57,13 +58,14 @@ void finish(std::uintptr_t package) noexcept {
 
 int __fastcall process_turn(void* manager, void*) {
     queue.drain(image, selection_overflow::world_generation(), selection_overflow::is_live);
+    host_commands::drain_outbox(reinterpret_cast<std::uintptr_t>(manager));
     using Original = int (__thiscall *)(void*);
     return reinterpret_cast<Original>(image + process_turn_rva)(manager);
 }
 
 }
 
-std::vector<HookRequest> plans(std::uintptr_t base, unsigned maximum_extra) {
+std::vector<HookRequest> plans(std::uintptr_t base, unsigned maximum_extra, bool reserve_turn_sites) {
     if (!base || !maximum_extra)
         return {};
     image = base;
@@ -77,14 +79,18 @@ std::vector<HookRequest> plans(std::uintptr_t base, unsigned maximum_extra) {
     collect(selection_order_capture::plans(base, append_order));
     collect(selection_build_capture::plans(base, {seal, begin, placed, end, finish}));
     collect(selection_spell::plans(base));
+    if (reserve_turn_sites) collect(turn_plans(base));
+    return requests;
+}
+
+std::array<HookRequest, 2> turn_plans(std::uintptr_t base) {
+    image = base;
     const auto turn = [base](const char* name, unsigned call) {
         return HookRequest{name, call, selection_call::bytes(base + call, base + process_turn_rva),
-            HookKind::bytes, nullptr, nullptr, selection_overflow::feature, "ronmodbase",
+            HookKind::bytes, nullptr, nullptr, "command_outbox", "ronmodbase",
             selection_call::bytes(base + call, reinterpret_cast<std::uintptr_t>(process_turn))};
     };
-    requests.push_back(turn("selection_turn_multi", 0x555636));
-    requests.push_back(turn("selection_turn_solo", 0x5557ae));
-    return requests;
+    return {turn("command_turn_multi", 0x555636), turn("command_turn_solo", 0x5557ae)};
 }
 
 }

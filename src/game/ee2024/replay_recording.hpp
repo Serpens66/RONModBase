@@ -32,6 +32,11 @@ void __stdcall observe_gameplay_input(RoNFixesModFileSource source, const std::u
 
 void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept;
 
+// Reserve validated sites during plugin preparation. Keep the native path
+// until startup has an effective inventory and artifact promotion provider.
+std::vector<HookRequest> reserve_plans(std::uintptr_t base, replay_playback::CurrentSession session);
+void configure(std::span<const host_commands::Registration> installed, replay_playback::PackageEnvironment packages);
+
 std::vector<HookRequest> plans(std::uintptr_t base, replay_playback::CurrentSession session,
                               std::span<const host_commands::Registration> installed,
                               replay_playback::PackageEnvironment packages = {});

@@ -45,6 +45,7 @@ replay_playback::CurrentSession current_session;
 replay_playback::PackageEnvironment package_environment;
 multiplayer_fingerprint::ReadReplaySimulation network_simulation;
 std::vector<host_commands::Registration> registrations;
+bool configured;
 
 using Streams = std::array<std::uintptr_t, 2>;
 struct Pending {
@@ -205,6 +206,11 @@ void __fastcall observe_game_header(std::uintptr_t game, void*, SaveWalk* walk) 
 }
 
 void __fastcall begin(std::uintptr_t record, void*) noexcept {
+    using Native = void (__thiscall *)(std::uintptr_t);
+    if (!configured) {
+        reinterpret_cast<Native>(image + header_rva)(record);
+        return;
+    }
     pending.reset();
     verified.reset();
     private_recording.reset();
@@ -224,7 +230,6 @@ void __fastcall begin(std::uintptr_t record, void*) noexcept {
         return;
     }
     suppress_native_finalization = false;
-    using Native = void (__thiscall *)(std::uintptr_t);
     HeaderCapture header;
     reinterpret_cast<Native>(image + header_rva)(record);
     const auto opened = streams();
@@ -462,15 +467,26 @@ void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reade
     network_simulation = reader;
 }
 
+void configure(std::span<const host_commands::Registration> installed, replay_playback::PackageEnvironment packages) {
+    registrations.assign(installed.begin(), installed.end());
+    if (packages.game_exe.empty()) packages.game_exe = module_path();
+    package_environment = std::move(packages);
+    configured = true;
+}
+
 std::vector<HookRequest> plans(std::uintptr_t base, replay_playback::CurrentSession session,
                               std::span<const host_commands::Registration> installed,
                               replay_playback::PackageEnvironment packages) {
+    auto hooks = reserve_plans(base, session);
+    rf::replay_recording::configure(installed, std::move(packages));
+    return hooks;
+}
+
+std::vector<HookRequest> reserve_plans(std::uintptr_t base, replay_playback::CurrentSession session) {
     if (!base || !session) throw std::invalid_argument("Missing replay recording inputs");
-    registrations.assign(installed.begin(), installed.end());
     image = base;
     current_session = session;
-    if (packages.game_exe.empty()) packages.game_exe = module_path();
-    package_environment = std::move(packages);
+    configured = false;
     return {
         {"assign private replay filename", assign_string_rva, {0x55, 0x8b, 0xec, 0x56, 0x57, 0x8b, 0x7d, 0x08},
          HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},

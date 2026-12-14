@@ -22,6 +22,7 @@ public:
     std::uint32_t checksum() const noexcept;
     // Process-local revision for discarding dependent caches at a world boundary.
     std::uint64_t revision() const noexcept { return revision_; }
+    bool active() const noexcept { return phase_ == Phase::active; }
 
     static constexpr std::size_t maximum_snapshot_size() noexcept;
 
@@ -55,5 +56,6 @@ constexpr std::size_t State::maximum_snapshot_size() noexcept {
 std::array<HookRequest, 2> plans();
 std::array<HookRequest, 6> world_start_plans(std::uintptr_t base);
 State& live_state() noexcept;
+bool on_world_thread(const void* game) noexcept;
 
 }

@@ -9,6 +9,7 @@
 #include "game/ee2024/replay_selection.hpp"
 #include "game/ee2024/selection_call.hpp"
 #include "game/ee2024/selection_spell_receive.hpp"
+#include "hooks/simulation.hpp"
 #include "hooks/simulation_state.hpp"
 #include "fixes/multiplayer_fingerprint/native_lobby.hpp"
 #include "fixes/mod_observation/module.hpp"
@@ -25,6 +26,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 #include <share.h>
 
@@ -203,8 +205,10 @@ private:
 
 Package* nested_packet = nullptr;
 int nested_result = 0;
+void (*after_decode_probe)() noexcept = nullptr;
 
 void exercise_nested() noexcept {
+    if (after_decode_probe) after_decode_probe();
     if (nested_packet == nullptr) return;
     auto& packet = *nested_packet;
     nested_packet = nullptr;
@@ -247,7 +251,7 @@ void verify_records(Package& package) {
             advanced_cursor == reinterpret_cast<std::uintptr_t>(cmd + bytes + simulated_pad) &&
             package.remaining() == static_cast<std::int16_t>(bytes + simulated_pad), "Valid command must leave padding and cursor advancement to the stock loop");
     require(record_calls == 1 && stock_calls == 0 && !callback_before_padding && received_context.stamp == stamp &&
-            received_context.seat == seat && received_size == body.size() &&
+            received_context.seat == seat && received_context.simulation_frame == -1 && received_size == body.size() &&
             std::equal(body.begin(), body.end(), received_body.begin()),
             "Host command callback received incorrect context or payload boundaries");
 
@@ -407,6 +411,238 @@ void verify_replay_service(Package& package, const unsigned& calls) {
             "The replay-only SDK executed a command in an unadmitted live packet");
 }
 
+std::uintptr_t admitted_network_game;
+char active_digest = 'a';
+
+std::uint32_t __stdcall read_scoped_agreement(std::uintptr_t game, char* output, std::uint32_t size) noexcept {
+    if (!admitted_network_game || game != admitted_network_game || !output ||
+        size != rf::multiplayer_fingerprint::simulation_digest_size) return 0;
+    std::memset(output, active_digest, size);
+    return 1;
+}
+
+struct PluginCommandProbe {
+    unsigned validations{};
+    unsigned runs{};
+    std::int32_t frame{-1};
+    std::uint64_t generation{};
+    std::uint64_t wrong_type{};
+};
+
+std::uint32_t __stdcall validate_simulation_plugin(void* context, const std::uint8_t* bytes, std::uint32_t length) {
+    ++static_cast<PluginCommandProbe*>(context)->validations;
+    return length == 1 && bytes[0] == 42;
+}
+
+std::uint32_t __stdcall execute_simulation_plugin(void* context, std::uint32_t incoming_stamp, std::int32_t incoming_seat,
+    std::int32_t frame, const std::uint8_t* bytes, std::uint32_t length) {
+    auto& probe = *static_cast<PluginCommandProbe*>(context);
+    ++probe.runs;
+    probe.frame = frame;
+    std::uint32_t occupants{};
+    const RONModBaseGarrisonObjectV1 identity{seat, 0, 0xfffc};
+    probe.generation = rf::SimulationDispatch::read_building_generation(&identity, 447);
+    probe.wrong_type = rf::SimulationDispatch::read_building_generation(&identity, 446);
+    return incoming_stamp == stamp && incoming_seat == seat && length == 1 && bytes[0] == 42 &&
+        rf::SimulationDispatch::read_garrison(seat, 0, 0xfffc, nullptr, 0, &occupants) == RONMODBASE_READ_GARRISON_OK;
+}
+
+void verify_simulation_command_scope(std::uint8_t* image) {
+    constexpr unsigned world_slot = 0x806188;
+    constexpr unsigned console_slot = 0x806210;
+    constexpr unsigned object_tables_slot = 0x80618c;
+    constexpr unsigned use_mp_playback_rva = 0xa8ff60 + 0x15264;
+    constexpr std::uint8_t scoped_kind = 0x72;
+    const auto original_pointer = [image](unsigned rva) {
+        std::uintptr_t value{};
+        std::memcpy(&value, image + rva, sizeof value);
+        return value;
+    };
+    const auto original_world = original_pointer(world_slot);
+    const auto original_console = original_pointer(console_slot);
+    const auto original_tables = original_pointer(object_tables_slot);
+    const auto original_game = original_pointer(current_game);
+    const auto original_playback = image[use_mp_playback_rva];
+    write_mapped(image, use_mp_playback_rva, std::uint8_t{0});
+
+    struct State {
+        unsigned calls{};
+        std::int32_t received_frame{-1};
+        int received_seat{-1};
+        std::uint32_t received_stamp{};
+        std::uint32_t query_result{};
+        std::uint32_t garrison_result{};
+        std::uint32_t occupants{};
+    };
+    static State state;
+    state = {};
+    constexpr std::array registrations{Registration{scoped_kind, version,
+        [](const Context& context, std::span<const std::uint8_t> bytes) noexcept {
+            ++state.calls;
+            state.received_frame = context.simulation_frame;
+            state.received_seat = context.seat;
+            state.received_stamp = context.stamp;
+            state.query_result = rf::SimulationDispatch::queue_message(seat, "test", 4);
+            state.occupants = 999;
+            state.garrison_result = rf::SimulationDispatch::read_garrison(seat, 0, 0xfffc, nullptr, 0, &state.occupants);
+            return bytes.size() == 1 && bytes.front() == 42;
+        }, nullptr, {}, true}};
+    rf::host_commands::configure(registrations);
+
+    std::array<std::uint8_t, 0x900> game{};
+    std::array<std::uint8_t, 0x140> world{};
+    std::array<std::uint8_t, 0x300> console{};
+    std::uint8_t cell{};
+    store(world.data(), 0, 1);
+    store(world.data(), 4, 1);
+    store(world.data(), 8, 1);
+    store(world.data(), 0x134, &cell);
+    store(console.data(), 0x298, seat + 1);
+    store(game.data(), 0x550, 744);
+    store(game.data(), 0x558, 1);
+    write_mapped(image, current_game, game.data());
+    write_mapped(image, world_slot, world.data());
+    write_mapped(image, console_slot, console.data());
+    std::array<std::uint8_t, 0x200> object_tables{};
+    std::array<std::uint8_t, 0x32> building{};
+    std::array<std::uint8_t, 8> build_type{};
+    const std::array<const void*, 1> entries{building.data()};
+    store(building.data(), 8, std::uint8_t{1});
+    store(building.data(), 9, std::uint8_t{seat});
+    store(building.data(), 0x28, std::int16_t{-1});
+    store(building.data(), 0x30, std::uint16_t{0xfffc});
+    store(building.data(), 0, base + 0x742174);
+    store(building.data(), 0x10, std::uint32_t{0x63637});
+    store(building.data(), 0x14, std::uint32_t{0x63637});
+    store(building.data(), 0x18, build_type.data());
+    store(build_type.data(), 4, std::int32_t{447});
+    auto& lifetimes = rf::object_lifetimes::live_state();
+    lifetimes.begin_new_world();
+    require(lifetimes.record(seat, 0, 0xfffc), "Register the Airbase UID in the checked world");
+    store(object_tables.data(), 0x1f4, 1);
+    auto* const owner_table = object_tables.data() + 4 + seat * 0x1c;
+    store(owner_table, 4, 1);
+    store(owner_table, 8, 1);
+    store(owner_table, 0x10, entries.data());
+    write_mapped(image, object_tables_slot, object_tables.data());
+
+    Package package;
+    constexpr std::array<std::uint8_t, 1> payload{42};
+    const auto size = rf::host_commands::encode(scoped_kind, version, payload, {package.cursor(), 64});
+    require(size == 6, "Scoped record produced an unexpected size");
+    const auto invoke = [&](int padding, bool complete) {
+        simulated_pad = padding;
+        package.remaining(static_cast<std::int16_t>(size + (complete ? padding : 0)));
+        return package.invoke(package.cursor());
+    };
+    const auto sdk_unavailable = [] {
+        std::uint32_t count{};
+        return rf::SimulationDispatch::queue_message(seat, "test", 4) == RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE &&
+            rf::SimulationDispatch::read_garrison(seat, 0, 0xfffc, nullptr, 0, &count) == RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    };
+
+    require(sdk_unavailable() && invoke(2, false) == -999 && state.calls == 0,
+            "A record with missing native padding must not open the simulation scope");
+    require(invoke(2, true) == 8 && state.calls == 1 && state.received_frame == 744 &&
+        state.received_seat == seat && state.received_stamp == stamp &&
+        state.query_result == RONMODBASE_SIMULATION_MESSAGE_OTHER_PLAYER &&
+        state.garrison_result == RONMODBASE_READ_GARRISON_OK && state.occupants == 0 && sdk_unavailable(),
+        "The handler may query the current frame and use simulation services only during execution");
+
+    store(game.data(), 0x558, 0);
+    require(invoke(0, true) == -999 && state.calls == 1, "A world that is closing cannot open a command scope");
+    store(game.data(), 0x558, 1);
+    store(game.data(), 0x821, std::uint8_t{8});
+    require(invoke(0, true) == -999 && state.calls == 1, "The editor cannot open a command scope");
+    store(game.data(), 0x821, std::uint8_t{0});
+    store(world.data(), 8, 2);
+    require(invoke(0, true) == -999 && state.calls == 1, "An inconsistent map cannot expose simulation services");
+    store(world.data(), 8, 1);
+
+    static std::uint8_t* pending_game;
+    pending_game = game.data();
+    after_decode_probe = []() noexcept { store(pending_game, 0x550, 745); };
+    require(invoke(0, true) == -999 && state.calls == 1,
+            "Advancing the simulation between decode and apply invalidates the pending record");
+    after_decode_probe = nullptr;
+    pending_game = nullptr;
+
+    store(game.data(), 0x820, std::uint8_t{4});
+    require(invoke(1, true) == -999 && state.calls == 1, "Multiplayer requires a fingerprint provider");
+    rf::host_commands::bind_network_simulation(read_scoped_agreement);
+    admitted_network_game = reinterpret_cast<std::uintptr_t>(world.data());
+    require(invoke(1, true) == -999 && state.calls == 1, "An agreement for another game cannot be used");
+    admitted_network_game = reinterpret_cast<std::uintptr_t>(game.data());
+    require(invoke(1, true) == 7 && state.calls == 2 && state.received_frame == 745 && sdk_unavailable(),
+            "A confirmed multiplayer game can execute the scoped record after padding");
+
+    after_decode_probe = []() noexcept { active_digest = 'b'; };
+    require(invoke(1, true) == -999 && state.calls == 2, "A new multiplayer digest invalidates a pending record");
+    after_decode_probe = []() noexcept { admitted_network_game = 0; };
+    require(invoke(1, true) == -999 && state.calls == 2, "Revoking the agreement before apply blocks the record");
+    after_decode_probe = nullptr;
+
+    store(game.data(), 0x820, std::uint8_t{0x10});
+    require(invoke(0, true) == -999 && state.calls == 2, "The native playback flag cannot run a live command");
+    store(game.data(), 0x820, std::uint8_t{0});
+    write_mapped(image, use_mp_playback_rva, std::uint8_t{1});
+    require(invoke(0, true) == -999 && state.calls == 2, "The native replay-forwarding mode also requires archive admission");
+    write_mapped(image, use_mp_playback_rva, std::uint8_t{0});
+
+    constexpr std::array admitted{rf::host_commands::Schema{scoped_kind, version}};
+    store(game.data(), 0x820, std::uint8_t{0x14});
+    rf::host_commands::begin_replay({});
+    require(invoke(1, true) == -999 && state.calls == 2, "A stock replay cannot execute a scoped host command");
+    rf::host_commands::end_replay();
+    rf::host_commands::begin_replay(admitted);
+    after_decode_probe = []() noexcept {
+        constexpr std::array schema{rf::host_commands::Schema{scoped_kind, version}};
+        rf::host_commands::end_replay();
+        rf::host_commands::begin_replay(schema);
+    };
+    require(invoke(1, true) == -999 && state.calls == 2, "Reopening an archive invalidates the old reader's record");
+    after_decode_probe = nullptr;
+    require(invoke(1, true) == 7 && state.calls == 3 && state.received_frame == 745 && sdk_unavailable(),
+            "An admitted archive uses the same scoped dispatch without taking the live session path");
+    rf::host_commands::end_replay();
+    rf::host_commands::bind_network_simulation(nullptr);
+    active_digest = 'a';
+
+    PluginCommandProbe probe;
+    const RONModBaseSimulationCommandV1 plugin{sizeof(plugin), scoped_kind, version,
+        validate_simulation_plugin, execute_simulation_plugin, &probe};
+    const std::array plugin_records{Registration{scoped_kind, version, nullptr, nullptr, {}, false, plugin}};
+    rf::host_commands::configure(plugin_records);
+    store(game.data(), 0x820, std::uint8_t{0});
+    require(invoke(0, true) == -999 && probe.validations == 0 && probe.runs == 0,
+            "An unready recording path keeps registered plugin commands off the live path");
+    rf::host_commands::enable_live_plugin_commands(true);
+    package.cursor()[5] = 77;
+    require(invoke(0, true) == -999 && probe.validations == 1 && probe.runs == 0,
+            "Reject a malformed plugin body before calling execute");
+    package.cursor()[5] = 42;
+    require(invoke(0, true) == 6 && probe.validations == 2 && probe.runs == 1 && probe.frame == 745 &&
+        probe.generation == 1 && probe.wrong_type == 0 && sdk_unavailable(),
+            "Use the public callback ABI with native seat, stamp, frame, context and simulation SDK");
+    after_decode_probe = []() noexcept { rf::host_commands::enable_live_plugin_commands(false); };
+    require(invoke(0, true) == -999 && probe.runs == 1,
+            "Live registration must still be enabled after native padding");
+    after_decode_probe = nullptr;
+
+    store(game.data(), 0x820, std::uint8_t{0x10});
+    rf::host_commands::begin_replay(admitted);
+    require(lifetimes.record(seat, 0, 0xfffc), "Assign the same native UID to a new Airbase in the same slot");
+    require(invoke(0, true) == 6 && probe.runs == 2 && probe.frame == 745 && probe.generation == 2 && sdk_unavailable(),
+            "A declared archive can execute the same public subscription with live commands off");
+    rf::host_commands::end_replay();
+    write_mapped(image, use_mp_playback_rva, original_playback);
+    write_mapped(image, current_game, original_game);
+    write_mapped(image, world_slot, original_world);
+    write_mapped(image, console_slot, original_console);
+    write_mapped(image, object_tables_slot, original_tables);
+    lifetimes.invalidate();
+}
+
 void verify(std::uint8_t* image, std::size_t image_size) {
     base = reinterpret_cast<std::uintptr_t>(image);
     stock_exit = base + stock_return;
@@ -464,6 +700,7 @@ void verify(std::uint8_t* image, std::size_t image_size) {
     require(package.invoke(package.cursor()) == -999 && replay_service_calls == 1,
             "A malformed replay service body reached its execution callback");
     rf::host_commands::end_replay();
+    verify_simulation_command_scope(image);
     require(stack_errors == 0, "Decoder bridge changed the native stack depth");
 
     require(manager.remove("host command decoder") && manager.remove("host command probes") &&
@@ -545,6 +782,7 @@ struct WorldInitProbe {
     int scenario;
     int result;
     bool called{};
+    std::array<std::uint8_t, 0x822> game_storage{};
 };
 
 int __fastcall inspect_world_init(WorldInitProbe* probe, void*, int loading, int scenario, int editor) {
@@ -575,6 +813,111 @@ __declspec(naked) void finish_world_init() {
     }
 }
 
+void verify_local_building_selection(std::uint8_t* image, WorldInitProbe& game) {
+    auto& lifetimes = rf::object_lifetimes::live_state();
+    constexpr int local_owner = 5, local_seat = 2, airbase_type = 447;
+    constexpr unsigned objects_global = 0x80618c, world_global = 0x806188, console_global = 0x806210;
+    constexpr unsigned leaders_global = 0x806180, primary_groups = 0xa8d434;
+    const auto mapped_game = reinterpret_cast<std::uint8_t*>(&game);
+    std::array<std::uint8_t, 0x138> world{};
+    std::array<std::uint8_t, 0x2a4> console{};
+    std::array<std::uint8_t, 0x1f8> objects{};
+    std::array<std::uint8_t, 0x9f0 * (local_seat + 1)> groups{};
+    std::array<std::uint8_t, 0x38> first{}, second{}, retired{};
+    std::array<std::uint8_t, 8> type{}, other_type{};
+    std::array<void*, 124> entries{};
+    std::uint8_t cell{};
+    store(mapped_game, 0x558, 1);
+    store(mapped_game, 0x44 + local_seat * 0x8c + 0x30, std::uint16_t{1});
+    store(mapped_game, 0x44 + local_seat * 0x8c + 0x33, std::uint8_t{local_owner});
+    store(world.data(), 0, 1);
+    store(world.data(), 4, 1);
+    store(world.data(), 8, 1);
+    store(world.data(), 0x134, &cell);
+    store(console.data(), 0x298, local_owner);
+    store(console.data(), 0x2a0, local_seat);
+    store(objects.data(), 0x1f4, 1);
+    const auto install_array = [](std::uint8_t* descriptor, int count, auto data) {
+        store(descriptor, 4, count);
+        store(descriptor, 8, count);
+        store(descriptor, 0x10, data);
+    };
+    store(type.data(), 4, airbase_type);
+    store(other_type.data(), 4, airbase_type + 1);
+    const auto initialize_building = [&](auto& building, std::int16_t slot, std::uint16_t uid, const void* rules) {
+        entries[slot] = building.data();
+        store(building.data(), 0, base + 0x742174);
+        store(building.data(), 8, std::uint8_t{1});
+        store(building.data(), 9, std::uint8_t{local_owner});
+        store(building.data(), 0x0a, slot);
+        store(building.data(), 0x10, std::uint32_t{0x63637 ^ 128});
+        store(building.data(), 0x14, std::uint32_t{0x63637 ^ 384});
+        store(building.data(), 0x18, rules);
+        store(building.data(), 0x30, uid);
+    };
+    initialize_building(first, 120, 10, type.data());
+    initialize_building(second, 121, 20, other_type.data());
+    initialize_building(retired, 122, 30, type.data());
+    require(lifetimes.record(local_owner, 121, 20) && lifetimes.record(local_owner, 122, 31),
+            "Seed an exact building and a stale UID");
+    install_array(objects.data() + 4 + local_owner * 0x1c, static_cast<int>(entries.size()), entries.data());
+    const unsigned globals[]{current_game, world_global, objects_global, console_global, leaders_global};
+    const void* values[]{mapped_game, world.data(), objects.data(), console.data(), &cell};
+    std::array<std::uintptr_t, std::size(globals)> originals{};
+    for (std::size_t i = 0; i < std::size(globals); ++i) {
+        originals[i] = load<std::uintptr_t>(base, globals[i]);
+        write_mapped(image, globals[i], values[i]);
+    }
+    const auto old_count = load<int>(base, primary_groups + 4);
+    const auto old_capacity = load<int>(base, primary_groups + 8);
+    const auto old_storage = load<std::uintptr_t>(base, primary_groups + 0x10);
+    write_mapped(image, primary_groups + 4, local_seat + 1);
+    write_mapped(image, primary_groups + 8, local_seat + 1);
+    write_mapped(image, primary_groups + 0x10, groups.data());
+    auto* const selected = groups.data() + local_seat * 0x9f0;
+    store(selected, 0x0c, 3);
+    store(selected, 0x4a, std::uint8_t{local_owner});
+    store(selected, 0x8cc, std::int16_t{121});
+    store(selected, 0x8ce, std::int16_t{122});
+    store(selected, 0x8d0, std::int16_t{120});
+
+    const auto read = rf::SimulationDispatch::read_local_selected_buildings;
+    RONModBaseLocalBuildingSelectionV1 selection{0, -1, 999};
+    RONModBaseLocalSelectedBuildingV1 building{};
+    require(!read(-1, &building, 1, &selection) && selection.count == 999,
+            "The local building query must require an input scope");
+    {
+        const rf::LocalSelectionScope input{base};
+        require(read(-1, &building, 1, &selection) && selection.count == 2 &&
+            selection.owner == local_owner && selection.world_revision == lifetimes.revision() &&
+            building.object_slot == 121 && building.object_uid == 20 && building.generation == 1,
+            "Keep stock selection order, count through a short buffer and reject a stale occupant of a slot");
+        require(read(airbase_type, &building, 1, &selection) && selection.count == 1 &&
+            building.object_slot == 120 && building.object_uid == 10 && building.generation == 1 &&
+            building.type_index == airbase_type, "Filter by exact building type");
+        require(read(airbase_type, nullptr, 0, &selection) && selection.count == 1, "Permit a count-only query");
+        bool other_thread_read = true;
+        std::thread other([&] {
+            const rf::LocalSelectionScope wrong_thread{base};
+            other_thread_read = read(airbase_type, nullptr, 0, &selection);
+        });
+        other.join();
+        require(!other_thread_read, "A foreign thread must never read the live object lifetime state");
+        store(selected, 0x4a, std::uint8_t{4});
+        require(read(-1, nullptr, 0, &selection) && selection.count == 0, "Skip another player's selection");
+        store(selected, 0x0c, 129);
+        require(!read(-1, nullptr, 0, &selection), "Reject a malformed native selection length");
+        store(selected, 0x0c, 3);
+        store(mapped_game, 0x820, std::uint8_t{0x10});
+        require(!read(-1, nullptr, 0, &selection), "Decline replay UI selection");
+    }
+    write_mapped(image, primary_groups + 4, old_count);
+    write_mapped(image, primary_groups + 8, old_capacity);
+    write_mapped(image, primary_groups + 0x10, old_storage);
+    for (std::size_t i = 0; i < std::size(globals); ++i)
+        write_mapped(image, globals[i], originals[i]);
+}
+
 void verify_native_world_start(std::uint8_t* image, std::size_t image_size) {
     namespace lifetimes = rf::object_lifetimes;
     const auto finish = reinterpret_cast<std::uintptr_t>(finish_world_init);
@@ -598,8 +941,10 @@ void verify_native_world_start(std::uint8_t* image, std::size_t image_size) {
     WorldInitProbe saved{1, 0, 0};
     require(invoke_world_init(base + 0x184daf, &fresh, 1) == 0 && fresh.called &&
             state.generation(5, 120, 10) == 1, "Fresh initialization must publish only its own assignments");
+    verify_local_building_selection(image, fresh);
     require(invoke_world_init(base + 0x184daf, &failure, 0) == 7 && failure.called &&
-            state.generation(5, 120, 10) == 0 && !state.record(5, 120, 10),
+            state.generation(5, 120, 10) == 0 && !state.record(5, 120, 10) &&
+            !lifetimes::on_world_thread(&failure),
             "Failed initialization must discard all partially initialized lifetimes");
     require(invoke_world_init(base + 0x184daf, &fresh, 1) == 0 && state.generation(5, 120, 10) == 1,
             "A retry must start with an empty set of lifetimes");

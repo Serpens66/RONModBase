@@ -269,6 +269,29 @@ extern "C" std::uint32_t WINAPI RoNModBaseRegisterReplayCommandV1(
     return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterSimulationCommandV1(
+    const RONModBaseSimulationCommandV1* command, RONModBaseReplayCommandConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    try {
+        return pending_fixes->plugins.register_simulation_command(pending_fixes->image, local_replay_session, command, conflict);
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseClaimSimulationCommandSenderV1(std::uint32_t kind,
+    std::uint32_t version, RONModBaseSimulationCommandSenderV1* sender, RONModBaseReplayCommandConflictV1* conflict) noexcept {
+    if (sender) *sender = {};
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    try {
+        return pending_fixes->plugins.claim_simulation_command_sender(pending_fixes->image, kind, version, sender, conflict);
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseRegisterTooltipValueV1(
     const RONModBaseTooltipValueRegistrationV1* registration, RONModBaseTooltipValueResultV1* result) noexcept {
     if (result) *result = {};
@@ -430,6 +453,19 @@ extern "C" std::uint32_t WINAPI RoNModBaseSubscribeSimulationRulesV1(const RONMo
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseSubscribeNamedSimulationStateV1(const char* name,
+    std::uint32_t name_length, const RONModBaseSimulationStateV1* state, RONModBaseHookConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!state || !name || !name_length || name_length > 63) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    const RONModBaseSimulationRulesV1 rules{sizeof(rules), nullptr, nullptr, nullptr, state};
+    try {
+        return pending_fixes->plugins.subscribe_simulation_rules(pending_fixes->image, rules, conflict, {name, name_length});
+    } catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseQueueSimulationMessageV1(
     std::int32_t player, const char* message, std::uint32_t length) noexcept {
     return rf::SimulationDispatch::queue_message(player, message, length);
@@ -461,9 +497,40 @@ extern "C" std::uint32_t WINAPI RoNModBaseCheckBuildingGarrisonV1(const RONModBa
     return rf::SimulationDispatch::check_building_garrison(unit, building, incoming_cost);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestObjectLifetimesV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_object_lifetimes(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+}
+
+extern "C" std::uint64_t WINAPI RoNModBaseReadBuildingGenerationV1(const RONModBaseGarrisonObjectV1* building,
+    std::int32_t type_index) noexcept {
+    return rf::SimulationDispatch::read_building_generation(building, type_index);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftPatrolV1(const RONModBaseGarrisonObjectV1* aircraft,
     const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept {
     return rf::SimulationDispatch::start_based_aircraft_patrol(aircraft, source, x, y);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftTransferV1(const RONModBaseGarrisonObjectV1* aircraft,
+    const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* destination) noexcept {
+    return rf::SimulationDispatch::start_based_aircraft_transfer(aircraft, source, destination);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadGroundGarrisonSquadV1(const RONModBaseGarrisonObjectV1* captain,
+    const RONModBaseGarrisonObjectV1* source, RONModBaseGarrisonObjectV1* members,
+    std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_ground_garrison_squad(captain, source, members, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseMoveGroundGarrisonSquadV1(const RONModBaseGarrisonObjectV1* captain,
+    const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* destination,
+    std::uint32_t* moved_count) noexcept {
+    return rf::SimulationDispatch::move_ground_garrison_squad(captain, source, destination, moved_count);
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseReadRegionClampDiagnosticsV1(
@@ -617,6 +684,12 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestMinimapBoxSelectionV1(RONModBas
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadLocalSelectedBuildingsV1(std::int32_t type_index,
+    RONModBaseLocalSelectedBuildingV1* buildings, std::uint32_t capacity,
+    RONModBaseLocalBuildingSelectionV1* selection) noexcept {
+    return rf::SimulationDispatch::read_local_selected_buildings(type_index, buildings, capacity, selection);
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseRegisterMinimapControlV1(const RONModBaseMinimapControlV1* control,
@@ -942,9 +1015,23 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 log.write(std::string("XML patches unavailable: ") + error.what());
             }
         }
+        const auto bind_replay = reinterpret_cast<rf::mods::BindReplayArtifact>(
+            plugins->find_export("mod_content", rf::mods::bind_replay_artifact_export));
+        const auto bind_gameplay_input = reinterpret_cast<rf::mods::BindGameplayInput>(
+            plugins->find_export("mod_content", rf::mods::bind_gameplay_input_export));
         if constexpr (!fixture) {
             features.set(rf::replay_archive_feature, RF_FEATURE_OFF);
+            features.set(rf::simulation_commands_feature, RF_FEATURE_OFF);
             const auto registrations = plugins->replay_commands();
+            const auto has_simulation_commands = std::ranges::any_of(registrations, [](const auto& entry) {
+                return entry.simulation.execute != nullptr;
+            });
+            const bool can_record = has_simulation_commands && features.status("mod_observation") == RF_FEATURE_ACTIVE &&
+                bind_replay && bind_gameplay_input;
+            if (has_simulation_commands) {
+                features.set(rf::simulation_commands_feature, can_record ? RF_FEATURE_ACTIVE : RF_FEATURE_UNAVAILABLE);
+                plugins->refresh_network_inventory(features);
+            }
             if (!registrations.empty()) {
                 features.set(rf::replay_archive_feature, RF_FEATURE_UNAVAILABLE);
                 try {
@@ -952,13 +1039,20 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                     const auto inventory = std::make_shared<const rf::mods::GameplayInventory>(
                         rf::mods::inspect_gameplay_inventory(game, request.config_path,
                                                             rf::mods::steam_workshop_roots(game), plugins->gameplay_plugins()));
-                    rf::replay_playback::configure(registrations, {path, features.status("additive_mods") == RF_FEATURE_ACTIVE,
-                        features.status("xml_patches") == RF_FEATURE_ACTIVE, inventory});
+                    const rf::replay_playback::PackageEnvironment environment{path,
+                        features.status("additive_mods") == RF_FEATURE_ACTIVE,
+                        features.status("xml_patches") == RF_FEATURE_ACTIVE, inventory};
+                    rf::replay_playback::configure(registrations, environment);
                     rf::host_commands::configure(registrations);
                     replay_executable_digest = identity.sha256;
+                    if (can_record) rf::replay_recording::configure(registrations, environment);
                     features.set(rf::replay_archive_feature, RF_FEATURE_ACTIVE);
                 } catch (const std::exception& error) {
                     replay_executable_digest.clear();
+                    if (has_simulation_commands) {
+                        features.set(rf::simulation_commands_feature, RF_FEATURE_UNAVAILABLE);
+                        plugins->refresh_network_inventory(features);
+                    }
                     log.write(std::string("Extended replay unavailable: ") + error.what());
                 }
             }
@@ -980,15 +1074,19 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 plugins->start_context_callbacks(log);
                 bind(begin_context, end_context);
             }
-            const auto bind_replay = reinterpret_cast<rf::mods::BindReplayArtifact>(
-                plugins->find_export("mod_content", rf::mods::bind_replay_artifact_export));
             if (bind_replay)
                 bind_replay(rf::replay_recording::wants_promotion, rf::replay_recording::finish_promotion);
-            const auto bind_gameplay_input = reinterpret_cast<rf::mods::BindGameplayInput>(
-                plugins->find_export("mod_content", rf::mods::bind_gameplay_input_export));
             if (bind_gameplay_input) {
                 bind_gameplay_input(observe_replay_gameplay_input);
                 rf::replay_playback::enable_gameplay_input_observation(true);
+            }
+            if (features.status(rf::simulation_commands_feature) == RF_FEATURE_ACTIVE) {
+                rf::replay_playback::bind_network_lobby(
+                    reinterpret_cast<rf::multiplayer_fingerprint::BindReplayLobby>(plugins->find_export(
+                        "multiplayer_fingerprint", rf::multiplayer_fingerprint::bind_replay_lobby_export)),
+                    reinterpret_cast<rf::multiplayer_fingerprint::ConsumeReplayLobby>(plugins->find_export(
+                        "multiplayer_fingerprint", rf::multiplayer_fingerprint::consume_replay_lobby_export)));
+                rf::host_commands::enable_live_plugin_commands(true);
             }
         }
         HMODULE pinned{};
@@ -999,9 +1097,10 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         plugins->retain();
         active_plugins = plugins.release();
         if constexpr (!fixture) {
-            rf::replay_recording::bind_network_simulation(
-                reinterpret_cast<rf::multiplayer_fingerprint::ReadReplaySimulation>(active_plugins->find_export(
-                    "multiplayer_fingerprint", rf::multiplayer_fingerprint::read_replay_simulation_export)));
+            const auto admitted_simulation = reinterpret_cast<rf::multiplayer_fingerprint::ReadReplaySimulation>(
+                active_plugins->find_export("multiplayer_fingerprint", rf::multiplayer_fingerprint::read_replay_simulation_export));
+            rf::replay_recording::bind_network_simulation(admitted_simulation);
+            rf::host_commands::bind_network_simulation(admitted_simulation);
             rf::tooltip_game::publish(active_plugins->tooltip_values());
         }
         published_features = std::move(features);

@@ -9,11 +9,17 @@
 #define RONMODBASE_READ_TERRITORY_SNAPSHOT_V1_EXPORT "RoNModBaseReadTerritorySnapshotV1"
 #define RONMODBASE_READ_SIMULATION_UNITS_V1_EXPORT "RoNModBaseReadSimulationUnitsV1"
 #define RONMODBASE_READ_GARRISON_V1_EXPORT "RoNModBaseReadGarrisonV1"
+#define RONMODBASE_REQUEST_OBJECT_LIFETIMES_V1_EXPORT "RoNModBaseRequestObjectLifetimesV1"
+#define RONMODBASE_READ_BUILDING_GENERATION_V1_EXPORT "RoNModBaseReadBuildingGenerationV1"
 #define RONMODBASE_READ_BUILDING_GARRISON_ROOM_V1_EXPORT "RoNModBaseReadBuildingGarrisonRoomV1"
 #define RONMODBASE_CHECK_BUILDING_GARRISON_V1_EXPORT "RoNModBaseCheckBuildingGarrisonV1"
 #define RONMODBASE_START_BASED_AIRCRAFT_PATROL_V1_EXPORT "RoNModBaseStartBasedAircraftPatrolV1"
+#define RONMODBASE_START_BASED_AIRCRAFT_TRANSFER_V1_EXPORT "RoNModBaseStartBasedAircraftTransferV1"
+#define RONMODBASE_READ_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseReadGroundGarrisonSquadV1"
+#define RONMODBASE_MOVE_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseMoveGroundGarrisonSquadV1"
 #define RONMODBASE_QUEUE_SIMULATION_MESSAGE_V1_EXPORT "RoNModBaseQueueSimulationMessageV1"
 #define RONMODBASE_SUBSCRIBE_SIMULATION_RULES_V1_EXPORT "RoNModBaseSubscribeSimulationRulesV1"
+#define RONMODBASE_SUBSCRIBE_NAMED_SIMULATION_STATE_V1_EXPORT "RoNModBaseSubscribeNamedSimulationStateV1"
 
 typedef struct RONModBaseSimulationFrameV1 {
     uint32_t size;
@@ -58,6 +64,17 @@ typedef struct RONModBaseSimulationStateV1 {
     RONModBaseValidateSimulationStateV1Fn validate;
     RONModBaseRestoreSimulationStateV1Fn restore;
 } RONModBaseSimulationStateV1;
+
+/* During prepare, register an independent state block in the caller's plugin
+   namespace. Names use lowercase ASCII letters, digits and underscores.
+   Plugin ID, slash and name together must fit in 63 bytes. Each name is unique
+   within that plugin. State and name are copied on success. A named block may
+   coexist with the original unnamed block. Both follow the same write,
+   validation, restore, reset and multiplayer agreement rules. No simulation
+   frame callback is installed by this call. */
+typedef uint32_t (__stdcall *RONModBaseSubscribeNamedSimulationStateV1Fn)(
+    const char* name, uint32_t name_length, const RONModBaseSimulationStateV1* state,
+    RONModBaseHookConflictV1* conflict);
 
 typedef struct RONModBaseSimulationRulesV1 {
     uint32_t size;
@@ -152,7 +169,8 @@ enum RONModBaseReadGarrisonResult {
     RONMODBASE_READ_GARRISON_INVALID_ARGUMENT = 3,
     RONMODBASE_READ_GARRISON_CONTAINER_MISSING = 4,
     RONMODBASE_READ_GARRISON_INVALID_CHAIN = 5,
-    RONMODBASE_READ_GARRISON_NOT_BUILDING = 6
+    RONMODBASE_READ_GARRISON_NOT_BUILDING = 6,
+    RONMODBASE_READ_GARRISON_SQUAD_UNAVAILABLE = 7
 };
 
 /* Only during a simulation-frame callback. Reads the direct occupants of a
@@ -184,6 +202,17 @@ typedef struct RONModBaseGarrisonObjectV1 {
     uint32_t object_uid;
 } RONModBaseGarrisonObjectV1;
 
+/* Request the shared, simulation-checked object lifetime tracker during
+   prepare. Older saves without a lifetime block still load. Strong identities
+   remain unavailable in such worlds. This service is multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseRequestObjectLifetimesV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* Within a simulation callback, verify the current owner, slot, UID and exact
+   building type. Returns the current lifetime generation, or zero when absent,
+   stale or unavailable. A saved generation is bound to the current world. */
+typedef uint64_t (__stdcall *RONModBaseReadBuildingGenerationV1Fn)(
+    const RONModBaseGarrisonObjectV1* building, int32_t type_index);
+
 enum RONModBaseCheckBuildingGarrisonResult {
     RONMODBASE_CHECK_GARRISON_OK = 0,
     RONMODBASE_CHECK_GARRISON_UNAVAILABLE = 1,
@@ -206,6 +235,39 @@ enum RONModBaseCheckBuildingGarrisonResult {
 typedef uint32_t (__stdcall *RONModBaseCheckBuildingGarrisonV1Fn)(const RONModBaseGarrisonObjectV1* unit,
     const RONModBaseGarrisonObjectV1* building, uint32_t* incoming_cost);
 
+/* During a simulation-frame callback, read the transferable ground squad led
+   by the identified captain in a same-owner building's direct garrison. The
+   identities are in squad order (captain first). A null buffer reports the
+   count. Insufficient capacity leaves the output untouched. Invalid squad
+   links, a stale captain, or a member outside the source or currently entering
+   or leaving it return SQUAD_UNAVAILABLE with zero count. This is a snapshot.
+   Recheck exact identities before using reservations in a later frame. */
+typedef uint32_t (__stdcall *RONModBaseReadGroundGarrisonSquadV1Fn)(
+    const RONModBaseGarrisonObjectV1* captain, const RONModBaseGarrisonObjectV1* source,
+    RONModBaseGarrisonObjectV1* members, uint32_t capacity, uint32_t* count);
+
+enum RONModBaseMoveGroundGarrisonResult {
+    RONMODBASE_MOVE_GARRISON_MOVED = 0,
+    RONMODBASE_MOVE_GARRISON_UNAVAILABLE = 1,
+    RONMODBASE_MOVE_GARRISON_INVALID_ARGUMENT = 2,
+    RONMODBASE_MOVE_GARRISON_BUILDING_MISSING = 3,
+    RONMODBASE_MOVE_GARRISON_SQUAD_MISSING = 4,
+    RONMODBASE_MOVE_GARRISON_UNIT_STATE = 5,
+    RONMODBASE_MOVE_GARRISON_DESTINATION_REFUSED = 6,
+    RONMODBASE_MOVE_GARRISON_NO_ROOM = 7
+};
+
+/* In a simulation-frame callback, move the identified ground captain and its
+   complete squad between two owned, same-type buildings. Every member must be
+   directly present in the identified source. A refusal leaves both lists
+   intact. The destination uses native admission and weighted capacity. The
+   count reports how many object records moved, including subordinate units.
+   Orders, squad links and terrain state are preserved. Callers must supply the
+   same admitted intent on all peers and declare a multiplayer-required feature. */
+typedef uint32_t (__stdcall *RONModBaseMoveGroundGarrisonSquadV1Fn)(
+    const RONModBaseGarrisonObjectV1* captain, const RONModBaseGarrisonObjectV1* source,
+    const RONModBaseGarrisonObjectV1* destination, uint32_t* moved_count);
+
 enum RONModBaseAircraftPatrolResult {
     RONMODBASE_AIRCRAFT_PATROL_ORDERED = 0,
     RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE = 1,
@@ -226,5 +288,27 @@ enum RONModBaseAircraftPatrolResult {
 typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftPatrolV1Fn)(
     const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
     int32_t coord_x, int32_t coord_y);
+
+enum RONModBaseAircraftTransferResult {
+    RONMODBASE_AIRCRAFT_TRANSFER_ORDERED = RONMODBASE_AIRCRAFT_PATROL_ORDERED,
+    RONMODBASE_AIRCRAFT_TRANSFER_UNAVAILABLE = RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE,
+    RONMODBASE_AIRCRAFT_TRANSFER_INVALID_ARGUMENT = RONMODBASE_AIRCRAFT_PATROL_INVALID_ARGUMENT,
+    RONMODBASE_AIRCRAFT_TRANSFER_SOURCE_MISSING = RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING,
+    RONMODBASE_AIRCRAFT_TRANSFER_AIRCRAFT_MISSING = RONMODBASE_AIRCRAFT_PATROL_AIRCRAFT_MISSING,
+    RONMODBASE_AIRCRAFT_TRANSFER_NOT_PARKED = RONMODBASE_AIRCRAFT_PATROL_NOT_PARKED,
+    RONMODBASE_AIRCRAFT_TRANSFER_UNSUPPORTED_TYPE = RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE,
+    RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_MISSING = 7,
+    RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_REFUSED = 8
+};
+
+/* In a simulation-frame callback, give one parked fixed-wing aircraft a new
+   native transfer order between two of its owner's buildings. The host checks
+   native eligibility and room before issuing. ORDERED means the issuer ran.
+   The native order stores destination owner and slot. The caller must track
+   its expected UID independently if subsequent behavior depends on arrival.
+   Supply the same admitted intent on all peers and declare a required feature. */
+typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftTransferV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    const RONModBaseGarrisonObjectV1* destination);
 
 #endif

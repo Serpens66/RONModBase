@@ -381,10 +381,20 @@ void verify_simulation_state() {
     const RONModBaseSimulationStateV1 first{sizeof(first), 1, 1, write_first, validate_state, restore_first};
     const RONModBaseSimulationStateV1 second{sizeof(second), 2, 1, write_second, validate_state, restore_second};
     rf::SimulationStateDispatch forward, reversed;
-    forward.subscribe("a", first);
-    forward.subscribe("b", second);
-    reversed.subscribe("b", second);
-    reversed.subscribe("a", first);
+    forward.subscribe("ron_new_worlds", first);
+    forward.subscribe("ron_new_worlds/airlift", second);
+    reversed.subscribe("ron_new_worlds/airlift", second);
+    reversed.subscribe("ron_new_worlds", first);
+    bool duplicate_rejected{};
+    try {
+        forward.subscribe("ron_new_worlds/airlift", second);
+    } catch (const std::invalid_argument&) {
+        duplicate_rejected = true;
+    }
+    check(duplicate_rejected, "Two writers claimed the same save key");
+    rf::SimulationStateDispatch legacy;
+    legacy.subscribe("ron_new_worlds", first);
+    const auto legacy_bytes = legacy.encode();
     const auto encoded = forward.encode();
     const auto sum = forward.checksum();
     check(sum && reversed.checksum() == sum && reversed.encode() == encoded,
@@ -398,6 +408,9 @@ void verify_simulation_state() {
     check(!forward.decode(std::span(encoded).first(encoded.size() - 1)), "Truncated participant was accepted");
     check(reversed.decode(encoded) && first_state == 19 && second_state == 27 && reversed.checksum() == sum,
           "Restored state differs from the original sample");
+    check(forward.decode(legacy_bytes) && first_state == 19 && second_state == 0,
+          "The legacy key must restore unchanged and the absent named key must reset");
+    check(legacy.decode(encoded) && first_state == 19, "Older readers must still recognize the legacy key");
     check(forward.decode({}) && first_state == 0 && second_state == 0, "Legacy save inherited the previous state");
 }
 

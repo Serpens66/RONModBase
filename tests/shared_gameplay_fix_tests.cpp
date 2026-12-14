@@ -2298,14 +2298,15 @@ void verify_unit_snapshot(std::uint8_t* image) {
 struct GarrisonFixture {
     std::array<void*, 2> relations{};
     std::array<std::byte, 0x74> building{}, destination{};
-    std::array<std::byte, 0x34> first{}, second{};
-    std::array<std::byte, 0xe0> first_data{}, second_data{};
+    std::array<std::byte, 0x34> first{}, second{}, subordinate{};
+    std::array<std::byte, 0xe0> first_data{}, second_data{}, subordinate_data{};
     std::array<std::byte, 0x2f4> land_type{}, air_type{}, building_type{};
     std::array<std::uintptr_t, 0x100 / sizeof(std::uintptr_t)> building_type_vtable{}, passenger_vtable{},
-        soldier_vtable{}, hero_vtable{};
-    std::array<const void*, 3> first_objects{first.data(), building.data(), destination.data()};
+        soldier_vtable{}, hero_vtable{}, subordinate_vtable{};
+    std::array<const void*, 4> first_objects{first.data(), building.data(), destination.data(), subordinate.data()};
     std::array<const void*, 1> second_objects{second.data()};
-    std::array<const void*, 1> first_units{first_data.data()}, second_units{second_data.data()};
+    std::array<const void*, 4> first_units{first_data.data(), nullptr, nullptr, subordinate_data.data()};
+    std::array<const void*, 1> second_units{second_data.data()};
     std::array<const void*, 448> building_types{};
 };
 
@@ -2320,6 +2321,32 @@ void __fastcall capture_aircraft_patrol(void* aircraft, void*, int x, int y, int
     aircraft_patrol_call.aircraft = aircraft;
     aircraft_patrol_call.args = {x, y, slot, owner, moving, queue};
     ++aircraft_patrol_call.calls;
+}
+
+struct AircraftTransferCall {
+    const void* aircraft{};
+    const void* destination{};
+    std::array<int, 7> args{};
+    int candidate_slot{};
+    int candidate_owner{};
+    int queries{};
+    int orders{};
+    bool permit{};
+} aircraft_transfer_call;
+
+int __fastcall capture_aircraft_eligibility(const void* destination, void*, int slot, int owner) {
+    aircraft_transfer_call.destination = destination;
+    aircraft_transfer_call.candidate_slot = slot;
+    aircraft_transfer_call.candidate_owner = owner;
+    ++aircraft_transfer_call.queries;
+    return aircraft_transfer_call.permit;
+}
+
+void __fastcall capture_aircraft_transfer(void* aircraft, void*, int attack_slot, int attack_owner,
+    int base_slot, int base_owner, int moving, int queue, int mode) {
+    aircraft_transfer_call.aircraft = aircraft;
+    aircraft_transfer_call.args = {attack_slot, attack_owner, base_slot, base_owner, moving, queue, mode};
+    ++aircraft_transfer_call.orders;
 }
 
 int __fastcall garrison_true(const void*, void*) { return 1; }
@@ -2412,6 +2439,24 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
         aircraft_patrol_call.calls == 1 && aircraft_patrol_call.aircraft == fixture.first_data.data() &&
         aircraft_patrol_call.args == std::array{200, 300, 1, 4, 1, 0},
         "Forward only the identified plane, patrol point, based slot, owner and native option arguments");
+    const auto transfer = rf::SimulationDispatch::start_based_aircraft_transfer;
+    const RONModBaseGarrisonObjectV1 stale_destination{4, 2, 202};
+    require(transfer(&soldier, &source, &source) == RONMODBASE_AIRCRAFT_TRANSFER_INVALID_ARGUMENT &&
+        transfer(&soldier, &source, &aircraft) == RONMODBASE_AIRCRAFT_TRANSFER_INVALID_ARGUMENT &&
+        transfer(&soldier, &source, &stale_destination) == RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_MISSING &&
+        transfer(&soldier, &destination, &source) == RONMODBASE_AIRCRAFT_TRANSFER_NOT_PARKED &&
+        aircraft_transfer_call.queries == 0, "Reject stale and foreign transfer destinations before calling Vanilla");
+    require(transfer(&soldier, &source, &destination) == RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_REFUSED &&
+        aircraft_transfer_call.queries == 1 && aircraft_transfer_call.orders == 0,
+        "An ineligible or full destination must not replace the aircraft's orders");
+    aircraft_transfer_call.permit = true;
+    require(transfer(&soldier, &source, &destination) == RONMODBASE_AIRCRAFT_TRANSFER_ORDERED &&
+        aircraft_transfer_call.queries == 2 && aircraft_transfer_call.orders == 1 &&
+        aircraft_transfer_call.destination == fixture.destination.data() &&
+        aircraft_transfer_call.candidate_slot == 0 && aircraft_transfer_call.candidate_owner == 4 &&
+        aircraft_transfer_call.aircraft == fixture.first_data.data() &&
+        aircraft_transfer_call.args == std::array{-1, -1, 2, 4, 1, 2, 1},
+        "Only the identified aircraft receives a fresh native move order to the identified building");
     write(fixture.land_type.data(), 0x218, 0);
     write(fixture.first.data(), 8, std::uint8_t{0});
 
@@ -2438,6 +2483,67 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
     write(fixture.building.data(), 0x28, std::int16_t{-1});
     require(read(4, 1, 200, occupants.data(), 2, &count) == RONMODBASE_READ_GARRISON_OK &&
         count == 0, "An empty container is valid");
+
+    fixture.second_units[0] = fixture.second_data.data();
+    write(fixture.building.data(), 0x28, std::int16_t{0});
+    write(fixture.second.data(), 0x28, std::int16_t{3});
+    write(fixture.second.data(), 0x3e, std::int8_t{4});
+    write(fixture.first_data.data(), 0x68, std::uint8_t{0});
+    // Vanilla's on-map predicate returns false for a parked ground unit.
+    write(fixture.passenger_vtable.data(), 0xbc, garrison_false);
+    require(check_entry(&soldier, &destination, &cost) == RONMODBASE_CHECK_GARRISON_UNIT_STATE,
+        "An ordinary map garrison command still rejects an off-map unit");
+    const auto move = rf::SimulationDispatch::move_ground_garrison_squad;
+    const RONModBaseGarrisonObjectV1 stale_destination_id{4, 2, 999};
+    const RONModBaseGarrisonObjectV1 child{4, 3, 60};
+    const auto read_squad = rf::SimulationDispatch::read_ground_garrison_squad;
+    std::array<RONModBaseGarrisonObjectV1, 2> members{{{1, 9, 100}, {2, 8, 200}}};
+    require(read_squad(&soldier, &source, nullptr, 0, &count) == RONMODBASE_READ_GARRISON_OK &&
+        count == 2, "Query the number of physical squad records");
+    require(read_squad(&soldier, &source, members.data(), 1, &count) == RONMODBASE_READ_GARRISON_BUFFER_TOO_SMALL &&
+        count == 2 && members[0].object_uid == 100 && members[1].object_uid == 200,
+        "An undersized output receives no partial squad");
+    require(read_squad(&child, &source, members.data(), members.size(), &count) ==
+        RONMODBASE_READ_GARRISON_SQUAD_UNAVAILABLE && count == 0 &&
+        read_squad(&soldier, &stale_destination_id, nullptr, 0, &count) == RONMODBASE_READ_GARRISON_CONTAINER_MISSING,
+        "Require the actual captain and the exact source identity");
+    require(read_squad(&soldier, &source, members.data(), members.size(), &count) == RONMODBASE_READ_GARRISON_OK &&
+        count == 2 && members[0].owner == 4 && members[0].object_slot == 0 && members[0].object_uid == 0xfffc &&
+        members[1].owner == 4 && members[1].object_slot == 3 && members[1].object_uid == 60,
+        "Read the captain and subordinate in squad order without the intervening allied occupant");
+    count = 99;
+    require(move(&soldier, &source, &stale_destination_id, &count) == RONMODBASE_MOVE_GARRISON_BUILDING_MISSING &&
+        count == 0 && move(&child, &source, &destination, &count) == RONMODBASE_MOVE_GARRISON_SQUAD_MISSING,
+        "An exact building identity and the squad captain are required");
+    require(move(&soldier, &source, &destination, &count) == RONMODBASE_MOVE_GARRISON_NO_ROOM && count == 0,
+        "Refuse a move before changing the source if native weighted capacity is too small");
+    write(fixture.building_type.data(), 0x2c8, 5);
+    write(fixture.second.data(), 0x28, std::int16_t{-1});
+    require(move(&soldier, &source, &destination, &count) == RONMODBASE_MOVE_GARRISON_SQUAD_MISSING && count == 0,
+        "Refuse a move if even one subordinate is outside the verified source chain");
+    require(read_squad(&soldier, &source, members.data(), members.size(), &count) ==
+        RONMODBASE_READ_GARRISON_SQUAD_UNAVAILABLE && count == 0 && members[1].object_uid == 60,
+        "A missing subordinate cannot appear in a later reservation snapshot");
+    write(fixture.second.data(), 0x28, std::int16_t{3});
+    require(move(&soldier, &source, &destination, &count) == RONMODBASE_MOVE_GARRISON_MOVED && count == 2,
+        "Move the entire squad in one commit at the exact weighted limit");
+    require(read(4, 1, 200, occupants.data(), 2, &count) == RONMODBASE_READ_GARRISON_OK &&
+        count == 1 && occupants[0].owner == 5 && occupants[0].object_uid == 50,
+        "Preserve the intervening allied occupant and repair its source backlink");
+    require(read(4, 2, 201, occupants.data(), 2, &count) == RONMODBASE_READ_GARRISON_OK &&
+        count == 2 && occupants[0].object_uid == 0xfffc && occupants[1].object_uid == 60 &&
+        read_room(4, 2, 201, &room) == RONMODBASE_READ_GARRISON_OK && room.occupied == 5 && room.remaining == 0,
+        "The native counter charges for the captain only and sees both verified destination links");
+    require(move(&soldier, &source, &destination, &count) == RONMODBASE_MOVE_GARRISON_SQUAD_MISSING && count == 0 &&
+        move(&soldier, &destination, &source, &count) == RONMODBASE_MOVE_GARRISON_NO_ROOM,
+        "A retry cannot move stale source membership or exceed an already occupied destination");
+    write(fixture.building_type.data(), 0x2c8, 6);
+    require(move(&soldier, &destination, &source, &count) == RONMODBASE_MOVE_GARRISON_MOVED && count == 2,
+        "Append a transferred squad after a resident of another owner");
+    std::array<RONModBaseGarrisonOccupantV1, 3> combined{};
+    require(read(4, 1, 200, combined.data(), combined.size(), &count) == RONMODBASE_READ_GARRISON_OK &&
+        count == 3 && combined[0].owner == 5 && combined[1].object_uid == 0xfffc && combined[2].object_uid == 60,
+        "Existing destination occupants retain their order");
 }
 
 void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
@@ -2454,6 +2560,21 @@ void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
     identity(fixture.first_data.data(), 4, 0, 0xfffc);
     identity(fixture.second.data(), 5, 0, 50);
     identity(fixture.second_data.data(), 5, 0, 50);
+    identity(fixture.subordinate.data(), 4, 3, 60);
+    identity(fixture.subordinate_data.data(), 4, 3, 60);
+    write(fixture.first.data(), 0x2a, std::int16_t{-1});
+    write(fixture.first.data(), 0x2c, std::int16_t{-1});
+    write(fixture.subordinate.data(), 0x2a, std::int16_t{-1});
+    write(fixture.subordinate.data(), 0x2c, std::int16_t{-1});
+    write(fixture.subordinate.data(), 0x28, std::int16_t{-1});
+    write(fixture.subordinate.data(), 0x18, fixture.land_type.data());
+    write(fixture.subordinate_data.data(), 0x18, fixture.land_type.data());
+    write(fixture.subordinate_data.data(), 0x82, std::int16_t{0});
+    write(fixture.subordinate_data.data(), 0xb4, std::int8_t{5});
+    write(fixture.first_data.data(), 0x8e, std::int16_t{-1});
+    write(fixture.first_data.data(), 0x90, std::int16_t{3});
+    write(fixture.subordinate_data.data(), 0x8e, std::int16_t{0});
+    write(fixture.subordinate_data.data(), 0x90, std::int16_t{-1});
     write(fixture.building.data(), 8, std::uint8_t{1});
     write(fixture.destination.data(), 8, std::uint8_t{1});
     for (auto* building : {fixture.building.data(), fixture.destination.data()}) {
@@ -2486,6 +2607,10 @@ void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
     write(fixture.passenger_vtable.data(), 0x18, garrison_true);
     write(fixture.passenger_vtable.data(), 0xe8, garrison_true);
     write(fixture.passenger_vtable.data(), 0xbc, garrison_true);
+    fixture.subordinate_vtable = fixture.passenger_vtable;
+    write(fixture.subordinate_vtable.data(), 0xe8, garrison_false);
+    write(fixture.subordinate.data(), 0, fixture.subordinate_vtable.data());
+    write(fixture.subordinate_data.data(), 0, fixture.subordinate_vtable.data());
     write(fixture.soldier_vtable.data(), 0xc8, garrison_false);
     write(fixture.hero_vtable.data(), 0xc8, garrison_true);
     write(fixture.building.data(), 0, image + 0x742174);
@@ -2497,6 +2622,7 @@ void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
     write(fixture.second.data(), 0, fixture.passenger_vtable.data());
     write(fixture.first_data.data(), 0, fixture.soldier_vtable.data());
     write(fixture.second_data.data(), 0, fixture.hero_vtable.data());
+    write(fixture.first.data(), 0x18, fixture.land_type.data());
     write(fixture.first_data.data(), 0x18, fixture.land_type.data());
     write(fixture.second_data.data(), 0x18, fixture.air_type.data());
 
@@ -2516,13 +2642,14 @@ void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
         write(descriptor, 8, size);
         write(descriptor, 0x10, table);
     };
-    for (const int owner : {4, 5}) write(objects, 0x15c + owner * sizeof(int), 1);
-    initialize_list(objects + 4 + 4 * 0x1c, 3, fixture.first_objects.data());
+    write(objects, 0x15c + 4 * sizeof(int), 4);
+    write(objects, 0x15c + 5 * sizeof(int), 1);
+    initialize_list(objects + 4 + 4 * 0x1c, 4, fixture.first_objects.data());
     initialize_list(objects + 4 + 5 * 0x1c, 1, fixture.second_objects.data());
     auto* const unit_descriptors = image + 0x80aeb0 + 4 * 0x1c;
     std::array<std::byte, 0x38> saved{};
     std::memcpy(saved.data(), unit_descriptors, saved.size());
-    initialize_list(unit_descriptors, 1, fixture.first_units.data());
+    initialize_list(unit_descriptors, 4, fixture.first_units.data());
     initialize_list(unit_descriptors + 0x1c, 1, fixture.second_units.data());
     auto* const building_types = image + 0x80aa90;
     std::array<std::byte, 0x1c> saved_building_types{};
@@ -2559,9 +2686,29 @@ void verify_garrison_snapshot(rf::HookManager& manager, std::uint8_t* image) {
         rf::HookKind::bytes, nullptr, nullptr, "patrol_fixture", "fixture", std::move(redirect)}};
     manager.install("patrol fixture", patrol_redirect);
     aircraft_patrol_call = {};
+    aircraft_transfer_call = {};
+    constexpr std::uint32_t after_carry_prologue = 0x2483c9;
+    constexpr std::uint32_t after_strafe_prologue = 0x1e48c8;
+    const auto relative_jump = [image](std::uint32_t after_jump, auto callback) {
+        return static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(callback) -
+            reinterpret_cast<std::uintptr_t>(image + after_jump));
+    };
+    const auto carry_displacement = relative_jump(after_carry_prologue + 7, &capture_aircraft_eligibility);
+    const auto strafe_displacement = relative_jump(after_strafe_prologue + 9, &capture_aircraft_transfer);
+    std::vector<std::uint8_t> carry_redirect{0x5f,0x5d,0xe9,0,0,0,0,0x90,0x90};
+    std::vector<std::uint8_t> strafe_redirect{0x5b,0x8b,0xe5,0x5d,0xe9,0,0,0,0,0x90};
+    std::memcpy(carry_redirect.data() + 3, &carry_displacement, sizeof carry_displacement);
+    std::memcpy(strafe_redirect.data() + 5, &strafe_displacement, sizeof strafe_displacement);
+    const std::array transfer_redirects{
+        rf::HookRequest{"transfer eligibility probe", after_carry_prologue, {0x8b,0x4d,0x0c,0x0f,0xbf,0x47,0x0a,0x3b,0xd0},
+            rf::HookKind::bytes, nullptr, nullptr, "transfer_fixture", "fixture", std::move(carry_redirect)},
+        rf::HookRequest{"transfer issuer probe", after_strafe_prologue, {0x8b,0x5d,0x08,0x56,0x8b,0xf1,0x57,0x8b,0x7d,0x0c},
+            rf::HookKind::bytes, nullptr, nullptr, "transfer_fixture", "fixture", std::move(strafe_redirect)}};
+    manager.install("transfer fixture", transfer_redirects);
     rf::SimulationDispatch simulation;
     simulation.subscribe(check_simulation_garrison);
     simulation.frame(reinterpret_cast<std::uintptr_t>(image), game.data());
+    require(manager.remove("transfer fixture"), "Could not restore the mapped aircraft transfer entries");
     require(manager.remove("patrol fixture"), "Could not restore the mapped aircraft order issuer");
     std::uint32_t count{1};
     require(rf::SimulationDispatch::read_garrison(4, 1, 200, nullptr, 0, &count) ==

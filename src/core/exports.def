@@ -20,6 +20,8 @@ EXPORTS
     RoNModBaseClaimXmlPathsV1=_RoNModBaseClaimXmlPathsV1@12
     RoNModBaseRegisterTooltipValueV1=_RoNModBaseRegisterTooltipValueV1@8
     RoNModBaseRegisterReplayCommandV1=_RoNModBaseRegisterReplayCommandV1@8
+    RoNModBaseRegisterSimulationCommandV1=_RoNModBaseRegisterSimulationCommandV1@8
+    RoNModBaseClaimSimulationCommandSenderV1=_RoNModBaseClaimSimulationCommandSenderV1@16
     RoNModBaseSubscribeCityCaptureV1=_RoNModBaseSubscribeCityCaptureV1@4
     RoNModBaseSubscribeCityCaptureRefusalV1=_RoNModBaseSubscribeCityCaptureRefusalV1@4
     RoNModBaseRequestCityCaptureSpellNamesV1=_RoNModBaseRequestCityCaptureSpellNamesV1@4
@@ -35,11 +37,17 @@ EXPORTS
     RoNModBaseSubscribeCommandPackagesV1=_RoNModBaseSubscribeCommandPackagesV1@8
     RoNModBaseSubscribeSimulationFrameV1=_RoNModBaseSubscribeSimulationFrameV1@4
     RoNModBaseSubscribeSimulationRulesV1=_RoNModBaseSubscribeSimulationRulesV1@8
+    RoNModBaseSubscribeNamedSimulationStateV1=_RoNModBaseSubscribeNamedSimulationStateV1@16
     RoNModBaseReadTerritorySnapshotV1=_RoNModBaseReadTerritorySnapshotV1@24
     RoNModBaseReadGarrisonV1=_RoNModBaseReadGarrisonV1@24
+    RoNModBaseRequestObjectLifetimesV1=_RoNModBaseRequestObjectLifetimesV1@4
+    RoNModBaseReadBuildingGenerationV1=_RoNModBaseReadBuildingGenerationV1@8
     RoNModBaseReadBuildingGarrisonRoomV1=_RoNModBaseReadBuildingGarrisonRoomV1@16
     RoNModBaseCheckBuildingGarrisonV1=_RoNModBaseCheckBuildingGarrisonV1@12
     RoNModBaseStartBasedAircraftPatrolV1=_RoNModBaseStartBasedAircraftPatrolV1@16
+    RoNModBaseStartBasedAircraftTransferV1=_RoNModBaseStartBasedAircraftTransferV1@12
+    RoNModBaseReadGroundGarrisonSquadV1=_RoNModBaseReadGroundGarrisonSquadV1@20
+    RoNModBaseMoveGroundGarrisonSquadV1=_RoNModBaseMoveGroundGarrisonSquadV1@16
     RoNModBaseReadSimulationUnitsV1=_RoNModBaseReadSimulationUnitsV1@16
     RoNModBaseReadRegionClampDiagnosticsV1=_RoNModBaseReadRegionClampDiagnosticsV1@8
     RoNModBaseQueueSimulationMessageV1=_RoNModBaseQueueSimulationMessageV1@12
@@ -63,6 +71,7 @@ EXPORTS
     RoNModBaseRequestMinimapZoomV1=_RoNModBaseRequestMinimapZoomV1@8
     RoNModBaseRequestMinimapBlipBudgetV1=_RoNModBaseRequestMinimapBlipBudgetV1@8
     RoNModBaseRegisterMinimapBlipFilterV1=_RoNModBaseRegisterMinimapBlipFilterV1@8
+    RoNModBaseReadLocalSelectedBuildingsV1=_RoNModBaseReadLocalSelectedBuildingsV1@16
     RoNModBaseRegisterMinimapControlV1=_RoNModBaseRegisterMinimapControlV1@8
     RoNModBaseRequestMinimapZoomProjectionV1=_RoNModBaseRequestMinimapZoomProjectionV1@4
     RoNModBaseRequestMinimapDragCenterV1=_RoNModBaseRequestMinimapDragCenterV1@4

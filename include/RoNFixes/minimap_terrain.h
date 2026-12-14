@@ -3,6 +3,7 @@
 
 #include <RoNFixes/hook_groups.h>
 
+#define RONMODBASE_READ_LOCAL_SELECTED_BUILDINGS_V1_EXPORT "RoNModBaseReadLocalSelectedBuildingsV1"
 #define RONMODBASE_REGISTER_MINIMAP_CONTROL_V1_EXPORT "RoNModBaseRegisterMinimapControlV1"
 #define RONMODBASE_REGISTER_MINIMAP_BLIP_FILTER_V1_EXPORT "RoNModBaseRegisterMinimapBlipFilterV1"
 #define RONMODBASE_REQUEST_MINIMAP_BLIP_BUDGET_V1_EXPORT "RoNModBaseRequestMinimapBlipBudgetV1"
@@ -67,6 +68,32 @@ typedef struct RONModBaseMinimapControlV1 {
    The optional conflict output names the competing owner. Local only. */
 typedef uint32_t (__stdcall *RONModBaseRegisterMinimapControlV1Fn)(
     const RONModBaseMinimapControlV1* control, RONModBaseHookConflictV1* conflict);
+
+typedef struct RONModBaseLocalSelectedBuildingV1 {
+    int32_t object_slot;
+    uint32_t object_uid;
+    uint64_t generation;
+    int32_t type_index;
+} RONModBaseLocalSelectedBuildingV1;
+
+typedef struct RONModBaseLocalBuildingSelectionV1 {
+    uint64_t world_revision;
+    int32_t owner;
+    uint32_t count;
+} RONModBaseLocalBuildingSelectionV1;
+
+/* During a named minimap click callback on the initialized game thread, copy
+   locally owned, active buildings in native selection order. Use type_index
+   -1 for any building type. Selectable buildings without a tracked generation
+   are skipped. The result count is the full number of matches. The buffer
+   receives the first capacity matches, allowing a caller to use a fixed
+   selection limit. Use NULL with zero capacity to query only the header.
+   A zero return leaves caller storage untouched. A nonzero return includes
+   an empty selection. Discard retained selections across world revisions.
+   Requires the shared object lifetime tracker. The read itself is local. */
+typedef uint32_t (__stdcall *RONModBaseReadLocalSelectedBuildingsV1Fn)(int32_t type_index,
+    RONModBaseLocalSelectedBuildingV1* buildings, uint32_t capacity,
+    RONModBaseLocalBuildingSelectionV1* selection);
 
 typedef struct RONModBaseMinimapBlipBudgetClaimV1 {
     uint32_t vertices_per_layer;

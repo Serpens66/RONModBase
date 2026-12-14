@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hooks/manager.hpp"
+#include "fixes/multiplayer_fingerprint/replay_lobby.hpp"
 #include <RoNFixes/replay_commands.h>
 
 #include <array>
@@ -16,6 +17,7 @@ inline constexpr int header_size = 5;
 struct Context {
     std::uint32_t stamp;
     int seat;
+    std::int32_t simulation_frame{-1};
 };
 
 // Execution runs synchronously in the native game or replay. Return false for a malformed body.
@@ -34,6 +36,11 @@ struct Registration {
     Handler handler;
     BodyValidator validate_body{};
     RONModBaseReplayCommandV1 replay{};
+    bool simulation_scope{}; // Explicit opt-in for trusted internal handlers.
+    RONModBaseSimulationCommandV1 simulation{};
+    bool sender_claimed{};
+
+    bool uses_simulation_scope() const noexcept { return simulation_scope || simulation.execute; }
 
     bool has_handler() const noexcept;
     bool has_validator() const noexcept;
@@ -47,7 +54,12 @@ std::size_t encode(std::uint8_t kind, std::uint8_t version, std::span<const std:
 // Set on the simulation thread after opening a replay. An empty list denotes a
 // stock replay, which can run stock commands but has no host command schemas.
 void begin_replay(std::span<const Schema> required) noexcept;
+// Bound to the host-selected fingerprint provider before the game starts.
+void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept;
+void enable_live_plugin_commands(bool enabled) noexcept;
 void end_replay() noexcept;
+std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8_t* body, std::uint32_t length) noexcept;
+void drain_outbox(std::uintptr_t manager) noexcept;
 
 // Prepare once through the host with all registered versions. Activation requires
 // multiplayer and replay agreement for any command that can be emitted.

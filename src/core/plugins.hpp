@@ -38,6 +38,8 @@ class NativePlugins {
     struct State;
     std::unique_ptr<State> state_;
     std::uint32_t try_queue_xml_path(void* image, bool exact);
+    std::uint32_t register_command(void* image, replay_playback::CurrentSession session,
+        const host_commands::Registration& command, RONModBaseReplayCommandConflictV1* conflict);
 public:
     NativePlugins(const std::filesystem::path& game, const std::filesystem::path& profile,
                   const std::filesystem::path& builtins, const std::filesystem::path& log,
@@ -47,7 +49,12 @@ public:
     std::uint32_t register_replay_command(void* image, replay_playback::CurrentSession session,
                                           const RONModBaseReplayCommandV1* command,
                                           RONModBaseReplayCommandConflictV1* conflict);
+    std::uint32_t register_simulation_command(void* image, replay_playback::CurrentSession session,
+        const RONModBaseSimulationCommandV1* command, RONModBaseReplayCommandConflictV1* conflict);
+    std::uint32_t claim_simulation_command_sender(void* image, std::uint32_t kind, std::uint32_t version,
+        RONModBaseSimulationCommandSenderV1* sender, RONModBaseReplayCommandConflictV1* conflict);
     std::span<const host_commands::Registration> replay_commands() const noexcept;
+    void refresh_network_inventory(const FeatureSnapshot& snapshot);
     std::uint32_t register_tooltip_value(const RONModBaseTooltipValueRegistrationV1* registration,
                                          RONModBaseTooltipValueResultV1* result);
     const TooltipValues& tooltip_values() const noexcept;
@@ -55,6 +62,7 @@ public:
                                                     RONModBaseHookConflictV1* conflict);
     std::uint32_t request_embark_search_radius(void* image, std::uint32_t cells,
         RONModBaseEmbarkSearchRadiusClaimV1* claim);
+    std::uint32_t request_object_lifetimes(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_embark_retry(void* image, std::uint32_t frames, RONModBaseEmbarkRetryClaimV1* claim);
     std::uint32_t request_unit_exit_placement(void* image, std::uint32_t radius,
         RONModBaseUnitExitPlacementClaimV1* claim);
@@ -136,7 +144,7 @@ public:
         RONModBaseHookConflictV1* conflict);
     std::uint32_t subscribe_simulation_frame(void* image, RONModBaseOnSimulationFrameV1Fn callback);
     std::uint32_t subscribe_simulation_rules(void* image, const RONModBaseSimulationRulesV1& rules,
-                                             RONModBaseHookConflictV1* conflict);
+                                             RONModBaseHookConflictV1* conflict, std::string_view state_name = {});
     void queue(void* image, HookRequest hook);
     std::uint32_t try_queue_simulation_budget(void* image, std::span<HookRequest> budget_hooks,
         std::string_view state_id, const RONModBaseSimulationStateV1& checkpoint, RONModBaseHookConflictV1* conflict);

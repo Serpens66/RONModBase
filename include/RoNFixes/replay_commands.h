@@ -4,6 +4,8 @@
 #include <stdint.h>
 
 #define RONMODBASE_REGISTER_REPLAY_COMMAND_V1_EXPORT "RoNModBaseRegisterReplayCommandV1"
+#define RONMODBASE_REGISTER_SIMULATION_COMMAND_V1_EXPORT "RoNModBaseRegisterSimulationCommandV1"
+#define RONMODBASE_CLAIM_SIMULATION_COMMAND_SENDER_V1_EXPORT "RoNModBaseClaimSimulationCommandSenderV1"
 
 enum RONModBaseReplayCommandStatus {
     RONMODBASE_REPLAY_COMMAND_OK = 0,
@@ -39,5 +41,50 @@ typedef struct RONModBaseReplayCommandConflictV1 {
    These callbacks receive declared commands from admitted archives only. */
 typedef uint32_t (__stdcall *RoNModBaseRegisterReplayCommandV1Fn)(
     const RONModBaseReplayCommandV1* command, RONModBaseReplayCommandConflictV1* conflict);
+
+/* Uses the same kind namespace, priority rules and result codes as replay
+   commands. Validate must be pure. Execute receives the native package seat,
+   stamp and current simulation frame. The simulation SDK is available for
+   this callback. A stale target is a successful command with no effect.
+   The host copies the descriptor and keeps context borrowed from the plugin.
+   Use the simulation_commands feature status for live command availability. */
+typedef uint32_t (__stdcall *RONModBaseExecuteSimulationCommandV1Fn)(
+    void* context, uint32_t stamp, int32_t seat, int32_t frame, const uint8_t* body, uint32_t length);
+
+typedef struct RONModBaseSimulationCommandV1 {
+    uint32_t size;
+    uint32_t kind;
+    uint32_t version;
+    RONModBaseValidateReplayCommandV1Fn validate;
+    RONModBaseExecuteSimulationCommandV1Fn execute;
+    void* context;
+} RONModBaseSimulationCommandV1;
+
+typedef uint32_t (__stdcall *RoNModBaseRegisterSimulationCommandV1Fn)(
+    const RONModBaseSimulationCommandV1* command, RONModBaseReplayCommandConflictV1* conflict);
+
+enum RONModBaseSimulationSendStatus {
+    RONMODBASE_SIMULATION_SEND_QUEUED = 0,
+    RONMODBASE_SIMULATION_SEND_UNAVAILABLE = 1,
+    RONMODBASE_SIMULATION_SEND_INVALID = 2,
+    RONMODBASE_SIMULATION_SEND_FULL = 3
+};
+
+typedef uint32_t (__stdcall *RONModBaseSendSimulationCommandV1Fn)(
+    uintptr_t context, const uint8_t* body, uint32_t length);
+
+typedef struct RONModBaseSimulationCommandSenderV1 {
+    uintptr_t context;
+    RONModBaseSendSimulationCommandV1Fn send;
+} RONModBaseSimulationCommandSenderV1;
+
+/* During prepare, request a sender for an owned simulation command version.
+   Submit only from local player input on the game's main thread. The host
+   copies up to 413 body bytes. Queued means accepted for the next eligible
+   native turn. Fresh native orders retain priority. A world or participant
+   change discards pending sends. No handler executes during submission. */
+typedef uint32_t (__stdcall *RoNModBaseClaimSimulationCommandSenderV1Fn)(
+    uint32_t kind, uint32_t version, RONModBaseSimulationCommandSenderV1* sender,
+    RONModBaseReplayCommandConflictV1* conflict);
 
 #endif

@@ -1,7 +1,10 @@
 #include "host_commands.hpp"
 
 #include "command_framing.hpp"
+#include "command_outbox.hpp"
+#include "object_lifetimes.hpp"
 #include "selection_call.hpp"
+#include "hooks/simulation.hpp"
 
 #include <algorithm>
 #include <bitset>
@@ -21,18 +24,66 @@ constexpr unsigned advance_call_rva = 0x54c70f;
 constexpr unsigned subtract_size_rva = 0x54c717;
 constexpr unsigned finish_rva = 0x54c7c6;
 constexpr unsigned game_slot_rva = 0x8061ec;
+constexpr unsigned game_flags_offset = 0x820;
+constexpr unsigned use_mp_playback_rva = 0xa8ff60 + 0x15264;
 constexpr int data_offset = 0x12;
 constexpr int data_capacity = 512;
 constexpr int size_offset = 0x10;
 constexpr int seat_offset = 4;
 constexpr std::uint64_t abandon_package = std::uint64_t{1} << 32;
 
+std::uintptr_t image_base;
 std::uintptr_t native_dispatch;
 std::uintptr_t game_slot;
 std::uintptr_t resume_decode;
 std::uintptr_t subtract_size;
 std::uintptr_t finish_package;
 std::vector<Registration> registrations;
+multiplayer_fingerprint::ReadReplaySimulation network_simulation;
+bool live_plugin_commands;
+
+struct SimulationAdmission {
+    enum class Mode { solo, multiplayer, replay };
+
+    SimulationDispatch::CommandWorld world;
+    Mode mode = Mode::solo;
+    std::array<char, multiplayer_fingerprint::simulation_digest_size> digest{};
+    std::uint64_t replay_generation{};
+
+    bool operator==(const SimulationAdmission&) const noexcept = default;
+};
+
+struct OutboxSession {
+    command_outbox::LocalSession local;
+    std::uint64_t lifetime_revision;
+    std::array<char, multiplayer_fingerprint::simulation_digest_size> digest;
+    SimulationAdmission::Mode mode;
+
+    bool operator==(const OutboxSession&) const noexcept = default;
+};
+
+struct OutboxRecord {
+    Schema schema;
+    std::size_t length{};
+    std::array<std::uint8_t, command_outbox::maximum_host_record> bytes;
+};
+
+struct Outbox {
+    std::optional<OutboxSession> session;
+    std::array<OutboxRecord, 16> records{};
+    std::size_t head{};
+    std::size_t count{};
+    std::int32_t last_frame{-1};
+    bool entered_turn{};
+    bool draining{};
+
+    void reset(std::optional<OutboxSession> next = std::nullopt) noexcept {
+        session = next;
+        head = count = 0;
+        last_frame = -1;
+    }
+};
+thread_local Outbox outbox;
 
 struct PendingFrame {
     std::uintptr_t reader_frame{};
@@ -41,9 +92,11 @@ struct PendingFrame {
     unsigned length{};
     Context context{};
     const Registration* handler{};
+    std::optional<SimulationAdmission> admission;
 };
 thread_local std::vector<PendingFrame> pending;
 thread_local std::optional<std::bitset<65536>> replay_schemas;
+thread_local std::uint64_t replay_generation;
 
 unsigned schema_index(std::uint8_t kind, std::uint8_t version) noexcept { return unsigned{kind} * 256 + version; }
 
@@ -60,6 +113,41 @@ T read(std::uintptr_t address) noexcept {
     T value;
     std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
     return value;
+}
+
+std::optional<SimulationAdmission> admit_simulation(Schema schema) noexcept {
+    const auto world = SimulationDispatch::command_world(image_base);
+    if (!world.game) return std::nullopt;
+
+    SimulationAdmission admission{world};
+    if (replay_schemas) {
+        if (!(*replay_schemas)[schema_index(schema.kind, schema.version)]) return std::nullopt;
+        admission.mode = SimulationAdmission::Mode::replay;
+        admission.replay_generation = replay_generation;
+        return admission;
+    }
+
+    const auto game = reinterpret_cast<std::uintptr_t>(world.game);
+    const auto flags = read<std::uint8_t>(game + game_flags_offset);
+    if ((flags & 0x10) || read<std::uint8_t>(image_base + use_mp_playback_rva))
+        return std::nullopt;
+    if (flags & 4) {
+        admission.mode = SimulationAdmission::Mode::multiplayer;
+        if (!network_simulation ||
+            network_simulation(game, admission.digest.data(), static_cast<std::uint32_t>(admission.digest.size())) != 1)
+            return std::nullopt;
+    }
+    return admission;
+}
+
+std::optional<OutboxSession> outbox_session(Schema schema) noexcept {
+    const auto admission = admit_simulation(schema);
+    if (!admission || admission->mode == SimulationAdmission::Mode::replay) return std::nullopt;
+    const auto local = command_outbox::local_session(image_base);
+    const auto revision = object_lifetimes::live_state().revision();
+    if (!local.game || local.game != reinterpret_cast<std::uintptr_t>(admission->world.game) ||
+        local.world != reinterpret_cast<std::uintptr_t>(admission->world.world) || !revision) return std::nullopt;
+    return OutboxSession{local, revision, admission->digest, admission->mode};
 }
 
 std::uint64_t abort_decode(std::uintptr_t package) noexcept {
@@ -104,15 +192,38 @@ std::uint64_t __stdcall decode(std::uintptr_t package, const std::uint8_t* paylo
     const auto found = std::find_if(registrations.begin(), registrations.end(), [=](const Registration& entry) {
         return entry.kind == kind && entry.version == version;
     });
-    if (found == registrations.end() || (found->replay.execute && !replay_schemas) || !found->validates(record->body))
+    if (found == registrations.end() || (found->replay.execute && !replay_schemas))
+        return abort_decode(package);
+    if (found->simulation.execute && !replay_schemas && !live_plugin_commands)
+        return abort_decode(package);
+    const auto scoped = found->uses_simulation_scope();
+    const auto admission = scoped ? admit_simulation(record->schema) : std::nullopt;
+    if ((scoped && !admission) || !found->validates(record->body))
         return abort_decode(package);
     const auto length = static_cast<unsigned>(record->size());
     try {
-        pending.push_back({reader_frame, package, payload, length, context, &*found});
+        pending.push_back({reader_frame, package, payload, length, context, &*found, admission});
     } catch (const std::bad_alloc&) {
         return abort_decode(package);
     }
     return length;
+}
+
+bool execute_record(const PendingFrame& frame, std::span<const std::uint8_t> body) noexcept {
+    if (!frame.admission) return frame.handler->execute(frame.context, body);
+    if (frame.handler->simulation.execute && !replay_schemas && !live_plugin_commands) return false;
+    if (frame.admission != admit_simulation({frame.handler->kind, frame.handler->version})) return false;
+
+    struct Command {
+        const Registration* handler;
+        Context context;
+        std::span<const std::uint8_t> body;
+    } command{frame.handler, frame.context, body};
+    return SimulationDispatch::apply_command(image_base, frame.admission->world, [](void* data, std::int32_t game_frame) noexcept {
+        auto& current = *static_cast<Command*>(data);
+        current.context.simulation_frame = game_frame;
+        return current.handler->execute(current.context, current.body);
+    }, &command);
 }
 
 int __stdcall apply_frame(std::uintptr_t package, const std::uint8_t* payload, int consumed, int padding,
@@ -127,7 +238,7 @@ int __stdcall apply_frame(std::uintptr_t package, const std::uint8_t* payload, i
     const auto remaining = read<std::int16_t>(package + size_offset);
     if (package != frame.package || payload != frame.payload || consumed != static_cast<int>(frame.length) ||
         padding < 0 || padding > 2 || consumed + padding > remaining ||
-        !frame.handler->execute(frame.context, {payload + header_size, frame.length - header_size})) {
+        !execute_record(frame, {payload + header_size, frame.length - header_size})) {
         abort_decode(package);
         return 1;
     }
@@ -193,22 +304,91 @@ std::size_t encode(std::uint8_t kind, std::uint8_t version, std::span<const std:
     return length;
 }
 
+void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept {
+    network_simulation = reader;
+}
+
+void enable_live_plugin_commands(bool enabled) noexcept {
+    live_plugin_commands = enabled;
+    if (!enabled) outbox.reset();
+}
+
 void begin_replay(std::span<const Schema> required) noexcept {
+    ++replay_generation;
+    outbox.reset();
     auto& schemas = replay_schemas.emplace();
     for (const auto& entry : required)
         schemas.set(schema_index(entry.kind, entry.version));
 }
 
-void end_replay() noexcept { replay_schemas.reset(); }
+void end_replay() noexcept {
+    ++replay_generation;
+    replay_schemas.reset();
+}
 
-bool Registration::has_handler() const noexcept { return handler || replay.execute; }
-bool Registration::has_validator() const noexcept { return validate_body || replay.validate; }
+std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8_t* body, std::uint32_t length) noexcept {
+    if (!live_plugin_commands || !outbox.entered_turn || outbox.draining)
+        return RONMODBASE_SIMULATION_SEND_UNAVAILABLE;
+    if (token > 0xffff || (!body && length) || length > command_outbox::maximum_host_record - header_size)
+        return RONMODBASE_SIMULATION_SEND_INVALID;
+    const Schema schema{static_cast<std::uint8_t>(token >> 8), static_cast<std::uint8_t>(token)};
+    const auto found = std::ranges::find_if(registrations, [&](const auto& entry) {
+        return entry.kind == schema.kind && entry.version == schema.version && entry.sender_claimed;
+    });
+    if (found == registrations.end() || !found->validates({body, length})) return RONMODBASE_SIMULATION_SEND_INVALID;
+
+    const auto session = outbox_session(schema);
+    if (!session) return RONMODBASE_SIMULATION_SEND_UNAVAILABLE;
+    if (outbox.session != session) outbox.reset(session);
+    if (outbox.count == outbox.records.size()) return RONMODBASE_SIMULATION_SEND_FULL;
+
+    auto& record = outbox.records[(outbox.head + outbox.count) % outbox.records.size()];
+    record.schema = schema;
+    record.length = encode(schema.kind, schema.version, {body, length}, record.bytes);
+    if (!record.length) return RONMODBASE_SIMULATION_SEND_INVALID;
+    ++outbox.count;
+    return RONMODBASE_SIMULATION_SEND_QUEUED;
+}
+
+void drain_outbox(std::uintptr_t manager) noexcept {
+    if (!image_base || manager != image_base + command_outbox::manager_rva || outbox.draining) return;
+    outbox.entered_turn = true;
+    if (!live_plugin_commands || !outbox.count) return;
+
+    const auto& record = outbox.records[outbox.head];
+    const auto session = outbox_session(record.schema);
+    if (!session || session != outbox.session) {
+        outbox.reset();
+        return;
+    }
+    const auto frame = read<std::int32_t>(session->local.game + 0x550);
+    if (frame == outbox.last_frame || !command_outbox::check_accept_issue(image_base)) return;
+
+    outbox.draining = true;
+    const auto open = [&] { return live_plugin_commands && session == outbox_session(record.schema); };
+    const auto result = command_outbox::append_host_record(image_base,
+        std::span(record.bytes).first(record.length), open);
+    outbox.draining = false;
+    if (result == command_outbox::AppendResult::waiting && open()) return;
+    if (!open()) {
+        outbox.reset();
+        return;
+    }
+    outbox.last_frame = frame;
+    outbox.head = (outbox.head + 1) % outbox.records.size();
+    --outbox.count;
+}
+
+bool Registration::has_handler() const noexcept { return handler || replay.execute || simulation.execute; }
+bool Registration::has_validator() const noexcept { return validate_body || replay.validate || simulation.validate; }
 
 bool Registration::validates(std::span<const std::uint8_t> body) const noexcept {
     if (validate_body) return validate_body(body);
-    if (!replay.validate) return !replay.execute;
     try {
-        return replay.validate(replay.context, body.data(), static_cast<std::uint32_t>(body.size())) != 0;
+        const auto size = static_cast<std::uint32_t>(body.size());
+        if (simulation.validate) return simulation.validate(simulation.context, body.data(), size) != 0;
+        if (!replay.validate) return !replay.execute;
+        return replay.validate(replay.context, body.data(), size) != 0;
     } catch (...) {
         return false;
     }
@@ -217,8 +397,11 @@ bool Registration::validates(std::span<const std::uint8_t> body) const noexcept 
 bool Registration::execute(const Context& context, std::span<const std::uint8_t> body) const noexcept {
     if (handler) return handler(context, body);
     try {
-        return replay.execute(replay.context, context.stamp, context.seat,
-                              body.data(), static_cast<std::uint32_t>(body.size())) != 0;
+        const auto size = static_cast<std::uint32_t>(body.size());
+        if (simulation.execute)
+            return simulation.execute(simulation.context, context.stamp, context.seat, context.simulation_frame,
+                                      body.data(), size) != 0;
+        return replay.execute(replay.context, context.stamp, context.seat, body.data(), size) != 0;
     } catch (...) {
         return false;
     }
@@ -228,6 +411,8 @@ void configure(std::span<const Registration> handlers) {
     std::vector<Registration> accepted;
     for (const auto& entry : handlers) {
         if (!entry.kind || !entry.version || !entry.has_handler() || (entry.replay.execute && !entry.replay.validate) ||
+            (entry.simulation_scope && !entry.handler) || (entry.simulation.execute && !entry.simulation.validate) ||
+            (entry.sender_claimed && !entry.simulation.execute) ||
             std::any_of(accepted.begin(), accepted.end(), [&](const Registration& other) {
                 return other.kind == entry.kind && other.version == entry.version;
             }))
@@ -240,6 +425,7 @@ void configure(std::span<const Registration> handlers) {
 
 std::array<HookRequest, 4> plans(std::uintptr_t base, std::span<const Registration> handlers) {
     configure(handlers);
+    image_base = base;
     native_dispatch = base + dispatch_rva;
     game_slot = base + game_slot_rva;
     resume_decode = base + resume_rva;

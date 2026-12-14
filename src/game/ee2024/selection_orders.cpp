@@ -11,15 +11,9 @@
 namespace rf::selection_orders {
 namespace {
 
-constexpr std::uintptr_t game_rva = 0x8061ec;
-constexpr std::uintptr_t world_rva = 0x806188;
-constexpr std::uintptr_t turn_control_rva = 0x806180;
-constexpr std::uintptr_t console_rva = 0x806210;
 constexpr std::uintptr_t objects_rva = 0x80618c;
 constexpr std::uintptr_t units_rva = 0x80aeb0;
 constexpr std::uintptr_t groups_rva = 0xa8d434;
-constexpr std::uintptr_t manager_rva = 0xa8ff60;
-constexpr std::uintptr_t check_accept_issue_rva = 0x540a70;
 using command_outbox::stamp_rva;
 using command_outbox::package_rva;
 using command_outbox::group_size;
@@ -194,25 +188,10 @@ std::size_t receiver_slot_count(std::uintptr_t image, const Recipient& captain) 
 }
 
 Queue::Epoch Queue::current_epoch(std::uintptr_t image, std::uint64_t generation) noexcept {
-    if (!image || !generation)
-        return {};
-    const auto game = read<std::uintptr_t>(image + game_rva);
-    const auto world = read<std::uintptr_t>(image + world_rva);
-    const auto console = read<std::uintptr_t>(image + console_rva);
-    if (!game || !world || !console || !read<std::uintptr_t>(image + turn_control_rva) ||
-        !read<int>(game + 0x558) || (read<std::uint8_t>(game + 0x820) & 0x10) != 0 ||
-        (read<std::uint8_t>(game + 0x821) & 8) != 0 ||
-        read<std::uint8_t>(image + manager_rva + 0x15264))
-        return {};
-    const auto seat = read<int>(console + 0x2a0);
-    if (seat < 0 || seat >= seat_count)
-        return {};
-    const auto player = game + 0x44 + seat * 0x8c;
-    const auto flags = read<std::uint16_t>(player + 0x30);
-    const auto owner = read<std::uint8_t>(player + 0x33);
-    if ((flags & 1) == 0 || (flags & 0x1d0) != 0 || owner >= seat_count || read<int>(console + 0x298) != owner)
-        return {};
-    return {game, world, generation, seat, owner};
+    if (!generation) return {};
+    const auto session = command_outbox::local_session(image);
+    if (!session.game) return {};
+    return {session.game, session.world, generation, session.seat, session.owner};
 }
 
 
@@ -478,8 +457,7 @@ DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, I
     draining_ = true;
     const DrainScope scope{draining_};
     const auto revision = revision_;
-    using CheckIssue = int (__thiscall *)(std::uintptr_t);
-    if (!reinterpret_cast<CheckIssue>(image + check_accept_issue_rva)(image + manager_rva))
+    if (!command_outbox::check_accept_issue(image))
         return DrainResult::waiting;
     if (revision != revision_ || epoch != current_epoch(image, world_generation))
         return DrainResult::discarded;

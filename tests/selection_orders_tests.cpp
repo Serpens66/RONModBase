@@ -95,9 +95,10 @@ int __fastcall add_command(std::uintptr_t package, void*, const std::uint8_t* pa
             static_cast<std::size_t>(length) == expected_command.size() &&
             std::memcmp(payload, expected_command.data(), expected_command.size()) == 0, "native command ABI");
     const auto size = read<std::int16_t>(package + 0x10);
-    require(size >= 5 && size + length + 92 <= 512, "metadata room");
+    require((size == 0 || size >= 5) && size + length + 92 <= 512, "metadata room");
     std::memcpy(reinterpret_cast<void*>(package + 0x12 + size), payload, length);
     write(package + 0x10, static_cast<std::int16_t>(size + length));
+    if (!size) write(package + 0x214, std::uint32_t{124});
     if (replace_outbox_on_command) {
         write(base + rf::command_outbox::stamp_rva, std::uint32_t{11});
         write(package, std::uint32_t{11});
@@ -929,6 +930,141 @@ void test_replay_command_framing() {
             !framing::validate_packet(drop, {Encoding::network_words, Padding::mixed_multiply_high, network_seed}, {}, {}),
             "recorded drop uses the native unencoded short record exception");
 }
+
+void test_explicit_host_command_outbox(Fixture& fixture) {
+    using namespace rf::command_outbox;
+    constexpr std::array<std::uint8_t, 4> body{1, 2, 3, 4};
+    std::array<std::uint8_t, rf::host_commands::header_size + body.size()> payload{};
+    require(rf::host_commands::encode(1, 1, body, payload) == payload.size(), "write an explicit host record");
+
+    fixture.next_frame();
+    const auto groups = group_calls;
+    const auto commands = command_calls;
+    expected_command = payload;
+    const auto open = [] { return true; };
+    require(append_host_record(base, halt, open) == AppendResult::rejected &&
+            append_host_record(base, std::span(payload).first(payload.size() - 1), open) == AppendResult::rejected,
+            "refuse a stock opcode or truncated host record");
+
+    std::array<std::uint8_t, 419> large{};
+    const auto body_size = large.size() - rf::host_commands::header_size;
+    const std::vector<std::uint8_t> large_body(body_size);
+    require(rf::host_commands::encode(1, 1, large_body, large) == large.size() &&
+            append_host_record(base, large, open) == AppendResult::rejected,
+            "reserve 92 bytes for turn metadata and two for the command padding");
+
+    write(fixture.package + 0x10, std::int16_t{1});
+    require(append_host_record(base, payload, open) == AppendResult::waiting && command_calls == commands,
+            "an occupied outbox retains priority");
+    fixture.next_frame();
+    require(append_host_record(base, payload, [] { return false; }) == AppendResult::waiting &&
+            command_calls == commands, "a closed session reaches neither native append");
+
+    const auto before = read<std::array<std::uint8_t, 536>>(fixture.package);
+    const auto previous_group = read<std::uint8_t>(base + 0x8ae5fb);
+    const auto previous_uid = read<std::uint16_t>(base + 0x8bffb0);
+    reject_command = true;
+    require(append_host_record(base, payload, open) == AppendResult::rejected && command_calls == commands + 1 &&
+            read<std::array<std::uint8_t, 536>>(fixture.package) == before,
+            "a rejected partial append restores the entire current packet including padding state");
+
+    reject_command = false;
+    require(append_host_record(base, payload, open) == AppendResult::appended && group_calls == groups &&
+            command_calls == commands + 2 && read<decltype(payload)>(fixture.package + 0x12) == payload &&
+            read<std::uint8_t>(base + 0x8ae5fb) == previous_group &&
+            read<std::uint16_t>(base + 0x8bffb0) == previous_uid,
+            "append the record without invoking AddGroup or rewriting the group cache");
+
+    fixture.next_frame();
+    write(base + stamp_rva, std::uint32_t{10});
+    write(fixture.package, std::uint32_t{10});
+    replace_outbox_on_command = true;
+    reject_command = true;
+    require(append_host_record(base, payload, open) == AppendResult::closed &&
+            read<std::uint32_t>(fixture.package) == 11 && read<std::uint32_t>(fixture.package + 0x214) == 567,
+            "never roll back a replacement outbox after the native call");
+    replace_outbox_on_command = false;
+    reject_command = false;
+    expected_command = halt;
+}
+
+std::uint32_t __stdcall validate_queued_command(void*, const std::uint8_t* bytes, std::uint32_t length) {
+    return length == 1 && bytes[0] == 42;
+}
+
+std::uint32_t __stdcall execute_queued_command(void*, std::uint32_t, std::int32_t, std::int32_t,
+    const std::uint8_t*, std::uint32_t) {
+    require(false, "The outbox cannot execute a simulation command locally");
+    return 0;
+}
+
+void test_registered_command_sender(Fixture& fixture) {
+    namespace host = rf::host_commands;
+    constexpr std::uintptr_t manager = rf::command_outbox::manager_rva;
+    constexpr std::uint8_t kind = 0x73;
+    constexpr std::uint8_t version = 1;
+    constexpr std::uintptr_t token = (kind << 8) | version;
+    const RONModBaseSimulationCommandV1 registered{sizeof(registered), kind, version,
+        validate_queued_command, execute_queued_command, nullptr};
+    const std::array registrations{host::Registration{kind, version, nullptr, nullptr, {}, false, registered, true}};
+    host::plans(base, registrations);
+    const auto queue = [&](std::uint8_t byte) { return host::queue_from_plugin(token, &byte, 1); };
+    const auto turn = [&] { host::drain_outbox(base + manager); };
+    auto& objects = rf::object_lifetimes::live_state();
+    objects.begin_new_world();
+    host::enable_live_plugin_commands(true);
+    fixture.next_frame();
+    const auto commands = command_calls;
+    const auto groups = group_calls;
+    require(queue(42) == RONMODBASE_SIMULATION_SEND_UNAVAILABLE, "Only the established game thread can queue commands");
+    turn();
+    require(queue(41) == RONMODBASE_SIMULATION_SEND_INVALID && queue(42) == RONMODBASE_SIMULATION_SEND_QUEUED &&
+            command_calls == commands, "The claimant's validator runs before a copy and submission is deferred");
+
+    constexpr std::array<std::uint8_t, 1> body{42};
+    std::array<std::uint8_t, 6> record{};
+    require(host::encode(kind, version, body, record) == record.size(), "Encode the expected registered record");
+    expected_command = record;
+    write(fixture.package + 0x10, std::int16_t{1});
+    turn();
+    require(command_calls == commands, "A previously occupied native package waits without discarding the command");
+    fixture.next_frame();
+    reject_issue = true;
+    turn();
+    require(command_calls == commands, "A native issue refusal waits");
+    reject_issue = false;
+    turn();
+    require(command_calls == commands + 1 && group_calls == groups &&
+            read<std::int16_t>(fixture.package + 0x10) == static_cast<std::int16_t>(record.size()),
+            "Use the normal native append at the next eligible boundary without changing the group");
+
+    for (unsigned i = 0; i < 16; ++i)
+        require(queue(42) == RONMODBASE_SIMULATION_SEND_QUEUED, "The bounded FIFO accepts up to sixteen requests");
+    require(queue(42) == RONMODBASE_SIMULATION_SEND_FULL, "Capacity failure does not overwrite the queue");
+    write(fixture.package + 0x10, std::int16_t{0});
+    turn();
+    require(command_calls == commands + 1, "The same simulation frame cannot send a second record");
+    objects.begin_new_world(); // Same mapped addresses, new audited world revision.
+    fixture.next_frame();
+    turn();
+    require(command_calls == commands + 1 && queue(42) == RONMODBASE_SIMULATION_SEND_QUEUED,
+            "An old-world FIFO is discarded and fresh commands are accepted");
+
+    write(Fixture::address(fixture.game) + 0x821, std::uint8_t{8});
+    turn();
+    require(command_calls == commands + 1 && queue(42) == RONMODBASE_SIMULATION_SEND_UNAVAILABLE,
+            "Do not enter the native immediate or editor path");
+    write(Fixture::address(fixture.game) + 0x821, std::uint8_t{0});
+    require(queue(42) == RONMODBASE_SIMULATION_SEND_QUEUED, "Resume after the editor check");
+    write(Fixture::address(fixture.game) + 0x820, std::uint8_t{4});
+    turn();
+    require(command_calls == commands + 1 && queue(42) == RONMODBASE_SIMULATION_SEND_UNAVAILABLE,
+            "An unconfirmed multiplayer session cannot enqueue or drain");
+    write(Fixture::address(fixture.game) + 0x820, std::uint8_t{0});
+    host::enable_live_plugin_commands(false);
+    objects.invalidate();
+    expected_command = halt;
+}
 }
 
 int main() {
@@ -947,6 +1083,7 @@ int main() {
     test_named_spell_receive(fixture);
     test_object_checkpoint();
     test_replay_command_framing();
+    test_explicit_host_command_outbox(fixture);
     using rf::command_outbox::AppendResult;
     expected_command = halt;
     constexpr std::array<std::int16_t, 1> slots{3};
@@ -962,6 +1099,9 @@ int main() {
                 read<std::int16_t>(fixture.package + 0x10) == 0 &&
                 read<std::uint32_t>(fixture.package + 0x214) == 567, "new outbox was not rolled back");
     }
-    std::puts("PASS selection orders, receiver capacity, build placement and per-unit spells");
+    replace_outbox_on_command = false;
+    reject_command = false;
+    test_registered_command_sender(fixture);
+    std::puts("PASS selection orders, registered sender, receiver capacity, build placement and per-unit spells");
 }
 

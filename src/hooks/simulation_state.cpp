@@ -167,8 +167,9 @@ void SimulationStateDispatch::attach(std::uintptr_t image) {
 
 void SimulationStateDispatch::subscribe(std::string_view owner, const RONModBaseSimulationStateV1& state,
                                         CheckpointRequirement requirement) {
-    if (attached_ || owner.empty() || owner.size() > 63 || owner.starts_with('!'))
-        throw std::invalid_argument("Invalid simulation state provider");
+    if (attached_ || owner.empty() || owner.size() > 63 || owner.starts_with('!') ||
+        std::ranges::find(subscribers_, owner, &Subscriber::owner) != subscribers_.end())
+        throw std::invalid_argument("Invalid or duplicate simulation state provider");
     const auto total = std::accumulate(subscribers_.begin(), subscribers_.end(), 9 + owner.size() + state.length,
         [](std::size_t sum, const Subscriber& subscriber) {
             return sum + 9 + subscriber.owner.size() + subscriber.state.length;
