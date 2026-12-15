@@ -1,5 +1,6 @@
 #include "selection_orders.hpp"
 #include "command_outbox.hpp"
+#include "object_lifetimes.hpp"
 #include "selection_spell.hpp"
 #include "selection_unit_kind.hpp"
 
@@ -73,11 +74,13 @@ PayloadLayout payload_layout(std::span<const std::uint8_t> payload) noexcept {
     case 0x05: return {13, TargetFields::object};    // SiegeAttack
     case 0x06: return {17, TargetFields::object};    // SwarmAround
     case 0x07: return {22};                          // MoveTo
+    case 0x08: return {26};                          // MoveNear
     case 0x09: return {10};                          // AttackGround
     case 0x0a: return {10};                          // Patrol
     case 0x0b: return {25};                          // LaunchPatrol
     case 0x0c: return {1};                           // Halt
     case 0x0e: return {5};                           // SetTransport
+    case 0x0f: return {9, TargetFields::local_object}; // BoardShip
     case 0x11: return {21, TargetFields::trade_endpoints};
     case 0x13: return {9, TargetFields::local_object}; // Gather
     case 0x14: return {13, TargetFields::object};     // Garrison
@@ -185,6 +188,156 @@ std::size_t receiver_slot_count(std::uintptr_t image, const Recipient& captain) 
     return 0;
 }
 
+struct GroupBatch {
+    std::array<std::int16_t, native_group_count> slots{};
+    std::size_t count{}, consumed{};
+};
+
+template<class Member, class Resolve, class StillOpen>
+std::optional<GroupBatch> pack_group_prefix(std::uintptr_t image, std::span<const Member> members,
+    Resolve resolve, StillOpen still_open) noexcept {
+    GroupBatch batch;
+    std::size_t receiver_slots{};
+    while (batch.consumed < members.size() && receiver_slots < batch.slots.size()) {
+        const auto member = members[batch.consumed];
+        const auto live = resolve(member);
+        if (!still_open()) return {};
+        const auto occupied = live ? receiver_slot_count(image, *live) : 0;
+        if (occupied > batch.slots.size() - receiver_slots) break;
+        ++batch.consumed;
+        if (occupied) {
+            batch.slots[batch.count++] = static_cast<std::int16_t>(live->index);
+            receiver_slots += occupied;
+        }
+    }
+    return batch;
+}
+
+bool planned_group_order(std::uint8_t opcode) noexcept {
+    return (opcode >= 0x02 && opcode <= 0x0b) || opcode == 0x0f || opcode == 0x14 ||
+        opcode == 0x1c || opcode == 0x1e || opcode == 0x1f;
+}
+
+std::uintptr_t active_object(std::uintptr_t image, int owner, int index) noexcept {
+    if (owner < 0 || owner >= 10 || index < 0 || index > 0x7fff) return 0;
+    const auto objects = read<std::uintptr_t>(image + objects_rva);
+    if (objects < 0x10000) return 0;
+    const auto item = array_item(objects + 4 + owner * 0x1c, index, 4);
+    const auto object = item ? read<std::uintptr_t>(item) : 0;
+    return object >= 0x10000 && (read<std::uint8_t>(object + 8) & 1) &&
+        read<std::uint8_t>(object + 9) == owner && read<std::int16_t>(object + 0x0a) == index ? object : 0;
+}
+
+std::uintptr_t resolve_exact(std::uintptr_t image, const object_lifetimes::State& lifetimes,
+    const GroupOrderIdentity& id) noexcept {
+    if (!id.generation || lifetimes.generation(id.owner, id.index, id.uid) != id.generation) return 0;
+    const auto object = active_object(image, id.owner, id.index);
+    return object && read<std::uint16_t>(object + 0x30) == id.uid ? object : 0;
+}
+
+RONModBaseNativeOrderIdentityV1 current_identity(const object_lifetimes::State& lifetimes,
+    std::uintptr_t object, int owner, int slot) noexcept {
+    const auto uid = read<std::uint16_t>(object + 0x30);
+    return {static_cast<std::uint32_t>(owner), static_cast<std::uint32_t>(slot), uid, 0,
+        lifetimes.generation(owner, slot, uid)};
+}
+
+}
+
+std::optional<GroupOrderCapture> capture_planned_order(std::uintptr_t image, std::uintptr_t package,
+    std::uintptr_t group, const command_outbox::LocalSession& session, const object_lifetimes::State& lifetimes,
+    std::span<const std::uint8_t> payload, std::span<const Recipient> overflow,
+    std::span<RONModBaseNativeOrderIdentityV1> output) noexcept {
+    if (!session.game || !lifetimes.active() || package != image + package_rva || !group ||
+        payload.empty() || !planned_group_order(payload.front()) ||
+        group != array_item(image + groups_rva, session.seat, group_size) ||
+        read<std::uint8_t>(group + 0x49) || read<std::uint8_t>(group + 0x4a) != session.owner) return {};
+    const auto layout = payload_layout(payload);
+    const auto stock_count = read<int>(group + 0x0c);
+    const auto bytes_used = read<std::int16_t>(package + count_offset);
+    if (layout.size != payload.size() || stock_count < 1 || stock_count > static_cast<int>(native_group_count) ||
+        bytes_used < 3 || static_cast<std::size_t>(bytes_used) + payload.size() > data_capacity) return {};
+
+    GroupOrderCapture capture{};
+    if (layout.targets != TargetFields::none) {
+        const auto address = reinterpret_cast<std::uintptr_t>(payload.data());
+        const auto index = read<int>(address + 1);
+        const auto owner = layout.targets == TargetFields::local_object ? session.owner : read<int>(address + 5);
+        const auto object = active_object(image, owner, index);
+        if (!object) return {};
+        capture.target = current_identity(lifetimes, object, owner, index);
+        if (!capture.target->generation) return {};
+    }
+
+    std::bitset<slot_count> seen;
+    const auto add = [&](int slot, std::uintptr_t expected) {
+        if (slot < 0 || static_cast<std::size_t>(slot) >= seen.size() || seen[slot]) return true;
+        const auto object = active_object(image, session.owner, slot);
+        if (!object || (expected && expected != object)) return true;
+        const auto id = current_identity(lifetimes, object, session.owner, slot);
+        const Recipient member{slot, session.owner, static_cast<std::uint16_t>(id.uid), object, 0, 0};
+        if (!eligible(image, member)) return true;
+        if (!id.generation || capture.count == output.size()) return false;
+        output[capture.count++] = id;
+        seen[slot] = true;
+        return true;
+    };
+    for (int n = 0; n < stock_count; ++n)
+        if (!add(read<std::int16_t>(group + 0x8cc + n * sizeof(std::int16_t)), 0)) return {};
+    for (const auto& member : overflow)
+        if (member.owner == session.owner && !add(member.index, member.object)) return {};
+    return capture.count ? std::optional(capture) : std::nullopt;
+}
+
+GroupOrderReceipt append_planned_batch(std::uintptr_t image, const command_outbox::LocalSession& session,
+    const object_lifetimes::State& lifetimes, std::uint64_t revision, std::span<const GroupOrderIdentity> members,
+    std::span<const std::uint8_t> payload, const std::optional<GroupOrderIdentity>& target) noexcept {
+    using Result = GroupOrderResult;
+    const auto still_open = [&] {
+        return session.game && lifetimes.active() && lifetimes.revision() == revision &&
+            session == command_outbox::local_session(image);
+    };
+    if (!still_open()) return {Result::closed};
+    if (members.empty() || members.size() > maximum_recipients ||
+        payload.empty() || !planned_group_order(payload.front())) return {Result::refused};
+
+    const auto layout = payload_layout(payload);
+    if (layout.size != payload.size()) return {Result::refused};
+    if (layout.targets == TargetFields::none) {
+        if (target) return {Result::refused};
+    } else {
+        const auto bytes = reinterpret_cast<std::uintptr_t>(payload.data());
+        const auto owner = layout.targets == TargetFields::local_object ? session.owner : read<int>(bytes + 5);
+        if (!target || target->index != read<int>(bytes + 1) || target->owner != owner ||
+            !resolve_exact(image, lifetimes, *target)) return {Result::refused};
+    }
+    if (read<std::int16_t>(image + package_rva + count_offset) != 0 ||
+        !command_outbox::check_accept_issue(image)) return {Result::waiting};
+    if (!still_open()) return {Result::closed};
+
+    std::bitset<slot_count> seen;
+    const auto batch = pack_group_prefix(image, members, [&](const GroupOrderIdentity& id) -> std::optional<Recipient> {
+        if (id.owner != session.owner || id.index >= seen.size() || seen[id.index]) return {};
+        const auto object = resolve_exact(image, lifetimes, id);
+        if (!object) return {};
+        Recipient member{id.index, id.owner, id.uid, object, id.generation, revision};
+        if (!eligible(image, member)) return {};
+        seen[id.index] = true;
+        return member;
+    }, still_open);
+    if (!batch) return {Result::closed};
+    if (!batch->count) return {Result::skipped, batch->consumed};
+
+    using command_outbox::AppendResult;
+    switch (command_outbox::append(image, session.owner, std::span(batch->slots).first(batch->count),
+        payload, still_open)) {
+    case AppendResult::appended: return {Result::appended, batch->consumed};
+    case AppendResult::appended_before_close: return {Result::appended_before_close, batch->consumed};
+    case AppendResult::closed: return {Result::closed};
+    case AppendResult::waiting:
+    case AppendResult::rejected: return {Result::waiting};
+    }
+    return {Result::closed};
 }
 
 Queue::Epoch Queue::current_epoch(std::uintptr_t image, std::uint64_t generation) noexcept {
@@ -480,34 +633,21 @@ DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, I
             return DrainResult::discarded;
         }
     }
-    auto cursor = order.next_;
-    std::array<std::int16_t, native_group_count> slots{};
-    std::size_t count = 0;
-    std::size_t receiver_slots = 0;
-    while (cursor < order.recipients_.size() && receiver_slots < slots.size()) {
-        const auto member = order.recipients_[cursor];
-        const auto valid = is_live(member) && eligible(image, member);
-        if (revision != revision_)
-            return DrainResult::discarded;
-        // The wire carries captains. The native receiver also inserts their followers.
-        const auto occupied = valid ? receiver_slot_count(image, member) : 0;
-        if (occupied > slots.size() - receiver_slots)
-            break;
-        ++cursor;
-        if (occupied) {
-            slots[count++] = static_cast<std::int16_t>(member.index);
-            receiver_slots += occupied;
-        }
-    }
-    if (!count) {
+    const auto tail = std::span<const Recipient>(order.recipients_).subspan(order.next_);
+    const auto batch = pack_group_prefix(image, tail, [&](const auto& member) -> std::optional<Recipient> {
+        return is_live(member) && eligible(image, member) ? std::optional(member) : std::nullopt;
+    }, [&] { return revision == revision_; });
+    if (!batch) return DrainResult::discarded;
+    if (!batch->count) {
         queue_.pop_front();
         return DrainResult::discarded;
     }
 
+    const auto cursor = order.next_ + batch->consumed;
     const auto length = order.length_;
     const auto payload = order.payload_;
     using command_outbox::AppendResult;
-    const auto result = command_outbox::append(image, epoch.owner, std::span(slots).first(count),
+    const auto result = command_outbox::append(image, epoch.owner, std::span(batch->slots).first(batch->count),
         std::span(payload).first(static_cast<std::size_t>(length)), [&] {
             return revision == revision_ && epoch == current_epoch(image, world_generation);
         });

@@ -20,6 +20,8 @@ public:
 struct RuleField {
     std::wstring element;
     std::wstring attribute;
+    // Category changes use the category ID and existing row name as their key.
+    bool category_data{};
     auto operator<=>(const RuleField&) const = default;
 };
 
@@ -99,6 +101,7 @@ std::wstring to_wide(std::string_view utf8);
 ModMetadata load_mod_metadata(const std::filesystem::path& path);
 // Legacy packages have no ModBase ID or network declaration.
 std::optional<ModMetadata> load_vanilla_mod_metadata(const std::filesystem::path& info_xml);
+std::wstring rule_field_identifier(const RuleField& field);
 RulePatch load_rule_patch(const std::filesystem::path& path, std::wstring name);
 std::string serialize_rule_patch(std::span<const RuleChange> changes);
 RuleMerge merge_rules(const std::filesystem::path& base_path, std::span<const RulePatch> patches,

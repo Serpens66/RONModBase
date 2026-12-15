@@ -20,8 +20,13 @@ namespace {
 namespace fs = std::filesystem;
 std::atomic<XmlPathDispatch*> dispatcher{};
 constexpr std::size_t max_path_length = 32766;
+constexpr auto map_style_count = 23u;
+constexpr auto map_style_table_rva = 0xa7fc08u;
+constexpr auto category_stride = 0x58u;
 
-std::wstring logical_key(std::wstring_view path) {
+using ConstructNativeString = void* (__thiscall *)(void*, const wchar_t*);
+
+std::wstring logical_key(std::wstring_view path, bool texture = false) {
     if (path.empty() || path.size() > max_path_length) return {};
     std::wstring key(path);
     for (auto& ch : key) {
@@ -29,9 +34,14 @@ std::wstring logical_key(std::wstring_view path) {
         else if (ch == L'\\') ch = L'/';
         else if (ch < 32 || ch >= 127 || ch == L':') return {};
     }
-    if (key.starts_with(L"/") || !key.ends_with(L".xml") ||
+    if (key.starts_with(L"/") || !key.ends_with(texture ? L".tga" : L".xml") ||
         key.find(L"//") != std::wstring::npos || key.find(L"/./") != std::wstring::npos ||
         key.find(L"/../") != std::wstring::npos || key.starts_with(L"../")) return {};
+    if (texture) {
+        if (key.starts_with(L"./")) key.erase(0, 2);
+        if (!key.starts_with(L"terrain art/tilesets/") || key.find_first_of(L"*?\"<>|") != std::wstring::npos)
+            return {};
+    }
     return key;
 }
 
@@ -289,7 +299,7 @@ bool XmlPathDispatch::subscribe(std::string_view owner, RONModBaseResolveXmlPath
 
 std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RONModBaseXmlPathClaimV1> paths,
                                      RONModBaseXmlPathConflictV1* conflict,
-                                     const std::function<std::uint32_t()>& reserve_hook) {
+                                     const std::function<std::uint32_t()>& reserve_hook, bool allow_textures) {
     using namespace std::filesystem;
     if (attached_ || owner.empty() || owner.size() >= sizeof(RONModBaseXmlPathConflictV1::owner) || paths.empty())
         return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -298,7 +308,10 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
     for (std::size_t index = 0; index < paths.size(); ++index) {
         const auto& item = paths[index];
         if (!item.logical_path || !item.source_path) return RONMODBASE_HOOK_GROUP_REFUSED;
-        const auto key = logical_key({item.logical_path, wcsnlen(item.logical_path, max_path_length + 1)});
+        const std::wstring_view logical{item.logical_path, wcsnlen(item.logical_path, max_path_length + 1)};
+        auto key = logical_key(logical);
+        const bool texture = key.empty() && allow_textures;
+        if (texture) key = logical_key(logical, true);
         if (key.empty() || pending.contains(key)) return RONMODBASE_HOOK_GROUP_REFUSED;
         if (const auto found = claims_.find(key); found != claims_.end()) {
             if (conflict) {
@@ -311,9 +324,10 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
             return RONMODBASE_HOOK_GROUP_CONFLICT;
         }
         const auto source_length = wcsnlen(item.source_path, max_path_length + 1);
-        if (!source_length || source_length > max_path_length) return RONMODBASE_HOOK_GROUP_REFUSED;
+        if (!source_length || source_length > max_path_length || (texture && source_length >= MAX_PATH))
+            return RONMODBASE_HOOK_GROUP_REFUSED;
         const path source(std::wstring_view(item.source_path, source_length));
-        if (!source.is_absolute() || _wcsicmp(source.extension().c_str(), L".xml") != 0)
+        if (!source.is_absolute() || _wcsicmp(source.extension().c_str(), texture ? L".tga" : L".xml") != 0)
             return RONMODBASE_HOOK_GROUP_REFUSED;
         const auto accepted = source.lexically_normal();
         Handle lock(CreateFileW(accepted.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -334,10 +348,61 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
+std::uint32_t XmlPathDispatch::claim_map_label(std::string_view owner, std::uint32_t id, const wchar_t* key,
+                                               const wchar_t* label, RONModBaseMapStyleLabelConflictV1* conflict,
+                                               const std::function<std::uint32_t()>& reserve_hook) {
+    constexpr std::size_t max_length = 96;
+    if (attached_ || !key || !label || id >= map_style_count) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto key_length = wcsnlen(key, max_length + 1);
+    const auto label_length = wcsnlen(label, max_length + 1);
+    if (!key_length || key_length > max_length || !label_length || label_length > max_length ||
+        std::ranges::any_of(std::wstring_view(label, label_length), [](wchar_t ch) { return ch < L' '; }))
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (const auto earlier = map_labels_.find(id); earlier != map_labels_.end()) {
+        if (conflict) earlier->second.owner.copy(conflict->owner, sizeof(conflict->owner) - 1);
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+    decltype(map_labels_) pending;
+    pending.emplace(id, MapLabel{std::string(owner), std::wstring(key, key_length),
+                                  std::wstring(label, label_length)});
+    if (map_labels_.empty()) {
+        const auto result = reserve_hook();
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+    }
+    map_labels_.merge(pending);
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
+void XmlPathDispatch::replace_map_label(safetyhook::Context& context) noexcept {
+    const auto* current = dispatcher.load(std::memory_order_acquire);
+    if (!current || context.ebx != current->image_ + map_style_table_rva ||
+        context.edi >= map_style_count || context.ecx != context.ebp - 0x20 ||
+        *reinterpret_cast<const std::uint32_t*>(context.ebp + 8) != map_style_count) return;
+    const auto label = current->map_labels_.find(context.edi);
+    if (label == current->map_labels_.end()) return;
+    const auto categories = *reinterpret_cast<const std::uintptr_t*>(context.ebx + 0x10);
+    auto& argument = *reinterpret_cast<const void**>(context.esp);
+    const auto row = categories + context.edi * category_stride;
+    if (!categories || argument != reinterpret_cast<const void*>(row)) return;
+    const PreserveThreadState preserve;
+    if (native_text(current->image_, reinterpret_cast<const void*>(row + 0x14)) == label->second.key)
+        argument = label->second.native.data();
+}
+
+HookRequest XmlPathDispatch::map_label_plan() {
+    // Replace only the source argument to the relocated native String assignment.
+    return {"map_style_menu_label", 0x3ff14e, {0xe8, 0x5d, 0xfd, 0x21, 0x00},
+            HookKind::mid_hook, reinterpret_cast<void*>(replace_map_label), nullptr,
+            "map_style_labels", "ronmodbase"};
+}
+
 std::string XmlPathDispatch::fingerprint(std::string_view owner) const {
     std::string result;
     for (const auto& [logical, claim] : claims_) {
-        if (claim.owner == owner) result += "xml-route:" + utf8(logical) + "=" + claim.digest + "\n";
+        if (claim.owner == owner) {
+            result += logical.ends_with(L".tga") ? "tileset-texture:" : "xml-route:";
+            result += utf8(logical) + "=" + claim.digest + "\n";
+        }
     }
     return result;
 }
@@ -346,8 +411,12 @@ bool XmlPathDispatch::exact_source(std::wstring_view path) const noexcept {
     return std::ranges::any_of(claims_, [path](const auto& entry) { return entry.second.source == path; });
 }
 
-void XmlPathDispatch::attach() {
-    if (subscribers_.empty() && claims_.empty()) return;
+void XmlPathDispatch::attach(std::uintptr_t image) {
+    if (subscribers_.empty() && claims_.empty() && map_labels_.empty()) return;
+    image_ = image ? image : reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+    // The pinned host retains the immutable text for the native menu's borrowed String copies.
+    const auto construct = reinterpret_cast<ConstructNativeString>(image_ + 0x61edd0);
+    for (auto& [id, label] : map_labels_) construct(label.native.data(), label.text.c_str());
     XmlPathDispatch* previous{};
     if (!dispatcher.compare_exchange_strong(previous, this, std::memory_order_release))
         throw std::logic_error("XML path dispatcher is already in use");
@@ -382,6 +451,46 @@ std::wstring XmlPathDispatch::resolve(std::wstring_view logical, std::wstring_vi
         event.accepted_path = selected.c_str();
     }
     return selected;
+}
+
+const wchar_t* XmlPathDispatch::resolve_texture(std::wstring_view base_dir, std::wstring_view name) const {
+    // Match the exact BASEDIR/name pair used by the native terrain resolver.
+    if (base_dir.empty() || name.empty() || name.find_first_of(L"/\\:") != name.npos) return {};
+    std::wstring combined(base_dir);
+    if (!combined.ends_with(L'/') && !combined.ends_with(L'\\')) combined += L'/';
+    combined += name;
+    const auto found = claims_.find(logical_key(combined, true));
+    return found == claims_.end() ? nullptr : found->second.source.c_str();
+}
+
+void* XmlPathDispatch::original_texture_path_{};
+
+void* __fastcall XmlPathDispatch::redirect_texture(void* tileset, void*, void* result,
+                                                   const void* base_dir, const void* name) {
+    if (const auto* current = dispatcher.load(std::memory_order_acquire)) {
+        const auto base = current->image_;
+        const wchar_t* source{};
+        {
+            const PreserveThreadState preserve;
+            try {
+                source = current->resolve_texture(native_text(base, base_dir), native_text(base, name));
+            } catch (...) {
+                // The original resolver still owns its fallback and error behavior.
+            }
+        }
+        if (source) {
+            // The native constructor borrows this immutable claim string.
+            return reinterpret_cast<ConstructNativeString>(base + 0x61edd0)(result, source);
+        }
+    }
+    using Native = void* (__thiscall *)(void*, void*, const void*, const void*);
+    return reinterpret_cast<Native>(original_texture_path_)(tileset, result, base_dir, name);
+}
+
+HookRequest XmlPathDispatch::texture_plan() {
+    return {"tileset_texture_path", 0x477d90, {0x55,0x8b,0xec,0x6a,0xff},
+            HookKind::inline_hook, reinterpret_cast<void*>(redirect_texture), &original_texture_path_,
+            "tileset_texture_paths", "ronmodbase"};
 }
 
 HookRequest XmlPathDispatch::plan() {

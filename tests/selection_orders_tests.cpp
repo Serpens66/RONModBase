@@ -705,6 +705,81 @@ void test_receiver_capacity(Fixture& f) {
     f.unit_table = original_units;
 }
 
+void test_planned_group_submission(Fixture& f) {
+    auto lifetimes = std::make_unique<rf::object_lifetimes::State>();
+    lifetimes->begin_new_world();
+    std::array<GroupOrderIdentity, 127> identities{};
+    for (std::size_t n = 0; n < identities.size(); ++n) {
+        const auto slot = static_cast<std::uint16_t>(n + 1);
+        require(lifetimes->record(0, slot, slot), "record planned object generation");
+        identities[n] = {slot, 0, slot, lifetimes->generation(0, slot, slot)};
+    }
+    const auto revision = lifetimes->revision();
+    const auto session = rf::command_outbox::local_session(base);
+    const auto submit = [&](auto members, auto payload, std::optional<GroupOrderIdentity> target = {}) {
+        return append_planned_batch(base, session, *lifetimes, revision, members, payload, target);
+    };
+    constexpr std::array<std::uint8_t, 26> move_near{0x08};
+    constexpr std::array<std::uint8_t, 9> board_ship{0x0f, 1};
+    const auto all = std::span(identities);
+    expected_command = move_near;
+
+    auto captain = f.military_unit, first = f.military_unit, second = f.military_unit;
+    const auto previous_units = f.unit_table;
+    f.unit_table[127] = Fixture::address(captain);
+    f.unit_table[128] = Fixture::address(first);
+    f.unit_table[129] = Fixture::address(second);
+    write(f.unit_table[127] + 0x90, std::int16_t{128});
+    write(f.unit_table[128] + 0x8e, std::int16_t{127});
+    write(f.unit_table[128] + 0x90, std::int16_t{129});
+    write(f.unit_table[129] + 0x8e, std::int16_t{128});
+
+    f.next_frame();
+    reject_command = true;
+    const auto previous_bytes = read<std::array<std::uint8_t, 536>>(f.package);
+    const auto previous_slots = read<std::array<std::int16_t, 128>>(base + 0x8bfeb0);
+    const auto retry = submit(all, std::span(move_near));
+    require(retry.result == GroupOrderResult::waiting && !retry.consumed &&
+            read<std::array<std::uint8_t, 536>>(f.package) == previous_bytes &&
+            read<std::array<std::int16_t, 128>>(base + 0x8bfeb0) == previous_slots,
+        "an unaccepted planned packet and cache must roll back without consuming any members");
+    reject_command = false;
+    const auto first_part = submit(all, std::span(move_near));
+    require(first_part.result == GroupOrderResult::appended && first_part.consumed == 126 &&
+        last_captain_count == 126, "the three-slot captain must remain outside the first planned packet");
+    const auto busy = submit(all.last(1), std::span(move_near));
+    require(busy.result == GroupOrderResult::waiting && !busy.consumed, "a queued packet has priority");
+
+    f.next_frame();
+    const auto last_part = submit(all.last(1), std::span(move_near));
+    require(last_part.result == GroupOrderResult::appended && last_part.consumed == 1 &&
+        last_captain_count == 1 && read<std::int16_t>(base + 0x8bfeb0) == 127,
+        "a fresh packet must issue the full remaining captain");
+    f.unit_table = previous_units;
+
+    f.next_frame();
+    require(lifetimes->record(0, 1, 1), "record slot reuse with identical native UID");
+    const auto before = group_calls;
+    const auto stale_target = submit(all.last(1), std::span(board_ship), identities.front());
+    require(stale_target.result == GroupOrderResult::refused && !stale_target.consumed &&
+        group_calls == before, "same UID in a new generation must not pass target validation");
+    const auto stale_recipient = submit(all.first(1), std::span(move_near));
+    require(stale_recipient.result == GroupOrderResult::skipped && stale_recipient.consumed == 1 &&
+        group_calls == before, "a recycled recipient is consumed without native side effects");
+
+    const GroupOrderIdentity new_target{1, 0, 1, lifetimes->generation(0, 1, 1)};
+    expected_command = board_ship;
+    const auto sent_boat = submit(all.last(1), std::span(board_ship), new_target);
+    require(sent_boat.result == GroupOrderResult::appended && sent_boat.consumed == 1,
+        "BoardShip must use the current target in the issuing owner's table");
+
+    f.next_frame();
+    lifetimes->begin_new_world();
+    require(submit(all, std::span(move_near)).result == GroupOrderResult::closed,
+        "a new world must invalidate planned group submission");
+    expected_command = halt;
+}
+
 void test_military_preference(Fixture& f) {
     const auto first_two = std::span{f.recipients}.first(2);
     f.unit_table[1] = Fixture::address(f.civilian_unit);
@@ -753,6 +828,8 @@ void __fastcall cast_from_group(std::uintptr_t group, void*, int type, int targe
 
 void test_named_spell_receive(Fixture& f) {
     namespace receive = rf::selection_spell_receive;
+    const auto previous_objects = f.object_table;
+    const auto previous_units = f.unit_table;
     install(0x3140c0, construct_group);
     install(kill_entry, kill_in_group);
     install(0x2fe1a0, cast_from_group);
@@ -810,6 +887,8 @@ void test_named_spell_receive(Fixture& f) {
     require(send(cast) && cast_actions == 1 && read<std::uint8_t>(captain_address + 0xb6) == 7,
         "only the named follower acts when the scenario permits it");
     require(!receive::receive(base, {33, cast_seat}, {}, admit, *lifetimes), "malformed named cast is rejected by the handler");
+    f.object_table = previous_objects;
+    f.unit_table = previous_units;
 }
 
 void test_object_checkpoint() {
@@ -1082,6 +1161,200 @@ void test_registered_command_sender(Fixture& fixture) {
     objects.invalidate();
     expected_command = halt;
 }
+
+struct NativeGroupTurnProbe {
+    RONModBaseNativeOrderIdentityV1 id{};
+    RONModBaseNativeGroupOrderTurnV1 last{};
+    const NativeGroupTurnProbe* earlier{};
+    unsigned calls{};
+    std::uint32_t result{}, consumed{};
+};
+
+constexpr std::array<std::uint8_t, 10> attack_ground{0x09};
+std::uintptr_t approved_native_group_game{};
+
+std::uint32_t __stdcall approved_native_group(std::uintptr_t game, char* output, std::uint32_t size) noexcept {
+    if (game != approved_native_group_game || size != rf::multiplayer_fingerprint::simulation_digest_size) return 0;
+    std::memset(output, 'a', size);
+    return 1;
+}
+
+void __stdcall receive_native_group_turn(void* context, const RONModBaseNativeGroupOrderTurnV1* turn) {
+    auto& p = *static_cast<NativeGroupTurnProbe*>(context);
+    ++p.calls;
+    p.last = *turn;
+    require(turn->size == sizeof(*turn) && turn->owner == p.id.owner && turn->world_revision != 0,
+        "Expected local actor and lifetime in native order event");
+    if (p.earlier) {
+        std::uint32_t stale_consumed = 99;
+        require(turn->submit(p.earlier->last.token, &p.id, 1, attack_ground.data(), attack_ground.size(),
+                    nullptr, &stale_consumed) == RONMODBASE_NATIVE_GROUP_ORDER_CLOSED && !stale_consumed,
+            "An earlier listener's token cannot submit in another listener");
+    }
+    p.result = turn->submit(turn->token, &p.id, 1, attack_ground.data(), attack_ground.size(), nullptr, &p.consumed);
+}
+
+void test_native_group_order_turn(Fixture& fixture) {
+    namespace host = rf::host_commands;
+    namespace service = rf::selection_orders_service;
+    auto& lifetimes = rf::object_lifetimes::live_state();
+    lifetimes.begin_new_world();
+    require(lifetimes.record(0, 1, 1), "Establish a native group recipient");
+    NativeGroupTurnProbe first{{0, 1, 1, 0, lifetimes.generation(0, 1, 1)}};
+    NativeGroupTurnProbe second{first.id, {}, &first};
+    service::Dispatch dispatch;
+    dispatch.add({sizeof(RONModBaseNativeGroupOrderListenerV1), receive_native_group_turn, &first});
+    dispatch.add({sizeof(RONModBaseNativeGroupOrderListenerV1), receive_native_group_turn, &second});
+    dispatch.attach();
+    const auto turn_plans = service::turn_plans(base);
+    const auto turn = [&](std::size_t n) {
+        const auto& plan = turn_plans[n];
+        std::int32_t displacement{};
+        std::memcpy(&displacement, plan.replacement.data() + 1, sizeof(displacement));
+        using TurnHook = int (__fastcall *)(std::uintptr_t, void*);
+        const auto invoke = reinterpret_cast<TurnHook>(base + plan.rva + 5 + displacement);
+        require(invoke(0x1234, nullptr) == 17, "The native group dispatch must preserve the turn result");
+    };
+
+    expected_command = attack_ground;
+    const auto before = command_calls;
+    fixture.next_frame();
+    write(fixture.package + 0x10, std::int16_t{3});
+    turn(0);
+    require(first.calls == 1 && second.calls == 1 && first.result == RONMODBASE_NATIVE_GROUP_ORDER_WAITING &&
+        second.result == RONMODBASE_NATIVE_GROUP_ORDER_WAITING && command_calls == before,
+        "An occupied package must be observed without disrupting existing orders");
+    write(fixture.package + 0x10, std::int16_t{0});
+    turn(1);
+    require(first.calls == 1 && command_calls == before, "Both turn sites share the same frame gate");
+    fixture.next_frame();
+    turn(1);
+    require(first.calls == 2 && second.calls == 2 && first.result == RONMODBASE_NATIVE_GROUP_ORDER_APPENDED &&
+        first.consumed == 1 && second.result == RONMODBASE_NATIVE_GROUP_ORDER_WAITING && command_calls == before + 1,
+        "Only one native group may append between the existing outboxes and native turn");
+    std::uint32_t consumed = 99;
+    require(first.last.submit(first.last.token, &first.id, 1, attack_ground.data(), attack_ground.size(),
+                nullptr, &consumed) == RONMODBASE_NATIVE_GROUP_ORDER_CLOSED && !consumed,
+        "A retained sender cannot append outside its callback");
+
+    const auto game = Fixture::address(fixture.game);
+    fixture.next_frame();
+    host::begin_replay({});
+    turn(0);
+    host::end_replay();
+    write(game + 0x820, std::uint8_t{0x10});
+    turn(0);
+    write(game + 0x820, std::uint8_t{4});
+    host::bind_network_simulation(nullptr);
+    turn(0);
+    require(first.calls == 2 && command_calls == before + 1, "Playback and unapproved multiplayer have no native sender");
+
+    approved_native_group_game = game;
+    host::bind_network_simulation(approved_native_group);
+    turn(0);
+    require(first.calls == 3 && first.result == RONMODBASE_NATIVE_GROUP_ORDER_APPENDED &&
+        command_calls == before + 2, "The established multiplayer fingerprint admits the group sender");
+    host::bind_network_simulation(nullptr);
+    write(game + 0x820, std::uint8_t{0});
+    lifetimes.invalidate();
+    expected_command = halt;
+}
+
+struct CaptureProbe {
+    bool armed{}, consume{};
+    unsigned offers{};
+    std::uint32_t count{};
+    RONModBaseNativeOrderIdentityV1 recipient{};
+    std::optional<RONModBaseNativeOrderIdentityV1> target;
+};
+
+std::uint32_t __stdcall capture_armed(void* context) {
+    return static_cast<CaptureProbe*>(context)->armed;
+}
+
+std::uint32_t __stdcall observe_capture(void* context, const RONModBaseNativeGroupOrderCaptureV1* event) {
+    auto& p = *static_cast<CaptureProbe*>(context);
+    ++p.offers;
+    require(event->size == sizeof(*event) && event->owner == 0 && event->world_revision && event->count,
+        "Expected local capture and tracked recipients");
+    p.count = event->count;
+    p.recipient = event->recipients[0];
+    p.target = event->target ? std::optional(*event->target) : std::nullopt;
+    return p.consume ? RONMODBASE_NATIVE_GROUP_CAPTURE_CONSUME : RONMODBASE_NATIVE_GROUP_CAPTURE_PASS;
+}
+
+__declspec(naked) int __cdecl invoke_move_capture(std::uintptr_t, std::uintptr_t, std::uintptr_t, const std::uint8_t*, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        mov ecx, [ebp + 0x10]
+        push dword ptr [ebp + 0x18]
+        push dword ptr [ebp + 0x14]
+        call dword ptr [ebp + 0x0c]
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+void test_native_group_order_capture(Fixture& fixture) {
+    namespace service = rf::selection_orders_service;
+    auto& lifetimes = rf::object_lifetimes::live_state();
+    lifetimes.begin_new_world();
+    require(lifetimes.record(0, 0, 0) && lifetimes.record(0, 1, 1) && lifetimes.record(0, 2, 2),
+        "Establish exact local roster and an object target");
+    CaptureProbe first{true, false}, second{true, true}, third{true, true};
+    service::Dispatch capture;
+    for (auto* probe : {&first, &second, &third})
+        capture.add_capture({sizeof(RONModBaseNativeGroupCaptureListenerV1), capture_armed, observe_capture, probe});
+    capture.attach();
+
+    const auto plans = service::capture_plans(base);
+    require(plans.front().rva == 0x54178a, "Choose the audited MoveTo issuer");
+    std::int32_t displacement{};
+    std::memcpy(&displacement, plans.front().replacement.data() + 1, sizeof(displacement));
+    const auto thunk = base + plans.front().rva + 5 + displacement;
+    constexpr std::array<std::uint8_t, 22> move{0x07};
+    constexpr std::array<std::uint8_t, 17> attack{0x04, 2};
+    expected_command = move;
+    const auto group = Fixture::address(fixture.group);
+    const auto before = command_calls;
+    fixture.next_frame();
+    constexpr std::array<std::uint8_t, 5> group_record{0, 1, 0, 0, 0};
+    write(fixture.package + 0x10, static_cast<std::int16_t>(group_record.size()));
+    write(fixture.package + 0x12, group_record);
+    require(invoke_move_capture(group, thunk, fixture.package, move.data(), move.size()) == 1 &&
+        command_calls == before && read<std::int16_t>(fixture.package + 0x10) == static_cast<std::int16_t>(group_record.size()) &&
+        read<std::array<std::uint8_t, 5>>(fixture.package + 0x12) == group_record &&
+        first.offers == 1 && second.offers == 1 && !third.offers && second.count == 1 &&
+        second.recipient.slot == 0 && second.recipient.generation == lifetimes.generation(0, 0, 0),
+        "The first consumer must preserve only the existing group record");
+
+    second.armed = third.armed = false;
+    require(invoke_move_capture(group, thunk, fixture.package, move.data(), move.size()) == 1 &&
+        command_calls == before + 1 && first.offers == 2 && second.offers == 1,
+        "Passing the command must still invoke its original writer");
+    second.armed = true;
+    write(fixture.package + 0x10, std::int16_t{3});
+    const auto extra = std::span<const Recipient>(fixture.recipients).first(1);
+    require(capture.capture(base, fixture.package, group, attack, extra) && second.count == 2 &&
+        second.target && second.target->slot == 2 &&
+        second.target->generation == lifetimes.generation(0, 2, 2),
+        "Capture exposes the exact local command, overflow recipient and object target");
+
+    write(fixture.object_table[2] + 8, std::uint8_t{0});
+    require(!capture.capture(base, fixture.package, group, attack, extra),
+        "A missing target must stay with the native caller");
+    write(fixture.object_table[2] + 8, std::uint8_t{1});
+    require(!capture.capture(base, fixture.package, group + 4, move, extra),
+        "A temporary group must stay with the native caller");
+    write(Fixture::address(fixture.game) + 0x820, std::uint8_t{0x10});
+    require(!capture.capture(base, fixture.package, group, move, extra),
+        "Do not capture orders during native playback");
+    write(Fixture::address(fixture.game) + 0x820, std::uint8_t{0});
+    lifetimes.invalidate();
+    expected_command = halt;
+}
 }
 
 int main() {
@@ -1119,6 +1392,9 @@ int main() {
     replace_outbox_on_command = false;
     reject_command = false;
     test_registered_command_sender(fixture);
+    test_planned_group_submission(fixture);
+    test_native_group_order_turn(fixture);
+    test_native_group_order_capture(fixture);
     std::puts("PASS selection orders, registered sender, receiver capacity, build placement and per-unit spells");
 }
 

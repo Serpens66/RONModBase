@@ -2,13 +2,25 @@
 #define RONMODBASE_MINIMAP_TERRAIN_H
 
 #include <RoNFixes/hook_groups.h>
+#include <RoNFixes/simulation.h>
 
+#define RONMODBASE_REQUEST_LOCAL_COLORED_PINGS_V1_EXPORT "RoNModBaseRequestLocalColoredPingsV1"
+#define RONMODBASE_REPLACE_LOCAL_COLORED_PINGS_V1_EXPORT "RoNModBaseReplaceLocalColoredPingsV1"
+#define RONMODBASE_LOCAL_COLORED_PING_MAX 32u
+#define RONMODBASE_REGISTER_LOCAL_HUD_TICK_V1_EXPORT "RoNModBaseRegisterLocalHudTickV1"
+#define RONMODBASE_READ_LOCAL_MAP_VIEW_V1_EXPORT "RoNModBaseReadLocalMapViewV1"
+#define RONMODBASE_FOCUS_LOCAL_MAP_VIEW_V1_EXPORT "RoNModBaseFocusLocalMapViewV1"
+#define RONMODBASE_READ_LOCAL_MAP_FOG_V1_EXPORT "RoNModBaseReadLocalMapFogV1"
+#define RONMODBASE_READ_LOCAL_MAP_TERRAIN_V1_EXPORT "RoNModBaseReadLocalMapTerrainV1"
 #define RONMODBASE_REGISTER_MAP_TARGET_INPUT_V1_EXPORT "RoNModBaseRegisterMapTargetInputV1"
 #define RONMODBASE_FIND_LOCAL_BUILDING_NEAR_V1_EXPORT "RoNModBaseFindLocalBuildingNearV1"
 #define RONMODBASE_READ_LOCAL_SELECTED_BUILDINGS_V1_EXPORT "RoNModBaseReadLocalSelectedBuildingsV1"
+#define RONMODBASE_READ_LOCAL_BUILDING_GARRISON_V1_EXPORT "RoNModBaseReadLocalBuildingGarrisonV1"
+#define RONMODBASE_READ_LOCAL_SELECTED_UNITS_V1_EXPORT "RoNModBaseReadLocalSelectedUnitsV1"
 #define RONMODBASE_REGISTER_FLOATING_MINIMAP_CONTROL_V1_EXPORT "RoNModBaseRegisterFloatingMinimapControlV1"
 #define RONMODBASE_REGISTER_MINIMAP_CONTROL_V1_EXPORT "RoNModBaseRegisterMinimapControlV1"
 #define RONMODBASE_REGISTER_MINIMAP_BLIP_FILTER_V1_EXPORT "RoNModBaseRegisterMinimapBlipFilterV1"
+#define RONMODBASE_REGISTER_MINIMAP_MARKER_OBSERVER_V1_EXPORT "RoNModBaseRegisterMinimapMarkerObserverV1"
 #define RONMODBASE_REQUEST_MINIMAP_BLIP_BUDGET_V1_EXPORT "RoNModBaseRequestMinimapBlipBudgetV1"
 #define RONMODBASE_REQUEST_MINIMAP_BOX_SELECTION_V1_EXPORT "RoNModBaseRequestMinimapBoxSelectionV1"
 #define RONMODBASE_REQUEST_MINIMAP_ZOOM_V1_EXPORT "RoNModBaseRequestMinimapZoomV1"
@@ -50,6 +62,39 @@ typedef struct RONModBaseMinimapBlipFilterV1 {
    the optional output identifies the owner. */
 typedef uint32_t (__stdcall *RONModBaseRegisterMinimapBlipFilterV1Fn)(
     const RONModBaseMinimapBlipFilterV1* filter, RONModBaseHookConflictV1* conflict);
+
+enum RONModBaseMinimapMarkerStage {
+    RONMODBASE_MINIMAP_MARKER_BEGIN = 1,
+    RONMODBASE_MINIMAP_MARKER_POINT = 2,
+    RONMODBASE_MINIMAP_MARKER_END = 3
+};
+
+typedef struct RONModBaseMinimapMarkerEventV1 {
+    uint32_t size;
+    uint32_t stage;
+    uint64_t world_revision;
+    int32_t player;
+    uint32_t rebuilt_layers; /* END only. Each bit identifies a regenerated layer. Zero discards the pass. */
+    RONModBaseMinimapBlipV1 marker; /* POINT only. */
+    uint32_t rgb; /* POINT only. R | G << 8 | B << 16. */
+    uint32_t outline_rgb;
+} RONModBaseMinimapMarkerEventV1;
+
+typedef struct RONModBaseMinimapMarkerObserverV1 {
+    uint32_t size;
+    void* context;
+    void (__stdcall *observe)(void* context, const RONModBaseMinimapMarkerEventV1* event);
+} RONModBaseMinimapMarkerObserverV1;
+
+/* During prepare, register a local observer of markers emitted by the
+   active player's native minimap. It receives the ten shared category call
+   sites after native visibility selection and before renderer-only filters.
+   Events are borrowed and arrive synchronously in BEGIN, POINT*, END order.
+   Apply buffered points only to the layers confirmed at END. Cleared layers
+   can have no points. Keep untouched layers for the same player and revision.
+   The native minimap's scan limits still apply. The observer cannot veto. */
+typedef uint32_t (__stdcall *RONModBaseRegisterMinimapMarkerObserverV1Fn)(
+    const RONModBaseMinimapMarkerObserverV1* observer, RONModBaseHookConflictV1* conflict);
 
 typedef struct RONModBaseMinimapControlV1 {
     uint32_t size;
@@ -107,6 +152,128 @@ typedef struct RONModBaseMapTargetListenerV1 {
 typedef uint32_t (__stdcall *RONModBaseRegisterMapTargetInputV1Fn)(
     const RONModBaseMapTargetListenerV1* listener, RONModBaseHookConflictV1* conflict);
 
+typedef struct RONModBaseLocalHudTickV1 {
+    uint32_t size;
+    int32_t graphic_tick;
+} RONModBaseLocalHudTickV1;
+
+/* During the local map render on the initialized game thread, including when
+   rendering a paused match. The graphic tick can repeat or go backwards.
+   Local selection and owned resident reads are available. Return NULL to
+   suppress output or a NUL-terminated ASCII message of at most 127 bytes.
+   Use plugin-owned storage valid when the host reads it after the callback. */
+typedef const char* (__stdcall *RONModBaseLocalHudTickV1Fn)(void* context, const RONModBaseLocalHudTickV1* event);
+
+typedef struct RONModBaseLocalHudListenerV1 {
+    uint32_t size;
+    void* context;
+    RONModBaseLocalHudTickV1Fn tick;
+} RONModBaseLocalHudListenerV1;
+
+/* Register during plugin preparation. Subscribers share the host render hook.
+   An incompatible prior claim is returned with its owner. Local only. */
+typedef uint32_t (__stdcall *RONModBaseRegisterLocalHudTickV1Fn)(
+    const RONModBaseLocalHudListenerV1* listener, RONModBaseHookConflictV1* conflict);
+
+typedef struct RONModBaseLocalMapViewV1 {
+    uint64_t world_revision;
+    int32_t width_cells;
+    int32_t height_cells;
+    int32_t view_left_x;
+    int32_t view_top_y;
+    int32_t view_right_x;
+    int32_t view_bottom_y;
+} RONModBaseLocalMapViewV1;
+
+enum RONModBaseLocalMapViewResult {
+    RONMODBASE_LOCAL_MAP_VIEW_OK = 0,
+    RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE = 1,
+    RONMODBASE_LOCAL_MAP_VIEW_INVALID_TARGET = 2,
+    RONMODBASE_LOCAL_MAP_VIEW_BUSY = 3
+};
+
+/* Only during a registered local HUD callback. Read the main view's two
+   projected corners in native world units. Output is unchanged on failure.
+   Focus moves the main view to an in-world point in that same revision.
+   The first accepted request wins for the current callback pass. Native
+   minimap drag, box selection and camera locks take priority. */
+typedef uint32_t (__stdcall *RONModBaseReadLocalMapViewV1Fn)(
+    RONModBaseLocalMapViewV1* view, uint32_t size);
+typedef uint32_t (__stdcall *RONModBaseFocusLocalMapViewV1Fn)(
+    uint64_t world_revision, int32_t x, int32_t y);
+
+typedef struct RONModBaseMapRectV1 {
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+} RONModBaseMapRectV1;
+typedef RONModBaseMapRectV1 RONModBaseFogRectV1;
+
+enum RONModBaseLocalFogLevel {
+    RONMODBASE_LOCAL_FOG_UNKNOWN = 0,
+    RONMODBASE_LOCAL_FOG_TERRITORY = 1,
+    RONMODBASE_LOCAL_FOG_EXPLORED = 2,
+    RONMODBASE_LOCAL_FOG_VISIBLE = 3
+};
+
+#define RONMODBASE_LOCAL_FOG_MAX_SAMPLES_V1 8192u
+
+/* During the local HUD callback, read the current seat's fog for a rectangle
+   in fog-grid coordinates (two samples per world cell on either axis). Uses
+   the same visibility decisions as the native minimap. Supply a rectangle in
+   the current world revision and a row-major buffer of width * height bytes.
+   Request at most RONMODBASE_LOCAL_FOG_MAX_SAMPLES_V1 samples at once.
+   Uses RONModBaseLocalMapViewResult. On failure leaves output unchanged. */
+typedef uint32_t (__stdcall *RONModBaseReadLocalMapFogV1Fn)(
+    uint64_t world_revision, const RONModBaseFogRectV1* rect, uint8_t* levels, uint32_t capacity);
+
+enum RONModBaseMapGround {
+    RONMODBASE_MAP_GROUND_UNKNOWN = 0,
+    RONMODBASE_MAP_GROUND_PLAINS = 1,
+    RONMODBASE_MAP_GROUND_FOREST = 2,
+    RONMODBASE_MAP_GROUND_MOUNTAIN = 3,
+    RONMODBASE_MAP_GROUND_SHALLOW = 4,
+    RONMODBASE_MAP_GROUND_OCEAN = 5,
+    RONMODBASE_MAP_GROUND_COASTAL_OCEAN = 6
+};
+
+typedef struct RONModBaseLocalMapCellV1 {
+    uint32_t border_rgb; /* R | G << 8 | B << 16. Meaningful only with a border owner. */
+    uint8_t ground;
+    uint8_t fog;
+    int8_t border_owner; /* -1 when no owner is visible through the native border rule. */
+    uint8_t reserved;
+} RONModBaseLocalMapCellV1;
+
+#define RONMODBASE_LOCAL_TERRAIN_MAX_CELLS_V1 (RONMODBASE_LOCAL_FOG_MAX_SAMPLES_V1 / 4u)
+
+/* During the local HUD callback, read a bounded rectangle in world cells.
+   The fog value is the best visibility across the four native fog samples.
+   Unknown cells contain neither ground nor ownership. Forest is sampled
+   only in current sight. Owned borders use the stock visibility rule and
+   the current team palette. Results are row-major. Uses the same revision,
+   capacity, failure and local-scope contract as the fog reader. */
+typedef uint32_t (__stdcall *RONModBaseReadLocalMapTerrainV1Fn)(
+    uint64_t world_revision, const RONModBaseMapRectV1* rect, RONModBaseLocalMapCellV1* cells, uint32_t capacity);
+
+typedef struct RONModBaseLocalColoredPingV1 {
+    int32_t x;
+    int32_t y;
+    uint32_t rgb; /* R | G << 8 | B << 16 */
+} RONModBaseLocalColoredPingV1;
+
+/* During prepare, request the shared hooks for local colored map pings. */
+typedef uint32_t (__stdcall *RONModBaseRequestLocalColoredPingsV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* During local input, HUD or order-turn callbacks. Replace the host's colored
+   preview with up to 32 world-space pings for the current local player.
+   Pass count zero to clear the preview. Ordinary native pings keep their
+   own behavior and color. Returns 1 when the requested preview is published
+   in full. This call does not send a network message. */
+typedef uint32_t (__stdcall *RONModBaseReplaceLocalColoredPingsV1Fn)(
+    const RONModBaseLocalColoredPingV1* points, uint32_t count);
+
 typedef struct RONModBaseLocalSelectedBuildingV1 {
     int32_t object_slot;
     uint32_t object_uid;
@@ -120,7 +287,7 @@ typedef struct RONModBaseLocalBuildingSelectionV1 {
     uint32_t count;
 } RONModBaseLocalBuildingSelectionV1;
 
-/* During a named minimap click or map target callback on the initialized game thread, copy
+/* During a named minimap click, map target or local HUD tick callback, copy
    locally owned, active buildings in native selection order. Use type_index
    -1 for any building type. Selectable buildings without a tracked generation
    are skipped. The result count is the full number of matches. The buffer
@@ -132,6 +299,37 @@ typedef struct RONModBaseLocalBuildingSelectionV1 {
 typedef uint32_t (__stdcall *RONModBaseReadLocalSelectedBuildingsV1Fn)(int32_t type_index,
     RONModBaseLocalSelectedBuildingV1* buildings, uint32_t capacity,
     RONModBaseLocalBuildingSelectionV1* selection);
+
+typedef struct RONModBaseLocalGarrisonOccupantV1 {
+    RONModBaseGarrisonOccupantV1 occupant;
+    uint32_t has_orders;
+} RONModBaseLocalGarrisonOccupantV1;
+
+/* During the same local callbacks as ReadLocalSelectedBuildingsV1. Read direct
+   occupants of an active local building with a current world and generation.
+   Uses ReadGarrisonV1 result codes and count/buffer convention. The table can
+   include allied occupants. has_orders reflects the native order list. */
+typedef uint32_t (__stdcall *RONModBaseReadLocalBuildingGarrisonV1Fn)(
+    const RONModBaseLocalBuildingSelectionV1* origin, const RONModBaseLocalSelectedBuildingV1* building,
+    RONModBaseLocalGarrisonOccupantV1* occupants, uint32_t capacity, uint32_t* count);
+
+typedef RONModBaseLocalBuildingSelectionV1 RONModBaseLocalUnitSelectionV1;
+
+typedef struct RONModBaseLocalSelectedUnitV1 {
+    int32_t object_slot;
+    uint32_t object_uid;
+    uint64_t generation;
+    int32_t type_index;
+    int32_t domain;
+    uint32_t contained;
+} RONModBaseLocalSelectedUnitV1;
+
+/* Same snapshot, capacity, local callback and untouched-on-failure contract
+   as the building selection query. Includes active owned units confirmed by
+   both native tables with their registered generation, domain and containment.
+   Use -1 for any unit type. Local only. */
+typedef uint32_t (__stdcall *RONModBaseReadLocalSelectedUnitsV1Fn)(int32_t type_index,
+    RONModBaseLocalSelectedUnitV1* units, uint32_t capacity, RONModBaseLocalUnitSelectionV1* selection);
 
 /* Within the same kind of local callback, find a tracked building owned by
    the same player in the same world as a previously captured selection.

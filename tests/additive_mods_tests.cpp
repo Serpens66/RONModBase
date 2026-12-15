@@ -164,6 +164,42 @@ int main() try {
     fixture(patch_file, "<!DOCTYPE ROOT [<!ENTITY x 'text'>]><ROOT><CONSTANTS/></ROOT>");
     rejects([&] { load_rule_patch(patch_file, L"DTD"); }, "rules.patch.xml");
 
+    const auto category_base = files / L"Category rules.xml";
+    fixture(category_base, "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"70\"/></CONSTANTS>"
+        "<CATEGORIES id=\"poplimits\" title=\"Population:\"><CATEGORY name=\"Normal\"><DATA>300</DATA></CATEGORY>"
+        "<CATEGORY name=\"Large\"><DATA>500</DATA></CATEGORY></CATEGORIES>"
+        "<CATEGORIES id=\"mapsizes\"><CATEGORY name=\"Normal\"><DATA>70</DATA></CATEGORY></CATEGORIES></ROOT>");
+    fixture(patch_file, "<ROOT><CONSTANTS><COMMERCE_CAP entry0=\"90\"/></CONSTANTS>"
+        "<CATEGORIES id=\"poplimits\"><CATEGORY name=\"Normal\"><DATA>9999</DATA></CATEGORY></CATEGORIES></ROOT>");
+    const auto first_category_patch = load_rule_patch(patch_file, L"Population");
+    fixture(patch_file, "<ROOT><CATEGORIES id=\"poplimits\"><CATEGORY name=\"Normal\"><DATA>800</DATA></CATEGORY>"
+        "<CATEGORY name=\"Large\"><DATA>1000</DATA></CATEGORY></CATEGORIES></ROOT>");
+    const auto second_category_patch = load_rule_patch(patch_file, L"Population choice");
+    const auto category_patches = std::array{first_category_patch, second_category_patch};
+    const auto merged_categories = merge_rules(category_base, category_patches);
+    verify(merged_categories.rows.size() == 3 && merged_categories.rows[2].base == L"300" &&
+           merged_categories.rows[2].result == L"800" && merged_categories.rows[2].conflict &&
+           merged_categories.rows[2].contributions.size() == 2 &&
+           merged_categories.xml.find("<DATA>70</DATA>") != std::string::npos &&
+           merged_categories.xml.find("title=\"Population:\"") != std::string::npos &&
+           merged_categories.xml.find("name=\"Normal\"") < merged_categories.xml.find("name=\"Large\""),
+           "Category patches changed row identity or lost conflict choices");
+    const RuleChoices category_choices{{{L"poplimits", L"Normal", true}, L"9999"}};
+    const auto chosen_category = merge_rules(category_base, category_patches, category_choices);
+    verify(chosen_category.xml.find("<DATA>9999</DATA>") != std::string::npos &&
+           chosen_category.xml.find("<DATA>1000</DATA>") != std::string::npos &&
+           chosen_category.xml.find("entry0=\"90\"") != std::string::npos,
+           "Category and constant edits did not compose");
+    fixture(patch_file, serialize_rule_patch(first_category_patch.changes));
+    verify(merge_rules(category_base, std::array{load_rule_patch(patch_file, L"Round trip"), second_category_patch}).xml ==
+           merged_categories.xml, "Serialized category changes did not survive reloading");
+    fixture(patch_file, "<ROOT><CATEGORIES id=\"poplimits\"><CATEGORY name=\"Missing\"><DATA>800</DATA>"
+        "</CATEGORY></CATEGORIES></ROOT>");
+    rejects([&] { merge_rules(category_base, std::array{load_rule_patch(patch_file, L"Missing row")}); }, "is unknown");
+    fixture(patch_file, "<ROOT><CATEGORIES id=\"poplimits\"><CATEGORY name=\"Normal\"><DATA>800</DATA>"
+        "</CATEGORY><CATEGORY name=\"Normal\"><DATA>900</DATA></CATEGORY></CATEGORIES></ROOT>");
+    rejects([&] { load_rule_patch(patch_file, L"Duplicate row"); }, "duplicate");
+
     const auto info = files / L"ronfixes-info.xml";
     fixture(info, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
         "<ROOT format=\"2\"><INFO id=\"tester.rules\" networkMode=\"1\" name=\"Änderungen\" version=\"1.2.0\" description=\"Übersicht\"/>"

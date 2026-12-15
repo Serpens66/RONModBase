@@ -110,8 +110,10 @@ void verify_building_room() {
     std::array<std::byte, 0x338> objects{};
     std::array<std::byte, 0x40> active{}, inactive{};
     std::vector<const void*> slots(3000, active.data());
-    const std::array starts{0, 2000}, ends{2000, 3000};
+    std::array starts{0, 2000}, ends{2000, 3000};
     write(bytes, 0x25d1a3, std::array<std::uint8_t, 10>{0x68, 0xb8, 0x0b, 0, 0, 0x68, 0xd0, 0x07, 0, 0});
+    write(bytes, 0x25d1ad, std::array<std::uint8_t, 6>{0x57,0xe8,0xad,0xdb,0xff,0xff});
+    write(bytes, 0x25af26, std::array<std::uint8_t, 13>{0x81,0xfa,0xd0,7,0,0,0x75,0x3e,0x68,0xe0,0,0,0});
     write(bytes, 0x25ad60, std::array<std::uint8_t, 6>{0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68});
     write(bytes, 0x25adbc, std::array<std::uint8_t, 26>{
         0xf6, 0x41, 0x08, 0x01, 0x75, 0x2c, 0x66, 0x83, 0x79, 0x32, 0x00, 0x75, 0x25,
@@ -140,8 +142,26 @@ void verify_building_room() {
     check(room() == RONMODBASE_BUILDING_ROOM_UNKNOWN, "Unknown object kind was classified as full");
     write(objects.data(), 0x184, 2999);
     check(room() == RONMODBASE_BUILDING_ROOM_AVAILABLE, "Available stock range could not grow");
+    starts[1] = ends[0] = 15000;
+    ends[1] = 18000;
+    write(bytes, 0x25d1a9, starts[1]);
+    write(bytes, 0x25d1a4, ends[1]);
+    check(room() == RONMODBASE_BUILDING_ROOM_UNKNOWN, "A stock class selector cannot serve expanded boundaries");
+    write(bytes, 0x25af28, starts[1]);
+    slots.resize(18000, active.data());
+    write(objects.data(), 0x08, 18000);
+    write(objects.data(), 0x0c, 18000);
+    write(objects.data(), 0x14, slots.data());
+    write(objects.data(), 0x184, 18000);
+    check(room() == RONMODBASE_BUILDING_ROOM_FULL, "Scan the complete widened building range");
+    slots.back() = inactive.data();
+    write(inactive.data(), 0, base + 0x742174);
+    check(room() == RONMODBASE_BUILDING_ROOM_AVAILABLE, "Use a free building beyond the original ID range");
+    ends[1] = 18001;
+    check(room() == RONMODBASE_BUILDING_ROOM_UNKNOWN, "Refuse a mismatch between native tables and call-site bounds");
+    ends[1] = 18000;
     bytes[0x25d1a3] = std::byte{0x90};
-    check(room() == RONMODBASE_BUILDING_ROOM_UNKNOWN, "Modified stock limit passed the guard");
+    check(room() == RONMODBASE_BUILDING_ROOM_UNKNOWN, "Reject a changed opcode at the limit push");
 }
 }
 

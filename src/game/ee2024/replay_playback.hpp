@@ -3,6 +3,7 @@
 #include "mods/replay_archive.hpp"
 #include "mods/gameplay_inventory.hpp"
 #include "mods/gameplay_input_observation.hpp"
+#include <array>
 #include <memory>
 #include "replay_header.hpp"
 #include "fixes/multiplayer_fingerprint/replay_lobby.hpp"
@@ -23,7 +24,15 @@ bool bind_network_lobby(multiplayer_fingerprint::BindReplayLobby bind,
 
 // The file-consumption owner must deliver exact buffers on the game thread.
 void enable_gameplay_input_observation(bool enabled) noexcept;
+void enable_setup_script_restore(bool enabled) noexcept;
+std::array<HookRequest, 3> setup_script_plans(std::uintptr_t base);
 void observe_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept;
+
+// The active archive can supply its limits only to its own game and save stream.
+std::optional<object_capacity::Layout> object_layout_for_world(std::uintptr_t base, const void* game) noexcept;
+bool is_playback_stream(std::uintptr_t base, const void* stream) noexcept;
+std::optional<map_size_profiles::ReplayStart> map_start_for_world(std::uintptr_t base, const void* game) noexcept;
+std::optional<object_capacity::Layout> object_layout_for_load(std::uintptr_t base, const void* stream) noexcept;
 
 struct PackageEnvironment {
     std::filesystem::path game_exe;

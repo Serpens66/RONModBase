@@ -1,4 +1,5 @@
 #include "game/ee2024/world_generation.hpp"
+#include "game/ee2024/mountain_site.hpp"
 
 #include "game/ee2024/random_ranges.hpp"
 #include "game/ee2024/terrain_blends.hpp"
@@ -51,10 +52,14 @@ struct Ground {
     std::uintptr_t forest_path_grid{};
     std::array<RONModBaseWorldStartV1, max_players> starts{};
     std::uint32_t start_count{};
+    bool fresh_mountains{};
+    bool mountains_reported{};
 };
 
 thread_local Ground* generation;
 thread_local Ground completed_ground;
+thread_local RONModBaseGeneratedMountainDiagnosticsV1 mountain_report;
+thread_local std::uint64_t mountain_serial;
 
 struct MapScope {
     Ground* previous;
@@ -72,6 +77,12 @@ T read(std::uintptr_t address, std::ptrdiff_t offset = 0) noexcept {
 template <class T>
 void write(std::uintptr_t address, std::ptrdiff_t offset, T value) noexcept {
     std::memcpy(reinterpret_cast<void*>(address + offset), &value, sizeof(value));
+}
+
+void bypass_large_world_start_assignment(safetyhook::Context& context) noexcept {
+    // JL accepts the candidate by taking the existing native placement path.
+    if (read<std::int32_t>(context.ebp, -0x50) > 100)
+        context.eflags = (context.eflags & ~0x800u) | 0x80u;
 }
 
 void __fastcall make_map_hook(void* map, void*, int players, int style, int mode) {
@@ -134,6 +145,18 @@ HookRequest replace_call(std::uintptr_t base, const char* name, std::uint32_t si
     std::vector<std::uint8_t> call{0xe8, 0, 0, 0, 0};
     write(reinterpret_cast<std::uintptr_t>(call.data()), 1, target - (base + site + call_size));
     return {name, site, std::move(expected), HookKind::bytes, nullptr, nullptr, feature, "ronmodbase", std::move(call)};
+}
+
+template<std::uint32_t Site>
+__declspec(noinline) void __fastcall guard_edge_canals(void* map, void*) {
+    const auto base = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - Site - call_size;
+    const auto world = read<std::uintptr_t>(base, world_slot);
+    if (!world || !read<std::uintptr_t>(world, 0x134)) return;
+    const auto width = read<int>(world);
+    // The native routine assumes a square and uses two fixed 100-byte buffers.
+    if (width < 3 || width > 100 || read<int>(world, 4) != width) return;
+    using Native = void (__thiscall *)(void*);
+    reinterpret_cast<Native>(base + 0x28b360)(map);
 }
 
 const Ground* current_ground(std::uintptr_t world) noexcept {
@@ -215,6 +238,29 @@ HookRequest forest_filter_plan(std::uintptr_t base) {
                              reinterpret_cast<std::uintptr_t>(forest_hook));
     plan.feature_id = "generated_forest_filter";
     return plan;
+}
+
+std::array<HookRequest, 3> edge_canal_guard_plans(std::uintptr_t base) {
+    std::array plans{
+        replace_call(base, "nile_delta_edge_canals", 0x296034, {0xe8,0x27,0x53,0xff,0xff},
+                     reinterpret_cast<std::uintptr_t>(guard_edge_canals<0x296034>)),
+        replace_call(base, "sea_power_edge_canals", 0x296611, {0xe8,0x4a,0x4d,0xff,0xff},
+                     reinterpret_cast<std::uintptr_t>(guard_edge_canals<0x296611>)),
+        replace_call(base, "east_meets_west_edge_canals", 0x296d0f, {0xe8,0x4c,0x46,0xff,0xff},
+                     reinterpret_cast<std::uintptr_t>(guard_edge_canals<0x296d0f>)),
+    };
+    for (auto& plan : plans) plan.feature_id = "edge_canal_guard";
+    return plans;
+}
+
+std::array<HookRequest, 2> large_world_resource_assignment_plans() {
+    return {{
+        {"regional_resource_assignment_comparison", 0x29137f, {0x8b,0x85,0x30,0xff,0xff,0xff,0x39,0x45,0xac},
+         HookKind::guard, nullptr, nullptr, "large_world_resource_assignment"},
+        {"regional_resource_assignment_branch", 0x291388, {0x0f,0x8c,0xae,0x01,0,0},
+         HookKind::mid_hook, reinterpret_cast<void*>(bypass_large_world_start_assignment), nullptr,
+         "large_world_resource_assignment"},
+    }};
 }
 
 HookRequest hidden_tree_cleanup_plan(std::uintptr_t) {
@@ -354,6 +400,7 @@ bool Dispatch::try_generate(void* map, void* native_world, int players) const {
     generation->forest_path_grid = forest_path_grid;
     generation->starts = starts;
     generation->start_count = static_cast<std::uint32_t>(players);
+    generation->fresh_mountains = cleans_mountains();
     if (const auto filter = forest_filters_.find(name); filter != forest_filters_.end()) {
         generation->planned_regions = std::move(regions);
         generation->forest_filter = &filter->second;
@@ -443,6 +490,28 @@ void Dispatch::remove_hidden_trees(bool after_transitions) const noexcept {
             }
         }
     }
+}
+
+HookRequest mountain_tree_cleanup_guard() {
+    return {"guard native mountain tree removal", 0x2b2060, {0x55,0x8b,0xec,0x53,0x56,0x8b,0xd9},
+        HookKind::guard, nullptr, nullptr, "generated_rock_tree_cleanup", "ronmodbase"};
+}
+
+bool finish_generated_mountains(std::uintptr_t base, const void* world) noexcept {
+    const auto world_address = reinterpret_cast<std::uintptr_t>(world);
+    if (generation || !completed_ground.fresh_mountains || base != completed_ground.image ||
+        !current_ground(world_address)) return false;
+    completed_ground.fresh_mountains = false;
+    completed_ground.mountains_reported =
+        repair_generated_mountain_ranges(base, world_address, completed_ground.textures, mountain_report);
+    if (completed_ground.mountains_reported) mountain_report.world_serial = ++mountain_serial;
+    return completed_ground.mountains_reported;
+}
+
+bool read_mountain_report(RONModBaseGeneratedMountainDiagnosticsV1& out) noexcept {
+    if (generation || !completed_ground.mountains_reported || !current_ground(completed_ground.world)) return false;
+    out = mountain_report;
+    return true;
 }
 
 void Dispatch::distribute_oil() const noexcept {

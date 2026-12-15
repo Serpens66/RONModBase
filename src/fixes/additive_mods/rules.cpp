@@ -72,7 +72,21 @@ void describe(IXMLDOMNode& parent, std::vector<DescriptionRun>& output, Descript
 }
 
 std::string field_name(const RuleField& field) {
-    return "CONSTANTS/" + rf::utf8(field.element) + "/@" + rf::utf8(field.attribute);
+    return rf::utf8(field.category_data ? rule_field_identifier(field) :
+                    L"CONSTANTS/" + rule_field_identifier(field));
+}
+
+ComPtr<IXMLDOMElement> matching_rule_child(
+    IXMLDOMNode& parent, std::wstring_view tag, std::wstring_view key, std::wstring_view value,
+    const std::string& context) {
+    ComPtr<IXMLDOMElement> result;
+    for (auto& child : elements(parent)) {
+        if (node_name(*child) != tag || attribute(*child, key) != value) continue;
+        require(!result, context + " is ambiguous in the base rules");
+        result = std::move(child);
+    }
+    require(static_cast<bool>(result), context + " is unknown");
+    return result;
 }
 
 std::wstring unique_suffix() {
@@ -329,27 +343,63 @@ std::optional<ModMetadata> load_vanilla_mod_metadata(const std::filesystem::path
     return result;
 }
 
+std::wstring rule_field_identifier(const RuleField& field) {
+    if (field.category_data) {
+        const auto component = [](std::wstring_view value) {
+            std::wstring escaped;
+            for (const auto c : value) {
+                if (c == L'%') escaped += L"%25";
+                else if (c == L'/') escaped += L"%2F";
+                else escaped += c;
+            }
+            return escaped;
+        };
+        return L"CATEGORIES/" + component(field.element) + L"/CATEGORY/" + component(field.attribute) + L"/DATA";
+    }
+    return field.element + L"/@" + field.attribute;
+}
+
 RulePatch load_rule_patch(const path& file, std::wstring name) {
     const Apartment apartment;
     auto doc = read_xml(file);
     auto root = root_of(*doc);
     const auto label = rf::utf8(name);
     require(node_name(*root) == L"ROOT" && attributes(*root).empty(), label + ": expected ROOT");
-    auto sections = elements(*root, true);
-    require(sections.size() == 1 && node_name(*sections.front()) == L"CONSTANTS" &&
-            attributes(*sections.front()).empty(), label + ": expected exactly one CONSTANTS section");
     RulePatch result{std::move(name), {}};
     std::set<RuleField> seen;
-    for (auto& entry : elements(*sections.front(), true)) {
-        const auto tag = node_name(*entry);
-        require(elements(*entry, true).empty(), label + ": expected attributes on CONSTANTS/" + rf::utf8(tag));
-        auto fields = attributes(*entry);
-        require(!fields.empty(), label + ": missing attributes on CONSTANTS/" + rf::utf8(tag));
-        for (auto& [key, value] : fields) {
-            RuleField field{tag, std::move(key)};
-            require(seen.insert(field).second, label + ": duplicate " + field_name(field));
-            require(has_text(value), label + ": empty " + field_name(field));
-            result.changes.push_back({std::move(field), std::move(value)});
+    const auto add = [&](RuleField field, std::wstring value) {
+        require(seen.insert(field).second, label + ": duplicate " + field_name(field));
+        require(has_text(value), label + ": empty " + field_name(field));
+        result.changes.push_back({std::move(field), std::move(value)});
+    };
+    bool constants_seen{};
+    for (auto& section : elements(*root, true)) {
+        const auto section_name = node_name(*section);
+        if (section_name == L"CONSTANTS") {
+            require(!constants_seen && attributes(*section).empty(), label + ": invalid CONSTANTS section");
+            constants_seen = true;
+            for (auto& entry : elements(*section, true)) {
+                const auto tag = node_name(*entry);
+                require(elements(*entry, true).empty(), label + ": expected attributes on CONSTANTS/" + rf::utf8(tag));
+                auto fields = attributes(*entry);
+                require(!fields.empty(), label + ": missing attributes on CONSTANTS/" + rf::utf8(tag));
+                for (auto& [key, value] : fields) add({tag, std::move(key)}, std::move(value));
+            }
+            continue;
+        }
+
+        const auto id = attribute(*section, L"id");
+        require(section_name == L"CATEGORIES" && attributes(*section).size() == 1 && has_text(id),
+                label + ": expected CATEGORIES with id");
+        for (auto& entry : elements(*section, true)) {
+            const auto key = attribute(*entry, L"name");
+            require(node_name(*entry) == L"CATEGORY" && attributes(*entry).size() == 1 && has_text(key),
+                    label + ": expected CATEGORY with name");
+            auto data = elements(*entry, true);
+            require(data.size() == 1 && node_name(*data.front()) == L"DATA" &&
+                    attributes(*data.front()).empty() && elements(*data.front()).empty(),
+                    label + ": expected one plain CATEGORY/DATA value");
+            add({id, key, true}, node_text(*data.front()));
         }
     }
     require(!result.changes.empty(), label + ": no rule changes found");
@@ -358,8 +408,13 @@ RulePatch load_rule_patch(const path& file, std::wstring name) {
 
 std::string serialize_rule_patch(std::span<const RuleChange> changes) {
     std::map<std::wstring, std::vector<const RuleChange*>> by_element;
-    for (const auto& change : changes) by_element[change.field.element].push_back(&change);
-    std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ROOT>\r\n  <CONSTANTS>\r\n";
+    std::map<std::wstring, std::vector<const RuleChange*>> by_category;
+    for (const auto& change : changes) {
+        auto& section = change.field.category_data ? by_category : by_element;
+        section[change.field.element].push_back(&change);
+    }
+    std::string xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ROOT>\r\n";
+    if (!by_element.empty()) xml += "  <CONSTANTS>\r\n";
     for (const auto& [element, fields] : by_element) {
         xml += "    <" + rf::utf8(element);
         for (const auto* field : fields) {
@@ -367,7 +422,16 @@ std::string serialize_rule_patch(std::span<const RuleChange> changes) {
         }
         xml += "/>\r\n";
     }
-    return xml + "  </CONSTANTS>\r\n</ROOT>\r\n";
+    if (!by_element.empty()) xml += "  </CONSTANTS>\r\n";
+    for (const auto& [id, rows] : by_category) {
+        xml += "  <CATEGORIES id=\"" + xml_escape(id) + "\">\r\n";
+        for (const auto* row : rows) {
+            xml += "    <CATEGORY name=\"" + xml_escape(row->field.attribute) + "\"><DATA>" +
+                xml_escape(row->value) + "</DATA></CATEGORY>\r\n";
+        }
+        xml += "  </CATEGORIES>\r\n";
+    }
+    return xml + "</ROOT>\r\n";
 }
 
 RuleMerge merge_rules(const path& base_path, std::span<const RulePatch> patches, const RuleChoices& choices) {
@@ -382,23 +446,33 @@ RuleMerge merge_rules(const path& base_path, std::span<const RulePatch> patches,
         auto [position, unique] = tags.try_emplace(node_name(*element), element.get());
         if (!unique) position->second = nullptr;
     }
+    std::map<RuleField, ComPtr<IXMLDOMElement>> category_data;
     std::map<RuleField, RuleRow> rows;
     for (std::size_t n = 0; n < patches.size(); ++n) {
         for (const auto& change : patches[n].changes) {
             const auto context = rf::utf8(patches[n].name) + ": " + field_name(change.field);
-            const auto target = tags.find(change.field.element);
-            require(target != tags.end(), context + " is unknown");
-            require(target->second, context + " is ambiguous in the base rules");
-            const Bstr attribute_name(change.field.attribute);
-            IXMLDOMAttribute* raw{};
-            require(SUCCEEDED(target->second->getAttributeNode(attribute_name.get(), &raw)) && raw,
-                    context + " is unknown");
-            ComPtr<IXMLDOMAttribute> attr(raw);
             auto [position, added] = rows.try_emplace(change.field);
             auto& row = position->second;
             if (added) {
                 row.field = change.field;
-                row.base = node_text(*attr);
+                if (change.field.category_data) {
+                    const auto group = matching_rule_child(*root, L"CATEGORIES", L"id", change.field.element, context);
+                    const auto category = matching_rule_child(*group, L"CATEGORY", L"name", change.field.attribute, context);
+                    auto data = named_child(*category, L"DATA", true);
+                    require(elements(*data).empty(), context + " is not a plain value");
+                    row.base = node_text(*data);
+                    category_data.emplace(change.field, std::move(data));
+                } else {
+                    const auto target = tags.find(change.field.element);
+                    require(target != tags.end(), context + " is unknown");
+                    require(target->second, context + " is ambiguous in the base rules");
+                    const Bstr attribute_name(change.field.attribute);
+                    IXMLDOMAttribute* raw{};
+                    require(SUCCEEDED(target->second->getAttributeNode(attribute_name.get(), &raw)) && raw,
+                            context + " is unknown");
+                    const ComPtr<IXMLDOMAttribute> attr(raw);
+                    row.base = node_text(*attr);
+                }
             } else {
                 require(row.contributions.back().patch_index != n, context + " is assigned more than once");
                 row.conflict = row.conflict || row.contributions.back().value != change.value;
@@ -415,7 +489,14 @@ RuleMerge merge_rules(const path& base_path, std::span<const RulePatch> patches,
             std::ranges::any_of(row.contributions, [&](const auto& entry) { return entry.value == chosen->second; }))) {
             row.result = chosen->second;
         }
-        if (row.result != row.base) set_attribute(*tags.at(field.element), field.attribute, row.result);
+        if (row.result != row.base) {
+            if (field.category_data) {
+                require(SUCCEEDED(category_data.at(field)->put_text(Bstr(row.result).get())),
+                        "Cannot update " + field_name(field));
+            } else {
+                set_attribute(*tags.at(field.element), field.attribute, row.result);
+            }
+        }
         result.rows.push_back(std::move(row));
     }
     result.xml = serialize_rules(*doc);

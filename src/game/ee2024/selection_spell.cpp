@@ -78,13 +78,19 @@ int __fastcall get_valid_spellcaster(std::uintptr_t group, void*, int type) noex
 
 }
 
+std::uintptr_t loaded_rule(std::uintptr_t base, int type) noexcept {
+    if (!base || type < 0) return 0;
+    const auto spell = at(read<std::uintptr_t>(base + spelltypes_rva), type);
+    return spell >= 0x10000 && spell == at(base + type_list_rva, type) && read<std::int32_t>(spell + 4) == type
+        ? spell : 0;
+}
+
 bool independent_ability(std::uintptr_t base, int type) noexcept {
     // These TypeIndex cases in SpellType::cast operate on the individual casting unit.
     if (!base || !((type >= 0x28b && type <= 0x294) || type == 0x297 || type == 0x298))
         return false;
-    const auto spell = at(read<std::uintptr_t>(base + spelltypes_rva), type);
-    if (spell < 0x10000 || spell != at(base + type_list_rva, type) || read<std::int32_t>(spell + 4) != type)
-        return false;
+    const auto spell = loaded_rule(base, type);
+    if (!spell) return false;
 
     constexpr unsigned target_kind = 0x0e;
     constexpr unsigned group_cast_preference = 0x1000;

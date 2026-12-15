@@ -356,6 +356,11 @@ int main() try {
     check(fingerprint_for(english) == fingerprint_for(german) &&
           fingerprint_for(english) == fingerprint_for(unavailable),
           "Display-only text patches must not make the game language a multiplayer requirement");
+    write(language_mod / L"Data" / L"soundtypes.patch.xml", "local sound variants");
+    const auto sound_digest = fingerprint_for(english);
+    write(language_game / L"Data" / L"soundtypes.xml", "different local base audio table");
+    check(fingerprint_for(english) == sound_digest && fingerprint_for(unavailable) == sound_digest,
+          "A sound type patch must not require agreement on installed audio or the XML loader");
     write(language_mod / L"Data" / L"unitrules.patch.xml", "a gameplay contribution");
     write(language_game / L"Data" / L"unitrules.xml", "stock input");
     check(fingerprint_for(english) == fingerprint_for(german) &&

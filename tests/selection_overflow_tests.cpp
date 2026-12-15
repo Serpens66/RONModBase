@@ -1,7 +1,10 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
+#include "game/ee2024/object_lifetimes.hpp"
+#include "hooks/simulation_state.hpp"
 #include "game/ee2024/selection_overflow.hpp"
 #include "game/ee2024/selection_orders_service.hpp"
+#include "game/ee2024/selection_named_spells.hpp"
 #include "game/ee2024/selection_spell.hpp"
 
 #include <algorithm>
@@ -55,8 +58,8 @@ void write_mapped(std::uint8_t* image, unsigned rva, T value) {
 void relocate_guards(std::uint8_t* image) {
     const auto mapped = read<std::uint32_t>(image + 0x316221) - 0x80620c;
     const auto live = reinterpret_cast<std::uintptr_t>(image);
-    constexpr std::array<std::pair<unsigned, unsigned>, 3> relocations{{
-        {0x316221, 0x80620c}, {0x316a55, 0x806204}, {0x317306, primary + 4},
+    constexpr std::array<std::pair<unsigned, unsigned>, 4> relocations{{
+        {0x316221, 0x80620c}, {0x316a55, 0x806204}, {0x317306, primary + 4}, {0x32838f, 0x88d25c},
     }};
     for (const auto& [operand, target] : relocations) {
         require(read<std::uint32_t>(image + operand) == mapped + target, "Fixture relocation mismatch");
@@ -289,6 +292,73 @@ int __fastcall query_spell(std::uintptr_t group, void*, int type) noexcept {
     return bucket ? 259 : -1;
 }
 
+int activation_result{}, activation_calls{};
+std::uintptr_t activation_group{};
+int activation_mode{}, activation_owner{};
+
+int __fastcall native_activation_probe(std::uintptr_t group, void*, int mode, int requested_owner) {
+    ++activation_calls;
+    activation_group = group;
+    activation_mode = mode;
+    activation_owner = requested_owner;
+    return activation_result;
+}
+
+__declspec(naked) int __cdecl invoke_activation(int, std::uintptr_t, std::uintptr_t, int, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        mov ecx, [ebp + 0x0c]
+        push dword ptr [ebp + 0x18]
+        push dword ptr [ebp + 0x14]
+        call dword ptr [ebp + 0x10]
+        cmp esp, ebp
+        je balanced
+        mov eax, -2
+    balanced:
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+void verify_activation_bridge(std::uint8_t* image, rf::HookManager& manager) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto activation = rf::selection_named_spells::activation_plans(base);
+    require_guards(activation, image);
+    const auto core_count = manager.count();
+    manager.install_additional("named caster activation", activation);
+    require(manager.count() == core_count + activation.size() && manager.recheck() == 0,
+            "The activation bridge must share the named caster's hook plan");
+    require(manager.remove("named caster activation"), "Could not roll back spell activation on its own");
+    require_guards(activation, image);
+
+    const auto& call = activation.front();
+    const auto stock_guard = std::ranges::find_if(activation, [](const auto& hook) { return hook.rva == 0x308290; });
+    require(stock_guard != activation.end(), "Missing stock spell activation ABI guard");
+    auto probe = *stock_guard;
+    probe.kind = rf::HookKind::inline_hook;
+    probe.destination = reinterpret_cast<void*>(native_activation_probe);
+    probe.allow_sharing = false;
+    manager.install_additional("observe native activation arguments", std::span(&probe, 1));
+    manager.install_additional("invoke activation bridge", std::span(&call, 1));
+
+    const auto displacement = read<std::int32_t>(image + call.rva + 1);
+    const auto bridge = base + call.rva + 5 + displacement;
+    const auto group = reinterpret_cast<std::uintptr_t>(image);
+    activation_calls = 0;
+    activation_result = 7;
+    require(invoke_activation(0x275, group, bridge, 1, -1) == 7 &&
+            activation_calls == 1 && activation_group == group && activation_mode == 1 && activation_owner == -1,
+            "The bridge must preserve the original calling convention, scope, and positive result");
+    activation_result = 0;
+    require(invoke_activation(0x299, group, bridge, 1, -1) == 0 && activation_calls == 2,
+            "An unrelated spell must keep the original activation refusal");
+    require(manager.remove("invoke activation bridge") && manager.remove("observe native activation arguments"),
+            "Activation ABI probes did not roll back");
+    require_guards(activation, image);
+}
+
 void verify_spell_caster_queries(std::uint8_t* image, rf::HookManager& manager) {
     std::array<std::uint8_t, 0x9f0> selection{};
     put(selection.data(), 0x4a, std::uint8_t{owner});
@@ -388,7 +458,7 @@ int wmain(int argc, wchar_t** argv) {
         require(manager.remove("selection storage probes") && manager.count() == 0, "Probe rollback failed");
         require_guards(probes, image.get());
         const auto service = rf::selection_orders_service::plans(reinterpret_cast<std::uintptr_t>(image.get()), 3);
-        require(service.size() == 61, "The combined selection service is missing a checked site");
+        require(service.size() == 62, "The combined production selection service is missing a checked site");
         require_guards(service, image.get());
         const auto& build = site(service, 0x541c88);
         const rf::HookRequest competing{"earlier build owner", build.rva, build.expected, rf::HookKind::guard,
@@ -407,6 +477,86 @@ int wmain(int argc, wchar_t** argv) {
                 "The full selection service did not install atomically");
         require(manager.remove("shared selection service") && manager.count() == 0, "Service rollback failed");
         require_guards(service, image.get());
+
+        const auto base = reinterpret_cast<std::uintptr_t>(image.get());
+        const auto after_existing_outbox = rf::selection_orders_service::plans(base, 3, false);
+        const auto shared_outbox = rf::selection_orders_service::outbox_plans(base);
+        require(after_existing_outbox.size() + shared_outbox.size() == service.size(),
+            "Use the same native send plan regardless of the order of registrations");
+        rf::SimulationStateDispatch simulation_state;
+        auto lifetime = simulation_state.plans(base);
+        auto lifetimes = rf::object_lifetimes::plans();
+        lifetime.insert(lifetime.end(), lifetimes.begin(), lifetimes.end());
+        auto start = rf::object_lifetimes::world_start_plans(base);
+        lifetime.insert(lifetime.end(), start.begin(), start.end());
+
+        manager.install("existing shared outbox", shared_outbox);
+        manager.install_additional("existing object lifetimes", lifetime);
+        manager.install_additional("selection after custom orders", after_existing_outbox);
+        require(manager.count() == service.size() + lifetime.size() && manager.recheck() == 0,
+            "An earlier custom command sender shares exactly one outbox with the W44 plan");
+        require(manager.remove("selection after custom orders") && manager.remove("existing object lifetimes") &&
+            manager.remove("existing shared outbox"), "Could not roll back shared-first registration");
+
+        const auto shared_capture = rf::selection_orders_service::capture_plans(base);
+        const auto after_existing_capture = rf::selection_orders_service::plans(base, 3, false, false);
+        require(after_existing_capture.size() + shared_capture.size() + shared_outbox.size() == service.size(),
+            "Native captures and turn hooks must be reserved only once with W44");
+        manager.install("group planner outbox", shared_outbox);
+        manager.install_additional("group planner capture", shared_capture);
+        manager.install_additional("selection after group planner", after_existing_capture);
+        require(manager.count() == service.size() && manager.recheck() == 0,
+            "An earlier group planner shares the typed capture sites and the outbox");
+        require(manager.remove("selection after group planner") && manager.remove("group planner capture") &&
+            manager.remove("group planner outbox"), "Could not roll back planner-first registration");
+
+        manager.install("selection before custom orders", service);
+        manager.install_additional("later object lifetimes", lifetime);
+        const auto named_casts = rf::selection_named_spells::plans(base);
+        manager.install_additional("named caster UI and receiver guards", named_casts);
+        require(manager.count() == service.size() + lifetime.size() + named_casts.size() && manager.recheck() == 0,
+            "The later custom command sender still provisions its object lifetime observations");
+        verify_activation_bridge(image.get(), manager);
+        const auto spell_options = rf::selection_named_spells::option_plans(base);
+        require_guards(spell_options, image.get());
+        const auto command_count = manager.count();
+        manager.install_additional("named caster options", spell_options);
+        require(manager.count() == command_count + spell_options.size() && manager.recheck() == 0,
+            "The native option list hook must coexist with named command admission");
+        require(manager.remove("named caster options"), "Could not roll back spell options on their own");
+        require_guards(spell_options, image.get());
+
+        const auto tooltip = rf::selection_named_spells::tooltip_plans(base);
+        require_guards(tooltip, image.get());
+        const auto core_count = manager.count();
+        const auto tooltip_mana = rf::selection_named_spells::tooltip_mana_plans(base);
+        require_guards(tooltip_mana, image.get());
+        manager.install_additional("named caster tooltip mana", tooltip_mana);
+        manager.install_additional("named caster tooltip", tooltip);
+        require(manager.count() == core_count + tooltip_mana.size() + tooltip.size() && manager.recheck() == 0,
+            "The tooltip mana branch must coexist with the caster query and named caster");
+        require(manager.remove("named caster tooltip mana"), "Could not roll back the mana branch alone");
+        require_guards(tooltip_mana, image.get());
+        require(manager.count() == core_count + tooltip.size() && manager.recheck() == 0,
+            "The tooltip must coexist with the named caster and outbox plans");
+        require(manager.remove("named caster tooltip"), "Could not roll back the tooltip on its own");
+
+        auto earlier = tooltip.front();
+        earlier.owner = "earlier_tooltip_mod";
+        manager.install_additional("earlier spell tooltip", std::span(&earlier, 1));
+        bool tooltip_refused{};
+        try { manager.install_additional("named caster tooltip", tooltip); }
+        catch (const std::exception&) { tooltip_refused = true; }
+        require(tooltip_refused && manager.count() == core_count + 1 && manager.recheck() == 0,
+            "A competing tooltip must leave the named caster command and existing tooltip intact");
+        require(manager.remove("earlier spell tooltip"), "Could not roll back the competing tooltip");
+        require_guards(tooltip, image.get());
+
+        require(manager.remove("named caster UI and receiver guards") && manager.remove("later object lifetimes") &&
+            manager.remove("selection before custom orders"),
+            "Could not roll back W44-first registration");
+        require_guards(service, image.get());
+        require_guards(lifetime, image.get());
         verify_spell_caster_queries(image.get(), manager);
         reset();
         std::cout << "PASS mapped selection storage, service ownership, generations and rollback\n";

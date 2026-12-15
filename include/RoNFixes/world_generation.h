@@ -5,8 +5,11 @@
 #include <stddef.h>
 
 #define RONMODBASE_REGISTER_WORLD_GENERATOR_V1_EXPORT "RoNModBaseRegisterWorldGeneratorV1"
+#define RONMODBASE_REQUEST_LARGE_WORLD_RESOURCE_ASSIGNMENT_V1_EXPORT "RoNModBaseRequestLargeWorldResourceAssignmentV1"
+#define RONMODBASE_REQUEST_EDGE_CANAL_GUARD_V1_EXPORT "RoNModBaseRequestEdgeCanalGuardV1"
 #define RONMODBASE_REQUEST_GATHER_EDGE_REFRESH_V1_EXPORT "RoNModBaseRequestGatherEdgeRefreshV1"
 #define RONMODBASE_REQUEST_GENERATED_GROUND_V1_EXPORT "RoNModBaseRequestGeneratedGroundV1"
+#define RONMODBASE_READ_GENERATED_MOUNTAIN_DIAGNOSTICS_V1_EXPORT "RoNModBaseReadGeneratedMountainDiagnosticsV1"
 #define RONMODBASE_REQUEST_GENERATED_FOREST_FILTER_V1_EXPORT "RoNModBaseRequestGeneratedForestFilterV1"
 #define RONMODBASE_REGISTER_GENERATED_OIL_POLICY_V1_EXPORT "RoNModBaseRegisterGeneratedOilPolicyV1"
 #define RONMODBASE_FOREST_FILTER_BYTES 32u
@@ -22,6 +25,30 @@
 #define RONMODBASE_GENERATED_GROUND_PERSIST 16u
 #define RONMODBASE_GENERATED_GROUND_CLEAR_HIDDEN_TREES 32u
 #define RONMODBASE_GENERATED_GROUND_CLEAR_ORPHANED_FOREST_BLOCKS 64u
+#define RONMODBASE_GENERATED_GROUND_CLEAR_ROCK_TREES 128u
+#define RONMODBASE_MOUNTAIN_TEXTURE_COUNT 256u
+
+typedef struct RONModBaseMountainRangeCountsV1 {
+    uint32_t usable;
+    uint32_t forest_marked;
+    uint32_t tree_marked;
+    uint32_t other_region;
+    uint32_t no_rock;
+} RONModBaseMountainRangeCountsV1;
+
+typedef struct RONModBaseGeneratedMountainDiagnosticsV1 {
+    uint64_t world_serial;
+    uint32_t cleared_forest_blocks;
+    uint32_t cleared_tree_tiles;
+    /* Nearby clear land's planned texture subtype. The last row has no matching subtype. */
+    RONModBaseMountainRangeCountsV1 before[RONMODBASE_MOUNTAIN_TEXTURE_COUNT + 1];
+    RONModBaseMountainRangeCountsV1 after[RONMODBASE_MOUNTAIN_TEXTURE_COUNT + 1];
+} RONModBaseGeneratedMountainDiagnosticsV1;
+
+/* During the active simulation callback, copy the first cleanup report for
+   this generated world. Returns one on success or zero without writing. */
+typedef uint32_t (__stdcall *RONModBaseReadGeneratedMountainDiagnosticsV1Fn)(
+    RONModBaseGeneratedMountainDiagnosticsV1* out, uint32_t size);
 
 typedef struct RONModBaseGatherEdgeRefreshClaimV1 {
     uint32_t interval_frames;
@@ -90,7 +117,9 @@ typedef uint32_t (__stdcall *RONModBaseRegisterWorldGeneratorV1Fn)(
    CLEAR_HIDDEN_TREES removes tree markers from nonforested generated land
    during map construction. Native terrain and construction blocks are kept.
    CLEAR_ORPHANED_FOREST_BLOCKS clears unmarked blocks recorded as created
-   by the native forest writer during generation. */
+   by the native forest writer during generation. CLEAR_ROCK_TREES removes
+   forest and tree markers inside generated rock ranges before the first
+   simulation step and reruns the native gather-edge marking. */
 typedef uint32_t (__stdcall *RONModBaseRequestGeneratedGroundV1Fn)(uint32_t rule,
     RONModBaseHookConflictV1* conflict);
 
@@ -140,5 +169,15 @@ typedef struct RONModBaseGeneratedOilPolicyV1 {
    Multiplayer requires agreement. The host copies the descriptor. */
 typedef uint32_t (__stdcall *RONModBaseRegisterGeneratedOilPolicyV1Fn)(const wchar_t* name, uint32_t length,
     const RONModBaseGeneratedOilPolicyV1* policy, RONModBaseHookConflictV1* conflict);
+
+/* Call during prepare. Share the native edge-canal guard for Nile Delta, Sea
+   Power and East Meets West. The stock operation requires a live square grid
+   between 3 and 100 tiles per side. Other grids skip only this operation.
+   An overlapping hook refuses all three call sites. The policy changes map
+   generation and is included in the required multiplayer agreement. */
+/* Skip the regional nearest-start assignment pass on worlds wider than 100 tiles. Multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseRequestLargeWorldResourceAssignmentV1Fn)(RONModBaseHookConflictV1* conflict);
+
+typedef uint32_t (__stdcall *RONModBaseRequestEdgeCanalGuardV1Fn)(RONModBaseHookConflictV1* conflict);
 
 #endif

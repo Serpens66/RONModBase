@@ -24,5 +24,6 @@ public:
     std::vector<HookRequest> plans();
     void attach(std::size_t slot_limit = 0);
     static bool read_stats(RONModBasePathTreeCacheStatsV1& result) noexcept;
+    static bool read_stats(RONModBasePathTreeCacheStatsV2& result) noexcept;
 };
 }

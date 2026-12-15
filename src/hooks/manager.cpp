@@ -4,6 +4,7 @@
 #include <Zydis/Zydis.h>
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <format>
 #include <stdexcept>
@@ -384,6 +385,87 @@ void HookManager::install_test_failure(std::string_view module, std::span<const 
     activate(fail_index);
 }
 #endif
+
+bool HookManager::rewrite_byte_group(std::string_view module, std::string_view feature_id,
+                                     std::span<const HookRequest> requests) {
+    return rewrite_byte_group(module, feature_id, requests, std::numeric_limits<std::size_t>::max());
+}
+
+#ifdef RONFIXES_TESTING
+bool HookManager::rewrite_byte_group_test_failure(std::string_view module, std::string_view feature_id,
+    std::span<const HookRequest> requests, std::size_t fail_index) {
+    return rewrite_byte_group(module, feature_id, requests, fail_index);
+}
+#endif
+
+bool HookManager::rewrite_byte_group(std::string_view module, std::string_view feature_id,
+                                     std::span<const HookRequest> requests, std::size_t fail_index) {
+    if (module.empty() || feature_id.empty() || requests.empty() || !prepared_.empty()) return false;
+    const auto belongs = [&](const Installed& item) {
+        return item.range.module == module && item.range.feature_id == feature_id;
+    };
+    if (static_cast<std::size_t>(std::ranges::count_if(installed_, belongs)) != requests.size()) return false;
+
+    // The audited layout switch has 203 spans. Its late load phases must not allocate scratch memory.
+    std::array<Installed*, 256> direct_targets;
+    std::vector<Installed*> large_group;
+    std::span<Installed*> targets;
+    if (requests.size() <= direct_targets.size()) {
+        targets = std::span(direct_targets).first(requests.size());
+    } else {
+        large_group.resize(requests.size());
+        targets = large_group;
+    }
+    std::size_t count{};
+    for (const auto& request : requests) {
+        const auto item = std::ranges::find_if(installed_, [&](const auto& current) {
+            return belongs(current) && current.range.start == request.rva;
+        });
+        if (item == installed_.end() || item->range.kind != HookKind::bytes || request.kind != HookKind::bytes ||
+            item->range.site != request.name || item->range.owner != request.owner ||
+            item->range.feature_id != request.feature_id || request.destination || request.original_out ||
+            item->patch != request.expected || request.replacement.size() != item->patch.size() ||
+            !intact(*item)) return false;
+        const auto seen = targets.first(count);
+        if (std::ranges::find(seen, &*item) != seen.end()) return false;
+        targets[count++] = &*item;
+    }
+
+    // Keep ownership and the previous rollback bytes until the complete replacement succeeds.
+    const auto matches = [&](const Installed& item, std::span<const std::uint8_t> bytes) {
+        const auto* site = base_ + item.range.start;
+        return readable_span(site, bytes.size(), base_) && !std::memcmp(site, bytes.data(), bytes.size());
+    };
+    const auto flush = [] { return FlushInstructionCache(GetCurrentProcess(), nullptr, 0) != FALSE; };
+    std::size_t applied{};
+    bool verified = true;
+    while (applied < targets.size()) {
+        auto& item = *targets[applied];
+        const auto& request = requests[applied];
+        if (applied == fail_index || !matches(item, item.patch)) break;
+        if (request.replacement != item.patch && !write_bytes(item, request.replacement)) break;
+        ++applied;
+        verified = matches(item, request.replacement);
+        if (!verified) break;
+    }
+    if (applied == targets.size() && verified && flush()) {
+        for (std::size_t i = 0; i < targets.size(); ++i)
+            std::ranges::copy(requests[i].replacement, targets[i]->patch.begin());
+        return true;
+    }
+
+    const auto wrote = applied != 0;
+    while (applied) {
+        const auto index = --applied;
+        auto& item = *targets[index];
+        const auto& replacement = requests[index].replacement;
+        if (replacement == item.patch) continue;
+        if (!matches(item, replacement) || !write_bytes(item, item.patch) || !matches(item, item.patch))
+            std::terminate();
+    }
+    if (wrote && !flush()) std::terminate();
+    return false;
+}
 
 bool HookManager::has_group(std::string_view module) const {
     return std::ranges::any_of(installed_, [&](const auto& item) { return item.range.module == module; });

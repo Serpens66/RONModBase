@@ -1,6 +1,8 @@
 #include "hooks/simulation_state.hpp"
+#include "game/ee2024/replay_playback.hpp"
 #include "core/platform.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
+#include "game/ee2024/object_capacity.hpp"
 #include "game/ee2024/selection_call.hpp"
 #include "game/ee2024/simulation_work.hpp"
 #include "game/ee2024/world_generation.hpp"
@@ -10,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -20,6 +23,7 @@ namespace {
 std::atomic<SimulationStateDispatch*> dispatcher{};
 thread_local const void* recovery_game{};
 thread_local void* recovery_loader{};
+thread_local std::optional<object_capacity::Layout> recovery_layout;
 thread_local const void* failed_donor_save{};
 thread_local const void* refused_source{};
 
@@ -79,6 +83,16 @@ struct Stream {
 
 int __fastcall save_recovery_donor(void* save, void*, const void* filename, int overwrite) {
     const auto base = dispatcher.load(std::memory_order_acquire)->image();
+    if (const auto* owner = object_capacity::FreshInitialization::for_image(base)) {
+        const auto* game = simulation_work::live_game(base);
+        if (!owner->matches_active_layout(game)) {
+            // Feed the existing recovery failure path. SyncFile will decline opening this filename.
+            failed_donor_save = filename;
+            const PreserveThreadState preserve;
+            runtime_event("Object capacity recovery save declined: live tables differ from the committed layout");
+            return 1;
+        }
+    }
     using Save = int(__thiscall*)(void*, const void*, int);
     const auto status = reinterpret_cast<Save>(base + 0x1a8220)(save, filename, overwrite);
     failed_donor_save = status ? filename : nullptr;
@@ -107,6 +121,11 @@ int __fastcall open_transfer_source(void* file, void*, const void* filename, int
 void __fastcall run_recovery_game(void* game, void*) {
     const auto base = dispatcher.load(std::memory_order_acquire)->image();
     const RecoveryScope<const void*> recovery{recovery_game, game};
+    const auto* owner = object_capacity::FreshInitialization::for_image(base);
+    // The native recovery caller has closed the lists. Capture the old layout before
+    // Game::run preinitializes the world using the stock limits for the incoming save.
+    const auto previous = owner ? owner->active_layout() : std::nullopt;
+    const RecoveryScope<std::optional<object_capacity::Layout>> limits{recovery_layout, previous};
     reinterpret_cast<void(__thiscall*)(void*)>(base + 0x184590)(game);
 }
 
@@ -411,17 +430,66 @@ int SimulationStateDispatch::save(void* native_save, void* stream, std::uintptr_
     return 1;
 }
 
+object_capacity::SaveLayoutProbe SimulationStateDispatch::probe_object_layout(void* stream, std::uintptr_t base) noexcept {
+    using namespace object_capacity;
+    if (!stream || !base) return {SaveLayoutStatus::stream_error};
+    const PreserveThreadState preserve;
+    Stream input{base, stream};
+    const auto start = input.tell();
+    constexpr int version_size = 4;
+    if (start < version_size) return {SaveLayoutStatus::stream_error};
+
+    std::array<std::uint8_t, version_size> version{};
+    SaveLayoutProbe result{SaveLayoutStatus::stream_error};
+    if (input.seek(start - version_size) && input.read(version) == version_size) {
+        const SavePrefixReader reader{&input,
+            [](void* context, std::span<std::uint8_t> bytes) noexcept {
+                return static_cast<Stream*>(context)->read(bytes) == static_cast<int>(bytes.size());
+            },
+            [](void* context, std::size_t count) noexcept {
+                const auto& input = *static_cast<Stream*>(context);
+                const auto cursor = input.tell();
+                return cursor >= 0 && count <= static_cast<std::size_t>(std::numeric_limits<int>::max() - cursor) &&
+                    input.seek(cursor + static_cast<int>(count));
+            }};
+        result = read_save_layout(read_u32(version.data()), reader);
+    }
+    if (input.tell() != start && !input.seek(start)) return {SaveLayoutStatus::stream_error};
+    return result;
+}
+
 int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_t base, LoadKind kind) const noexcept {
     const simulation_work::Suspension load_excluded;
+    object_capacity::LoadTransition capacity;
+    if (auto* owner = object_capacity::FreshInitialization::for_image(base)) {
+        const auto probe = probe_object_layout(stream, base);
+        std::optional<object_capacity::Layout> recorded;
+        if (kind == LoadKind::recovery) {
+            if (!recovery_layout || probe.status != object_capacity::SaveLayoutStatus::ready ||
+                probe.layout != *recovery_layout) {
+                runtime_event("Object capacity recovery declined: the donor layout differs from the interrupted match");
+                reset();
+                return 6;
+            }
+            recorded = recovery_layout;
+        } else if (replay_playback::is_playback_stream(base, stream)) {
+            recorded = replay_playback::object_layout_for_load(base, stream).value_or(probe.layout);
+        }
+        if (!capacity.begin(*owner, native_load, probe, recorded)) {
+            runtime_event("Object capacity load declined before replacing the current world");
+            if (kind == LoadKind::recovery) reset();
+            return 6;
+        }
+    }
     // Native reconstruction can enter network callbacks. The previous world's tokens
     // must be unusable from the start of the operation, including on native error.
     if (object_lifetimes_) object_lifetimes_->invalidate();
     if (ground_image_) world_generation::clear_ground();
     using NativeLoad = int(__thiscall*)(void*, void*);
     const auto status = reinterpret_cast<NativeLoad>(base + 0x1a6e30)(native_load, stream);
-    if (status) {
+    if (status || !capacity.completed()) {
         if (kind == LoadKind::recovery) reset();
-        return status;
+        return status ? status : 6;
     }
     const PreserveThreadState preserve;
     try {

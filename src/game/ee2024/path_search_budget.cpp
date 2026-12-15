@@ -10,20 +10,28 @@ std::uintptr_t image;
 unsigned block_budget;
 unsigned tile_budget;
 FrameQuota* frame_quota;
+thread_local RONModBaseRouteSearchDiagnosticsV1 diagnostics{};
 
 void select_budget(safetyhook::Context& context) noexcept {
     unsigned step;
     std::memcpy(&step, reinterpret_cast<const void*>(context.ebp + 0x0c), sizeof step);
-    unsigned budget{};
-    switch (step) {
-        case 0x300: budget = block_budget; break;
-        case 0xc0: budget = tile_budget; break;
-        case 0x30:
-            // z38 charges Unit starts before their separate native limit is selected.
-            if (frame_quota) (void)frame_quota->charge();
-            return;
+    if (step == 0x30) {
+        // z38 charges Unit starts before their separate native limit is selected.
+        if (frame_quota && frame_quota->charge()) ++diagnostics.unit_grants;
+        return;
     }
-    if (!budget || (frame_quota && !frame_quota->charge())) return;
+    if (step != 0x300 && step != 0xc0) return;
+    const bool block = step == 0x300;
+    ++(block ? diagnostics.block_searches : diagnostics.tile_searches);
+    const auto budget = block ? block_budget : tile_budget;
+    if (!budget) return;
+    if (frame_quota) {
+        const auto grant = frame_quota->try_charge();
+        if (grant == FrameQuota::Grant::exhausted) ++diagnostics.quota_stock_searches;
+        if (grant != FrameQuota::Grant::accepted) return;
+    }
+    if (budget > RONMODBASE_PATH_SEARCH_STOCK_MULTIPLIER)
+        ++(block ? diagnostics.raised_block_searches : diagnostics.raised_tile_searches);
 
     // Keep the native work accounting, budget exits and separate Unit limit.
     std::memcpy(reinterpret_cast<void*>(context.ebp - 0x80), &budget, sizeof budget);
@@ -92,13 +100,13 @@ std::array<HookRequest, 6> plans(std::uintptr_t base) {
 FrameQuota::FrameQuota(std::uint32_t grants_per_frame, AdmittedFrame& admitted_frame) noexcept
     : grants_per_frame_(grants_per_frame), admitted_frame_(&admitted_frame) {}
 
-bool FrameQuota::charge() noexcept {
+FrameQuota::Grant FrameQuota::try_charge() noexcept {
     const auto frame = admitted_frame_();
-    if (frame < 0 || frame < state_.frame) return false;
+    if (frame < 0 || frame < state_.frame) return Grant::unadmitted;
     if (frame != state_.frame) state_ = {frame, 0};
-    if (state_.spent == grants_per_frame_) return false;
+    if (state_.spent == grants_per_frame_) return Grant::exhausted;
     ++state_.spent;
-    return true;
+    return Grant::accepted;
 }
 
 FrameQuota::Checkpoint FrameQuota::checkpoint(std::int32_t native_frame) const noexcept {
@@ -120,5 +128,14 @@ void attach(unsigned block_multiplier, unsigned tile_multiplier, FrameQuota* quo
     block_budget = block_multiplier;
     tile_budget = tile_multiplier;
     frame_quota = quota;
+    diagnostics = {};
+}
+
+bool read_diagnostics(RONModBaseRouteSearchDiagnosticsV1& out) noexcept {
+    if (!block_budget && !tile_budget) return false;
+    out = diagnostics;
+    out.block_multiplier = block_budget;
+    out.tile_multiplier = tile_budget;
+    return true;
 }
 }

@@ -95,7 +95,7 @@ enum RONModBaseBuildingRoom {
     RONMODBASE_BUILDING_ROOM_FULL = 2
 };
 
-/* Read-only check on the simulation thread for the live stock building layout.
+/* Read-only check on the simulation thread for the verified live building layout.
    UNKNOWN includes changed layouts or inconsistent slots. AVAILABLE does not
    reserve a slot or guarantee later allocation success. */
 typedef uint32_t (__stdcall *RONModBaseQueryBuildingRoomV1Fn)(int32_t player);

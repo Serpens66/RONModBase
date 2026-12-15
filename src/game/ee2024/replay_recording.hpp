@@ -15,9 +15,11 @@ struct Capture {
     std::filesystem::path private_path;
     std::filesystem::path original_path;
     std::vector<replay_archive::ObservedInput> observed_inputs;
+    std::optional<object_capacity::Layout> object_layout;
+    std::optional<map_size_profiles::RecordedStart> map_start;
 
     replay_archive::Session session() const noexcept {
-        return {executable_sha256, simulation_sha256, selected_packages_sha256, observed_inputs};
+        return {executable_sha256, simulation_sha256, selected_packages_sha256, observed_inputs, object_layout, map_start};
     }
 };
 

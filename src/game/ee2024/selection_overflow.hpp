@@ -1,5 +1,7 @@
 #pragma once
 
+#include <RoNFixes/selection_orders.h>
+
 #include "hooks/manager.hpp"
 
 #include <cstddef>
@@ -10,7 +12,7 @@
 
 namespace rf::selection_overflow {
 inline constexpr char feature[] = "selection_overflow";
-inline constexpr unsigned maximum_supported_extra = 4096;
+inline constexpr unsigned maximum_supported_extra = RONMODBASE_SELECTION_OVERFLOW_MAX_EXTRA;
 
 struct Member {
     int index{}, owner{};

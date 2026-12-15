@@ -41,13 +41,14 @@ std::uintptr_t finish_package;
 std::vector<Registration> registrations;
 multiplayer_fingerprint::ReadReplaySimulation network_simulation;
 bool live_plugin_commands;
+bool extended_decoder = true;
 
 struct SimulationAdmission {
     enum class Mode { solo, multiplayer, replay };
 
     SimulationDispatch::CommandWorld world;
     Mode mode = Mode::solo;
-    std::array<char, multiplayer_fingerprint::simulation_digest_size> digest{};
+    NativeOrderAgreement digest{};
     std::uint64_t replay_generation{};
 
     bool operator==(const SimulationAdmission&) const noexcept = default;
@@ -128,15 +129,11 @@ std::optional<SimulationAdmission> admit_simulation(Schema schema) noexcept {
     }
 
     const auto game = reinterpret_cast<std::uintptr_t>(world.game);
-    const auto flags = read<std::uint8_t>(game + game_flags_offset);
-    if ((flags & 0x10) || read<std::uint8_t>(image_base + use_mp_playback_rva))
-        return std::nullopt;
-    if (flags & 4) {
+    const auto agreement = native_order_agreement(image_base, game);
+    if (!agreement) return std::nullopt;
+    admission.digest = *agreement;
+    if (read<std::uint8_t>(game + game_flags_offset) & 4)
         admission.mode = SimulationAdmission::Mode::multiplayer;
-        if (!network_simulation ||
-            network_simulation(game, admission.digest.data(), static_cast<std::uint32_t>(admission.digest.size())) != 1)
-            return std::nullopt;
-    }
     return admission;
 }
 
@@ -162,19 +159,23 @@ std::uint64_t __stdcall decode(std::uintptr_t package, const std::uint8_t* paylo
     const auto remaining = read<std::int16_t>(package + size_offset);
     const auto start = package + data_offset;
     const auto cursor = reinterpret_cast<std::uintptr_t>(payload);
-    if (remaining <= 0 || remaining > data_capacity || cursor < start ||
-        cursor - start > static_cast<unsigned>(data_capacity - remaining))
-        return abort_decode(package);
-
-    const std::span bytes{payload, static_cast<std::size_t>(remaining)};
-    if (bytes.front() != opcode) {
-        if (!command_framing::stock_record_size(bytes))
-            return abort_decode(package);
+    const auto dispatch_stock = [&](std::size_t length) {
+        const command_feedback::Scope feedback{image_base, package, payload, length};
         using Dispatch = int (__thiscall *)(std::uintptr_t, const std::uint8_t*);
         const auto result = reinterpret_cast<Dispatch>(native_dispatch)(package, payload);
         // A nested native package may take its early exit before it advances.
         discard_finished_frames(reader_frame);
-        return static_cast<std::uint32_t>(result);
+        return static_cast<std::uint64_t>(static_cast<std::uint32_t>(result));
+    };
+    if (remaining <= 0 || remaining > data_capacity || cursor < start ||
+        cursor - start > static_cast<unsigned>(data_capacity - remaining))
+        return extended_decoder ? abort_decode(package) : dispatch_stock(0);
+
+    const std::span bytes{payload, static_cast<std::size_t>(remaining)};
+    if (!extended_decoder || bytes.front() != opcode) {
+        const auto size = command_framing::stock_record_size(bytes);
+        if (!size && extended_decoder) return abort_decode(package);
+        return dispatch_stock(size);
     }
 
     const auto record = command_framing::host_record(bytes);
@@ -237,12 +238,14 @@ int __stdcall apply_frame(std::uintptr_t package, const std::uint8_t* payload, i
     discard_finished_frames(reader_frame);
     const auto remaining = read<std::int16_t>(package + size_offset);
     if (package != frame.package || payload != frame.payload || consumed != static_cast<int>(frame.length) ||
-        padding < 0 || padding > 2 || consumed + padding > remaining ||
-        !execute_record(frame, {payload + header_size, frame.length - header_size})) {
+        padding < 0 || padding > 2 || consumed + padding > remaining) {
         abort_decode(package);
         return 1;
     }
-    return 0;
+    const command_feedback::Scope feedback{image_base, package, payload, frame.length};
+    if (execute_record(frame, {payload + header_size, frame.length - header_size})) return 0;
+    abort_decode(package);
+    return 1;
 }
 
 __declspec(naked) void advance_bridge() {
@@ -304,6 +307,16 @@ std::size_t encode(std::uint8_t kind, std::uint8_t version, std::span<const std:
     return length;
 }
 
+std::optional<NativeOrderAgreement> native_order_agreement(std::uintptr_t base, std::uintptr_t game) noexcept {
+    if (!base || !game || replay_schemas) return {};
+    const auto flags = read<std::uint8_t>(game + game_flags_offset);
+    if ((flags & 0x10) || read<std::uint8_t>(base + use_mp_playback_rva)) return {};
+    NativeOrderAgreement digest{};
+    if ((flags & 4) && (!network_simulation ||
+        network_simulation(game, digest.data(), static_cast<std::uint32_t>(digest.size())) != 1)) return {};
+    return digest;
+}
+
 void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept {
     network_simulation = reader;
 }
@@ -348,6 +361,13 @@ std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8
     if (!record.length) return RONMODBASE_SIMULATION_SEND_INVALID;
     ++outbox.count;
     return RONMODBASE_SIMULATION_SEND_QUEUED;
+}
+
+bool sender_ready(Schema schema) noexcept {
+    if (!live_plugin_commands || !outbox.entered_turn || outbox.draining) return false;
+    return std::ranges::any_of(registrations, [&](const auto& entry) {
+        return entry.kind == schema.kind && entry.version == schema.version && entry.sender_claimed;
+    }) && outbox_session(schema).has_value();
 }
 
 void drain_outbox() noexcept {
@@ -422,6 +442,8 @@ void configure(std::span<const Registration> handlers) {
 
     registrations = std::move(accepted);
 }
+
+void require_extended_decoder(bool required) noexcept { extended_decoder = required; }
 
 std::array<HookRequest, 4> plans(std::uintptr_t base, std::span<const Registration> handlers) {
     configure(handlers);

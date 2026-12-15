@@ -369,7 +369,7 @@ std::string merge_rule_patches(const path& relative, const path& stock, const So
     const auto merged = merge_rules(stock, patches);
     std::vector<RuleChange> selected;
     for (const auto& row : merged.rows) {
-        const auto name = row.field.element + L"/@" + row.field.attribute;
+        const auto name = rule_field_identifier(row.field);
         auto conflict = entry_conflict(relative, name, name, row.base);
         for (const auto& item : row.contributions) offer(conflict, alternative(item.value), owners.at(item.patch_index));
         const auto index = choose(conflict, choices, result);
@@ -453,7 +453,8 @@ bool is_presentation_xml_path(const path& relative) {
     const auto end = name->target.rfind(L".xml");
     const auto stem = std::wstring_view(name->target).substr(0, end);
     return stem == L"help" || stem == L"rules_string_lookup" ||
-           stem == L"resourcerules_strings" || stem == L"typenames" || stem == L"tooltip_values";
+           stem == L"resourcerules_strings" || stem == L"typenames" || stem == L"tooltip_values" ||
+           stem == L"soundtypes";
 }
 
 bool has_xml_combination_inputs(const path&, const path& package_dir) {

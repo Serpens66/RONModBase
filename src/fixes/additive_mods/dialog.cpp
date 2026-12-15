@@ -264,6 +264,7 @@ struct CombinationState {
 };
 
 std::wstring field_label(const RuleField& field) {
+    if (field.category_data) return field.element + L" / " + field.attribute;
     if (field.element == L"FARMS_PER_CITY_BASE" && field.attribute == L"value")
         return text(L"Farmen pro Stadt", L"Farms per city", L"Fermes par ville", L"Fattorie per città", L"Granjas por ciudad");
     if (field.element == L"COMMERCE_CAP" && field.attribute == L"entry0")

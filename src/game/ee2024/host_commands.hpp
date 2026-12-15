@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 
 namespace rf::host_commands {
@@ -59,11 +60,16 @@ void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reade
 void enable_live_plugin_commands(bool enabled) noexcept;
 void end_replay() noexcept;
 std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8_t* body, std::uint32_t length) noexcept;
+bool sender_ready(Schema schema) noexcept;
 void drain_outbox() noexcept;
+using NativeOrderAgreement = std::array<char, multiplayer_fingerprint::simulation_digest_size>;
+std::optional<NativeOrderAgreement> native_order_agreement(std::uintptr_t base, std::uintptr_t game) noexcept;
 
 // Prepare once through the host with all registered versions. Activation requires
 // multiplayer and replay agreement for any command that can be emitted.
 void configure(std::span<const Registration> handlers);
+// Feedback-only consumers share the decoder while keeping the stock dispatch policy.
+void require_extended_decoder(bool required) noexcept;
 std::array<HookRequest, 4> plans(std::uintptr_t base, std::span<const Registration> handlers);
 
 }

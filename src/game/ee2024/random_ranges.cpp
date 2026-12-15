@@ -1,7 +1,10 @@
 #include "random_ranges.hpp"
+#include "selection_call.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
+#include <limits>
 #include <windows.h>
 
 namespace rf::random_ranges {
@@ -22,6 +25,145 @@ bool matches(const std::uint8_t* actual, const std::array<std::uint8_t, Size>& e
 template<std::size_t Size>
 bool matches(const std::uint8_t* actual, const std::uint8_t (&expected)[Size]) noexcept {
     return std::equal(std::begin(expected), std::end(expected), actual);
+}
+
+// The original caller compares the next state with the region length and its
+// starting state. Advance the one-based cycle modulo 2^bit_width(length).
+__declspec(naked) void advance_resource_candidate() {
+    __asm {
+        push eax
+        push ebx
+        bsr ebx, edx
+        jnz width_found
+        xor ebx, ebx
+    width_found:
+        inc ebx
+        dec ecx
+        imul ecx, ecx, 6c078965h
+        add ecx, 3c6ef35fh
+        push ecx
+        mov ecx, ebx
+        mov eax, 1
+        shl eax, cl
+        dec eax
+        pop ecx
+        and ecx, eax
+        inc ecx
+        pop ebx
+        pop eax
+        ret
+    }
+}
+
+__declspec(naked) void advance_terrain_candidate() {
+    __asm {
+        // Terrain's loop has the roles of the state and length registers reversed.
+        xchg ecx, edx
+        call advance_resource_candidate
+        xchg ecx, edx
+        ret
+    }
+}
+
+HookRequest seed_plan(const char* name, std::uint32_t site, std::vector<std::uint8_t> expected) {
+    auto wide = expected;
+    wide[3] = 0xff;
+    wide[4] = 0x7f;
+    return {name, site, std::move(expected), HookKind::bytes, nullptr, nullptr,
+            wide_region_candidates_feature, "ronmodbase", std::move(wide)};
+}
+
+HookRequest step_plan(const char* name, std::uintptr_t image, std::uint32_t site,
+                      std::vector<std::uint8_t> expected, void (*step)()) {
+    auto replacement = selection_call::bytes(image + site, reinterpret_cast<std::uintptr_t>(step));
+    replacement.resize(expected.size(), 0x90);
+    return {name, site, std::move(expected), HookKind::bytes, nullptr, nullptr,
+            wide_region_candidates_feature, "ronmodbase", std::move(replacement)};
+}
+
+template<class T>
+bool read_value(std::uintptr_t address, T& value) noexcept {
+    SIZE_T copied{};
+    return address && ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(address),
+                                         &value, sizeof(value), &copied) && copied == sizeof(value);
+}
+
+int __stdcall select_weighted_region(void* rng, std::uintptr_t head, int count, std::uintptr_t image) noexcept {
+    using Draw = int (__thiscall *)(void*, int, int);
+    const auto draw = reinterpret_cast<Draw>(image + 0x639d70);
+    if (!rng || count < 2) return 0;
+
+    constexpr std::size_t region_count = 128;
+    constexpr std::uintptr_t region_stride = 0x88;
+    std::array<int, region_count> weights{};
+    std::uintptr_t regions{}, table{};
+    auto readable_weights = read_value(image + 0x8061b8, regions) && regions &&
+        read_value(regions + 0x10, table) && table;
+    std::int64_t total{};
+    struct Node { std::uintptr_t next, previous; int region; };
+    static_assert(offsetof(Node, region) == 8);
+    auto current = head;
+    if (count >= static_cast<int>(region_count)) {
+        draw(rng, 0, 0xffff);
+        return 0;
+    }
+    for (int index = 0; index < count; ++index) {
+        Node node{};
+        if ((index && current == head) || !read_value(current, node)) {
+            // Consume the stock draw without asking the continuation to follow a broken chain.
+            draw(rng, 0, 0xffff);
+            return 0;
+        }
+        if (readable_weights) {
+            const auto region = node.region;
+            auto& weight = weights[index];
+            readable_weights = region > 0 && region < 127 &&
+                read_value(table + region * region_stride + 0x70, weight) && weight >= 0;
+            if (readable_weights) total += weight;
+        }
+        current = node.next;
+    }
+    if (current != head) {
+        draw(rng, 0, 0xffff);
+        return 0;
+    }
+    if (!readable_weights || total > (std::numeric_limits<int>::max)()) return draw(rng, 0, 0xffff) % count;
+    if (!total) return 0;
+
+    auto remainder = draw(rng, 0, (std::numeric_limits<int>::max)()) % static_cast<int>(total);
+    for (int index = 0; index < count; ++index) {
+        if (remainder < weights[index]) return index;
+        remainder -= weights[index];
+    }
+    return 0;
+}
+
+__declspec(naked) void choose_resource_region() {
+    __asm {
+        mov eax, [esp]
+        sub eax, 28f49dh
+        push eax
+        push dword ptr [ebx + 0ch]
+        push dword ptr [ebx + 10h]
+        push ecx
+        call select_weighted_region
+        mov esi, eax
+        ret 8
+    }
+}
+
+__declspec(naked) void choose_terrain_region() {
+    __asm {
+        mov eax, [esp]
+        sub eax, 2a819eh
+        push eax
+        push dword ptr [ebp - 54h]
+        push dword ptr [ebp - 50h]
+        push ecx
+        call select_weighted_region
+        mov [ebp - 10h], eax
+        ret 8
+    }
 }
 
 bool native_padding_calls(std::uintptr_t image) noexcept {
@@ -46,6 +188,28 @@ bool native_padding_calls(std::uintptr_t image) noexcept {
            matches(bytes.data() + (0x54c6f8 - first), receive);
 }
 
+}
+
+std::array<HookRequest, 4> wide_region_candidate_plans(std::uintptr_t image) {
+    return {{
+        seed_plan("regional_resource_seed", 0x290713, {0x68,0xff,0xff,0,0,0x6a,0,0xe8,0x51,0x96,0x3a,0}),
+        seed_plan("regional_terrain_seed", 0x2a2fda, {0x68,0xff,0xff,0,0,0x6a,0,0xe8,0x8a,0x6d,0x39,0}),
+        step_plan("regional_resource_cycle", image, 0x291506,
+                  {0xf6,0xc1,1,0x74,6,0x81,0xf1,0,0x68,1,0,0xd1,0xf9}, advance_resource_candidate),
+        step_plan("regional_terrain_cycle", image, 0x2a3390,
+                  {0xf6,0xc2,1,0x74,6,0x81,0xf2,0,0x68,1,0,0xd1,0xfa}, advance_terrain_candidate),
+    }};
+}
+
+std::array<HookRequest, 2> weighted_region_choice_plans(std::uintptr_t image) {
+    std::array plans{
+        step_plan("weighted_resource_region", image, 0x28f498,
+                  {0xe8,0xd3,0xa8,0x3a,0,0x99,0xf7,0xfe,0x8b,0xf2}, choose_resource_region),
+        step_plan("weighted_terrain_region", image, 0x2a8199,
+                  {0xe8,0xd2,0x1b,0x39,0,0x99,0xf7,0x7d,0xac,0x89,0x55,0xf0}, choose_terrain_region),
+    };
+    for (auto& plan : plans) plan.feature_id = "weighted_region_choice";
+    return plans;
 }
 
 command_framing::Padding integer_mapping(std::uintptr_t image) noexcept {

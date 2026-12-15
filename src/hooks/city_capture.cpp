@@ -1,6 +1,7 @@
 #include "hooks/city_capture.hpp"
 #include "core/platform.hpp"
 #include "game/ee2024/local_game_message.hpp"
+#include "game/ee2024/object_capacity.hpp"
 #include "hooks/preserve_thread_state.hpp"
 
 #include <algorithm>
@@ -225,9 +226,10 @@ std::vector<HookRequest> city_capture_spell_name_plans(std::uintptr_t base) {
 }
 
 std::uint32_t building_room(std::uintptr_t base, std::int32_t player) noexcept {
-    constexpr int first = 2000;
-    constexpr int end = 3000;
-    constexpr std::array<std::uint8_t, 10> range{0x68, 0xb8, 0x0b, 0, 0, 0x68, 0xd0, 0x07, 0, 0};
+    constexpr std::array<std::uint8_t, 1> push_limit{0x68};
+    constexpr std::array<std::uint8_t, 6> call_allocator{0x57, 0xe8, 0xad, 0xdb, 0xff, 0xff};
+    constexpr std::array<std::uint8_t, 2> compare_kind{0x81, 0xfa};
+    constexpr std::array<std::uint8_t, 7> allocate_building{0x75, 0x3e, 0x68, 0xe0, 0, 0, 0};
     constexpr std::array<std::uint8_t, 6> find_entry{0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68};
     constexpr std::array<std::uint8_t, 26> reuse{
         0xf6, 0x41, 0x08, 0x01, 0x75, 0x2c, 0x66, 0x83, 0x79, 0x32, 0x00, 0x75, 0x25,
@@ -237,13 +239,20 @@ std::uint32_t building_room(std::uintptr_t base, std::int32_t player) noexcept {
     const auto intact = [base](std::uint32_t rva, auto& bytes) {
         return std::memcmp(reinterpret_cast<const void*>(base + rva), bytes.data(), bytes.size()) == 0;
     };
-    if (!base || !valid_player(player) || !intact(0x25d1a3, range) || !intact(0x25ad60, find_entry) ||
-        !intact(0x25adbc, reuse) || !intact(0x25adf9, grow) || !intact(0x1bff0, zero))
+    if (!base || !valid_player(player) || !intact(0x25d1a3, push_limit) || !intact(0x25d1a8, push_limit) ||
+        !intact(0x25d1ad, call_allocator) || !intact(0x25af26, compare_kind) || !intact(0x25af2c, allocate_building) ||
+        !intact(0x25ad60, find_entry) || !intact(0x25adbc, reuse) || !intact(0x25adf9, grow) || !intact(0x1bff0, zero))
+        return RONMODBASE_BUILDING_ROOM_UNKNOWN;
+    const auto* code = reinterpret_cast<const void*>(base);
+    const auto first = read<int>(code, 0x25d1a9);
+    const auto end = read<int>(code, 0x25d1a4);
+    if (first < 2000 || first > 31000 || end <= first || end > 32000 ||
+        !object_capacity::Layout{first, end - first}.valid() || read<int>(code, 0x25af28) != first)
         return RONMODBASE_BUILDING_ROOM_UNKNOWN;
     const auto objects = *reinterpret_cast<const void* const*>(base + 0x80618c);
     const auto starts = *reinterpret_cast<const int* const*>(base + 0x806198);
     const auto ends = *reinterpret_cast<const int* const*>(base + 0x806190);
-    if (!objects || !starts || !ends || starts[1] != first || ends[1] != end ||
+    if (!objects || !starts || !ends || starts[1] != first || ends[0] != first || ends[1] != end ||
         read<std::int32_t>(objects, 0x1f4) != 1) return RONMODBASE_BUILDING_ROOM_UNKNOWN;
     const auto offset = player * player_stride;
     const auto length = read<std::int32_t>(objects, 0x08 + offset);

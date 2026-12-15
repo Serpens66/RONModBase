@@ -3,6 +3,7 @@
 #include "hooks/manager.hpp"
 #include "core/platform.hpp"
 #include <RoNFixes/xml_paths.h>
+#include <array>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -34,20 +35,41 @@ class XmlPathDispatch {
         std::string digest;
         Handle lock;
     };
+    struct MapLabel {
+        std::string owner;
+        std::wstring key;
+        std::wstring text;
+        std::array<std::uint32_t, 5> native{};
+    };
     std::vector<Subscriber> subscribers_;
+    static void* original_texture_path_;
     std::map<std::wstring, Claim, std::less<>> claims_;
+    std::map<std::uint32_t, MapLabel> map_labels_;
+    std::uintptr_t image_{};
     bool attached_{};
 public:
     ~XmlPathDispatch();
     bool subscribe(std::string_view owner, RONModBaseResolveXmlPathV1Fn resolve);
     std::uint32_t claim(std::string_view owner, std::span<const RONModBaseXmlPathClaimV1> paths,
-                        RONModBaseXmlPathConflictV1* conflict, const std::function<std::uint32_t()>& reserve_hook);
+                        RONModBaseXmlPathConflictV1* conflict, const std::function<std::uint32_t()>& reserve_hook,
+                        bool allow_textures = false);
+    std::uint32_t claim_map_label(std::string_view owner, std::uint32_t id, const wchar_t* key,
+                                  const wchar_t* label, RONModBaseMapStyleLabelConflictV1* conflict,
+                                  const std::function<std::uint32_t()>& reserve_hook);
+    static HookRequest map_label_plan();
     std::string fingerprint(std::string_view owner) const;
     bool exact_source(std::wstring_view path) const noexcept;
-    void attach();
+    void attach(std::uintptr_t image = 0);
     std::wstring resolve(std::wstring_view logical, std::wstring_view resolved) const;
     static HookRequest plan();
     static HookRequest exact_plan();
+    static HookRequest texture_plan();
+    const wchar_t* resolve_texture(std::wstring_view base_dir, std::wstring_view name) const;
+
     static HookRequest overlay_plan();
+
+private:
+    static void replace_map_label(safetyhook::Context& context) noexcept;
+    static void* __fastcall redirect_texture(void* tileset, void*, void* result, const void* base_dir, const void* name);
 };
 }

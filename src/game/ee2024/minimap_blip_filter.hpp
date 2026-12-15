@@ -17,6 +17,11 @@ public:
     ~Dispatch();
     void add(const RONModBaseMinimapBlipFilterV1& filter);
     void remove_last() noexcept;
+    void add_observer(const RONModBaseMinimapMarkerObserverV1& observer) { observers_.push_back(observer); }
+    void remove_last_observer() noexcept { observers_.pop_back(); }
+    using NativeRender = void (__thiscall *)(void*);
+    void observe_render(void* map, NativeRender original) const;
+    static HookRequest observation_plan(std::uintptr_t base);
     const std::string* button_owner(std::wstring_view name) const noexcept;
     void add_button(std::wstring_view name, const RONModBaseMinimapControlV1& control, std::string owner,
                     bool floating = false);
@@ -33,6 +38,8 @@ public:
 private:
     std::uintptr_t image_{};
     std::vector<RONModBaseMinimapBlipFilterV1> filters_;
+    std::vector<RONModBaseMinimapMarkerObserverV1> observers_;
+    void notify(const RONModBaseMinimapMarkerEventV1& event) const noexcept;
     struct Button {
         void* context;
         decltype(RONModBaseMinimapControlV1::click) click;

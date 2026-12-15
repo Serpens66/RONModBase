@@ -1,7 +1,11 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/host_commands.hpp"
+#include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/map_target_input.hpp"
+#include "game/ee2024/map_size_profiles.hpp"
+#include "game/ee2024/minimap_drag.hpp"
+#include "game/ee2024/minimap_blip_filter.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/replay_playback.hpp"
 #include "game/ee2024/replay_header.hpp"
@@ -9,7 +13,9 @@
 #include "game/ee2024/random_ranges.hpp"
 #include "game/ee2024/replay_selection.hpp"
 #include "game/ee2024/selection_call.hpp"
+#include "game/ee2024/selection_named_spells.hpp"
 #include "game/ee2024/selection_spell_receive.hpp"
+#include "hooks/command_packages.hpp"
 #include "hooks/simulation.hpp"
 #include "hooks/simulation_state.hpp"
 #include "fixes/multiplayer_fingerprint/native_lobby.hpp"
@@ -26,6 +32,7 @@
 #include <iterator>
 #include <memory>
 #include <span>
+#include <tuple>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -358,6 +365,273 @@ void verify_replay_schema_scope(Package& package) {
     package.remaining(20);
     require(package.invoke(package.cursor()) == -999 && stock_calls == stock_before && package.remaining() == 0,
             "Truncated stock spell reached the native dispatcher");
+
+    rf::host_commands::require_extended_decoder(false);
+    package.remaining(20);
+    const auto feedback_only_result = package.invoke(package.cursor());
+    rf::host_commands::require_extended_decoder(true);
+    require(feedback_only_result == 21 && stock_calls == stock_before + 1,
+            "A feedback-only decoder must defer stock framing decisions to Vanilla");
+}
+
+unsigned ordinary_checksum_calls{}, scenario_checksum_calls{}, script_checksum_calls{};
+std::uintptr_t checksum_probe_exit{};
+
+void* __cdecl no_checksum_source_separator(const char*, int) { return nullptr; }
+void __fastcall ignore_checksum_log(void*, void*, const char*, int, int, const wchar_t*) {}
+void __fastcall ignore_checksum_values(void*, void*, const char*, int, int, const wchar_t*, const void*) {}
+
+template<class T>
+T read_checksum_fixture(const void* buffer, std::size_t offset = 0) {
+    T value{};
+    std::memcpy(&value, static_cast<const std::uint8_t*>(buffer) + offset, sizeof(value));
+    return value;
+}
+
+void verify_checksum_walker(const void* walker) {
+    require(read_checksum_fixture<std::int32_t>(walker, 4) == 0 &&
+            read_checksum_fixture<std::int32_t>(walker, 8) == 1,
+            "The shortened checksum must retain the native read-only checksum walker");
+}
+
+void __fastcall observe_scenario_checksum(const void* walker, void*) {
+    verify_checksum_walker(walker);
+    ++scenario_checksum_calls;
+}
+
+void __fastcall observe_script_checksum(void*, void*, const void* walker) {
+    verify_checksum_walker(walker);
+    ++script_checksum_calls;
+}
+
+__declspec(naked) void finish_ordinary_checksum_probe() {
+    __asm {
+        inc dword ptr [ordinary_checksum_calls]
+        lea esp, [ebp - 38h]
+        jmp dword ptr [checksum_probe_exit]
+    }
+}
+
+void verify_solo_checksum_shortcut(std::uint8_t* image, std::size_t image_size) {
+    const auto host = reinterpret_cast<std::uintptr_t>(image);
+    const auto previous_probe_base = std::exchange(base, host);
+    checksum_probe_exit = host + 0x536b8c;
+    const std::pair<unsigned, unsigned> relocations[]{
+        {0x5365a4, 0x73f920}, {0x5365bf, 0x6c543c}, {0x5365f0, 0x8c4b3c},
+        {0x536adf, 0x8c4b3c}, {0x536b36, 0x8c4b3c}, {0x536b79, 0x8c4b3c},
+    };
+    std::array<std::uintptr_t, std::size(relocations)> original{};
+    for (std::size_t index = 0; index < original.size(); ++index) {
+        const auto [operand, target] = relocations[index];
+        original[index] = read_checksum_fixture<std::uintptr_t>(image + operand);
+        write_mapped(image, operand, host + target);
+    }
+    const auto original_separator = read_checksum_fixture<std::uintptr_t>(image + 0x6c543c);
+    const auto original_network_replay = read_checksum_fixture<std::uint8_t>(image + 0xaa51c4);
+    const auto original_tracking = read_checksum_fixture<std::uint8_t>(image + 0x8065fc);
+    const auto original_game = read_checksum_fixture<std::uintptr_t>(image + 0x8061ec);
+    write_mapped(image, 0x6c543c, &no_checksum_source_separator);
+    write_mapped(image, 0xaa51c4, std::uint8_t{0});
+    write_mapped(image, 0x8065fc, std::uint8_t{0});
+    std::array<std::uint8_t, 0x824> game{};
+    store(game.data(), 0x558, std::uint32_t{1});
+    write_mapped(image, 0x8061ec, reinterpret_cast<std::uintptr_t>(game.data()));
+
+    const std::array probes{
+        jump_probe(0x634d0, {0x55,0x8b,0xec,0x64,0xa1,0,0,0,0}, reinterpret_cast<std::uintptr_t>(ignore_checksum_log)),
+        jump_probe(0x536616, {0xe8,0xb5,0x0b,0,0}, reinterpret_cast<std::uintptr_t>(finish_ordinary_checksum_probe)),
+        jump_probe(0x597ad0, {image + 0x597ad0, image + 0x597ad0 + 8}, reinterpret_cast<std::uintptr_t>(observe_scenario_checksum)),
+        jump_probe(0x5c41a0, {image + 0x5c41a0, image + 0x5c41a0 + 8}, reinterpret_cast<std::uintptr_t>(observe_script_checksum)),
+        jump_probe(0x63930, {0x55,0x8b,0xec,0x64,0xa1,0,0,0,0}, reinterpret_cast<std::uintptr_t>(ignore_checksum_values)),
+        rf::HookRequest{"turn completion fixture return", 0x53fb68, {0xe8,0x93,0xcc,0,0},
+                        rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xc3,0x90,0x90,0x90,0x90}},
+        rf::HookRequest{"replay loop fixture return", 0x53f108, {image + 0x53f108, image + 0x53f10d},
+                        rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xc3,0x90,0x90,0x90,0x90}},
+    };
+    rf::HookManager manager(image, image_size);
+    manager.install("solo checksum fixture continuations", probes);
+    const auto plans = rf::solo_checksum_plans(host);
+    const auto run = [&](unsigned caller, bool reduced) {
+        ordinary_checksum_calls = scenario_checksum_calls = script_checksum_calls = 0;
+        reinterpret_cast<void(*)()>(host + caller)();
+        require(ordinary_checksum_calls == unsigned(!reduced) && scenario_checksum_calls == unsigned(reduced) &&
+                script_checksum_calls == unsigned(reduced), "Only the admitted solo checksum may jump to its native scenario and script passes");
+    };
+    constexpr unsigned turn_tail = 0x53fb63;
+    run(turn_tail, false);
+    manager.install_additional("solo checksum shortcut", plans);
+    run(turn_tail, true);
+    game[0x820] = 8; // Recording still uses the solo command path.
+    run(turn_tail, true);
+    for (const auto& [offset, flag] : std::array{
+            std::pair{0x820u, std::uint8_t{4}}, std::pair{0x820u, std::uint8_t{0x10}},
+            std::pair{0x821u, std::uint8_t{8}}, std::pair{0x823u, std::uint8_t{8}},
+            std::pair{0x55cu, std::uint8_t{1}}}) {
+        const auto prior = std::exchange(game[offset], flag);
+        run(turn_tail, false);
+        game[offset] = prior;
+    }
+    write_mapped(image, 0xaa51c4, std::uint8_t{1});
+    run(turn_tail, false);
+    write_mapped(image, 0xaa51c4, std::uint8_t{0});
+    write_mapped(image, 0x8065fc, std::uint8_t{1});
+    run(turn_tail, false);
+    write_mapped(image, 0x8065fc, std::uint8_t{0});
+    run(0x53f103, false);
+    require(manager.recheck() == 0 && manager.remove("solo checksum shortcut"), "Restore the native solo checksum walk");
+    run(turn_tail, false);
+    require(manager.remove("solo checksum fixture continuations"), "Restore the solo checksum fixture");
+    for (std::size_t index = 0; index < original.size(); ++index)
+        write_mapped(image, relocations[index].first, original[index]);
+    write_mapped(image, 0x6c543c, original_separator);
+    write_mapped(image, 0xaa51c4, original_network_replay);
+    write_mapped(image, 0x8065fc, original_tracking);
+    write_mapped(image, 0x8061ec, original_game);
+    base = previous_probe_base;
+}
+
+unsigned feedback_sound_calls{};
+std::uintptr_t feedback_lookup_result{};
+unsigned __fastcall play_feedback_fixture(void*, void*) { ++feedback_sound_calls; return 7; }
+
+__declspec(naked) void finish_feedback_lookup() {
+    __asm { jmp dword ptr [feedback_lookup_result] }
+}
+
+void verify_forwarded_order_feedback(std::uint8_t* image, std::size_t image_size) {
+    namespace feedback = rf::command_feedback;
+    namespace outbox = rf::command_outbox;
+    const auto host = reinterpret_cast<std::uintptr_t>(image);
+    const auto previous_base = std::exchange(base, host);
+    std::array<std::uint8_t, 0x900> game{};
+    std::array<std::uint8_t, 0x300> console{};
+    std::uint8_t world{}, leaders{};
+    store(game.data(), 0x550, 744);
+    store(game.data(), 0x558, 1);
+    const auto row = 0x44 + seat * 0x8c;
+    store(game.data(), row + 0x30, std::uint16_t{1});
+    game[row + 0x33] = 2;
+    store(console.data(), 0x2a0, seat);
+    store(console.data(), 0x298, 2);
+
+    constexpr std::array slots{0x8061ecu, 0x806188u, 0x806210u, 0x806180u};
+    const std::array replacements{reinterpret_cast<std::uintptr_t>(game.data()),
+        reinterpret_cast<std::uintptr_t>(&world), reinterpret_cast<std::uintptr_t>(console.data()),
+        reinterpret_cast<std::uintptr_t>(&leaders)};
+    std::array<std::uintptr_t, slots.size()> saved{};
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        saved[i] = read_checksum_fixture<std::uintptr_t>(image + slots[i]);
+        write_mapped(image, slots[i], replacements[i]);
+    }
+    const auto playback_rva = outbox::manager_rva + 0x15264;
+    const auto saved_playback = image[playback_rva];
+    const auto saved_stamp = read_checksum_fixture<std::uint32_t>(image + outbox::stamp_rva);
+    const auto saved_package = read_checksum_fixture<std::array<std::uint8_t, 536>>(image + outbox::package_rva);
+    write_mapped(image, playback_rva, std::uint8_t{0});
+
+    // Keep the native entry, stack arguments, output call and both native results.
+    constexpr unsigned automatic_caller = 0x30062b, manual_caller = 0x2d2cfd;
+    const auto caller_return = [&](unsigned caller) {
+        const auto* after = image + caller + 7;
+        return rf::HookRequest{"feedback fixture return", caller + 7, {*after}, rf::HookKind::bytes,
+                               nullptr, nullptr, {}, {}, {0xc3}};
+    };
+    feedback_lookup_result = host + 0x57f7c3;
+    const std::array probes{
+        jump_probe(0x57f780, {image + 0x57f780, image + 0x57f787},
+                   reinterpret_cast<std::uintptr_t>(finish_feedback_lookup)),
+        jump_probe(0x57fb30, {image + 0x57fb30, image + 0x57fb35},
+                   reinterpret_cast<std::uintptr_t>(play_feedback_fixture)),
+        caller_return(automatic_caller), caller_return(manual_caller),
+    };
+    rf::HookManager manager(image, image_size);
+    manager.install("feedback fixture probes", probes);
+    manager.install_additional("forwarded order feedback", feedback::plans());
+    feedback::enable();
+
+    constexpr std::array<std::uint8_t, 3> prefix{0x43, 0xa1, 0xb2};
+    constexpr std::array<std::uint8_t, 13> body{0x14, 17};
+    std::array<std::uint8_t, 536> received{};
+    std::uint32_t current_stamp = 900;
+    const auto mark = [&] {
+        std::array<std::uint8_t, 536> outgoing{};
+        store(outgoing.data(), outbox::count_offset, static_cast<std::int16_t>(prefix.size()));
+        std::ranges::copy(prefix, outgoing.begin() + outbox::data_offset);
+        write_mapped(image, outbox::stamp_rva, current_stamp++);
+        write_mapped(image, outbox::package_rva, outgoing);
+        const auto id = feedback::before_append(host, host + outbox::package_rva, body);
+        require(id != 0, "Record a bounded feedback ticket before native append");
+        received = outgoing;
+        store(received.data(), 0, current_stamp);
+        store(received.data(), 4, seat);
+        store(received.data(), outbox::count_offset, static_cast<std::int16_t>(body.size()));
+        std::ranges::copy(body, received.begin() + outbox::data_offset + prefix.size());
+        return id;
+    };
+    const auto audio = [&](unsigned caller, bool silent) {
+        const auto before = feedback_sound_calls;
+        const auto result = reinterpret_cast<unsigned(*)()>(host + caller)();
+        require(silent ? result == 0 && feedback_sound_calls == before
+                       : result == 7 && feedback_sound_calls == before + 1,
+                "Stock result and sound must change only for the exact automatic rejection");
+    };
+    const auto sound_at = [&](std::size_t offset, bool silent) {
+        const feedback::Scope scope{host, reinterpret_cast<std::uintptr_t>(received.data()),
+            received.data() + outbox::data_offset + offset, body.size()};
+        audio(automatic_caller, silent);
+        audio(manual_caller, false);
+    };
+
+    RONModBaseForwardedOrderFeedbackV1 starting{};
+    require(feedback::read_diagnostics(starting), "Read the current process counters with the feedback service active");
+    audio(automatic_caller, false);
+    feedback_lookup_result = host + 0x57f7cd;
+    audio(automatic_caller, true);
+    feedback_lookup_result = host + 0x57f7c3;
+    RONModBaseForwardedOrderFeedbackV1 after_requests{};
+    require(feedback::read_diagnostics(after_requests) && after_requests.requested == starting.requested + 2 &&
+            after_requests.muted == starting.muted,
+            "Both native requests must count, including no available variant, without counting a mute");
+    feedback::after_append(mark(), true);
+    sound_at(0, false);
+    store(received.data(), 4, seat - 1);
+    sound_at(prefix.size(), false);
+    store(received.data(), 4, seat);
+    sound_at(prefix.size(), true);
+    sound_at(prefix.size(), false);
+    feedback::after_append(mark(), false);
+    sound_at(prefix.size(), false);
+    feedback::after_append(mark(), true);
+    received[outbox::data_offset + 1] ^= 1;
+    sound_at(prefix.size(), false);
+
+    feedback::after_append(mark(), true);
+    game[0x820] = 0x10;
+    sound_at(prefix.size(), false);
+    game[0x820] = 0;
+    store(game.data(), 0x550, 1000);
+    sound_at(prefix.size(), false);
+
+    const auto immediate = mark();
+    sound_at(prefix.size(), true);
+    feedback::after_append(immediate, true);
+    sound_at(prefix.size(), false);
+    RONModBaseForwardedOrderFeedbackV1 totals{};
+    require(feedback::read_diagnostics(totals) && totals.requested == starting.requested + 22 &&
+            totals.muted == starting.muted + 2,
+            "Only two actual output calls were muted, including the synchronous Immediate path");
+    require(manager.recheck() == 0 && manager.remove("forwarded order feedback"), "Remove the optional audio hook");
+    feedback::after_append(mark(), true);
+    sound_at(prefix.size(), false);
+    feedback::enable(false);
+    require(!feedback::read_diagnostics(totals), "Do not publish counters for an unavailable feedback service");
+    require(manager.remove("feedback fixture probes"), "Restore the native audio fixture probes");
+
+    write_mapped(image, playback_rva, saved_playback);
+    write_mapped(image, outbox::stamp_rva, saved_stamp);
+    write_mapped(image, outbox::package_rva, saved_package);
+    for (std::size_t i = 0; i < slots.size(); ++i) write_mapped(image, slots[i], saved[i]);
+    base = previous_base;
 }
 
 void verify_shared_replay_plans(std::uint8_t* image, const rf::BuildIdentity& identity) {
@@ -957,19 +1231,219 @@ void verify_map_target_input(rf::HookManager& manager, std::uint8_t* image, std:
     write_mapped(image, active_minimap, old_map);
 }
 
+struct HudTickProbe {
+    int calls{};
+    int graphic_tick{};
+    bool reads_allowed{};
+    bool inspect_view{};
+    int focus_x{500};
+    bool stale_focus{};
+    std::uint32_t view_result{RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE};
+    std::uint32_t focus_result{RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE};
+    RONModBaseLocalMapViewV1 view{};
+    bool inspect_fog{};
+    RONModBaseFogRectV1 fog_rect{0, 0, 2, 2};
+    std::array<std::uint8_t, 4> fog{};
+    std::uint32_t fog_result{RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE};
+    bool inspect_terrain{};
+    RONModBaseMapRectV1 terrain_rect{0, 0, 2, 1};
+    std::array<RONModBaseLocalMapCellV1, 2> terrain{};
+    std::uint32_t terrain_result{RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE};
+};
+
+struct LocalCameraProbe {
+    unsigned calls{};
+    int x{}, y{};
+} local_camera_probe;
+
+struct BorderProbe {
+    unsigned called{};
+    int owner{};
+    int mode{};
+    std::uintptr_t viewer{};
+} border_probe;
+
+__declspec(naked) void return_border_visibility() {
+    __asm {
+        pop edi
+        pop esi
+        pop ebp
+        ret 8
+    }
+}
+
+void observe_border_visibility(safetyhook::Context& context) {
+    ++border_probe.called;
+    border_probe.owner = static_cast<int>(context.esi);
+    border_probe.viewer = context.edi;
+    border_probe.mode = load<int>(context.ebp, 12);
+    context.eax = border_probe.owner == 5;
+    context.eip = reinterpret_cast<std::uintptr_t>(return_border_visibility);
+}
+
+__declspec(naked) void finish_local_camera_probe() {
+    __asm {
+        pop ebp
+        ret 8
+    }
+}
+
+void observe_local_camera_move(safetyhook::Context& context) {
+    ++local_camera_probe.calls;
+    const auto* args = reinterpret_cast<const std::uint32_t*>(context.ebp);
+    local_camera_probe.x = static_cast<std::int32_t>(args[2]);
+    local_camera_probe.y = static_cast<std::int32_t>(args[3]);
+    context.eip = reinterpret_cast<std::uintptr_t>(finish_local_camera_probe);
+}
+
+const char* __stdcall observe_aircraft_hud_tick(void* context, const RONModBaseLocalHudTickV1* event) {
+    auto& probe = *static_cast<HudTickProbe*>(context);
+    ++probe.calls;
+    probe.graphic_tick = event->graphic_tick;
+    if (probe.inspect_view) {
+        probe.view_result = rf::minimap_drag::read_local_view(&probe.view, sizeof(probe.view));
+        probe.focus_result = rf::minimap_drag::focus_local_view(
+            probe.view.world_revision + (probe.stale_focus ? 1 : 0), probe.focus_x, 300);
+    }
+    if (probe.inspect_fog) {
+        probe.fog_result = rf::minimap_drag::read_local_fog(
+            probe.view.world_revision + (probe.stale_focus ? 1 : 0), &probe.fog_rect,
+            probe.fog.data(), static_cast<std::uint32_t>(probe.fog.size()));
+    }
+    RONModBaseLocalUnitSelectionV1 selection{};
+    RONModBaseLocalSelectedUnitV1 selected{};
+    if (probe.inspect_terrain) {
+        probe.terrain_result = rf::minimap_drag::read_local_terrain(
+            probe.view.world_revision + (probe.stale_focus ? 1 : 0), &probe.terrain_rect,
+            probe.terrain.data(), static_cast<std::uint32_t>(probe.terrain.size()));
+    }
+    if (!rf::SimulationDispatch::read_local_selected_units(388, &selected, 1, &selection) || selection.count != 1)
+        return nullptr;
+    RONModBaseResidentUnitLocationV1 location{};
+    const RONModBaseGarrisonObjectV1 current{selection.owner, selected.object_slot, selected.object_uid};
+    const RONModBaseGarrisonObjectV1 foreign{selection.owner ^ 1, selected.object_slot, selected.object_uid};
+    const auto read = rf::SimulationDispatch::read_resident_unit_location;
+    probe.reads_allowed = event->size == sizeof(*event) && read(&current, &location) == RONMODBASE_READ_GARRISON_OK &&
+        location.domain == 2 && !location.contained && read(&foreign, &location) == RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    return nullptr;
+}
+
+struct MarkerPassProbe {
+    std::array<RONModBaseMinimapMarkerEventV1, 4> events{};
+    unsigned count{}, native_calls{}, filtered{};
+    bool cut{};
+} marker_probe;
+rf::minimap_blip_filter::Dispatch* fixture_marker_dispatch{};
+std::uint8_t* fixture_marker_game{};
+
+void __stdcall capture_marker_event(void*, const RONModBaseMinimapMarkerEventV1* event) {
+    if (marker_probe.count < marker_probe.events.size())
+        marker_probe.events[marker_probe.count++] = *event;
+}
+
+std::uint32_t __stdcall hide_fixture_marker(void*, const RONModBaseMinimapBlipV1*) {
+    ++marker_probe.filtered;
+    return 1;
+}
+
+void __fastcall simulate_marker_draw(void* map, void*) {
+    ++marker_probe.native_calls;
+    const auto category = std::uint32_t{RONMODBASE_MINIMAP_BLIP_UNIT};
+    std::array<std::uint32_t, 9> args{710, 120, 0xff220011, 0x33333333, 2, 2, 5, 3, 0};
+    safetyhook::Context point{};
+    point.esp = reinterpret_cast<std::uintptr_t>(args.data());
+    point.ecx = reinterpret_cast<std::uintptr_t>(map);
+    fixture_marker_dispatch->apply(point, 0x4cd6b1, category);
+    if (marker_probe.cut) store(fixture_marker_game, 0x820, std::uint8_t{0x10});
+}
+
+void replace_marker_draw(safetyhook::Context& context) {
+    context.eip = reinterpret_cast<std::uintptr_t>(simulate_marker_draw);
+}
+
+void verify_marker_pass(rf::HookManager& manager, std::uint8_t* image, std::uint8_t* game) {
+    constexpr unsigned draw_site = 0x4c846c, native_draw = 0x4cc700;
+    constexpr unsigned map_global = 0xa399ac, scene_global = 0x80620c, options_global = 0x806204;
+    const auto old_map = load<std::uintptr_t>(base, map_global);
+    const auto old_scene = load<std::uintptr_t>(base, scene_global);
+    const auto old_options = load<std::uintptr_t>(base, options_global);
+    const auto old_continuation = load<std::uint8_t>(base, draw_site + 6);
+    std::array<std::uint8_t, 0x428> vtable{};
+    std::array<std::uint8_t, 0x230> scene{};
+    std::array<std::uint8_t, 0x28> options{};
+    store(vtable.data(), 0x424, base + native_draw);
+    auto* table = vtable.data();
+    write_mapped(image, map_global, &table);
+    write_mapped(image, scene_global, scene.data());
+    write_mapped(image, options_global, options.data());
+    write_mapped(image, draw_site + 6, std::uint8_t{0xc3}); // Return after the guarded draw CALL.
+    rf::minimap_blip_filter::Dispatch markers;
+    markers.add_observer({sizeof(RONModBaseMinimapMarkerObserverV1), nullptr, capture_marker_event});
+    markers.add({sizeof(RONModBaseMinimapBlipFilterV1), nullptr, hide_fixture_marker});
+    markers.attach(base);
+    fixture_marker_dispatch = &markers;
+    fixture_marker_game = game;
+    const std::array probes{
+        rf::minimap_blip_filter::Dispatch::observation_plan(base),
+        rf::HookRequest{"replace marker fixture draw", native_draw, {0x55,0x8b,0xec,0x6a,0xff}, rf::HookKind::mid_hook,
+            reinterpret_cast<void*>(replace_marker_draw)},
+    };
+    manager.install_additional("marker observation fixture", probes);
+    const auto draw = reinterpret_cast<rf::minimap_blip_filter::Dispatch::NativeRender>(base + draw_site);
+    marker_probe = {};
+    scene[0x229] = 1;
+    draw(&table);
+    require(marker_probe.native_calls == 1 && marker_probe.count == 3 && marker_probe.filtered == 1 &&
+        marker_probe.events[0].stage == RONMODBASE_MINIMAP_MARKER_BEGIN &&
+        marker_probe.events[1].stage == RONMODBASE_MINIMAP_MARKER_POINT &&
+        marker_probe.events[1].player == 5 && marker_probe.events[1].marker.world_x == 710 &&
+        marker_probe.events[1].marker.category == RONMODBASE_MINIMAP_BLIP_UNIT &&
+        marker_probe.events[1].rgb == 0x220011 && marker_probe.events[1].outline_rgb == 0x333333 &&
+        marker_probe.events[2].stage == RONMODBASE_MINIMAP_MARKER_END &&
+        marker_probe.events[2].rebuilt_layers == 0x1f, "Read typed marker events across the guarded native draw call");
+    marker_probe = {};
+    scene[0x229] = 0;
+    draw(&table);
+    require(marker_probe.count == 3 && marker_probe.events[2].rebuilt_layers == 0x08,
+        "An ordinary pass replaces units only");
+    marker_probe = {};
+    store(options.data(), 0x24, 1);
+    draw(&table);
+    require(marker_probe.count == 3 && marker_probe.events[2].rebuilt_layers == 0x1e,
+        "A placement pass does not replace the cached ruin layer");
+    marker_probe = {};
+    marker_probe.cut = true;
+    draw(&table);
+    require(marker_probe.count == 3 && marker_probe.events[2].rebuilt_layers == 0,
+        "A change during the draw invalidates buffered points");
+    marker_probe = {};
+    draw(&table);
+    require(marker_probe.count == 0 && marker_probe.native_calls == 1,
+        "Native replay keeps its drawing path without exposing a marker sample");
+    store(game, 0x820, std::uint8_t{0});
+
+    require(manager.remove("marker observation fixture"), "Remove mapped marker-pass fixture");
+    write_mapped(image, draw_site + 6, old_continuation);
+    write_mapped(image, map_global, old_map);
+    write_mapped(image, scene_global, old_scene);
+    write_mapped(image, options_global, old_options);
+}
+
 void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* image, WorldInitProbe& game) {
     auto& lifetimes = rf::object_lifetimes::live_state();
     constexpr int local_owner = 5, local_seat = 2, airbase_type = 447;
     constexpr unsigned objects_global = 0x80618c, world_global = 0x806188, console_global = 0x806210;
     constexpr unsigned leaders_global = 0x806180, primary_groups = 0xa8d434;
     const auto mapped_game = reinterpret_cast<std::uint8_t*>(&game);
-    std::array<std::uint8_t, 0x138> world{};
+    std::array<std::uint8_t, 0x164> world{};
     std::array<std::uint8_t, 0x318> console{};
     std::array<std::uint8_t, 0x1f8> objects{};
     std::array<std::uint8_t, 0x9f0 * (local_seat + 1)> groups{};
-    std::array<std::uint8_t, 0x38> first{}, second{}, retired{};
+    std::array<std::uint8_t, 0x40> first{}, second{}, retired{}, aircraft{};
+    std::array<std::uint8_t, 0xe0> aircraft_data{};
+    std::array<std::uint8_t, 0x21c> aircraft_type{};
     std::array<std::uint8_t, 8> type{}, other_type{};
-    std::array<void*, 124> entries{};
+    std::array<void*, 124> entries{}, unit_entries{};
     std::uint8_t cell{};
     store(mapped_game, 0x558, 1);
     store(mapped_game, 0x44 + local_seat * 0x8c + 0x30, std::uint16_t{1});
@@ -1004,6 +1478,25 @@ void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* ima
     initialize_building(retired, 122, 30, type.data());
     require(lifetimes.record(local_owner, 121, 20) && lifetimes.record(local_owner, 122, 31),
             "Seed an exact building and a stale UID");
+    initialize_building(aircraft, 123, 40, aircraft_type.data());
+    store(aircraft.data(), 0, std::uintptr_t{});
+    store(aircraft_type.data(), 4, 388);
+    store(aircraft_type.data(), 0x218, 2);
+    store(aircraft_data.data(), 9, std::uint8_t{local_owner});
+    store(aircraft_data.data(), 0xa, std::int16_t{123});
+    store(aircraft_data.data(), 0x18, aircraft_type.data());
+    store(aircraft_data.data(), 0x30, std::uint16_t{40});
+    store(aircraft_data.data(), 0x82, std::int16_t{-1});
+    unit_entries[123] = aircraft_data.data();
+    require(lifetimes.record(local_owner, 123, 40), "Track the selected aircraft in the same object lifetime table");
+    constexpr unsigned units_list = 0x80aeb0 + local_owner * 0x1c;
+    const auto old_units_count = load<int>(base, units_list + 4);
+    const auto old_units_capacity = load<int>(base, units_list + 8);
+    const auto old_units_data = load<std::uintptr_t>(base, units_list + 0x10);
+    write_mapped(image, units_list + 4, static_cast<int>(unit_entries.size()));
+    write_mapped(image, units_list + 8, static_cast<int>(unit_entries.size()));
+    write_mapped(image, units_list + 0x10, unit_entries.data());
+    store(objects.data(), 0x15c + local_owner * sizeof(int), static_cast<int>(entries.size()));
     install_array(objects.data() + 4 + local_owner * 0x1c, static_cast<int>(entries.size()), entries.data());
     const unsigned globals[]{current_game, world_global, objects_global, console_global, leaders_global};
     const void* values[]{mapped_game, world.data(), objects.data(), console.data(), &cell};
@@ -1028,6 +1521,10 @@ void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* ima
     const auto read = rf::SimulationDispatch::read_local_selected_buildings;
     RONModBaseLocalBuildingSelectionV1 selection{0, -1, 999};
     RONModBaseLocalSelectedBuildingV1 building{};
+    const auto garrison = rf::SimulationDispatch::read_local_building_garrison;
+    std::uint32_t occupants_count = 99;
+    require(garrison(&selection, &building, nullptr, 0, &occupants_count) ==
+        RONMODBASE_READ_GARRISON_INVALID_ARGUMENT && !occupants_count, "Reject an invalid local garrison subject");
     require(!read(-1, &building, 1, &selection) && selection.count == 999,
             "The local building query must require an input scope");
     {
@@ -1040,6 +1537,43 @@ void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* ima
             building.object_slot == 120 && building.object_uid == 10 && building.generation == 1 &&
             building.type_index == airbase_type, "Filter by exact building type");
         require(read(airbase_type, nullptr, 0, &selection) && selection.count == 1, "Permit a count-only query");
+        store(first.data(), 0x28, std::int16_t{123});
+        store(first.data(), 0x3e, std::int8_t{local_owner});
+        store(aircraft.data(), 0x28, std::int16_t{-1});
+        store(aircraft_data.data(), 0x82, std::int16_t{120});
+        store(aircraft_data.data(), 0xb4, std::int8_t{local_owner});
+        RONModBaseLocalGarrisonOccupantV1 row{{-1, -1, 0, -1, -1}, 9};
+        require(garrison(&selection, &building, nullptr, 0, &occupants_count) == RONMODBASE_READ_GARRISON_OK &&
+            occupants_count == 1, "Read the length of the local building's verified direct chain");
+        require(garrison(&selection, &building, &row, 0, &occupants_count) ==
+            RONMODBASE_READ_GARRISON_BUFFER_TOO_SMALL && occupants_count == 1 && row.has_orders == 9,
+            "Short buffers keep all rows untouched");
+        require(garrison(&selection, &building, &row, 1, &occupants_count) == RONMODBASE_READ_GARRISON_OK &&
+            row.occupant.object_slot == 123 && row.occupant.object_uid == 40 && row.occupant.type_index == 388 &&
+            row.occupant.domain == 2 && !row.has_orders, "Report the parked aircraft and empty native order list");
+        store(aircraft_data.data(), 0xdc, aircraft_data.data());
+        require(garrison(&selection, &building, &row, 1, &occupants_count) == RONMODBASE_READ_GARRISON_OK &&
+            row.has_orders, "A nonempty order head counts even when the native count is zero");
+        store(aircraft_data.data(), 0xdc, std::uintptr_t{});
+        auto replaced_building = building;
+        ++replaced_building.generation;
+        require(garrison(&selection, &replaced_building, &row, 1, &occupants_count) ==
+            RONMODBASE_READ_GARRISON_CONTAINER_MISSING && !occupants_count,
+            "Reject a garrison identity from another lifetime");
+        auto foreign_origin = selection;
+        foreign_origin.owner ^= 1;
+        require(garrison(&foreign_origin, &building, &row, 1, &occupants_count) ==
+            RONMODBASE_READ_GARRISON_UNAVAILABLE, "Reject a foreign local owner");
+        store(aircraft_data.data(), 0x82, std::int16_t{-1});
+        require(garrison(&selection, &building, &row, 1, &occupants_count) ==
+            RONMODBASE_READ_GARRISON_INVALID_CHAIN && !occupants_count && row.has_orders,
+            "Reject a broken back-link without returning partial occupant data");
+        store(first.data(), 0x28, std::int16_t{-1});
+        {
+            const rf::LocalSelectionScope no_input{0};
+            require(garrison(&selection, &building, &row, 1, &occupants_count) ==
+                RONMODBASE_READ_GARRISON_UNAVAILABLE, "Require a local input scope for the exact garrison identity");
+        }
         const auto find = rf::SimulationDispatch::find_local_building_near;
         require(find(-1, 128, 384, 0, &selection, &building) && building.object_slot == 120,
             "At equal distance prefer the lower native slot instead of selection order");
@@ -1050,6 +1584,24 @@ void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* ima
         --stale_world.world_revision;
         require(!find(airbase_type, 128, 384, 0, &stale_world, &building),
             "Do not use a selection captured in an earlier world");
+
+        const auto read_units = rf::SimulationDispatch::read_local_selected_units;
+        RONModBaseLocalSelectedUnitV1 selected_unit{};
+        store(selected, 0x0c, 4);
+        store(selected, 0x8d2, std::int16_t{123});
+        require(read_units(388, &selected_unit, 1, &selection) && selection.count == 1 &&
+            selected_unit.object_slot == 123 && selected_unit.object_uid == 40 &&
+            selected_unit.generation == 1 && selected_unit.domain == 2 && !selected_unit.contained,
+            "The local unit query ignores buildings and carries the native aircraft identity and containment");
+        store(aircraft_data.data(), 0x82, std::int16_t{120});
+        require(read_units(388, &selected_unit, 1, &selection) && selected_unit.contained,
+            "Report the native containment rather than guessing from the selected type");
+        store(aircraft_data.data(), 0x82, std::int16_t{-1});
+        store(aircraft_data.data(), 0x30, std::uint16_t{41});
+        require(read_units(-1, &selected_unit, 1, &selection) && selection.count == 0,
+            "Reject a selected slot with inconsistent object and unit identities");
+        store(aircraft_data.data(), 0x30, std::uint16_t{40});
+        store(selected, 0x0c, 3);
 
         bool other_thread_read = true;
         std::thread other([&] {
@@ -1067,13 +1619,262 @@ void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* ima
         require(!read(-1, nullptr, 0, &selection), "Decline replay UI selection");
     }
     store(mapped_game, 0x820, std::uint8_t{0});
+    {
+        rf::minimap_drag::Dispatch hud;
+        HudTickProbe first_listener{}, second_listener{};
+        hud.add({sizeof(RONModBaseLocalHudListenerV1), &first_listener, observe_aircraft_hud_tick});
+        hud.add({sizeof(RONModBaseLocalHudListenerV1), &second_listener, observe_aircraft_hud_tick});
+        hud.attach(base, false);
+        store(selected, 0x4a, std::uint8_t{local_owner});
+        store(selected, 0x0c, 4);
+        store(mapped_game, 0x844, 73);
+        safetyhook::Context render{};
+        render.ecx = 1;
+        hud.apply(render);
+        require(first_listener.calls == 1 && second_listener.calls == 1 &&
+            first_listener.graphic_tick == 73 && first_listener.reads_allowed && second_listener.reads_allowed,
+            "The same render entry dispatches every listener with scoped own-unit reads and the graphic clock");
+        require(!rf::SimulationDispatch::read_local_selected_units(388, nullptr, 0, &selection),
+            "The render callback must close the local read scope");
+        hud.apply(render);
+        require(first_listener.calls == 2 && second_listener.calls == 2 && first_listener.graphic_tick == 73,
+            "A repeated graphic tick is still allowed to observe a changed selection");
+        std::thread wrong_thread([&] { hud.apply(render); });
+        wrong_thread.join();
+        store(mapped_game, 0x820, std::uint8_t{0x10});
+        hud.apply(render);
+        require(first_listener.calls == 2 && second_listener.calls == 2,
+            "HUD subscribers must not observe another thread or native playback");
+        store(mapped_game, 0x820, std::uint8_t{0});
+
+        constexpr unsigned worldmap_global = 0xa399ac, active_camera_global = 0xa335a8;
+        constexpr unsigned main_camera_global = 0x806200, world_data_global = 0x8061d0;
+        const auto old_worldmap = load<std::uintptr_t>(base, worldmap_global);
+        const auto old_active_camera = load<std::uintptr_t>(base, active_camera_global);
+        const auto old_main_camera = load<std::uintptr_t>(base, main_camera_global);
+        const auto old_world_data = load<std::uintptr_t>(base, world_data_global);
+        std::array<std::uint8_t, 0x1328> map{};
+        std::array<std::uint8_t, 0x360> camera{};
+        store(map.data(), 0x10d0, 100);
+        store(map.data(), 0x10d4, 400);
+        store(map.data(), 0x10d8, 200);
+        store(map.data(), 0x10dc, 400);
+        store(camera.data(), 0x304, 210.0f);
+        store(camera.data(), 0x308, 250.0f);
+        write_mapped(image, worldmap_global, map.data());
+        write_mapped(image, active_camera_global, camera.data());
+        write_mapped(image, main_camera_global, camera.data());
+        write_mapped(image, world_data_global, world.data());
+        render.ecx = reinterpret_cast<std::uintptr_t>(map.data());
+        const rf::HookRequest camera_move{"observe camera setter after its validated entry", 0x444a68,
+            {0x56,0x8b,0xf1,0x8b,0x4d,0x0c}, rf::HookKind::mid_hook, reinterpret_cast<void*>(observe_local_camera_move)};
+        manager.install_additional("scoped local camera probe", std::span(&camera_move, 1));
+        first_listener.inspect_view = second_listener.inspect_view = true;
+        hud.apply(render);
+        require(first_listener.view_result == RONMODBASE_LOCAL_MAP_VIEW_OK &&
+            first_listener.view.world_revision == lifetimes.revision() && first_listener.view.width_cells == 1 &&
+            first_listener.view.view_left_x == 100 && first_listener.view.view_bottom_y == 400 &&
+            first_listener.focus_result == RONMODBASE_LOCAL_MAP_VIEW_OK &&
+            second_listener.focus_result == RONMODBASE_LOCAL_MAP_VIEW_BUSY &&
+            local_camera_probe.calls == 1 && local_camera_probe.x == 460 && local_camera_probe.y == 250 &&
+            load<int>(reinterpret_cast<std::uintptr_t>(camera.data()), 0x28c) == 1,
+            "The local HUD reads actual bounds and only the first provider can move the main camera");
+        first_listener.stale_focus = true;
+        second_listener.focus_x = 768;
+        hud.apply(render);
+        require(first_listener.focus_result == RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE &&
+            second_listener.focus_result == RONMODBASE_LOCAL_MAP_VIEW_INVALID_TARGET && local_camera_probe.calls == 1,
+            "Do not move to a stale world revision or to coordinates past the last playable point");
+        first_listener.stale_focus = false;
+        second_listener.focus_x = 500;
+        store(map.data(), 0x1320, 1);
+        hud.apply(render);
+        require(first_listener.focus_result == RONMODBASE_LOCAL_MAP_VIEW_BUSY && local_camera_probe.calls == 1,
+            "A companion request cannot override an active native minimap drag");
+        store(map.data(), 0x1320, 0);
+        store(camera.data(), 0x35c, std::uint8_t{4});
+        hud.apply(render);
+        require(first_listener.focus_result == RONMODBASE_LOCAL_MAP_VIEW_BUSY && local_camera_probe.calls == 1,
+            "Native camera locks take priority");
+        store(camera.data(), 0x35c, std::uint8_t{0});
+        write_mapped(image, active_camera_global, old_active_camera);
+        hud.apply(render);
+        require(first_listener.view_result == RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE && local_camera_probe.calls == 1,
+            "A temporarily active secondary camera cannot accept a main-view request");
+        require(rf::minimap_drag::focus_local_view(lifetimes.revision(), 1, 1) == RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE,
+            "Camera requests outside the authorized game callback are refused");
+        write_mapped(image, active_camera_global, camera.data());
+
+        constexpr unsigned game_const_global = 0x8061e8, leaders_const_global = 0x8061e0;
+        constexpr std::array<unsigned, 6> fog_operands{0x2b540c, 0x2b5420, 0x2b5509, 0x2b551b, 0x2b55d9, 0x2b55ec};
+        std::array<std::uint32_t, fog_operands.size()> old_fog_operands{};
+        for (std::size_t n = 0; n < fog_operands.size(); ++n) {
+            old_fog_operands[n] = load<std::uint32_t>(base, fog_operands[n]);
+            write_mapped(image, fog_operands[n], base + (n % 2 ? leaders_const_global : game_const_global));
+        }
+        const auto old_game_const = load<std::uintptr_t>(base, game_const_global);
+        const auto old_leaders_const = load<std::uintptr_t>(base, leaders_const_global);
+        const auto old_reveal = load<std::uint8_t>(reinterpret_cast<std::uintptr_t>(mapped_game), 0x30);
+        std::vector<std::uint8_t> fog_leaders(0x6eec * (local_owner + 1));
+        constexpr std::uint8_t ally = 1u << 3, enemy = 1u << 4;
+        fog_leaders[0x6eec * local_owner + 0x6929] = (1u << local_owner) | ally;
+        write_mapped(image, game_const_global, mapped_game);
+        write_mapped(image, leaders_const_global, fog_leaders.data());
+
+        std::array<std::uint8_t, 0x1c> world_cell{};
+        world_cell[0x0f] = 0xff; // Unclaimed territory avoids the optional alliance call.
+        std::array<std::uint8_t, 4> seen{ally, enemy, 0, 0}, seen2{0, ally, enemy, 0};
+        store(world.data(), 0x0c, 2);
+        store(world.data(), 0x10, 2);
+        store(world.data(), 0x14, 4);
+        store(world.data(), 0x134, world_cell.data());
+        store(world.data(), 0x15c, seen.data());
+        store(world.data(), 0x160, seen2.data());
+        store(mapped_game, 0x30, std::uint8_t{0});
+        store(map.data(), 0x1320, 1);
+        first_listener.inspect_fog = true;
+        hud.apply(render);
+        require(first_listener.fog_result == RONMODBASE_LOCAL_MAP_VIEW_OK &&
+            first_listener.fog == std::array<std::uint8_t, 4>{3, 2, 0, 0},
+            "Use the actual native ally mask and prefer current sight before explored fog");
+        store(mapped_game, 0x30, std::uint8_t{2});
+        hud.apply(render);
+        require(first_listener.fog_result == RONMODBASE_LOCAL_MAP_VIEW_OK &&
+            first_listener.fog == std::array<std::uint8_t, 4>{3, 2, 1, 1},
+            "Report the native territory tier when the revealed-map option exposes the ground");
+        const auto verified_fog = first_listener.fog;
+        first_listener.fog_rect.x = 1;
+        hud.apply(render);
+        require(first_listener.fog_result == RONMODBASE_LOCAL_MAP_VIEW_INVALID_TARGET &&
+            first_listener.fog == verified_fog, "Reject fog reads that extend beyond the world without writing");
+        first_listener.fog_rect.x = 0;
+        store(world.data(), 0x14, 3);
+        hud.apply(render);
+        require(first_listener.fog_result == RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE &&
+            first_listener.fog == verified_fog, "An inconsistent native fog grid is not readable");
+        store(world.data(), 0x14, 4);
+        first_listener.stale_focus = true;
+        hud.apply(render);
+        require(first_listener.fog_result == RONMODBASE_LOCAL_MAP_VIEW_UNAVAILABLE &&
+            first_listener.fog == verified_fog, "Do not sample fog for an earlier world revision");
+
+        const rf::HookRequest border_visibility{"probe native minimap border eligibility", 0x2d5f6a,
+            {0x85,0xf6,0x78,0x4d,0x69,0xce,0xec,0x6e,0x00,0x00}, rf::HookKind::mid_hook,
+            reinterpret_cast<void*>(observe_border_visibility)};
+        manager.install_additional("scoped local terrain probe", std::span(&border_visibility, 1));
+        constexpr unsigned color_game_operand = 0x4c2984, color_preferences_operand = 0x4c2997;
+        constexpr unsigned color_preferences_rva = 0xacd064, border_color_rva = 0xa39ce0 + 100 + 0x34;
+        const auto old_color_game = load<std::uint32_t>(base, color_game_operand);
+        const auto old_color_preferences = load<std::uint32_t>(base, color_preferences_operand);
+        const auto old_preferences = load<std::uint32_t>(base, color_preferences_rva);
+        const auto old_color = load<std::uint32_t>(base, border_color_rva);
+        write_mapped(image, color_game_operand, base + game_const_global);
+        write_mapped(image, color_preferences_operand, base + color_preferences_rva);
+        write_mapped(image, color_preferences_rva, std::uint32_t{0});
+        write_mapped(image, border_color_rva, std::uint32_t{0xff112233});
+        fog_leaders[0x6eec * local_owner + 0x6928] = 1;
+
+        std::array<std::uint8_t, 0x38> terrain_cells{};
+        store(terrain_cells.data(), 0, std::uint16_t{0x20});
+        store(terrain_cells.data(), 0x1c, std::uint16_t{0x20});
+        terrain_cells[0x0f] = local_owner;
+        terrain_cells[0x1c + 0x0f] = 0xff;
+        std::array<std::uint8_t, 8> terrain_seen{ally, ally, 0, 0, ally, ally}, terrain_seen2{};
+        store(world.data(), 0, 2);
+        store(world.data(), 8, 2);
+        store(world.data(), 0x0c, 4);
+        store(world.data(), 0x14, 8);
+        store(world.data(), 0x134, terrain_cells.data());
+        store(world.data(), 0x15c, terrain_seen.data());
+        store(world.data(), 0x160, terrain_seen2.data());
+        store(mapped_game, 0x30, std::uint8_t{0});
+        first_listener.inspect_fog = false;
+        first_listener.inspect_terrain = true;
+        first_listener.stale_focus = false;
+        border_probe = {};
+        hud.apply(render);
+        auto& terrain = first_listener.terrain;
+        require(first_listener.terrain_result == RONMODBASE_LOCAL_MAP_VIEW_OK &&
+            terrain[0].fog == RONMODBASE_LOCAL_FOG_VISIBLE && terrain[0].ground == RONMODBASE_MAP_GROUND_FOREST &&
+            terrain[0].border_owner == local_owner && terrain[0].border_rgb == 0x112233 &&
+            terrain[1].fog == RONMODBASE_LOCAL_FOG_UNKNOWN && terrain[1].ground == RONMODBASE_MAP_GROUND_UNKNOWN &&
+            terrain[1].border_owner == -1 && terrain[1].border_rgb == 0 &&
+            border_probe.called == 1 && border_probe.mode == 1 &&
+            border_probe.viewer == reinterpret_cast<std::uintptr_t>(fog_leaders.data() + 0x6eec * local_owner),
+            "Native fog and palette must mask an unknown world cell and reveal the visible allied forest");
+        terrain_cells[0x1c + 0x0f] = 2;
+        terrain_seen2[2] = terrain_seen2[3] = terrain_seen2[6] = terrain_seen2[7] = ally;
+        hud.apply(render);
+        require(first_listener.terrain_result == RONMODBASE_LOCAL_MAP_VIEW_OK &&
+            terrain[1].fog == RONMODBASE_LOCAL_FOG_EXPLORED && terrain[1].ground == RONMODBASE_MAP_GROUND_PLAINS &&
+            terrain[1].border_owner == -1 && border_probe.owner == 2,
+            "Explored cells suppress live forest updates and the native border rule can hide an owner");
+        terrain_cells[0x1c + 2] = 2;
+        store(terrain_cells.data(), 0x1c, std::uint16_t{0x100});
+        hud.apply(render);
+        require(terrain[1].ground == RONMODBASE_MAP_GROUND_COASTAL_OCEAN,
+            "Keep the original large-map palette class for coastal ocean");
+        first_listener.terrain_rect.x = 1;
+        hud.apply(render);
+        require(first_listener.terrain_result == RONMODBASE_LOCAL_MAP_VIEW_INVALID_TARGET &&
+            terrain[1].ground == RONMODBASE_MAP_GROUND_COASTAL_OCEAN, "Out-of-world terrain leaves output unchanged");
+        require(manager.remove("scoped local terrain probe"), "Remove mapped fixture border visibility probe");
+        write_mapped(image, color_game_operand, old_color_game);
+        write_mapped(image, color_preferences_operand, old_color_preferences);
+        write_mapped(image, color_preferences_rva, old_preferences);
+        write_mapped(image, border_color_rva, old_color);
+        store(world.data(), 0, 1);
+        store(world.data(), 8, 1);
+        store(world.data(), 0x0c, 2);
+        store(world.data(), 0x14, 4);
+        for (std::size_t n = 0; n < fog_operands.size(); ++n)
+            write_mapped(image, fog_operands[n], old_fog_operands[n]);
+        store(mapped_game, 0x30, old_reveal);
+        store(world.data(), 0x134, &cell);
+        write_mapped(image, game_const_global, old_game_const);
+        write_mapped(image, leaders_const_global, old_leaders_const);
+        write_mapped(image, active_camera_global, old_active_camera);
+        require(manager.remove("scoped local camera probe"), "Remove mapped fixture camera probe");
+        write_mapped(image, worldmap_global, old_worldmap);
+        write_mapped(image, main_camera_global, old_main_camera);
+        write_mapped(image, world_data_global, old_world_data);
+    }
+    verify_marker_pass(manager, image, mapped_game);
     const auto command_world = rf::SimulationDispatch::command_world(base);
     require(rf::SimulationDispatch::read_player_owner(local_seat) == -1 &&
             rf::SimulationDispatch::apply_command(base, command_world, [](void*, std::int32_t) noexcept {
                 const auto owner = rf::SimulationDispatch::read_player_owner;
-                return owner(local_seat) == local_owner && owner(0) == -1 && owner(-1) == -1 && owner(8) == -1;
+                const RONModBaseGarrisonObjectV1 current{local_owner, 123, 40}, wrong{local_owner, 123, 41};
+                const auto generation = rf::SimulationDispatch::read_resident_unit_generation;
+                return owner(local_seat) == local_owner && owner(0) == -1 && owner(-1) == -1 && owner(8) == -1 &&
+                    generation(&current, 388) == 1 && !generation(&current, 447) && !generation(&wrong, 388);
             }, nullptr), "A scoped package seat must resolve to the active object owner, even when they differ");
+    const auto observe_retirement = [&](std::uint32_t expected) {
+        return rf::SimulationDispatch::apply_command(base, command_world, [](void* context, std::int32_t) noexcept {
+            const RONModBaseGarrisonObjectV1 aircraft{local_owner, 123, 40};
+            RONModBaseRetiredUnitV1 retired{{-1, -1}, 99};
+            const auto outcome = rf::SimulationDispatch::read_retired_unit(&aircraft, 1, 388, &retired);
+            const auto expected = *static_cast<std::uint32_t*>(context);
+            if (outcome != expected) return false;
+            if (outcome == RONMODBASE_READ_RETIRED_UNIT_CONFIRMED)
+                return retired.point.x == 128 && retired.point.y == 384 && retired.remaining_frames == 30;
+            return !retired.point.x && !retired.point.y && !retired.remaining_frames;
+        }, &expected);
+    };
+    store(aircraft.data(), 0, base + 0x7417d0);
+    require(observe_retirement(RONMODBASE_READ_RETIRED_UNIT_UNCONFIRMED), "An active aircraft does not prove a loss");
+    store(aircraft.data(), 8, std::uint8_t{0});
+    require(observe_retirement(RONMODBASE_READ_RETIRED_UNIT_UNCONFIRMED), "An inactive aircraft without a retirement marker is unconfirmed");
+    store(aircraft.data(), 0x32, std::uint16_t{30});
+    unit_entries[123] = nullptr;
+    require(observe_retirement(RONMODBASE_READ_RETIRED_UNIT_CONFIRMED),
+        "The verified retired record remains usable without the deactivated UnitData entry");
+    require(lifetimes.record(local_owner, 123, 40) &&
+        observe_retirement(RONMODBASE_READ_RETIRED_UNIT_UNCONFIRMED), "A wrapped UID does not confirm the prior generation");
     verify_map_target_input(manager, image, console.data());
+    write_mapped(image, units_list + 4, old_units_count);
+    write_mapped(image, units_list + 8, old_units_capacity);
+    write_mapped(image, units_list + 0x10, old_units_data);
     write_mapped(image, primary_groups + 4, old_count);
     write_mapped(image, primary_groups + 8, old_capacity);
     write_mapped(image, primary_groups + 0x10, old_storage);
@@ -1126,14 +1927,16 @@ int __fastcall native_unit(std::uintptr_t, void*) { return 1; }
 int __fastcall native_captain(std::uintptr_t unit, void*) { return load<std::int16_t>(unit, 0x8e) < 0; }
 
 int native_cast_actions;
+int native_cast_spell{0x28b}, native_cast_target{-1};
 
 void __fastcall inspect_native_cast(std::uintptr_t group, void*, int spell, int target, int owner, int x, int y) {
     require(load<std::uintptr_t>(group, 0) == base + 0x747c34 &&
             load<std::uintptr_t>(group, 0x9cc) == base + 0x747c4c && load<int>(group, 4) == -1 &&
             load<int>(group, 0x0c) == 1 && load<std::int16_t>(group, 0x8cc) == 1,
             "The native Group constructor and scratch layout must represent only the named follower");
-    require(spell == 0x28b && target == -1 && owner == -1 && x == 0 && y == 0,
-            "The group action must receive native absent-target sentinels");
+    require(spell == native_cast_spell && target == native_cast_target &&
+            owner == (native_cast_target < 0 ? -1 : 0) && x == 0 && y == 0,
+            "The group action receives the intended native spell and target arguments");
     ++native_cast_actions;
 }
 
@@ -1210,6 +2013,61 @@ void verify_native_scenario_filter(std::uint8_t* image, std::size_t image_size) 
             follower[0xb6] == seat && captain[0xb6] == 7 &&
             load<std::int16_t>(reinterpret_cast<std::uintptr_t>(follower.data()), 0x80) == 42,
             "Allowed follower must receive the authorized seat and retain its group link");
+    namespace production = rf::selection_named_spells;
+    production::plans(base);
+    constexpr int bribe = 0x275;
+    constexpr int rules_size = 0x2ac;
+    std::array<std::uint8_t, 0x1cc> bribe_rule{};
+    std::array<std::uintptr_t, rules_size> rules{};
+    std::array<std::uint8_t, 0x1c> spell_list{}, types_list{};
+    rules[bribe] = reinterpret_cast<std::uintptr_t>(bribe_rule.data());
+    for (auto* table : {spell_list.data(), types_list.data()}) {
+        store(table, 4, rules_size);
+        store(table, 8, rules_size);
+        store(table, 0x10, rules.data());
+    }
+    const auto old_spell_list = load<std::uintptr_t>(base, 0x8061a8);
+    const auto old_types_list = load<decltype(types_list)>(base, 0xa85dcc);
+    const auto old_world = load<std::uintptr_t>(base, 0x806188);
+    const std::array<int, 2> bound_world{32, 32};
+    write_mapped(image, 0x8061a8, spell_list.data());
+    write_mapped(image, 0xa85dcc, types_list);
+    write_mapped(image, 0x806188, bound_world.data());
+    store(bribe_rule.data(), 4, bribe);
+    store(bribe_rule.data(), 0x1c8, 0x1000u | 2);
+    require(lifetimes.record(0, 0, 0xffff), "Bind the observed target generation");
+
+    const auto target = receive::identify(base, 0, 0);
+    require(target && target->generation == 1, "The production sender captures a shared target generation");
+    const spell::NamedCast named{{1, 0, 0xffff, 1}, target, bribe, 0, 0};
+    std::array<std::uint8_t, spell::body_size> named_body{};
+    require(spell::encode_body(named, named_body) == named_body.size(), "Encode an unframed live sender body");
+    const auto& command = production::registration();
+    require(command.validate(command.context, named_body.data(), named_body.size()),
+            "The registered schema accepts the exact caster and target");
+    native_cast_spell = bribe;
+    native_cast_target = 0;
+    require(command.execute(command.context, stamp, seat, 7, named_body.data(), named_body.size()) &&
+        native_cast_actions == 2, "The registered native command dispatches one named follower with its target");
+    auto invalid_point = named;
+    invalid_point.x = 32 * 768;
+    require(spell::encode_body(invalid_point, named_body) &&
+        command.execute(command.context, stamp, seat, 7, named_body.data(), named_body.size()) &&
+        native_cast_actions == 2, "An off-map point must never reach the native cast action");
+
+    require(spell::encode_body(named, named_body) && lifetimes.record(0, 0, 0xffff) &&
+        command.execute(command.context, stamp, seat, 7, named_body.data(), named_body.size()) && native_cast_actions == 2,
+        "An exact UID with a newer target lifetime consumes the packet without acting");
+    store(bribe_rule.data(), 0x1c8, 2u);
+    require(!production::admits(base, bribe, true), "Do not replace a spell whose live single-caster policy changed");
+    store(bribe_rule.data(), 0x1c8, 0x1000u | 2 | 8);
+    require(!production::admits(base, bribe, true), "The AREA target path is separate");
+    native_cast_target = -1;
+    native_cast_spell = 0x28b;
+
+    write_mapped(image, 0x806188, old_world);
+    write_mapped(image, 0xa85dcc, old_types_list);
+    write_mapped(image, 0x8061a8, old_spell_list);
     lifetimes.invalidate();
     require(manager.remove("observe named caster action"), "Named cast observation hook rollback failed");
 }
@@ -1516,7 +2374,7 @@ int __fastcall seek_replay_field(void*, void*, int offset, int) {
 
 int __fastcall tell_replay_field(void*, void*) { return std::ftell(opened_stream); }
 
-std::vector<std::uint8_t> replay_selection_prefix(bool picked = true, bool local_game = true);
+std::vector<std::uint8_t> replay_selection_prefix(bool picked = true, bool local_game = true, bool named_setup = false);
 
 void verify_native_package_reads(std::uint8_t* image, const std::filesystem::path& path, void* record,
                                  const rf::replay_archive::Session& session,
@@ -1767,6 +2625,31 @@ void verify_native_package_reads(std::uint8_t* image, const std::filesystem::pat
     rf::replay_playback::observe_gameplay_input(RF_MOD_BHS_READ, changed.data(), changed.size());
     require(read(record, package.data(), 42, -1, 1) == -1 && !opened_stream,
             "Changed BHS bytes let the next replay packet through");
+    const std::array first_bhs{rf::replay_archive::ObservedInput{RF_MOD_BHS_READ, 3, 0, rf::sha256(script)}};
+    const std::array<std::uint8_t, 4> startup_other_script{'o', 't', 'h', 'r'};
+    const auto startup_log = path.parent_path() / L"initial-bhs.log";
+    rf::configure_runtime_log(startup_log);
+    open(two_packets, solo, false, first_bhs);
+    const auto saved_flags = *reinterpret_cast<const std::uint32_t*>(image + 0x8c21b0);
+    const auto saved_length = load<std::uint16_t>(reinterpret_cast<std::uintptr_t>(game), 0x508);
+    write_mapped(image, 0x8c21b0, std::uint32_t{0x80});
+    store(game, 0x508, std::uint16_t{10});
+    rf::replay_playback::observe_gameplay_input(RF_MOD_BHS_READ, startup_other_script.data(), startup_other_script.size());
+    const auto rejected_startup_bhs = read(record, package.data(), 42, -1, 1) == -1 && !opened_stream;
+    write_mapped(image, 0x8c21b0, saved_flags);
+    store(game, 0x508, saved_length);
+    rf::configure_runtime_log(L"NUL");
+    std::string startup_message;
+    {
+        std::ifstream log(startup_log, std::ios::binary);
+        startup_message.assign(std::istreambuf_iterator<char>(log), {});
+    }
+    std::filesystem::remove(startup_log);
+    require(rejected_startup_bhs && startup_message.contains(
+        "REPLAY initial BHS: header named setup script false, live name length 10, native load flags 0x00000080") &&
+        startup_message.contains(rf::sha256(script)) && startup_message.contains(rf::sha256(startup_other_script)),
+        "An initial BHS mismatch must report the actual and expected hashes and the live native script state");
+
     rf::replay_playback::enable_gameplay_input_observation(false);
     actual_packet_frame = false;
     DWORD unused{};
@@ -1865,7 +2748,7 @@ __declspec(naked) std::uint32_t invoke_record_package(std::uintptr_t, void*, voi
     }
 }
 
-std::vector<std::uint8_t> replay_selection_prefix(bool picked, bool local_game) {
+std::vector<std::uint8_t> replay_selection_prefix(bool picked, bool local_game, bool named_setup) {
     std::vector<std::uint8_t> bytes{0x16, 0x42};
     const auto append = [&](const auto& value) {
         const auto offset = bytes.size();
@@ -1889,26 +2772,58 @@ std::vector<std::uint8_t> replay_selection_prefix(bool picked, bool local_game) 
         }
     }
     append(picked ? std::uint64_t{10987654321} : std::uint64_t{});
-    string(picked ? L"Fixture Script.bhs" : L"");
+    string(named_setup ? L"Fixture Script" : picked ? L"Fixture Script.bhs" : L"");
     string(picked ? L"Fixture World.scx" : L"");
     string(picked ? L"Workshop path" : L"");
-    append(picked && local_game ? rf::replay_header::PackageSelection::local_id : std::uint64_t{});
-    string(picked && local_game ? L"Fixture Local Game Mod" : L"");
+    const auto selected_game = local_game && (picked || named_setup);
+    append(selected_game ? rf::replay_header::PackageSelection::local_id : std::uint64_t{});
+    string(selected_game ? L"Fixture Local Game Mod" : L"");
     return bytes;
 }
 
 void verify_replay_header_selection() {
     using rf::replay_header::read_selection;
     auto header = replay_selection_prefix();
+    constexpr auto settings = 6 + std::wstring_view(L"(Version: 00.2024.06.2000)").size() * sizeof(wchar_t) + 24;
+    header[settings + 1] = 16;
+    header[settings + 2] = 6;
     const auto expected = read_selection(header);
     require(expected && expected->scenario_script == L"Fixture Script.bhs" &&
             expected->scenario_path == L"Fixture World.scx" &&
             expected->scenario.id == 10987654321 && expected->scenario.directory == L"Workshop path" &&
             expected->game.id == rf::replay_header::PackageSelection::local_id &&
-            expected->game.directory == L"Fixture Local Game Mod",
+            expected->game.directory == L"Fixture Local Game Mod" &&
+            expected->map_style == 16 && expected->map_size_slot == 6,
             "The native replay header did not identify both selected packages and the scenario inputs");
     for (std::size_t n = 0; n < header.size(); ++n)
         require(!read_selection(std::span{header}.first(n)), "The replay selection reader accepted a truncated prefix");
+    const auto game_block = header.size();
+    constexpr std::size_t game_block_size = 404;
+    const auto save_name = game_block + game_block_size + 8 + 32 + 4;
+    auto world_header = header;
+    world_header.resize(save_name + 4);
+    store(world_header.data(), game_block + game_block_size, std::uint32_t{256});
+    store(world_header.data(), game_block + game_block_size + 4, std::uint32_t{32});
+    const auto fresh = rf::replay_header::read_world_start(world_header);
+    require(fresh && fresh->object_count == 0 && !fresh->starts_from_save &&
+            fresh->map_style == 16 && fresh->map_size_slot == 6,
+            "The native fresh-start header carries the same style and slot even before object initialization");
+    store(world_header.data(), game_block + 0x170, std::uint32_t{18000});
+    constexpr std::wstring_view name{L"Fixture.sav"};
+    store(world_header.data(), save_name, static_cast<std::uint32_t>(name.size()));
+    world_header.resize(save_name + 4 + name.size() * sizeof(wchar_t));
+    std::memcpy(world_header.data() + save_name + 4, name.data(), name.size() * sizeof(wchar_t));
+    for (std::size_t n = game_block; n < world_header.size(); ++n)
+        require(!rf::replay_header::read_world_start(std::span{world_header}.first(n)),
+                "The replay world reader accepted truncated game data or a partial save name");
+    world_header.push_back(0xf0);
+    const auto resumed = rf::replay_header::read_world_start(world_header);
+    require(resumed && resumed->object_count == 18000 && resumed->starts_from_save,
+            "Read a widened recorded object count and an embedded save without requiring its bytes");
+    store(world_header.data(), game_block + game_block_size + 4, std::uint32_t{31});
+    require(!rf::replay_header::read_world_start(world_header) && read_selection(world_header),
+            "An invalid semaphore must reject world metadata without changing the existing selection reader");
+
     const auto title_length = header[2];
     store(header.data(), 2, std::uint32_t{0x10000});
     require(!read_selection(header), "The replay selection reader accepted an impossible string size");
@@ -1924,6 +2839,44 @@ std::uint32_t __stdcall read_recording_simulation(std::uintptr_t game, char* out
     if (game != approved_recording_game || size != approved_recording_simulation.size()) return 0;
     std::memcpy(output, approved_recording_simulation.data(), size);
     return 1;
+}
+
+__declspec(naked) int __cdecl choose_recorded_map_size(const void*, const void*) {
+    __asm {
+        push edi
+        push ebx
+        mov edi, [esp + 10h]
+        call dword ptr [esp + 0ch]
+        pop ebx
+        pop edi
+        ret
+    }
+}
+
+__declspec(naked) int __cdecl initialize_recorded_world(const void*, void*, int, int) {
+    __asm {
+        mov eax, [esp + 4]
+        mov ecx, [esp + 8]
+        push dword ptr [esp + 10h]
+        push dword ptr [esp + 10h]
+        jmp eax
+    }
+}
+
+__declspec(naked) void __cdecl invoke_replay_half_reset(const void*, void*) {
+    __asm {
+        push esi
+        mov esi, [esp + 0ch]
+        call dword ptr [esp + 8]
+        pop esi
+        ret
+    }
+}
+
+int __fastcall accept_recorded_world(void* world, void*, int width, int height) {
+    store(world, 0, width);
+    store(world, 4, height);
+    return 0;
 }
 
 void verify_recording_capture(std::uint8_t* image, std::size_t image_size) {
@@ -2004,9 +2957,29 @@ void verify_recording_capture(std::uint8_t* image, std::size_t image_size) {
     approved_recording_simulation.assign(64, 'e');
     recording::bind_network_simulation(read_recording_simulation);
     std::vector<std::uint8_t> raw;
-    const auto start = [&](bool workshop = false) {
+    const auto start = [&](bool workshop = false, bool world_header = false,
+                           std::uint8_t style = 0, std::uint8_t slot = 0, bool from_save = false) {
         raw = replay_selection_prefix(workshop, false);
-        fixture_written_header = raw;
+        constexpr auto settings = 6 + std::wstring_view(L"(Version: 00.2024.06.2000)").size() * sizeof(wchar_t) + 24;
+        raw[settings + 1] = style;
+        raw[settings + 2] = slot;
+        std::size_t save_name_bytes{};
+        if (world_header) {
+            const auto semaphore = raw.size() + 404;
+            raw.resize(semaphore + 8 + 32 + 4 + 4);
+            store(raw.data(), semaphore, std::uint32_t{256});
+            store(raw.data(), semaphore + 4, std::uint32_t{32});
+            save_name_bytes = 4;
+            if (from_save) {
+                constexpr wchar_t name[] = L"x.sav";
+                const auto offset = raw.size();
+                store(raw.data(), offset - 4, std::uint32_t{std::size(name) - 1});
+                raw.resize(offset + sizeof(name) - sizeof(wchar_t));
+                std::memcpy(raw.data() + offset, name, sizeof(name) - sizeof(wchar_t));
+                save_name_bytes += sizeof(name) - sizeof(wchar_t);
+            }
+        }
+        fixture_written_header = std::span{raw}.first(raw.size() - save_name_bytes);
         const auto actual_name = record_rva + 0x18;
         write_mapped(image, actual_name, original_path.c_str());
         write_mapped(image, actual_name + 8, static_cast<std::uint16_t>(original_path.native().size()));
@@ -2280,6 +3253,144 @@ void verify_recording_capture(std::uint8_t* image, std::size_t image_size) {
     std::filesystem::remove(archive_path);
     invoke_record_package(base + finalize, native_record, native_record);
     require(!std::filesystem::exists(private_path.parent_path()), "The promoted recording left its private directory");
+
+    {
+        using namespace rf::object_capacity;
+        constexpr unsigned object_slot = 0x80618c, ends_slot = 0x806190, starts_slot = 0x806198;
+        constexpr unsigned starts_rva = 0x8ab2fc, ends_rva = 0x8ab2f0;
+        constexpr Layout initial{15000, 3000}, changed{14000, 4000};
+        constexpr char group[] = "replay object layout fixture";
+        const auto allocator_plans = [](Layout from, Layout to) {
+            auto plans = operand_plan(from, to);
+            std::erase_if(plans, [](const auto& plan) {
+                return plan.rva != 0x25d1a3 && plan.rva != 0x25d1a8 && plan.rva != 0x25e12d;
+            });
+            return plans;
+        };
+        manager.install_additional(group, allocator_plans({}, initial));
+        FreshInitialization owner;
+        require(owner.attach(base, manager, group, initial), "Attach the replay fixture to a managed image");
+        std::array<std::uint8_t, 0x1f8> objects{};
+        const auto old_object = load<std::uintptr_t>(base + object_slot, 0);
+        const auto old_starts = load<std::uintptr_t>(base + starts_slot, 0);
+        const auto old_ends = load<std::uintptr_t>(base + ends_slot, 0);
+        const auto old_ranges = load<std::array<int, 6>>(base + ends_rva, 0);
+        store(objects.data(), 0x1f4, 1);
+        write_mapped(image, object_slot, objects.data());
+        write_mapped(image, starts_slot, base + starts_rva);
+        write_mapped(image, ends_slot, base + ends_rva);
+        const auto publish_layout = [&](Layout layout) {
+            write_mapped(image, starts_rva, std::array{0, layout.units, layout.total()});
+            write_mapped(image, ends_rva, std::array{layout.units, layout.total(), layout.total()});
+            store(game.data(), 0x6c0, layout.total());
+        };
+        start(false, true);
+        publish_layout(initial);
+        write_packet(solo, stock);
+        const auto expanded = take();
+        require(expanded && expanded->schemas.empty() && expanded->session().object_layout == initial,
+                "A stock command still records the actual expanded object layout after the replay header");
+
+        start(false, true);
+        write_packet(solo, stock);
+        require(manager.rewrite_byte_group(group, "object_capacity_operands", allocator_plans(initial, changed)),
+                "Prepare a second valid partition with the same total");
+        publish_layout(changed);
+        write_packet(solo, stock);
+        require(!take(), "Changing the unit boundary must invalidate the entire recording");
+        const auto blocked_spool = std::filesystem::path(fixture_recording_name).parent_path();
+        invoke_record_package(base + finalize, native_record, native_record);
+        require(!std::filesystem::exists(blocked_spool), "An unverified expanded replay left its test spool directory");
+        write_mapped(image, object_slot, old_object);
+        write_mapped(image, starts_slot, old_starts);
+        write_mapped(image, ends_slot, old_ends);
+        write_mapped(image, ends_rva, old_ranges);
+        require(manager.remove(group), "Restore the replay fixture's allocator instructions");
+    }
+    {
+        namespace profiles = rf::map_size_profiles;
+        const auto size_plans = profiles::Dispatch::plans(base);
+        manager.validate(size_plans);
+        const std::array size_probes{
+            rf::HookRequest{"recorded map size return", 0x18ce0b, {0x85,0xf6,0x75,0x2e}, rf::HookKind::bytes,
+                            nullptr, nullptr, {}, {}, {0x8b,0xc3,0xc3,0x90}},
+            rf::HookRequest{"recorded world init return", 0x18d001, {0x85,0xc0}, rf::HookKind::bytes,
+                            nullptr, nullptr, {}, {}, {0xc3,0x90}},
+            jump_probe(0x2b76f0, {0x55,0x8b,0xec,0x6a,0xff}, reinterpret_cast<std::uintptr_t>(accept_recorded_world)),
+        };
+        manager.install_additional("replay map size probes", size_probes);
+        manager.install_additional("replay map size profile", std::span(size_plans).first<2>());
+        constexpr unsigned world_slot = 0x806188, sizes_count = 0xa7fc9c, sizes_data = 0xa7fca8;
+        constexpr unsigned coord_start = 0x8ab3ac, coord_mid = 0x8ae5fc;
+        const auto old_world = load<std::uintptr_t>(base + world_slot, 0);
+        const auto old_size_count = load<unsigned>(base + sizes_count, 0);
+        const auto old_size_data = load<std::uintptr_t>(base + sizes_data, 0);
+        const auto old_coord_start = load<std::uintptr_t>(base + coord_start, 0);
+        const auto old_coord_mid = load<std::uintptr_t>(base + coord_mid, 0);
+        std::array<std::uint8_t, 0x138> world{};
+        std::array<std::uint8_t, 7 * 0x58> sizes{};
+        int tile_storage{};
+        write_mapped(image, world_slot, world.data());
+        write_mapped(image, sizes_count, 7u);
+        write_mapped(image, sizes_data, sizes.data());
+        write_mapped(image, coord_start, base + coord_start);
+        write_mapped(image, coord_mid, base + coord_start + 49152 * sizeof(std::int32_t));
+        game[0x25] = 16;
+        game[0x26] = 6;
+        game[0x820] = 0;
+        game[0x821] = 0;
+        store(world.data(), 0x134, &tile_storage);
+        profiles::Dispatch owner;
+        constexpr std::array configured{profiles::Profile{16, 6, 495, 495}};
+        constexpr profiles::RecordedStart expected{16, 6, 495};
+        require(owner.attach(base, configured), "Attach the real map size profile for the recording fixture");
+        const auto generate = [&] {
+            profiles::FreshStartScope scope{game.data()};
+            const auto side = choose_recorded_map_size(image + 0x18cdb4, game.data());
+            require(side == expected.side &&
+                    initialize_recorded_world(image + 0x18cffc, world.data(), side, side) == 0,
+                    "Generate the mapped fixture with the validated profile");
+            scope.finish(base, true);
+        };
+        start(false, true, 16, 6);
+        generate();
+        write_packet(solo, stock);
+        write_packet(solo, stock);
+        const auto generated = take();
+        require(generated && generated->schemas.empty() && generated->session().map_start == expected,
+                "A size-only archive must capture the generated side after the replay header");
+
+        start(false, true, 16, 5);
+        generate();
+        write_packet(solo, stock);
+        require(!take(), "A different slot in the native header must block archive publication");
+        start(false, true, 16, 6, true);
+        generate();
+        write_packet(solo, stock);
+        require(!take(), "A profile for fresh generation must not be attached to a replay with an embedded save");
+
+        start(false, true, 16, 6);
+        generate();
+        write_packet(solo, stock);
+        generate();
+        write_packet(solo, stock);
+        require(!take(), "A reconstructed world must be rejected even when its address, size and slot are reused");
+
+        start(false, true, 16, 6);
+        generate();
+        write_packet(solo, stock);
+        store(world.data(), 4, 494);
+        write_packet(solo, stock);
+        require(!take(), "A map size measured at the first packet must still match later packets");
+        invoke_record_package(base + finalize, native_record, native_record);
+        write_mapped(image, world_slot, old_world);
+        write_mapped(image, sizes_count, old_size_count);
+        write_mapped(image, sizes_data, old_size_data);
+        write_mapped(image, coord_start, old_coord_start);
+        write_mapped(image, coord_mid, old_coord_mid);
+        require(manager.remove("replay map size profile") && manager.remove("replay map size probes"),
+                "Restore the recording fixture's map size adapter and native probes");
+    }
     write_mapped(image, streams, std::array<std::uintptr_t, 2>{});
     write_mapped(image, current_game, std::uintptr_t{});
     require(manager.remove("replay recorder") && manager.remove("replay recorder probes"),
@@ -2435,10 +3546,79 @@ __declspec(naked) void read_replay_preference_probe() {
     }
 }
 
+std::wstring setup_script_resolved_path;
+constexpr std::array<std::uint8_t, 4> startup_script_bytes{'b', 'h', 's', '\n'};
+unsigned setup_script_compiles{};
+bool setup_script_consumes_input{};
+std::uintptr_t startup_script_cache_gate{};
+
+__declspec(naked) int __cdecl check_startup_script_cache(std::uintptr_t, void*, const FixtureString*, int) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push ebx
+        mov ebx, [ebp + 12]
+        mov eax, [ebp + 20]
+        push dword ptr [ebp + 16]
+        push 0
+        push ebp
+        mov ecx, [ebp + 8]
+        mov ebp, esp
+        call ecx
+        pop ebp
+        add esp, 8
+        pop ebx
+        pop ebp
+        ret
+    }
+}
+
+int __fastcall native_setup_compile_probe(void* compiler, void*, const FixtureString* name, int reload) {
+    require(reload == 1 && name->view() == LR"(\Fixture Script.bhs)",
+            "The host changed the original setup compiler arguments");
+    ++setup_script_compiles;
+    const FixtureString other_name(L"another script");
+    require(compiler == reinterpret_cast<void*>(0x1234) &&
+            check_startup_script_cache(startup_script_cache_gate, compiler, &other_name, 0) == 0 &&
+            check_startup_script_cache(startup_script_cache_gate, reinterpret_cast<void*>(0x4321), name, 0) == 0 &&
+            check_startup_script_cache(startup_script_cache_gate, compiler, name, 0) == 1 &&
+            check_startup_script_cache(startup_script_cache_gate, compiler, name, 0) == 0,
+            "The verified setup script must take the native reload branch once, within its exact compiler scope");
+    if (setup_script_consumes_input) {
+        rf::replay_playback::observe_gameplay_input(RF_MOD_BHS_READ, startup_script_bytes.data(),
+                                                   startup_script_bytes.size());
+    }
+    return 0;
+}
+
+__declspec(naked) int __cdecl invoke_setup_script_gate(const void*, int) {
+    __asm {
+        push edi
+        mov edi, [esp + 12]
+        call dword ptr [esp + 8]
+        pop edi
+        ret
+    }
+}
+
+__declspec(naked) int __cdecl invoke_setup_script_compiler(const void*, const FixtureString*) {
+    __asm {
+        mov eax, [esp + 4]
+        mov edx, [esp + 8]
+        push offset return_setup_compiler
+        push 1
+        push edx
+        mov ecx, 1234h
+        jmp eax
+    return_setup_compiler:
+        ret
+    }
+}
+
 FixtureString* __fastcall resolve_replay_preference_probe(const FixtureString* name, void*, FixtureString* result,
                                                           int mode, const char*, int line) {
-    require(mode == 0 && line == 0xb7, "The lobby resolved the preference with a different native File::open mode");
-    *result = *name;
+    require(mode == 0 && (line == 0xb7 || line == 100), "Replay used a different native content resolution mode");
+    *result = line == 100 ? FixtureString(setup_script_resolved_path) : *name;
     return result;
 }
 
@@ -2457,7 +3637,11 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
             std::filesystem::remove(path / L"bound-mods.ronreplay", error);
             std::filesystem::remove(path / L"current-workshop-dir" / L"fixture.scx", error);
             std::filesystem::remove(path / L"current-workshop-dir", error);
-            std::filesystem::remove(path / L"mods" / L"Fixture Local Game Mod" / L"rules.xml", error);
+            const auto mod = path / L"mods" / L"Fixture Local Game Mod";
+            std::filesystem::remove(mod / L"scenario" / L"scripts" / L"Fixture Script.bhs", error);
+            std::filesystem::remove(mod / L"scenario" / L"scripts", error);
+            std::filesystem::remove(mod / L"scenario", error);
+            std::filesystem::remove(mod / L"rules.xml", error);
             std::filesystem::remove(path / L"mods" / L"Fixture Local Game Mod", error);
             std::filesystem::remove(path / L"mods", error);
             std::filesystem::remove(path / L"packet-fixture.rcx", error);
@@ -2707,6 +3891,129 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
     std::array<std::uint8_t, 0x830> game{};
     network_game = reinterpret_cast<std::uintptr_t>(game.data());
     write_mapped(image, current_game, network_game);
+    // Record a loose setup selection whose package and first BHS bytes can be checked independently.
+    const auto script = local_root / L"scenario" / L"scripts" / L"Fixture Script.bhs";
+    std::filesystem::create_directories(script.parent_path());
+    std::ofstream(script, std::ios::binary).write(reinterpret_cast<const char*>(startup_script_bytes.data()),
+                                                startup_script_bytes.size());
+    const auto loose_prefix = replay_selection_prefix(false, true, true);
+    auto loose_recording = loose_prefix;
+    const auto semaphore_header = loose_recording.size() + 404;
+    loose_recording.resize(semaphore_header + 8 + 32 + 4 + 4);
+    store(loose_recording.data(), semaphore_header, std::uint32_t{256});
+    store(loose_recording.data(), semaphore_header + 4, std::uint32_t{32});
+    const auto loose_source = scratch.path / L"packet-fixture.rcx";
+    const auto loose_archive = scratch.path / L"packet-archive.ronreplay";
+    const rf::replay_playback::PackageEnvironment loose_environment{
+        scratch.path / L"riseofnations.exe", false, false, std::make_shared<rf::mods::GameplayInventory>()};
+    local_package[0x151] = 1;
+    rf::replay_playback::configure(registrations, loose_environment);
+    const auto loose_simulation = rf::replay_playback::current_gameplay_fingerprint(base, loose_environment);
+    const auto loose_selected = rf::multiplayer_fingerprint::replay_packages_fingerprint(
+        {rf::mods::ActivePackage{local_root, 0}, {}}, {scratch.path, "en", false});
+    const auto write_loose_archive = [&](std::string script_digest, bool alternate = false, bool saved = false) {
+        auto bytes = loose_recording;
+        if (alternate) bytes[semaphore_header + 10] = 2;
+        if (saved) {
+            store(bytes.data(), bytes.size() - 4, std::uint32_t{1});
+            bytes.push_back('s');
+            bytes.push_back(0);
+        }
+        std::ofstream(loose_source, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        const rf::Handle out(CreateFileW(loose_archive.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr));
+        require(static_cast<bool>(out), "Could not create the setup script replay fixture");
+        const std::array inputs{archive::ObservedInput{RF_MOD_BHS_READ, startup_script_bytes.size(), 0,
+                                                       std::move(script_digest)}};
+        archive::write(loose_source, out.get(), {fixture_executable, loose_simulation, loose_selected, inputs}, schema,
+                       {rf::command_framing::Encoding::plaintext, rf::command_framing::Padding::none, 0});
+    };
+    write_loose_archive(rf::sha256(startup_script_bytes));
+    constexpr unsigned native_script_flags = 0x8c21b0;
+    write_mapped(image, 0x1ad7bc, base + native_script_flags);
+    write_mapped(image, 0x5bf2d9, base + 0x88cbb0);
+    startup_script_cache_gate = base + 0x5bf2d3;
+    auto* const flags = reinterpret_cast<std::uint32_t*>(image + native_script_flags);
+    const auto previous_flags = *flags;
+    *flags = 0;
+    const std::array setup_probes{
+        rf::HookRequest{"setup flags after native comparison", 0x1ad7c1, {image + 0x1ad7c1, image + 0x1ad7c9},
+                        rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0x0f,0x95,0xc0,0x0f,0xb6,0xc0,0xc3,0x90}},
+        jump_probe(0x5bf160, {0x55,0x8b,0xec,0x6a,0xff}, reinterpret_cast<std::uintptr_t>(native_setup_compile_probe)),
+        jump_probe(0x1ad83f, {0x85,0xc0,0x0f,0x84,0xe1,0,0,0}, reinterpret_cast<std::uintptr_t>(return_from_probe)),
+        rf::HookRequest{"setup compiler cache result", 0x5bf2dd, {0x8b,0x0c,0x81,0xe8,0x8b,0x57,0,0},
+                        rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xb8,0,0,0,0,0xc3,0x90,0x90}},
+        rf::HookRequest{"setup compiler reload result", 0x5bf30d, {0x8b,0x45,0x0c,0x89,0x43,0x10},
+                        rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xb8,1,0,0,0,0xc3}},
+    };
+    manager.install_additional("setup replay fixture continuations", setup_probes);
+    const auto setup_plans = rf::replay_playback::setup_script_plans(base);
+    auto earlier_cache_patch = setup_plans.back();
+    earlier_cache_patch.owner = "earlier compiler fixture";
+    manager.install_additional("earlier compiler fixture", std::span(&earlier_cache_patch, 1));
+    bool conflicted = false;
+    try { manager.install_additional("verified replay setup script", setup_plans); }
+    catch (const std::runtime_error&) { conflicted = true; }
+    require(conflicted &&
+            std::ranges::all_of(std::span(setup_plans).first<2>(), [image](const auto& plan) {
+                return std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva);
+            }) && manager.remove("earlier compiler fixture"),
+            "A conflict at the cache selector must leave the replay activation and compiler call unclaimed");
+    manager.install_additional("verified replay setup script", setup_plans);
+    rf::replay_playback::enable_gameplay_input_observation(true);
+    rf::replay_playback::enable_setup_script_restore(true);
+    store(game.data(), 0x500, FixtureString(L"fixture script"));
+    game[0x820] = 0x10;
+    requested_replay = loose_archive;
+    const FixtureString original_script(LR"(\Fixture Script.bhs)");
+    require(check_startup_script_cache(startup_script_cache_gate, nullptr, &original_script, 0) == 0 &&
+            check_startup_script_cache(startup_script_cache_gate, nullptr, &original_script, -1) == 1,
+            "Regular compiles must keep the original compiler cache decision");
+    const auto native_gate = [&] (int saved) { return invoke_setup_script_gate(image + 0x1ad7ba, saved); };
+    const auto native_compile = [&] { return invoke_setup_script_compiler(image + 0x1ad83a, &original_script); };
+    require(invoke_replay_header(record_game.data()) == 1 && native_gate(1) == 0 && native_gate(0) == 1 &&
+            *flags == 0x80, "Only the fresh native replay start may activate the verified BHS");
+    setup_script_resolved_path = (local_root / L"Fixture Script.bhs").native();
+    require(native_compile() == 1 && !setup_script_compiles && !*flags,
+            "A different native resolution must fail before invoking the compiler");
+    invoke_replay_close(file);
+
+    setup_script_resolved_path = script.native();
+    require(invoke_replay_header(record_game.data()) == 1 && native_gate(0) == 1 && native_compile() == 1 &&
+            setup_script_compiles == 1 && !*flags,
+            "A forced native recompile without observed BHS bytes must not activate the replay script");
+    invoke_replay_close(file);
+
+    setup_script_consumes_input = true;
+    require(invoke_replay_header(record_game.data()) == 1 && native_gate(0) == 1 && native_compile() == 0 &&
+            setup_script_compiles == 2 && *flags == 0x80,
+            "Verified native compile and observed initial BHS must keep the solo replay script active");
+    invoke_replay_close(file);
+    require(!*flags && native_gate(0) == 0, "Replay close must release the native setup activation");
+    for (const auto& [digest, alternate, saved] : std::array{
+            std::tuple{std::string(64, '0'), false, false},
+            std::tuple{rf::sha256(startup_script_bytes), true, false},
+            std::tuple{rf::sha256(startup_script_bytes), false, true}}) {
+        write_loose_archive(digest, alternate, saved);
+        require(invoke_replay_header(record_game.data()) == 1 && native_gate(0) == 0 && !*flags,
+                "Unverified bytes, alternate starts and saves must leave the native setup activation alone");
+        invoke_replay_close(file);
+    }
+    require(manager.remove("verified replay setup script") && manager.remove("setup replay fixture continuations"),
+            "Restore both original setup script sites");
+    *flags = previous_flags;
+    std::filesystem::remove(script);
+    std::filesystem::remove(script.parent_path());
+    std::filesystem::remove(script.parent_path().parent_path());
+    setup_script_consumes_input = false;
+    startup_script_cache_gate = 0;
+    rf::replay_playback::enable_setup_script_restore(false);
+    rf::replay_playback::enable_gameplay_input_observation(false);
+    rf::replay_playback::configure(registrations, {scratch.path / L"riseofnations.exe"});
+    local_package[0x151] = 0;
+    game[0x820] = 0;
+    requested_replay = archive_file;
+
     require(invoke_network_start(game.data(), record_game.data()) == 0 && network_ui_starts == 0 &&
             network_start_cleanup == 0, "Ordinary game startup changed without a replay request");
     request_network_playback = true;
@@ -2889,6 +4196,184 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
     require(invoke_replay_header(record_game.data()) == 1 && opened_stream && stream_opens == before_forecast + 9,
             "A rejected solo replay prevented opening a subsequent valid one");
     invoke_replay_close(file);
+    restore_previous();
+    const auto layout_archive = scratch.path / L"expanded-layout.ronreplay";
+    constexpr rf::object_capacity::Layout expanded{15000, 3000};
+    {
+        const rf::Handle out(CreateFileW(layout_archive.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr));
+        require(static_cast<bool>(out), "Could not create the expanded gameplay archive");
+        archive::write(archive_source, out.get(), {fixture_executable, expected_simulation, selected_digest, {}, expanded}, {},
+                       {rf::command_framing::Encoding::plaintext, rf::command_framing::Padding::none, 0});
+    }
+    requested_replay = layout_archive;
+    require(invoke_replay_header(record_game.data()) == 0 && !opened_stream,
+            "An expanded replay reached native playback without an object layout owner");
+    {
+        rf::object_capacity::FreshInitialization owner;
+        require(owner.attach(base, manager, "replay admission", {17000, 5000}), "Attach the mapped playback fixture");
+        require(invoke_replay_header(record_game.data()) == 1 && opened_stream &&
+                rf::replay_playback::object_layout_for_world(base, game.data()) == expanded &&
+                !rf::replay_playback::object_layout_for_world(base, game.data() + 4) &&
+                rf::replay_playback::object_layout_for_load(base, reinterpret_cast<void*>(file)) == expanded &&
+                !rf::replay_playback::object_layout_for_load(base, reinterpret_cast<void*>(file + 4)),
+                "Bind the recorded limits to exactly the native playback game and its native file");
+        invoke_replay_close(file);
+        require(!rf::replay_playback::object_layout_for_world(base, game.data()) &&
+                !rf::replay_playback::object_layout_for_load(base, reinterpret_cast<void*>(file)),
+                "Closing playback must discard archived limits before another game can use them");
+    }
+    std::filesystem::remove(layout_archive);
+    restore_previous();
+    {
+        namespace profiles = rf::map_size_profiles;
+        const auto generated_archive = scratch.path / L"generated-map.ronreplay";
+        const auto generated_source = scratch.path / L"generated-map.rcx";
+        const auto write_generated = [&](const std::filesystem::path& path, profiles::RecordedStart map,
+                                         std::uint8_t header_slot, bool alternate, bool from_save) {
+            auto bytes = selected_prefix;
+            constexpr auto settings = 6 + std::wstring_view(L"(Version: 00.2024.06.2000)").size() * sizeof(wchar_t) + 24;
+            bytes[settings + 1] = 16;
+            bytes[settings + 2] = header_slot;
+            const auto semaphore = bytes.size() + 404;
+            bytes.resize(semaphore + 8 + 32 + 4 + 4);
+            store(bytes.data(), semaphore, std::uint32_t{256});
+            store(bytes.data(), semaphore + 4, std::uint32_t{32});
+            bytes[semaphore + 8 + 1] = 2;
+            if (alternate) bytes[semaphore + 8 + 2] = 2;
+            if (from_save) {
+                store(bytes.data(), bytes.size() - 4, std::uint32_t{1});
+                bytes.push_back('x');
+                bytes.push_back(0);
+            }
+            const auto payload = bytes.size();
+            for (int i = 0; i < 2; ++i) {
+                const auto offset = bytes.size();
+                bytes.resize(offset + 19);
+                store(bytes.data(), offset, 42 + i);
+                store(bytes.data(), offset + 4, seat);
+                store(bytes.data(), offset + 8, 1);
+                store(bytes.data(), offset + 12, stamp);
+                store(bytes.data(), offset + 16, std::uint16_t{1});
+                bytes[offset + 18] = 1;
+            }
+            std::ofstream(generated_source, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            const rf::Handle out(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                             FILE_ATTRIBUTE_NORMAL, nullptr));
+            require(static_cast<bool>(out), "Create the generated map replay fixture");
+            archive::write(generated_source, out.get(), {fixture_executable, expected_simulation, selected_digest, {}, {}, map},
+                           {}, {rf::command_framing::Encoding::plaintext, rf::command_framing::Padding::none, 0});
+            return payload;
+        };
+        constexpr profiles::RecordedStart archived{16, 6, 248};
+        const auto payload = write_generated(generated_archive, archived, 6, false, false);
+        requested_replay = generated_archive;
+        apply_native_replay_selection = apply_switch;
+        require(invoke_replay_header(record_game.data()) == 0 && !opened_stream,
+                "A generated map archive cannot start without the registered size adapter");
+
+        const auto size_plans = profiles::Dispatch::plans(base);
+        manager.validate(size_plans);
+        const std::array map_probes{
+            rf::HookRequest{"replay computed size fixture", 0x18ce0b, {0x85,0xf6,0x75,0x2e}, rf::HookKind::bytes,
+                            nullptr, nullptr, {}, {}, {0x8b,0xc3,0xc3,0x90}},
+            rf::HookRequest{"replay world init fixture", 0x18d001, {0x85,0xc0}, rf::HookKind::bytes,
+                            nullptr, nullptr, {}, {}, {0xc3,0x90}},
+            rf::HookRequest{"replay half reset continuation fixture", 0x186f88, {0x83,0xbe,0x1c,0x08,0,0,0},
+                            rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xc3,0x90,0x90,0x90,0x90,0x90,0x90}},
+            jump_probe(0x2b76f0, {0x55,0x8b,0xec,0x6a,0xff}, reinterpret_cast<std::uintptr_t>(accept_recorded_world)),
+        };
+        manager.install_additional("playback size probes", map_probes);
+        const std::array active_size_plans{size_plans[0], size_plans[1], size_plans[6]};
+        manager.install_additional("playback size policy", active_size_plans);
+        profiles::Dispatch owner;
+        constexpr std::array configured{profiles::Profile{16, 6, 495, 495}};
+        require(owner.attach(base, configured), "Attach the mapped replay size policy");
+        for (const auto& [map, slot, alternate, from_save, name] : std::array{
+                 std::tuple{archived, std::uint8_t{5}, false, false, L"wrong-slot.ronreplay"},
+                 std::tuple{archived, std::uint8_t{6}, true, false, L"alternate-start.ronreplay"},
+                 std::tuple{archived, std::uint8_t{6}, false, true, L"embedded-save.ronreplay"},
+                 std::tuple{profiles::RecordedStart{16, 6, 495}, std::uint8_t{6}, false, false, L"wrong-side.ronreplay"}}) {
+            requested_replay = scratch.path / name;
+            write_generated(requested_replay, map, slot, alternate, from_save);
+            require(invoke_replay_header(record_game.data()) == 0 && !opened_stream,
+                    "An inconsistent native start must not reach the replay reader");
+        }
+        requested_replay = generated_archive;
+        apply_native_replay_selection = [&] {
+            apply_switch();
+            game[0x25] = 16;
+            game[0x26] = 5;
+            game[0x821] = 2;
+            game[0x822] = 0;
+        };
+        require(invoke_replay_header(record_game.data()) == 0 && !opened_stream,
+                "The archive must not bind if the loaded game differs from the verified native start");
+        restore_previous();
+
+        apply_native_replay_selection = [&] {
+            apply_switch();
+            game[0x26] = 6;
+        };
+        require(invoke_replay_header(record_game.data()) == 1 && opened_stream,
+                "Admit the checked generated map replay");
+        const auto bound = rf::replay_playback::map_start_for_world(base, game.data());
+        require(bound && bound->start == archived && bound->half_world &&
+                !rf::replay_playback::map_start_for_world(base, game.data() + 4),
+                "Bind the checked map size to the exact game after the real replay admission hook");
+        game[0x820] = 0x10;
+        invoke_replay_half_reset(image + 0x186f81, game.data());
+        require(game[0x821] == 2, "The approved archive must preserve the native half-world state");
+
+        constexpr unsigned world_slot = 0x806188, sizes_count = 0xa7fc9c, sizes_data = 0xa7fca8;
+        constexpr unsigned coord_start = 0x8ab3ac, coord_mid = 0x8ae5fc;
+        const auto old_world = load<std::uintptr_t>(base + world_slot, 0);
+        const auto old_count = load<unsigned>(base + sizes_count, 0);
+        const auto old_sizes = load<std::uintptr_t>(base + sizes_data, 0);
+        const auto old_start = load<std::uintptr_t>(base + coord_start, 0);
+        const auto old_mid = load<std::uintptr_t>(base + coord_mid, 0);
+        std::array<std::uint8_t, 0x138> live_world{};
+        std::array<std::uint8_t, 7 * 0x58> sizes{};
+        int tile_storage{};
+        write_mapped(image, world_slot, live_world.data());
+        write_mapped(image, sizes_count, 7u);
+        write_mapped(image, sizes_data, sizes.data());
+        write_mapped(image, coord_start, base + coord_start);
+        write_mapped(image, coord_mid, base + coord_start + 49152 * sizeof(std::int32_t));
+        store(live_world.data(), 0x134, &tile_storage);
+        {
+            profiles::FreshStartScope scope{game.data()};
+            const auto side = choose_recorded_map_size(image + 0x18cdb4, game.data());
+            require(side == archived.side && initialize_recorded_world(image + 0x18cffc, live_world.data(), side, side) == 0,
+                    "The native world start must receive the checked archived size");
+            scope.finish(base, true);
+        }
+        require(std::fseek(opened_stream, static_cast<long>(payload), SEEK_SET) == 0, "Skip the checked native replay header");
+        store(file, 0, std::uintptr_t{});
+        store(file, 4, opened_stream);
+        using NativeRead = int (__thiscall *)(void*, void*, int, int, int);
+        const auto read = reinterpret_cast<NativeRead>(base + 0x552d90);
+        std::array<std::uint8_t, 0x218> packet{};
+        actual_packet_frame = true;
+        require(read(record_game.data(), packet.data(), 42, seat, 0) == 1,
+                "The checked replay must release the first packet only after its world matches");
+        store(live_world.data(), 4, 247);
+        require(read(record_game.data(), packet.data(), 43, seat, 1) == -1 && !opened_stream &&
+                !rf::replay_playback::map_start_for_world(base, game.data()),
+                "A changed replay world must refuse the next packet and release the size binding");
+        actual_packet_frame = false;
+        invoke_replay_half_reset(image + 0x186f81, game.data());
+        require(!game[0x821], "Without the verified archive the native half-world reset must run");
+        game[0x820] = 0;
+        restore_previous();
+        write_mapped(image, world_slot, old_world);
+        write_mapped(image, sizes_count, old_count);
+        write_mapped(image, sizes_data, old_sizes);
+        write_mapped(image, coord_start, old_start);
+        write_mapped(image, coord_mid, old_mid);
+        require(manager.remove("playback size policy") && manager.remove("playback size probes"),
+                "Restore the generated map replay fixture sites");
+    }
     apply_native_replay_selection = {};
     write_mapped(image, xml_mod_length, previous_length);
 
@@ -2920,6 +4405,8 @@ int wmain(int argc, wchar_t** argv) {
             static_cast<std::uint8_t*>(MapViewOfFile(mapped.get(), FILE_MAP_READ, 0, 0, 0)), unmap);
         require(static_cast<bool>(image), "Could not map fixture executable");
         verify_shared_replay_plans(image.get(), identity);
+        verify_solo_checksum_shortcut(image.get(), identity.image_size);
+        verify_forwarded_order_feedback(image.get(), identity.image_size);
         verify(image.get(), identity.image_size);
         verify_native_lifetime_observer(image.get(), identity.image_size);
         verify_native_world_start(image.get(), identity.image_size);

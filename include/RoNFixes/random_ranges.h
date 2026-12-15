@@ -4,6 +4,8 @@
 #include <RoNFixes/hook_groups.h>
 
 #define RONMODBASE_REQUEST_INTEGER_RANDOM_MAPPING_V1_EXPORT "RoNModBaseRequestIntegerRandomMappingV1"
+#define RONMODBASE_REQUEST_WEIGHTED_REGION_CHOICE_V1_EXPORT "RoNModBaseRequestWeightedRegionChoiceV1"
+#define RONMODBASE_REQUEST_WIDE_REGION_CANDIDATES_V1_EXPORT "RoNModBaseRequestWideRegionCandidatesV1"
 
 enum RONModBaseIntegerRandomMapping {
     RONMODBASE_INTEGER_RANDOM_MIXED_MULTIPLY_HIGH = 1,
@@ -30,5 +32,18 @@ enum RONModBaseIntegerRandomMapping {
    stays native. Different modes cannot share this service. */
 typedef uint32_t (__stdcall *RONModBaseRequestIntegerRandomMappingV1Fn)(uint32_t mapping,
     RONModBaseHookConflictV1* conflict);
+
+/* Call during prepare after MIXED_MULTIPLY_HIGH has been accepted. The host
+   widens both regional resource and terrain-group searches as one request.
+   Their initial native draw has an exclusive upper bound of INT32_MAX. Each
+   search then walks a complete one-based local cycle sized to its region.
+   The native acceptance and placement logic remains in charge. The host adds
+   the policy to the requesting plugin's required multiplayer agreement. */
+typedef uint32_t (__stdcall *RONModBaseRequestWideRegionCandidatesV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* Choose both regional list start cursors by populated region size. Requires
+   the effective Mixed RNG mapping. Equivalent requests share both sites.
+   A conflict reports the previous owner. Multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseRequestWeightedRegionChoiceV1Fn)(RONModBaseHookConflictV1* conflict);
 
 #endif

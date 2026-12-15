@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <iterator>
+#include <utility>
 #include <io.h>
 #include <share.h>
 
@@ -244,6 +245,99 @@ void verify_replay_admission(const fs::path& directory) {
               std::unexpected(replay::Rejection::unchecked_gameplay_inputs),
           "A shifted read boundary passed the input check");
 
+    const auto layout_archive = directory / L"ExpandedObjects.ronreplay";
+    rf::object_capacity::Layout expected_layout{15000, 3000};
+    const replay::ObjectLayoutCheck compare_layout{&expected_layout,
+        [](void* context, rf::object_capacity::Layout recorded_layout) {
+            return recorded_layout == *static_cast<const rf::object_capacity::Layout*>(context);
+        }};
+    {
+        const auto output = new_file(layout_archive);
+        replay::write(recording, output.get(), {executable, simulation, other, {}, expected_layout}, {}, format);
+    }
+    check(replay::admit(layout_archive, recorded, {}) == std::unexpected(replay::Rejection::unchecked_object_layout),
+          "An expanded replay with no registered commands still needs layout admission");
+    const auto layout_playback = replay::admit(layout_archive, recorded, {}, {}, {},
+                                               replay::ReadPurpose::playback, compare_layout);
+    check(layout_playback && layout_playback->required_schemas().empty() &&
+          layout_playback->object_layout() == expected_layout && !playback->object_layout(),
+          "Both expanded limits must round-trip without affecting prior archives");
+    const auto metadata = replay::admit(layout_archive, recorded, {}, {}, {}, replay::ReadPurpose::metadata);
+    check(metadata && metadata->object_layout() == expected_layout, "Metadata must describe even a replay not admitted for playback");
+    expected_layout = {14000, 4000};
+    check(replay::admit(layout_archive, recorded, {}, {}, {}, replay::ReadPurpose::playback, compare_layout) ==
+              std::unexpected(replay::Rejection::unchecked_object_layout),
+          "An identical total with a different unit boundary must be refused");
+    constexpr std::size_t layout_offset = 218 + 64 + 2;
+    auto damaged_layout = rf::read_file(layout_archive);
+    damaged_layout[layout_offset] = damaged_layout[layout_offset + 1] = 0;
+    const auto layout_digest = rf::sha256(std::span(damaged_layout).first(layout_offset + 4));
+    std::ranges::copy(layout_digest, damaged_layout.begin() + layout_offset + 4);
+    write(damaged, {reinterpret_cast<const char*>(damaged_layout.data()), damaged_layout.size()});
+    check(replay::admit(damaged, recorded, {}, {}, {}, replay::ReadPurpose::metadata) ==
+              std::unexpected(replay::Rejection::invalid_archive),
+          "An impossible partition must fail even with a valid manifest checksum");
+
+    const auto map_archive = directory / L"GeneratedMap.ronreplay";
+    rf::map_size_profiles::RecordedStart map_start{16, 6, 495};
+    const replay::MapStartCheck compare_map{&map_start,
+        [](void* context, const replay::Playback& verified, rf::map_size_profiles::RecordedStart actual) {
+            return verified.selected_packages_sha256().size() == 64 &&
+                actual == *static_cast<const rf::map_size_profiles::RecordedStart*>(context);
+        }};
+    {
+        const auto output = new_file(map_archive);
+        replay::write(recording, output.get(), {executable, simulation, other, {}, {}, map_start}, {}, format);
+    }
+    check(replay::admit(map_archive, recorded, {}) == std::unexpected(replay::Rejection::unchecked_map_start),
+          "An archive with map size evidence must require an enforcing playback caller");
+    const auto map_playback = replay::admit(map_archive, recorded, {}, {}, {}, replay::ReadPurpose::playback,
+                                            {}, compare_map);
+    check(map_playback && map_playback->map_start() == map_start && !map_playback->object_layout() &&
+          map_playback->required_schemas().empty() && !layout_playback->map_start(),
+          "The generated map size must round-trip without object metadata or command schemas");
+    const auto map_metadata = replay::admit(map_archive, recorded, {}, {}, {}, replay::ReadPurpose::metadata);
+    check(map_metadata && map_metadata->map_start() == map_start,
+          "The metadata-only reader must describe a map before enforcing its playback");
+    --map_start.slot;
+    check(replay::admit(map_archive, recorded, {}, {}, {}, replay::ReadPurpose::playback, {}, compare_map) ==
+              std::unexpected(replay::Rejection::unchecked_map_start),
+          "An identical effective size with a different native slot must be rejected");
+    ++map_start.slot;
+    --map_start.side;
+    check(replay::admit(map_archive, recorded, {}, {}, {}, replay::ReadPurpose::playback, {}, compare_map) ==
+              std::unexpected(replay::Rejection::unchecked_map_start),
+          "An identical slot with a different effective size must be rejected");
+    ++map_start.side;
+
+    const auto combined_archive = directory / L"GeneratedMapWithOtherEvidence.ronreplay";
+    available_inputs = expected_inputs;
+    expected_layout = {15000, 3000};
+    {
+        const auto output = new_file(combined_archive);
+        replay::write(recording, output.get(),
+                      {executable, simulation, other, expected_inputs, expected_layout, map_start}, required, format);
+    }
+    const auto combined = replay::admit(combined_archive, recorded, installed, {}, compare_inputs,
+                                        replay::ReadPurpose::playback, compare_layout, compare_map);
+    check(combined && combined->map_start() == map_start && combined->object_layout() == expected_layout &&
+          std::ranges::equal(combined->required_inputs(), expected_inputs) && combined->required_schemas().size() == required.size(),
+          "Version 6 must preserve all existing evidence alongside the generated map start");
+
+    constexpr auto map_offset = layout_offset + 4;
+    auto bad_map = rf::read_file(map_archive);
+    for (const auto& [offset, value] : std::array{std::pair{map_offset, std::uint8_t{23}},
+            std::pair{map_offset + 1, std::uint8_t{7}}, std::pair{map_offset + 3, std::uint8_t{0xff}}}) {
+        const auto previous = std::exchange(bad_map[offset], value);
+        const auto digest = rf::sha256(std::span(bad_map).first(map_offset + 4));
+        std::ranges::copy(digest, bad_map.begin() + map_offset + 4);
+        write(damaged, {reinterpret_cast<const char*>(bad_map.data()), bad_map.size()});
+        check(replay::admit(damaged, recorded, {}, {}, {}, replay::ReadPurpose::metadata) ==
+                  std::unexpected(replay::Rejection::invalid_archive),
+              "Invalid generated map fields must be refused even with a valid manifest hash");
+        bad_map[offset] = previous;
+    }
+
     auto bad_inputs = rf::read_file(inputs_archive);
     constexpr std::size_t first_input = 218 + 64 + 2 + 2 * required.size();
     constexpr std::size_t record_bytes = 1 + 4 + 4 + 64;
@@ -362,6 +456,14 @@ void verify_replay_admission(const fs::path& directory) {
     check(replay::publish(finished, *finished_revision, {0, 0}, closed_digest, recorded, required, format, hidden_original) &&
           fs::exists(extended) && !fs::exists(hidden_original),
           "The extended recording appeared under the native replay name");
+    const auto map_original = directory / L"Generated original.rcx";
+    auto map_published = map_original;
+    map_published.replace_extension(L".ronreplay");
+    check(replay::publish(finished, *finished_revision, {0, 0}, closed_digest,
+                          {executable, simulation, other, {}, {}, map_start}, {}, format, map_original) &&
+          !fs::exists(map_original) &&
+          replay::admit(map_published, recorded, {}) == std::unexpected(replay::Rejection::unchecked_map_start),
+          "A recording with only the generated map requirement must publish as a checked archive");
     check(std::ranges::none_of(fs::directory_iterator(directory), [](const auto& entry) {
               return entry.path().filename().wstring().starts_with(L"Finished.ronreplay.tmp-");
           }), "Publication left an unpublished temporary file");

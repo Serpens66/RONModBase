@@ -15,7 +15,12 @@ using ForestFilters = std::map<std::wstring, ForestFilter, std::less<>>;
 using OilPolicies = std::map<std::wstring, RONModBaseGeneratedOilPolicyV1, std::less<>>;
 HookRequest forest_filter_plan(std::uintptr_t base);
 HookRequest hidden_tree_cleanup_plan(std::uintptr_t base);
+HookRequest mountain_tree_cleanup_guard();
+bool finish_generated_mountains(std::uintptr_t base, const void* world) noexcept;
+bool read_mountain_report(RONModBaseGeneratedMountainDiagnosticsV1& out) noexcept;
 std::array<HookRequest, 2> orphaned_forest_plans();
+std::array<HookRequest, 3> edge_canal_guard_plans(std::uintptr_t base);
+std::array<HookRequest, 2> large_world_resource_assignment_plans();
 
 class Dispatch {
 public:
@@ -32,6 +37,9 @@ public:
     void remove_hidden_trees(bool after_transitions) const noexcept;
     void observe_block_write(std::uintptr_t world, std::uintptr_t caller, int x, int y, bool blocked) const noexcept;
     std::uintptr_t continuation() const noexcept;
+    bool cleans_mountains() const noexcept {
+        return (ground_rules_ & RONMODBASE_GENERATED_GROUND_CLEAR_ROCK_TREES) != 0;
+    }
 
 private:
     std::uintptr_t image_{};

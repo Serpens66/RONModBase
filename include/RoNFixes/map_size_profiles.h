@@ -1,0 +1,58 @@
+#ifndef RONMODBASE_MAP_SIZE_PROFILES_H
+#define RONMODBASE_MAP_SIZE_PROFILES_H
+
+#include <RoNFixes/hook_groups.h>
+#include <RoNFixes/xml_paths.h>
+
+#define RONMODBASE_CLAIM_MAP_SIZE_PROFILES_V1_EXPORT "RoNModBaseClaimMapSizeProfilesV1"
+#define RONMODBASE_CLAIM_MAP_SIZE_PROFILES_WITH_XML_V1_EXPORT "RoNModBaseClaimMapSizeProfilesWithXmlV1"
+
+typedef struct RONModBaseMapSizeProfileV1 {
+    uint32_t style;
+    uint32_t slot;
+    uint32_t raw_size;
+    uint32_t style_16_cap;
+} RONModBaseMapSizeProfileV1;
+
+typedef struct RONModBaseMapSizeProfilesConflictV1 {
+    uint32_t profile_index;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseMapSizeProfilesConflictV1;
+
+/* During prepare, register explicit native style (0..22) and size slot (0..6)
+   pairs for generated maps. Raw size is 6..495. Style 16 needs a cap in the
+   same range; every other style must use zero as its cap. The engine's
+   original scaling and half-world rules still apply. The selected style,
+   including a random choice, must support the requested effective size.
+
+   Claim the world-coordinate capacity first, with more than 48 times the
+   largest effective axis per side. Above 140 also request terrain picking.
+   The host requires its gameplay observation and replay recorder. The
+   provider must verify the generator, loaded assets and any remaining
+   prerequisites for each proposed profile.
+
+   Entries are copied and accepted together. The first different value per
+   pair wins in plugin priority order and the conflict identifies its owner.
+   Identical requests share the same profile. The profiles are part of the
+   required simulation agreement. Live network starts also need a verified
+   agreement for their current game. Existing menu slots and labels retain
+   their native identity. */
+typedef uint32_t (__stdcall *RONModBaseClaimMapSizeProfilesV1Fn)(const RONModBaseMapSizeProfileV1* profiles,
+    uint32_t count, RONModBaseMapSizeProfilesConflictV1* conflict);
+
+typedef struct RONModBaseMapSizeXmlConflictV1 {
+    RONModBaseMapSizeProfilesConflictV1 profiles;
+    RONModBaseXmlPathConflictV1 paths;
+} RONModBaseMapSizeXmlConflictV1;
+
+/* During prepare, accept the entire profile group and the exact XML routes
+   it depends on together. File contents are pinned and fingerprinted under
+   the same rules as RoNModBaseClaimXmlPathsV1. A failure leaves every new
+   profile and route unclaimed. The conflict identifies the earlier profile,
+   XML route or native hook owner when applicable. Counts must both be positive. */
+typedef uint32_t (__stdcall *RONModBaseClaimMapSizeProfilesWithXmlV1Fn)(
+    const RONModBaseMapSizeProfileV1* profiles, uint32_t profile_count,
+    const RONModBaseXmlPathClaimV1* paths, uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict);
+
+#endif

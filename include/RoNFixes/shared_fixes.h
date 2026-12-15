@@ -4,6 +4,56 @@
 #include <RoNFixes/hook_groups.h>
 
 #define RONMODBASE_REQUEST_SHARED_FIX_V1_EXPORT "RoNModBaseRequestSharedFixV1"
+#define RONMODBASE_REQUEST_STOCK_SCENARIO_EXPORT_V1_EXPORT "RoNModBaseRequestStockScenarioExportV1"
+
+// Share a local guard for the native scenario writer when the object layout differs from stock.
+typedef uint32_t (__stdcall *RONModBaseRequestStockScenarioExportV1Fn)(RONModBaseHookConflictV1* conflict);
+
+#define RONMODBASE_REQUEST_ARMY_MUSTERING_V1_EXPORT "RoNModBaseRequestArmyMusteringV1"
+#define RONMODBASE_READ_ARMY_MUSTERING_DIAGNOSTICS_V1_EXPORT "RoNModBaseReadArmyMusteringDiagnosticsV1"
+
+typedef struct RONModBaseArmyMusteringClaimV1 {
+    uint32_t population_per_unit;
+    uint32_t maximum_units;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseArmyMusteringClaimV1;
+
+/* During prepare, request an additional minimum size for accepted AI army
+   muster decisions. The size is the smaller of the configured maximum
+   and the current population limit divided by population_per_unit. Sizes
+   at or below 12 and emergency departures retain their native decision.
+   Identical requests share the same rule. A conflicting request reports
+   the earlier policy or hook owner. Accepted settings are synchronized. */
+typedef uint32_t (__stdcall *RONModBaseRequestArmyMusteringV1Fn)(uint32_t population_per_unit,
+    uint32_t maximum_units, RONModBaseArmyMusteringClaimV1* claim);
+
+typedef struct RONModBaseArmyMusteringDiagnosticsV1 {
+    uint64_t native_refusals;
+    uint64_t held_by_size;
+    uint64_t accepted_by_size;
+    uint64_t exempted_releases;
+    uint64_t unverified_releases; /* Native release retained without an eligible verified AI army. */
+    uint32_t last_accepted_units; /* Zero until the first acceptance by size. */
+    uint32_t reserved;
+} RONModBaseArmyMusteringDiagnosticsV1;
+
+/* Read the calling thread's diagnostic counters while the rule is active.
+   Use a simulation frame callback to observe the simulation thread.
+   These describe decisions, not native state transitions. Returns zero
+   without writing on invalid input or when the service is unavailable. */
+typedef uint32_t (__stdcall *RONModBaseReadArmyMusteringDiagnosticsV1Fn)(
+    RONModBaseArmyMusteringDiagnosticsV1* diagnostics, uint32_t size);
+
+#define RONMODBASE_REQUEST_UNIT_SLOT_ROOM_V1_EXPORT "RoNModBaseRequestUnitSlotRoomV1"
+#define RONMODBASE_REQUEST_UNIT_SLOT_NOTIFICATIONS_V1_EXPORT "RoNModBaseRequestUnitSlotNotificationsV1"
+
+// Share a local warning for checked native unit-slot exhaustion and whole-squad refusals.
+typedef uint32_t (__stdcall *RONModBaseRequestUnitSlotNotificationsV1Fn)(RONModBaseHookConflictV1* conflict);
+
+// Share a preflight that rejects a multi-unit allocation before it can create a partial squad.
+// Request during plugin preparation. A conflicting native reservation identifies its owner.
+typedef uint32_t (__stdcall *RONModBaseRequestUnitSlotRoomV1Fn)(RONModBaseHookConflictV1* conflict);
 #define RONMODBASE_REQUEST_EMBARK_SEARCH_RADIUS_V1_EXPORT "RoNModBaseRequestEmbarkSearchRadiusV1"
 #define RONMODBASE_REQUEST_EMBARK_RETRY_V1_EXPORT "RoNModBaseRequestEmbarkRetryV1"
 #define RONMODBASE_REQUEST_BOAT_COLLISION_RULE_V1_EXPORT "RoNModBaseRequestBoatCollisionRuleV1"

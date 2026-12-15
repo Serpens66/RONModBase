@@ -64,6 +64,10 @@ inline std::array<HookRequest, 3> cbp_alpha11_plans() {
     }};
 }
 
+std::array<HookRequest, 2> weighted_region_choice_plans(std::uintptr_t image);
+inline constexpr char wide_region_candidates_feature[] = "wide_region_candidates";
+std::array<HookRequest, 4> wide_region_candidate_plans(std::uintptr_t image);
+
 // Call only for the already validated EE 2024 image.
 command_framing::Padding integer_mapping(std::uintptr_t image) noexcept;
 

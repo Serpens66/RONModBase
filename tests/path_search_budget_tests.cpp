@@ -1,6 +1,9 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
+#include "game/ee2024/army_mustering.hpp"
 #include "game/ee2024/path_search_budget.hpp"
+#include "game/ee2024/simulation_work.hpp"
+#include "game/ee2024/unit_path_slices.hpp"
 #include "hooks/simulation_state.hpp"
 
 #include <algorithm>
@@ -72,7 +75,7 @@ void relocate_fixture_operands(std::uint8_t* image) {
     }
 }
 
-enum class Stop { absent, class_end, first_continue, first_limit, second_continue, second_limit };
+enum class Stop { absent, class_end, first_continue, first_limit, second_continue, second_limit, unit_slice, muster_released, muster_retry };
 Stop stopped;
 safetyhook::Context observed{};
 std::uintptr_t entry_stack;
@@ -107,6 +110,25 @@ __declspec(naked) void __cdecl invoke_slice(void*, void*, void*, void*, unsigned
         pop edi
         pop esi
         pop ebx
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void __cdecl invoke_unit_slice(void*, std::uintptr_t, std::uintptr_t, unsigned, void*) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push esi
+        push ebx
+        mov eax, [ebp+12]
+        mov edx, [ebp+16]
+        mov esi, [ebp+20]
+        mov ebx, [ebp+24]
+        mov ecx, 32
+        call dword ptr [ebp+8]
+        pop ebx
+        pop esi
         pop ebp
         ret
     }
@@ -285,6 +307,12 @@ void check_frame_quota(SearchFixture& fixture, std::uint8_t* image) {
     require(quota.checkpoint(11).spent == 4 && quota.checkpoint(12).spent == 0,
             "The save records the spent quota only for its actual native frame");
 
+    RONModBaseRouteSearchDiagnosticsV1 diagnostics{};
+    require(read_diagnostics(diagnostics) && diagnostics.block_multiplier == 250 && diagnostics.tile_multiplier == 250 &&
+            diagnostics.block_searches == 3 && diagnostics.tile_searches == 3 &&
+            diagnostics.raised_block_searches == 1 && diagnostics.raised_tile_searches == 2 &&
+            diagnostics.quota_stock_searches == 1 && diagnostics.unit_grants == 1,
+            "Route diagnostics conflated stock fallback, unadmitted calls or Unit grants");
     require(saved_state.checksum() != saved_checksum, "Spending another grant did not affect the checksum");
     auto corrupted = saved;
     corrupted.back() = 1;
@@ -312,6 +340,12 @@ void check_frame_quota(SearchFixture& fixture, std::uint8_t* image) {
     require(saved_state.decode({}) && quota.checkpoint(12).spent == 0,
             "A legacy save retained a stale allowance from another world");
     admitted_frame = -1;
+    attach(block_multiplier, 0);
+    fixture.check_thresholds(block_step, block_multiplier);
+    fixture.check_thresholds(tile_step, stock_multiplier);
+    require(read_diagnostics(diagnostics) && diagnostics.block_searches == 1 && diagnostics.tile_searches == 1 &&
+            diagnostics.raised_block_searches == 1 && !diagnostics.raised_tile_searches && !diagnostics.quota_stock_searches,
+            "A fixed policy misreported its unclaimed class or retained the previous policy counters");
     attach(block_multiplier, tile_multiplier);
     write_mapped(image, game_rva, previous_game);
 }
@@ -330,6 +364,187 @@ void check_rejected_guards(rf::HookManager& manager, std::uint8_t* image, std::s
                 "Altered native guard was accepted, overwritten or left a partially active plan");
         write_mapped(image, rva, good);
     }
+}
+void check_unit_slices(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr unsigned game_rva = 0x8061ec, daemon_rva = 0x8061bc, pop_rva = 0xa3a390 + 0x9e0;
+    constexpr unsigned fresh = 0x288ebd, resumed = 0x288f58, collision = 0x1fa57b;
+    alignas(4) std::array<std::byte, 0x824> game{};
+    alignas(4) std::array<std::byte, 0x8c> blocker{};
+    std::array<int, 8> daemon{};
+    const auto previous_game = read<void*>(image, game_rva);
+    const auto previous_daemon = read<void*>(image, daemon_rva);
+    const auto previous_population = read<int>(image, pop_rva);
+    write_mapped(image, game_rva, game.data());
+    write_mapped(image, daemon_rva, daemon.data());
+    write_mapped(image, pop_rva, 200);
+    put(game.data(), 0x550, std::int32_t{11});
+
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto daemon_address = reinterpret_cast<std::uintptr_t>(daemon.data());
+    const auto plans = rf::unit_path_slices::plans(base);
+    check_rejected_guards(manager, image, plans);
+    std::array unit_probes{
+        rf::HookRequest{"observe Unit fresh division", 0x288ed5, {0x83,0x7d,0x14,0,0xa3},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(observe<Stop::unit_slice>)},
+        rf::HookRequest{"observe Unit resumed division", 0x288f70, {0x8b,0x55,0x10,0x8d,0x0c,0xf5,0,0,0,0},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(observe<Stop::unit_slice>)},
+        rf::HookRequest{"observe Unit collision threshold", 0x1fa590, {0x0f,0x8d,0x80,0,0,0},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(observe<Stop::unit_slice>)},
+    };
+    // Guard a complete first store whose absolute operand may have been relocated by SEC_IMAGE.
+    unit_probes[0].expected.insert(unit_probes[0].expected.end(), image + 0x288eda, image + 0x288ede);
+
+    manager.install("Unit path fixture probes", unit_probes);
+    manager.install("Unit path slices", plans);
+    rf::unit_path_slices::attach(90);
+    rf::SimulationStateDispatch saved;
+    saved.subscribe(rf::unit_path_slices::state_id, rf::unit_path_slices::save_state);
+    const auto invoke = [&](unsigned rva) {
+        stopped = Stop::absent;
+        if (rva == collision) invoke_unit_slice(image + rva, 0, daemon_address, 0, blocker.data());
+        else invoke_unit_slice(image + rva, daemon_address, untouched, 0, blocker.data());
+        require(stopped == Stop::unit_slice, "Unit path callback lost the native continuation");
+        return rva == collision ? observed.ecx : observed.eax;
+    };
+
+    RONModBaseUnitPathSliceDiagnosticsV1 diagnostics{};
+    daemon[0] = 5;
+    require(invoke(fresh) == 20 && invoke(resumed) == 12 && invoke(collision) == 128,
+            "Unadmitted work did not retain the original divisor and collision threshold");
+    require(rf::unit_path_slices::read_diagnostics(diagnostics) && diagnostics.allowance_per_frame == 90 &&
+            !diagnostics.active_frames && !diagnostics.fresh_searches && !diagnostics.resumed_searches,
+            "Unadmitted work appeared in the local Unit path report");
+    decltype(saved.encode()) checkpoint;
+    {
+        const rf::simulation_work::Scope work{base, game.data(), 11};
+        require(invoke(fresh) == 55, "Fresh search kept the too-small z38 slice");
+        checkpoint = saved.encode();
+        daemon[0] = 1;
+        require(invoke(resumed) == 33, "Resumed search did not share the fresh search pool");
+        require(invoke(resumed) == 12 && invoke(fresh) == 55, "Exhaustion broke the two minimum slices");
+        require(saved.decode(checkpoint) && invoke(resumed) == 33, "Save restore did not resume the same pool");
+        daemon[0] = 5;
+        write_mapped(image, pop_rva, 400);
+        require(invoke(collision) == 32, "Collision threshold did not use population scaling");
+        {
+            const rf::simulation_work::Suspension modal;
+            require(invoke(collision) == 128, "Suspended local work received the simulation policy");
+        }
+    }
+
+    put(game.data(), 0x550, std::int32_t{12});
+    require(!saved.decode(checkpoint), "A stale Unit search checkpoint was admitted");
+    {
+        const rf::simulation_work::Scope work{base, game.data(), 12};
+        daemon[0] = 1;
+        require(invoke(resumed) == 75 && invoke(fresh) == 55, "New frame did not refill the pool exactly once");
+    }
+    require(rf::unit_path_slices::read_diagnostics(diagnostics) && diagnostics.fresh_searches == 3 &&
+            diagnostics.resumed_searches == 4 && diagnostics.minimum_overruns == 3 && diagnostics.active_frames == 3,
+            "Unit path diagnostics lost a search, counted a collision check or rolled back on load");
+    require(manager.remove("Unit path slices"), "Unit path slices rollback failed");
+    for (const auto& plan : plans)
+        require(std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva),
+                "Unit path slices rollback altered the stock bytes");
+    require(manager.remove("Unit path fixture probes") && manager.count() == 0, "Unit fixture probes remained installed");
+    rf::unit_path_slices::attach(0);
+    require(!rf::unit_path_slices::read_diagnostics(diagnostics) && diagnostics.fresh_searches == 3,
+            "Inactive diagnostics changed the supplied output");
+    write_mapped(image, game_rva, previous_game);
+    write_mapped(image, daemon_rva, previous_daemon);
+    write_mapped(image, pop_rva, previous_population);
+}
+void check_army_mustering(rf::HookManager& manager, std::uint8_t* image) {
+    constexpr unsigned game_rva = 0x8061ec, army_lists = 0x809700, city_lists = 0x809960, leader = 0xa3a390;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    alignas(4) std::array<std::byte, 0x824> game{};
+    alignas(4) std::array<std::byte, 0x98> army{};
+    alignas(4) std::array<std::byte, 0x60> source{}, relief{};
+    const std::array armies{army.data()};
+    auto cities = std::array{source.data(), relief.data()};
+    const auto write_list = [&](unsigned descriptor, int count, const auto& table) {
+        write_mapped(image, descriptor + 4, count);
+        write_mapped(image, descriptor + 8, count);
+        write_mapped(image, descriptor + 0x10, table.data());
+    };
+    write_mapped(image, game_rva, game.data());
+    write_list(army_lists, 1, armies);
+    write_list(city_lists, 2, cities);
+    write_mapped(image, leader, 1U);
+    write_mapped(image, leader + 8, 0);
+    write_mapped(image, leader + 0x408, 2);
+    write_mapped(image, leader + 0x7e4, 3001);
+    write_mapped(image, leader + 0x9e0, 1000);
+    put(game.data(), 0x550, 12);
+    put(army.data(), 0, std::int16_t{1});
+    put(army.data(), 0x10, 99);
+    put(army.data(), 0x18, 5);
+    put(source.data(), 4, std::uint8_t{1});
+    put(relief.data(), 4, std::uint8_t{1});
+
+    const auto group = rf::army_mustering::plans(base);
+    check_rejected_guards(manager, image, group);
+    const std::array muster_probes{
+        rf::HookRequest{"observe muster release", 0x2f4270, {0x83,0x7e,0x24,0,0x0f,0x85,0xfa,0,0,0},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(observe<Stop::muster_released>)},
+        rf::HookRequest{"observe native retry", 0x2f42f1, {0x8b,0x4e,0x20,0x85,0xc9},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(observe<Stop::muster_retry>)},
+    };
+    manager.install("muster branch probes", muster_probes);
+    manager.install("muster rule", group);
+    rf::army_mustering::attach(30, 100);
+    const auto invoke = [&](unsigned native) {
+        stopped = Stop::absent;
+        invoke_unit_slice(image + 0x2f4268, native, 0, reinterpret_cast<unsigned>(army.data()), nullptr);
+        return stopped;
+    };
+    require(invoke(1) == Stop::muster_released, "Unadmitted work modified the native muster result");
+    {
+        const rf::simulation_work::Scope work{base, game.data(), 12};
+        require(invoke(0) == Stop::muster_retry && invoke(1) == Stop::muster_retry, "Undersized AI army bypassed the size rule");
+        put(army.data(), 0x10, 100);
+        require(invoke(1) == Stop::muster_released, "Strength count was confused with the full roster");
+        put(army.data(), 0x10, 99);
+        put(relief.data(), 4, std::uint8_t{3});
+        require(invoke(1) == Stop::muster_released, "Own siege did not retain the native release");
+        put(relief.data(), 0x5e, std::int8_t{1});
+        require(invoke(1) == Stop::muster_retry, "Foreign siege bypassed the z38 size rule");
+        put(relief.data(), 4, std::uint8_t{1});
+        put(army.data(), 0x24, 1);
+        require(invoke(1) == Stop::muster_released, "A forced army was held");
+        put(army.data(), 0x24, 0);
+        put(source.data(), 0x5e, std::int8_t{1});
+        require(invoke(1) == Stop::muster_released, "A lost muster city was treated as available");
+        put(source.data(), 0x5e, std::int8_t{0});
+        write_mapped(image, leader + 0x9e0, 2625);
+        require(invoke(1) == Stop::muster_retry, "Seven eighths rounded down instead of preserving the z38 boundary");
+        write_mapped(image, leader + 0x9e0, 2626);
+        require(invoke(1) == Stop::muster_released, "Near-capacity army lost its release");
+        write_mapped(image, leader + 0x9e0, 10);
+        write_mapped(image, leader + 0x7e4, 389);
+        put(army.data(), 0x10, 12);
+        require(invoke(1) == Stop::muster_released, "A threshold of 12 should remain vanilla");
+        write_mapped(image, leader + 0x7e4, 390);
+        require(invoke(1) == Stop::muster_retry, "A threshold of 13 should apply the size rule");
+        cities[1] = nullptr;
+        require(invoke(1) == Stop::muster_released, "An incomplete city roster did not preserve the native result");
+        cities[1] = relief.data();
+        write_mapped(image, leader, 5U);
+        require(invoke(1) == Stop::muster_released, "Human army received the AI threshold");
+    }
+    RONModBaseArmyMusteringDiagnosticsV1 diagnostics{};
+    require(rf::army_mustering::read_diagnostics(diagnostics) && diagnostics.native_refusals == 1 &&
+            diagnostics.held_by_size == 4 && diagnostics.accepted_by_size == 2 && diagnostics.exempted_releases == 4 &&
+            diagnostics.unverified_releases == 2 && diagnostics.last_accepted_units == 12,
+            "Muster diagnostics conflated stock, size, exemption or unverified decisions");
+    require(manager.remove("muster rule") && manager.remove("muster branch probes") && manager.count() == 0,
+            "Muster rule rollback failed");
+    for (const auto& plan : group)
+        require(std::equal(plan.expected.begin(), plan.expected.end(), image + plan.rva),
+                "Muster rollback changed stock bytes");
+    rf::army_mustering::attach(0, 0);
+    require(!rf::army_mustering::read_diagnostics(diagnostics) && diagnostics.held_by_size == 4,
+            "An inactive muster service changed the output");
 }
 }
 
@@ -393,7 +608,9 @@ int wmain(int argc, wchar_t** argv) {
         fixture.check_thresholds(unit_step, unit_multiplier);
         fixture.check_thresholds(unknown_step, stock_multiplier);
         require(manager.remove("A* flow probes") && manager.count() == 0, "A* fixture probe rollback failed");
-        std::cout << "PASS native A* budget init, two threshold branches, class isolation, shared frame quota, checkpoint restore, guarded rollback\n";
+        check_unit_slices(manager, image.get());
+        check_army_mustering(manager, image.get());
+        std::cout << "PASS Unit path slices and native A* budget init, two threshold branches, class isolation, shared frame quota, checkpoint restore, guarded rollback\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

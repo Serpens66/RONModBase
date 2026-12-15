@@ -435,6 +435,30 @@ void verify_xml_path_claims(const fs::path& root) {
     rf::Handle writer(CreateFileW(source.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
     check(!writer, "Claimed bytes could be opened for writing");
+
+    const auto texture = root / L"world-test.tga";
+    const auto missing = root / L"missing-world-test.tga";
+    const auto texture_key = L"./terrain art/tilesets/dirty/world-test.tga";
+    std::array assets{pair[0], RONModBaseXmlPathClaimV1{texture_key, missing.c_str(), nullptr}};
+    check(dispatch.claim("world", assets, nullptr, reserve, true) == RONMODBASE_HOOK_GROUP_REFUSED &&
+        dispatch.resolve(pair[0].logical_path, L"stock").empty() && reserves == 1,
+        "A missing texture must leave even valid XML siblings untouched");
+    write(texture, "fixture texture bytes");
+    assets[1].source_path = texture.c_str();
+    check(dispatch.claim("world", assets, nullptr, reserve) == RONMODBASE_HOOK_GROUP_REFUSED && reserves == 1,
+        "The existing XML-only API accepted a texture claim");
+    check(dispatch.claim("world", assets, nullptr, reserve, true) == RONMODBASE_HOOK_GROUP_OK && reserves == 2,
+        "The complete atomic map asset group was refused");
+    const auto asset = dispatch.resolve_texture(L".\\Terrain Art\\Tilesets\\Dirty\\", L"WORLD-TEST.TGA");
+    check(asset && std::wstring_view(asset) == texture.wstring() &&
+          !dispatch.resolve_texture(L"terrain art/tilesets/snowy/", L"world-test.tga") &&
+          !dispatch.resolve_texture(L"terrain art/tilesets/dirty/", L"../world-test.tga"),
+          "Terrain claims must match the native directory and filename together");
+    check(dispatch.fingerprint("world").find("tileset-texture:terrain art/tilesets/dirty/world-test.tga=" +
+          rf::file_sha256(texture)) != std::string::npos, "Texture bytes must be bound to the multiplayer claim");
+    const RONModBaseXmlPathClaimV1 duplicate{L"terrain art/tilesets/dirty/world-test.tga", texture.c_str(), nullptr};
+    check(dispatch.claim("later", std::span(&duplicate, 1), &conflict, reserve, true) == RONMODBASE_HOOK_GROUP_CONFLICT &&
+          std::string_view(conflict.owner) == "world" && reserves == 2, "Equivalent texture paths were claimed twice");
 }
 
 }

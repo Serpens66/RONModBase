@@ -12,6 +12,11 @@ namespace rf {
 namespace {
 std::atomic<CommandPackageDispatch*> dispatch{};
 constexpr auto process_all = 0x54c500u;
+constexpr auto turn_diagnostics_call = 0x53fb63u;
+constexpr auto checksum_vtable = 0x73f920u;
+constexpr auto checksum_vtable_assignment = 0x5365a1u;
+constexpr auto diagnostic_checks = 0x536603u;
+constexpr auto scenario_checks = 0x536a9fu;
 
 struct ForwardedCall {
     void* package;
@@ -36,6 +41,24 @@ T read(const void* ptr, std::size_t offset) noexcept {
     return value;
 }
 
+void reduce_solo_checksum_walk(safetyhook::Context& context) noexcept {
+    const auto table = read<std::uintptr_t>(reinterpret_cast<const void*>(context.ebp - 0x28), 0);
+    const auto base = table - checksum_vtable;
+    if (!base || read<std::uintptr_t>(reinterpret_cast<const void*>(context.ebp), 4) != base + turn_diagnostics_call + 5)
+        return;
+
+    const auto* game = simulation_work::live_game(base);
+    if (!game || simulation_work::frame(game) < 0 || !read<std::int32_t>(game, 0x558) ||
+        read<std::int32_t>(game, 0x55c) || simulation_work::editing(game) ||
+        (read<std::uint8_t>(game, 0x820) & 0x14) || (read<std::uint8_t>(game, 0x823) & 8) ||
+        read<std::uint8_t>(reinterpret_cast<const void*>(base + 0xaa51c4), 0) ||
+        read<std::uint8_t>(reinterpret_cast<const void*>(base + 0x8065fc), 0)) return;
+
+    // Keep the native scenario and script passes, including RunTimeEnv::close.
+    context.edi = 0;
+    context.eip = base + scenario_checks;
+}
+
 __declspec(noinline) void __fastcall execute_package(void* package, void*) {
     const auto continuation = forwarding && forwarding->package == package
         ? forwarding->continuation : reinterpret_cast<std::uintptr_t>(_ReturnAddress());
@@ -52,6 +75,24 @@ void notify(RONModBaseOnCommandPackageV1Fn observe, const RONModBaseCommandPacka
         catch (...) {}
     }
 }
+}
+
+std::array<HookRequest, 4> solo_checksum_plans(std::uintptr_t base) {
+    constexpr char feature[] = "solo_diagnostic_checksum";
+    std::vector<std::uint8_t> vtable{0xc7,0x45,0xd8,0,0,0,0};
+    const auto table = static_cast<std::uint32_t>(base + checksum_vtable);
+    std::memcpy(vtable.data() + 3, &table, sizeof(table));
+    return {{
+        {"solo checksum calling site", turn_diagnostics_call, {0xe8,0xf8,0x69,0xff,0xff}, HookKind::guard,
+         nullptr, nullptr, feature, "ronmodbase"},
+        {"native checksum walker identity", checksum_vtable_assignment, std::move(vtable), HookKind::guard,
+         nullptr, nullptr, feature, "ronmodbase"},
+        {"reduce solo diagnostic traversal", diagnostic_checks, {0x51,0x8d,0x45,0xd8,0xc7,0x45,0xec,0,0,0,0},
+         HookKind::mid_hook, reinterpret_cast<void*>(reduce_solo_checksum_walk), nullptr, feature, "ronmodbase"},
+        {"preserve native scenario checks", scenario_checks,
+         {0x8d,0x4d,0xd8,0xc7,0x45,0xec,0,0,0,0,0xc7,0x45,0xe8,1,0,0,0,0xe8,0x1b,0x10,6,0},
+         HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
+    }};
 }
 
 CommandPackageDispatch::~CommandPackageDispatch() {

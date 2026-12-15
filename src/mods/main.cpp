@@ -94,7 +94,7 @@ void build_rules(std::span<wchar_t*> arguments) {
     for (const auto& row : merged.rows) {
         if (!row.conflict) continue;
         const auto winner = row.contributions.back().patch_index;
-        std::cerr << "Rule conflict " << rf::utf8(row.field.element) << "/@" << rf::utf8(row.field.attribute)
+        std::cerr << "Rule conflict " << rf::utf8(rule_field_identifier(row.field))
                   << ": " << rf::utf8(patches[winner].name) << " supplies " << rf::utf8(row.result) << '\n';
     }
 }

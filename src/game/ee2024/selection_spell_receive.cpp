@@ -19,7 +19,6 @@ constexpr std::uintptr_t cast_from_group_rva = 0x2fe1a0;
 
 constexpr int seats = 8;
 constexpr std::size_t owner_stride = 0x1c;
-constexpr std::size_t group_size = 0x9d4;
 constexpr std::size_t group_count = 0x0c;
 constexpr std::size_t group_owner = 0x4a;
 constexpr std::size_t group_first_slot = 0x8cc;
@@ -93,6 +92,29 @@ bool scenario_allows(std::uintptr_t base, std::uintptr_t group, std::uintptr_t o
 
 }
 
+std::optional<ObjectIdentity> identify(std::uintptr_t base, int owner, int slot) noexcept {
+    if (!base || owner < 0 || owner >= 10 || slot < 0 || slot > 0x7fff) return {};
+    const auto objects = read<std::uintptr_t>(base + objects_rva);
+    if (objects < 0x10000) return {};
+    const auto& lifetimes = object_lifetimes::live_state();
+    const auto object = pointer_at(objects + 4 + owner_stride * owner, slot);
+    if (object < 0x10000) return {};
+    const auto uid = read<std::uint16_t>(object + 0x30);
+    const auto generation = lifetimes.generation(owner, slot, uid);
+    const ObjectIdentity id{static_cast<std::uint16_t>(slot), static_cast<std::uint8_t>(owner), uid, generation};
+    return generation && resolve(objects, id, lifetimes) ? std::optional{id} : std::nullopt;
+}
+
+std::uintptr_t initialize_group(std::uintptr_t base, SingleGroup& scratch, const ObjectIdentity& caster) noexcept {
+    const auto group = reinterpret_cast<std::uintptr_t>(scratch.data());
+    using Construct = std::uintptr_t (__thiscall *)(std::uintptr_t, int);
+    reinterpret_cast<Construct>(base + construct_group_rva)(group, 1);
+    write(group + group_count, 1);
+    write(group + group_owner, caster.owner);
+    write(group + group_first_slot, static_cast<std::int16_t>(caster.index));
+    return group;
+}
+
 std::array<HookRequest, 4> guards() {
     return {{{"named caster group construction", construct_group_rva, {0x55, 0x8b, 0xec, 0x83, 0x7d, 0x08, 0x00, 0x74, 0x0a},
               HookKind::guard, nullptr, nullptr, "host_commands", "ronmodbase"},
@@ -129,13 +151,8 @@ bool receive(std::uintptr_t base, const host_commands::Context& context,
         return true;
 
     // Group::add would expand the linked formation. Populate only the validated slot.
-    alignas(4) std::array<std::uint8_t, group_size> scratch{};
-    const auto group = reinterpret_cast<std::uintptr_t>(scratch.data());
-    using Construct = std::uintptr_t (__thiscall *)(std::uintptr_t, int);
-    reinterpret_cast<Construct>(base + construct_group_rva)(group, 1);
-    write(group + group_count, 1);
-    write(group + group_owner, owner);
-    write(group + group_first_slot, static_cast<std::int16_t>(cast->caster.index));
+    alignas(4) SingleGroup scratch{};
+    const auto group = initialize_group(base, scratch, cast->caster);
     if (!scenario_allows(base, group, objects + 4 + owner_stride * owner, owner))
         return true;
 

@@ -3,6 +3,7 @@
 
 #include <RoNFixes/hook_groups.h>
 
+#define RONMODBASE_REQUEST_SOLO_CHECKSUM_SHORTCUT_V1_EXPORT "RoNModBaseRequestSoloChecksumShortcutV1"
 #define RONMODBASE_SUBSCRIBE_COMMAND_PACKAGES_V1_EXPORT "RoNModBaseSubscribeCommandPackagesV1"
 
 typedef struct RONModBaseCommandPackageV1 {
@@ -39,5 +40,10 @@ typedef struct RONModBaseCommandPackageSubscriberV1 {
    An observer that changes shared gameplay must declare a required feature. */
 typedef uint32_t (__stdcall *RONModBaseSubscribeCommandPackagesV1Fn)(
     const RONModBaseCommandPackageSubscriberV1* subscription, RONModBaseHookConflictV1* conflict);
+
+/* During prepare, request the shorter diagnostic pass for a running solo turn.
+   Native script cleanup, replay diagnostics and multiplayer checks are retained.
+   Matching requests share the same group. Local only. */
+typedef uint32_t (__stdcall *RONModBaseRequestSoloChecksumShortcutV1Fn)(RONModBaseHookConflictV1* conflict);
 
 #endif

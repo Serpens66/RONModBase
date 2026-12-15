@@ -56,6 +56,7 @@ struct PathTreeCache::State {
     std::size_t slot_limit{};
     std::size_t slot_bytes{};
     RONModBasePathTreeCacheStatsV1 stats{sizeof stats};
+    std::uint64_t observed_inserts{}, empty_lookups{}, discarded_indexes{}, memory_refusals{};
 
     explicit State(std::size_t limit)
         : slot_limit(limit ? std::min(limit, storage_limit - sizeof(State)) : storage_limit - sizeof(State)) {}
@@ -95,6 +96,7 @@ struct PathTreeCache::State {
     }
 
     void drop(Tree& tree, bool evicted = false) noexcept {
+        ++discarded_indexes;
         if (evicted) ++stats.evictions;
         unlink(tree);
         slot_bytes -= tree.capacity * sizeof(Slot);
@@ -152,6 +154,7 @@ struct PathTreeCache::State {
 
     void record(Address address, std::uint32_t key, bool was_empty) noexcept {
         std::lock_guard lock(mutex);
+        ++observed_inserts;
         auto* tree = find(address);
         if (was_empty) {
             if (tree) drop(*tree);
@@ -172,6 +175,7 @@ struct PathTreeCache::State {
             }
         }
         if (tree->used == tree->capacity / 2 && !grow(*tree)) {
+            ++memory_refusals;
             drop(*tree, true);
             return;
         }
@@ -185,6 +189,7 @@ struct PathTreeCache::State {
         const auto root = read(address, 0x0c);
         auto* tree = find(address);
         if (!root || !tree) {
+            if (!root) ++empty_lookups;
             if (tree) drop(*tree);
             ++stats.native_lookups;
             return 2;
@@ -282,6 +287,17 @@ bool PathTreeCache::read_stats(RONModBasePathTreeCacheStatsV1& result) noexcept 
     std::lock_guard lock(state.mutex);
     result = state.stats;
     result.storage_bytes = sizeof(State) + state.slot_bytes;
+    return true;
+}
+
+bool PathTreeCache::read_stats(RONModBasePathTreeCacheStatsV2& result) noexcept {
+    const auto* owner = active.load(std::memory_order_acquire);
+    if (!owner || !owner->state_ || result.size != sizeof result) return false;
+    auto& state = *owner->state_;
+    std::lock_guard lock(state.mutex);
+    result = {sizeof result, state.stats, state.observed_inserts, state.empty_lookups,
+              state.discarded_indexes, state.memory_refusals, state.slot_bytes};
+    result.base.storage_bytes = sizeof(State) + result.table_bytes;
     return true;
 }
 }

@@ -23,6 +23,7 @@
 #define RONMODBASE_READ_AI_UNIT_TRAINING_V2_EXPORT "RoNModBaseReadAiUnitTrainingV2"
 #define RONMODBASE_READ_PLAYER_UNIT_BUDGET_V1_EXPORT "RoNModBaseReadPlayerUnitBudgetV1"
 #define RONMODBASE_QUEUE_AI_UNIT_TRAINING_V1_EXPORT "RoNModBaseQueueAiUnitTrainingV1"
+#define RONMODBASE_DETACH_AI_LAND_ARMY_SQUAD_V1_EXPORT "RoNModBaseDetachAiLandArmySquadV1"
 #define RONMODBASE_RAISE_AI_AIR_WEIGHT_V1_EXPORT "RoNModBaseRaiseAiAirWeightV1"
 #define RONMODBASE_READ_RESIDENT_UNIT_LOCATION_V1_EXPORT "RoNModBaseReadResidentUnitLocationV1"
 #define RONMODBASE_MATCH_RESIDENT_UNIT_TYPE_V1_EXPORT "RoNModBaseMatchResidentUnitTypeV1"
@@ -31,6 +32,11 @@
 #define RONMODBASE_REQUEST_OBJECT_LIFETIMES_V1_EXPORT "RoNModBaseRequestObjectLifetimesV1"
 #define RONMODBASE_READ_SIMULATION_PLAYER_OWNER_V1_EXPORT "RoNModBaseReadSimulationPlayerOwnerV1"
 #define RONMODBASE_READ_BUILDING_GENERATION_V1_EXPORT "RoNModBaseReadBuildingGenerationV1"
+#define RONMODBASE_READ_BUILDING_LOCATION_V1_EXPORT "RoNModBaseReadBuildingLocationV1"
+#define RONMODBASE_READ_RESIDENT_UNIT_GENERATION_V1_EXPORT "RoNModBaseReadResidentUnitGenerationV1"
+#define RONMODBASE_READ_RETIRED_UNIT_V1_EXPORT "RoNModBaseReadRetiredUnitV1"
+#define RONMODBASE_REMOVE_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseRemoveGroundGarrisonSquadV1"
+#define RONMODBASE_LIMIT_GROUND_UNIT_HEALTH_V1_EXPORT "RoNModBaseLimitGroundUnitHealthV1"
 #define RONMODBASE_READ_BUILDING_GARRISON_ROOM_V1_EXPORT "RoNModBaseReadBuildingGarrisonRoomV1"
 #define RONMODBASE_CHECK_BUILDING_GARRISON_V1_EXPORT "RoNModBaseCheckBuildingGarrisonV1"
 #define RONMODBASE_READ_AIRCRAFT_FLIGHT_V1_EXPORT "RoNModBaseReadAircraftFlightV1"
@@ -41,6 +47,9 @@
 #define RONMODBASE_START_IDLE_BASED_AIRCRAFT_TRANSFER_V1_EXPORT "RoNModBaseStartIdleBasedAircraftTransferV1"
 #define RONMODBASE_START_BASED_AIRCRAFT_ATTACK_V1_EXPORT "RoNModBaseStartBasedAircraftAttackV1"
 #define RONMODBASE_REPLACE_AIRBORNE_AIRCRAFT_ORDER_V1_EXPORT "RoNModBaseReplaceAirborneAircraftOrderV1"
+#define RONMODBASE_REPLACE_MATCHING_AIRCRAFT_PATROL_V1_EXPORT "RoNModBaseReplaceMatchingAircraftPatrolV1"
+#define RONMODBASE_REDIRECT_AIRCRAFT_TRANSFER_V1_EXPORT "RoNModBaseRedirectAircraftTransferV1"
+#define RONMODBASE_RESUME_AIRCRAFT_TRANSFER_V1_EXPORT "RoNModBaseResumeAircraftTransferV1"
 #define RONMODBASE_RETURN_IDLE_AIRCRAFT_V1_EXPORT "RoNModBaseReturnIdleAircraftV1"
 #define RONMODBASE_START_IDLE_BASED_AIRCRAFT_PATROL_V1_EXPORT "RoNModBaseStartIdleBasedAircraftPatrolV1"
 #define RONMODBASE_CLEAR_BUILDING_GATHER_ROUTE_V1_EXPORT "RoNModBaseClearBuildingGatherRouteV1"
@@ -48,6 +57,8 @@
 #define RONMODBASE_CANCEL_PARKED_AIRCRAFT_ORDER_V1_EXPORT "RoNModBaseCancelParkedAircraftOrderV1"
 #define RONMODBASE_READ_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseReadGroundGarrisonSquadV1"
 #define RONMODBASE_MOVE_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseMoveGroundGarrisonSquadV1"
+#define RONMODBASE_UNLOAD_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseUnloadGroundGarrisonSquadV1"
+#define RONMODBASE_EXIT_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseExitGroundGarrisonSquadV1"
 #define RONMODBASE_QUEUE_SIMULATION_MESSAGE_V1_EXPORT "RoNModBaseQueueSimulationMessageV1"
 #define RONMODBASE_QUEUE_SIMULATION_PING_V1_EXPORT "RoNModBaseQueueSimulationPingV1"
 #define RONMODBASE_SUBSCRIBE_SIMULATION_RULES_V1_EXPORT "RoNModBaseSubscribeSimulationRulesV1"
@@ -217,6 +228,17 @@ typedef struct RONModBaseGarrisonOccupantV1 {
 typedef uint32_t (__stdcall *RONModBaseReadResidentUnitsV1Fn)(int32_t owner, int32_t domain,
     RONModBaseGarrisonOccupantV1* units, uint32_t capacity, uint32_t* count);
 
+enum RONModBaseDetachArmySquadFlags {
+    RONMODBASE_ARMY_DETACH_FIXED_WING_ONLY = 1u
+};
+
+enum RONModBaseDetachArmySquadResult {
+    RONMODBASE_ARMY_SQUAD_DETACHED = 0,
+    RONMODBASE_ARMY_SQUAD_NOT_MEMBER = 1,
+    RONMODBASE_ARMY_SQUAD_UNAVAILABLE = 2,
+    RONMODBASE_ARMY_SQUAD_INVALID_ARGUMENT = 3
+};
+
 typedef struct RONModBaseSimulationPlayersV1 {
     uint32_t active_mask;
     uint32_t human_mask;             /* Active humans. Other active leaders are AI. */
@@ -270,6 +292,12 @@ typedef struct RONModBaseGarrisonObjectV1 {
     uint32_t object_uid;
 } RONModBaseGarrisonObjectV1;
 
+/* During a live AI simulation frame, detach a verified captain and its native
+   squad from its current land army. The identity must come from this frame.
+   The host preserves existing unit orders and keeps both memberships consistent. */
+typedef uint32_t (__stdcall *RONModBaseDetachAiLandArmySquadV1Fn)(
+    const RONModBaseGarrisonObjectV1* captain, uint32_t flags);
+
 typedef struct RONModBaseResidentUnitLocationV1 {
     int32_t world_x;
     int32_t world_y;
@@ -278,7 +306,8 @@ typedef struct RONModBaseResidentUnitLocationV1 {
 } RONModBaseResidentUnitLocationV1;
 
 /* During a live simulation frame, read the current coordinate and physical
-   containment state of an exact unit. Uses RONModBaseReadGarrisonResult.
+   containment state of an exact unit. A local input or HUD callback can use
+   this reader for its own units. Uses RONModBaseReadGarrisonResult.
    Clears the output on failure. */
 typedef uint32_t (__stdcall *RONModBaseReadResidentUnitLocationV1Fn)(
     const RONModBaseGarrisonObjectV1* unit, RONModBaseResidentUnitLocationV1* location);
@@ -479,6 +508,43 @@ typedef uint32_t (__stdcall *RONModBaseRequestObjectLifetimesV1Fn)(RONModBaseHoo
 typedef uint64_t (__stdcall *RONModBaseReadBuildingGenerationV1Fn)(
     const RONModBaseGarrisonObjectV1* building, int32_t type_index);
 
+typedef struct RONModBaseWorldPointV1 {
+    int32_t x;
+    int32_t y;
+} RONModBaseWorldPointV1;
+
+/* Read the world point of an exact active building during live simulation.
+   Coordinates use 768 units per world cell. Clears the output on failure.
+   Uses RONModBaseReadGarrisonResult. */
+typedef uint32_t (__stdcall *RONModBaseReadBuildingLocationV1Fn)(
+    const RONModBaseGarrisonObjectV1* building, RONModBaseWorldPointV1* point);
+
+/* During live simulation with the lifetime tracker, verify the exact native
+   resident unit and current type, then return its lifetime generation. A local
+   input, HUD or order-turn callback can use this reader for its own units.
+   Use -1 for any valid unit type. Zero means unavailable or missing. */
+typedef uint64_t (__stdcall *RONModBaseReadResidentUnitGenerationV1Fn)(
+    const RONModBaseGarrisonObjectV1* unit, int32_t type_index);
+
+enum RONModBaseReadRetiredUnitResult {
+    RONMODBASE_READ_RETIRED_UNIT_CONFIRMED = 0,
+    RONMODBASE_READ_RETIRED_UNIT_UNAVAILABLE = 1,
+    RONMODBASE_READ_RETIRED_UNIT_INVALID_ARGUMENT = 2,
+    RONMODBASE_READ_RETIRED_UNIT_UNCONFIRMED = 3
+};
+
+typedef struct RONModBaseRetiredUnitV1 {
+    RONModBaseWorldPointV1 point;
+    uint32_t remaining_frames;
+} RONModBaseRetiredUnitV1;
+
+/* During live simulation with the lifetime tracker, check the exact unit's
+   inactive native record while the retirement timer is positive. Absence and
+   slot reuse alone cannot confirm retirement. The result gives no cause of
+   retirement. Type -1 accepts any unit. Clears the output on failure. */
+typedef uint32_t (__stdcall *RONModBaseReadRetiredUnitV1Fn)(const RONModBaseGarrisonObjectV1* unit,
+    uint64_t generation, int32_t type_index, RONModBaseRetiredUnitV1* retirement);
+
 /* In a simulation callback, maps the native game/package seat to its active
    player object owner in the current world. Returns -1 for an invalid,
    inactive or unavailable seat. Does not read the local console identity. */
@@ -538,6 +604,57 @@ enum RONModBaseMoveGroundGarrisonResult {
 typedef uint32_t (__stdcall *RONModBaseMoveGroundGarrisonSquadV1Fn)(
     const RONModBaseGarrisonObjectV1* captain, const RONModBaseGarrisonObjectV1* source,
     const RONModBaseGarrisonObjectV1* destination, uint32_t* moved_count);
+
+enum RONModBaseUnloadGroundGarrisonResult {
+    RONMODBASE_UNLOAD_GARRISON_OK = 0,
+    RONMODBASE_UNLOAD_GARRISON_PLACED = RONMODBASE_UNLOAD_GARRISON_OK,
+    RONMODBASE_UNLOAD_GARRISON_UNAVAILABLE = 1,
+    RONMODBASE_UNLOAD_GARRISON_INVALID_ARGUMENT = 2,
+    RONMODBASE_UNLOAD_GARRISON_SOURCE_MISSING = 3,
+    RONMODBASE_UNLOAD_GARRISON_SQUAD_MISSING = 4,
+    RONMODBASE_UNLOAD_GARRISON_DESTINATION_REFUSED = 5,
+    RONMODBASE_UNLOAD_GARRISON_EXIT_REFUSED = 6,
+    RONMODBASE_UNLOAD_GARRISON_PARTIAL = 7
+};
+
+typedef struct RONModBaseGroundGarrisonUnloadV1 {
+    uint32_t exited;
+    uint32_t placed;
+} RONModBaseGroundGarrisonUnloadV1;
+
+/* During live simulation, exit a verified ground squad through the native
+   source building and place it at native-validated terrain near the wanted
+   world point. With an owned anchor, x/y are offsets from its center.
+   Destination preflight leaves the garrison intact. A partial native exit
+   leaves any exited members at the source. Placement after a complete exit
+   can also be partial. The report always counts actual exits and placements.
+   PARTIAL must never be treated as an unchanged garrison or retried blindly.
+   The caller supplies the same admitted intent on all peers and declares a
+   multiplayer-required feature. */
+typedef uint32_t (__stdcall *RONModBaseUnloadGroundGarrisonSquadV1Fn)(
+    const RONModBaseGarrisonObjectV1* captain, const RONModBaseGarrisonObjectV1* source,
+    const RONModBaseGarrisonObjectV1* anchor, int32_t x, int32_t y, RONModBaseGroundGarrisonUnloadV1* report);
+
+/* Run the native exit at the verified owned source. Retains the game's normal
+   exit placement and resulting orders. Returns RONMODBASE_UNLOAD_GARRISON_OK
+   only if all verified members exited. A PARTIAL result still reports the
+   actual number that left. The same simulation and peer requirements apply. */
+typedef uint32_t (__stdcall *RONModBaseExitGroundGarrisonSquadV1Fn)(
+    const RONModBaseGarrisonObjectV1* captain, const RONModBaseGarrisonObjectV1* source, uint32_t* exited);
+
+/* Run the native unit removal for a complete verified ground squad still
+   directly present in its owned source building. Removes members in reverse
+   squad order and reports confirmed removals. Uses the ground unload result
+   codes, including PARTIAL after actual changes. Simulation frame only. */
+typedef uint32_t (__stdcall *RONModBaseRemoveGroundGarrisonSquadV1Fn)(
+    const RONModBaseGarrisonObjectV1* captain, const RONModBaseGarrisonObjectV1* source, uint32_t* removed);
+
+/* Apply native nonlethal damage to an exact active ground captain on the map
+   when it is above the given health ceiling (1..100 percent). Uses the
+   ground unload result codes. The call only reduces health. Simulation frame
+   only. The caller must commit the same admitted intent on all peers. */
+typedef uint32_t (__stdcall *RONModBaseLimitGroundUnitHealthV1Fn)(
+    const RONModBaseGarrisonObjectV1* captain, uint32_t max_percent);
 
 enum RONModBaseReadAircraftFuelResult {
     RONMODBASE_READ_AIRCRAFT_FUEL_OK = 0,
@@ -658,6 +775,31 @@ typedef struct RONModBaseAirborneAircraftOrderV1 {
    the issuer ran. All peers must supply the same intent for a required feature. */
 typedef uint32_t (__stdcall *RONModBaseReplaceAirborneAircraftOrderV1Fn)(
     const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseAirborneAircraftOrderV1* order);
+
+/* Check the airborne aircraft's sole source-anchored native patrol against
+   the exact owned building and expected world point. A null replacement only
+   checks the order. A patrol replacement uses a new map point and keeps the
+   original anchor; a return replacement requires that same home. Unrelated or
+   queued orders return BUSY and are preserved. Run in same admitted simulation
+   frame on all peers for a multiplayer-required feature. */
+typedef uint32_t (__stdcall *RONModBaseReplaceMatchingAircraftPatrolV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    int32_t expected_x, int32_t expected_y, const RONModBaseAirborneAircraftOrderV1* replacement);
+
+/* Redirect a verified airborne aircraft's sole native transfer to a single
+   world-point patrol anchored at the original owned source. The expected
+   transfer destination must still be the same active owned building. Other
+   order kinds and queued commands are preserved. Simulation frame only. */
+typedef uint32_t (__stdcall *RONModBaseRedirectAircraftTransferV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    const RONModBaseGarrisonObjectV1* transfer_destination, int32_t x, int32_t y);
+
+/* Reissue a verified airborne aircraft's exact sole transfer to the same
+   destination. Preserves unrelated orders and refuses fuel exhaustion.
+   Simulation frame only. Uses RONModBaseAirborneAircraftOrderResult. */
+typedef uint32_t (__stdcall *RONModBaseResumeAircraftTransferV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    const RONModBaseGarrisonObjectV1* transfer_destination);
 
 /* The same return path as ReplaceAirborneAircraftOrderV1, but only if
    the airborne unit's native order list is empty. BUSY preserves all orders. */

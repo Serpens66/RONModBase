@@ -10,6 +10,9 @@
 #include <span>
 #include <vector>
 
+namespace rf::command_outbox { struct LocalSession; }
+namespace rf::object_lifetimes { class State; }
+
 namespace rf::selection_orders {
 
 using Recipient = selection_overflow::Member;
@@ -19,6 +22,41 @@ using TargetLookup = std::optional<Recipient> (*)(int owner, int index) noexcept
 using IsLive = bool (*)(const Recipient&) noexcept;
 
 enum class DrainResult { idle, waiting, discarded, appended };
+
+struct GroupOrderIdentity {
+    std::uint16_t index{};
+    std::uint8_t owner{};
+    std::uint16_t uid{};
+    std::uint64_t generation{};
+};
+enum class GroupOrderResult : std::uint32_t {
+    waiting = RONMODBASE_NATIVE_GROUP_ORDER_WAITING,
+    refused = RONMODBASE_NATIVE_GROUP_ORDER_REFUSED,
+    skipped = RONMODBASE_NATIVE_GROUP_ORDER_SKIPPED,
+    appended = RONMODBASE_NATIVE_GROUP_ORDER_APPENDED,
+    closed = RONMODBASE_NATIVE_GROUP_ORDER_CLOSED,
+    appended_before_close = RONMODBASE_NATIVE_GROUP_ORDER_APPENDED_BEFORE_CLOSE
+};
+struct GroupOrderReceipt {
+    GroupOrderResult result;
+    std::size_t consumed{};
+};
+struct GroupOrderCapture {
+    std::size_t count{};
+    std::optional<RONModBaseNativeOrderIdentityV1> target;
+};
+
+// Called only at a typed issuer that already passed the native group append.
+std::optional<GroupOrderCapture> capture_planned_order(std::uintptr_t image, std::uintptr_t package,
+    std::uintptr_t group, const command_outbox::LocalSession& session, const object_lifetimes::State& lifetimes,
+    std::span<const std::uint8_t> payload, std::span<const Recipient> overflow,
+    std::span<RONModBaseNativeOrderIdentityV1> output) noexcept;
+
+// For callers already admitted to the common game-thread pre-turn sender. Every returned
+// prefix excludes a blocked captain and all later members. Waiting never consumes input.
+GroupOrderReceipt append_planned_batch(std::uintptr_t image, const command_outbox::LocalSession& session,
+    const object_lifetimes::State& lifetimes, std::uint64_t revision, std::span<const GroupOrderIdentity> members,
+    std::span<const std::uint8_t> payload, const std::optional<GroupOrderIdentity>& target = {}) noexcept;
 
 class Queue {
     enum class BuildPhase { none, unsealed, sealed, receiving, rejected };
@@ -43,7 +81,7 @@ public:
         Pending& operator=(Pending&&) noexcept = default;
 
     private:
-        std::array<std::uint8_t, 25> payload_{};
+        std::array<std::uint8_t, 26> payload_{};
         std::array<Recipient, 2> targets_{};
         std::size_t target_count_{};
         std::vector<Recipient> recipients_;

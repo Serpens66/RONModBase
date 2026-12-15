@@ -1,4 +1,6 @@
 #include "game/ee2024/minimap_blip_filter.hpp"
+#include "game/ee2024/command_outbox.hpp"
+#include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/local_game_message.hpp"
 #include "game/ee2024/selection_call.hpp"
 #include "hooks/preserve_thread_state.hpp"
@@ -12,7 +14,9 @@ namespace {
 
 constexpr std::uint32_t add_blip_rva = 0x4ce500;
 constexpr std::uint32_t native_left_click = 0x415390, native_right_click = 0x1d760;
-constexpr std::uintptr_t scene_rva = 0x80620c;
+constexpr std::uintptr_t scene_rva = 0x80620c, options_rva = 0x806204;
+constexpr std::uintptr_t render_blips_rva = 0x4cc700;
+constexpr unsigned render_blips_call = 0x4c846c, render_blips_vslot = 0x424;
 constexpr std::uintptr_t sound_global_rva = 0xab1b20, play_sound_rva = 0x57f770;
 constexpr int feedback_sound = 0x25;
 constexpr std::size_t native_arguments = 9 * sizeof(std::uint32_t);
@@ -24,6 +28,23 @@ constexpr std::uintptr_t mouse_nonclient_rva = 0xa333bc, mouse_capture_rva = 0xa
 constexpr std::uintptr_t active_minimap_rva = 0xa399ac, console_rva = 0x806210;
 constexpr std::uintptr_t minimap_vtable_rva = 0x73b058, iface_button_vtable_rva = 0x722fe8;
 std::atomic<Dispatch*> active;
+
+struct RenderPass {
+    const Dispatch* dispatcher{};
+    std::uintptr_t map{};
+    const command_outbox::LocalSession& local;
+    std::uint64_t revision{};
+};
+
+thread_local const RenderPass* marker_pass{};
+
+class MarkerScope {
+public:
+    explicit MarkerScope(const RenderPass& pass) noexcept : old_(marker_pass) { marker_pass = &pass; }
+    ~MarkerScope() { marker_pass = old_; }
+private:
+    const RenderPass* old_;
+};
 
 template<class T>
 T read(std::uintptr_t address, std::size_t offset) noexcept {
@@ -47,6 +68,16 @@ void* __cdecl pick_floating(int* x, int* y, int ignore_capture) noexcept {
     using Native = void*(__cdecl*)(int*, int*, int);
     const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     return reinterpret_cast<Native>(base + mouse_window_rva)(x, y, ignore_capture);
+}
+
+void __fastcall observed_blips(void* map, void*) {
+    const auto address = reinterpret_cast<std::uintptr_t>(map);
+    const auto render = read<Dispatch::NativeRender>(read<std::uintptr_t>(address, 0), render_blips_vslot);
+    const auto* dispatch = active.load(std::memory_order_acquire);
+    if (dispatch && reinterpret_cast<std::uintptr_t>(render) == dispatch->image() + render_blips_rva)
+        dispatch->observe_render(map, render);
+    else
+        render(map);
 }
 
 std::vector<std::uint8_t> address_bytes(std::uintptr_t address) {
@@ -196,6 +227,69 @@ void Dispatch::attach(std::uintptr_t base) noexcept {
     active.store(this, std::memory_order_release);
 }
 
+void Dispatch::notify(const RONModBaseMinimapMarkerEventV1& event) const noexcept {
+    const PreserveThreadState preserve;
+    for (const auto& subscriber : observers_) {
+        try { subscriber.observe(subscriber.context, &event); }
+        catch (...) {}
+    }
+}
+
+void Dispatch::observe_render(void* map, NativeRender original) const {
+    // A nested draw is never part of the outer world-map pass.
+    const auto address = reinterpret_cast<std::uintptr_t>(map);
+    const auto local = command_outbox::local_session(image_);
+    if (observers_.empty() || marker_pass || address != read<std::uintptr_t>(image_ + active_minimap_rva, 0) ||
+        !local.game || !object_lifetimes::on_world_thread(reinterpret_cast<const void*>(local.game))) {
+        const RenderPass hidden{nullptr, 0, local, 0};
+        const MarkerScope scope{hidden};
+        original(map);
+        return;
+    }
+
+    const RenderPass notification{nullptr, 0, local, 0};
+    const MarkerScope notification_scope{notification};
+    auto& world = object_lifetimes::live_state();
+    const auto revision = world.revision();
+    const auto scene = read<std::uintptr_t>(image_ + scene_rva, 0);
+    const auto options = read<std::uintptr_t>(image_ + options_rva, 0);
+    const auto dirty = [scene] {
+        return scene && (read<std::uint8_t>(scene, 0x229) || read<std::uint8_t>(scene, 0x22c) ||
+                         read<std::uint8_t>(scene, 0x22e));
+    };
+    const bool dirty_at_enter = dirty();
+    const bool selecting = options && read<int>(options, 0x24);
+    RONModBaseMinimapMarkerEventV1 event{};
+    event.size = sizeof(event);
+    event.stage = RONMODBASE_MINIMAP_MARKER_BEGIN;
+    event.world_revision = revision;
+    event.player = local.owner;
+    notify(event);
+    {
+        const RenderPass pass{this, address, local, revision};
+        const MarkerScope scope{pass};
+        original(map);
+    }
+    event.stage = RONMODBASE_MINIMAP_MARKER_END;
+    if (command_outbox::local_session(image_) == local && world.revision() == revision &&
+        read<std::uintptr_t>(image_ + scene_rva, 0) == scene &&
+        read<std::uintptr_t>(image_ + options_rva, 0) == options &&
+        read<std::uintptr_t>(image_ + active_minimap_rva, 0) == address) {
+        // Units rebuild every pass. A depth change can mark the full map dirty
+        // inside render_blips. Selection mode refreshes layers 1, 2 and 4.
+        event.rebuilt_layers = (dirty_at_enter || dirty()) ? 0x1f : (selecting ? 0x1e : 0x08);
+    }
+    notify(event);
+}
+
+HookRequest Dispatch::observation_plan(std::uintptr_t base) {
+    std::vector<std::uint8_t> replacement{0xe8, 0, 0, 0, 0, 0x90};
+    const auto displacement = reinterpret_cast<std::uintptr_t>(observed_blips) - (base + render_blips_call + 5);
+    std::memcpy(replacement.data() + 1, &displacement, sizeof(displacement));
+    return {"observe native minimap marker pass", render_blips_call, {0xff,0x90,0x24,0x04,0,0},
+        HookKind::bytes, nullptr, nullptr, "minimap_marker_observer", "ronmodbase", std::move(replacement)};
+}
+
 void Dispatch::apply(safetyhook::Context& context, std::uint32_t site, std::uint32_t category) const noexcept {
     if (!context.ecx || !context.esp) return;
     RONModBaseMinimapBlipV1 event{};
@@ -211,6 +305,19 @@ void Dispatch::apply(safetyhook::Context& context, std::uint32_t site, std::uint
         const auto type = read<std::uintptr_t>(context.esi, type_pointer_offset);
         if (type) event.unit_line_id = read<std::int32_t>(type, type_id_offset);
         event.has_passengers = read<std::int16_t>(context.esi, first_passenger_offset) >= 0;
+    }
+
+    if (marker_pass && marker_pass->dispatcher == this && marker_pass->map == context.ecx &&
+        event.layer >= 0 && event.layer < 5) {
+        RONModBaseMinimapMarkerEventV1 observed{};
+        observed.size = sizeof(observed);
+        observed.stage = RONMODBASE_MINIMAP_MARKER_POINT;
+        observed.world_revision = marker_pass->revision;
+        observed.player = marker_pass->local.owner;
+        observed.marker = event;
+        observed.rgb = read<std::uint32_t>(context.esp, 8) & 0x00ffffff;
+        observed.outline_rgb = read<std::uint32_t>(context.esp, 12) & 0x00ffffff;
+        notify(observed);
     }
 
     const PreserveThreadState preserve;

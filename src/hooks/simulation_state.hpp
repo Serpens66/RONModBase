@@ -8,6 +8,7 @@
 namespace rf {
 
 namespace object_lifetimes { class State; }
+namespace object_capacity { struct SaveLayoutProbe; }
 
 class SimulationStateDispatch {
 public:
@@ -47,6 +48,8 @@ public:
     std::uint32_t checksum() const noexcept;
     void reset(bool native_world_close = false) const noexcept;
     int save(void* native_save, void* stream, std::uintptr_t base) const noexcept;
+    // Inspect an open native save stream without loading a world. Restores its input cursor.
+    static object_capacity::SaveLayoutProbe probe_object_layout(void* stream, std::uintptr_t base) noexcept;
     int load(void* native_load, void* stream, std::uintptr_t base,
              LoadKind kind = LoadKind::regular) const noexcept;
 };

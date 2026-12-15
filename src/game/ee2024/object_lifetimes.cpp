@@ -1,4 +1,6 @@
 #include "object_lifetimes.hpp"
+#include "game/ee2024/object_capacity.hpp"
+#include "game/ee2024/map_size_profiles.hpp"
 #include "hooks/preserve_thread_state.hpp"
 
 #include <intrin.h>
@@ -67,7 +69,10 @@ __declspec(noinline) int __fastcall initialize_world(void* game, void*, int load
             state.invalidate();
     }
     using Init = int(__thiscall*)(void*, int, int, int);
+    const object_capacity::WorldInitScope capacity_scope{game, fresh, !editor && !scenario};
+    map_size_profiles::FreshStartScope map_size_scope{fresh && !editor && !scenario ? game : nullptr};
     const int result = reinterpret_cast<Init>(base + native_game_init)(game, loading, scenario, editor);
+    map_size_scope.finish(base, result == 0);
     if (fresh)
         state.finish_world_initialization(result == 0);
     if (!result && !editor) initialized_game = game;

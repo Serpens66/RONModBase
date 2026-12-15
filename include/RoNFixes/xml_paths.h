@@ -6,6 +6,8 @@
 
 #define RONMODBASE_SUBSCRIBE_XML_PATH_V1_EXPORT "RoNModBaseSubscribeXmlPathV1"
 #define RONMODBASE_CLAIM_XML_PATHS_V1_EXPORT "RoNModBaseClaimXmlPathsV1"
+#define RONMODBASE_CLAIM_MAP_ASSETS_V1_EXPORT "RoNModBaseClaimMapAssetsV1"
+#define RONMODBASE_CLAIM_MAP_STYLE_LABEL_V1_EXPORT "RoNModBaseClaimMapStyleLabelV1"
 
 typedef struct RONModBaseXmlPathEventV1 {
     uint32_t size;
@@ -57,5 +59,28 @@ typedef struct RONModBaseXmlPathConflictV1 {
    subscribers run. All input buffers are borrowed for this call only. */
 typedef uint32_t (__stdcall *RONModBaseClaimXmlPathsV1Fn)(const RONModBaseXmlPathClaimV1* paths,
     uint32_t count, RONModBaseXmlPathConflictV1* conflict);
+
+/* Like the XML claim, but also accepts exact .tga assets under terrain art/tilesets.
+   XML and texture paths, pinned inputs and the hook spans are admitted together.
+   A TGA source is an absolute .tga file. Its logical path pairs the native
+   tileset BASEDIR with the exact requested name. The leading ./ is optional for
+   textures. Unclaimed resources keep the native resolution and error behavior. */
+typedef uint32_t (__stdcall *RONModBaseClaimMapAssetsV1Fn)(const RONModBaseXmlPathClaimV1* paths,
+    uint32_t count, RONModBaseXmlPathConflictV1* conflict);
+
+typedef struct RONModBaseMapStyleLabelConflictV1 {
+    char owner[64]; /* Earlier claimant for the same map style ID, if any. */
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseMapStyleLabelConflictV1;
+
+/* During prepare, reserve a local display label for an existing map style ID
+   (0..22 in EE June 2024). The native row must also have expected_key.
+   Both strings are copied and may contain 1..96 UTF-16 code units. Labels can
+   include native icon markup. The local menu uses the first accepted label in
+   plugin priority order. Configuration lookup, rule values, and selection IDs
+   still use native data. The label is excluded from multiplayer fingerprints.
+   A provider can request it after its associated map assets have been accepted. */
+typedef uint32_t (__stdcall *RONModBaseClaimMapStyleLabelV1Fn)(uint32_t map_style_id,
+    const wchar_t* expected_key, const wchar_t* label, RONModBaseMapStyleLabelConflictV1* conflict);
 
 #endif

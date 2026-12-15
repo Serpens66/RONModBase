@@ -1,6 +1,7 @@
 #pragma once
 
 #include "command_framing.hpp"
+#include "command_feedback.hpp"
 
 #include <array>
 #include <cstddef>
@@ -119,6 +120,7 @@ AppendResult append(std::uintptr_t image, int owner, std::span<const std::int16_
     using AddGroup = int (__thiscall *)(std::uintptr_t, const void*);
     using AddCommand = int (__thiscall *)(std::uintptr_t, const std::uint8_t*, std::int16_t);
     bool appended = false;
+    std::uint64_t feedback_ticket = 0;
     try {
         bool ready = true;
         if (cache) {
@@ -129,12 +131,15 @@ AppendResult append(std::uintptr_t image, int owner, std::span<const std::int16_
             std::memcpy(group.data() + 0x8cc, slots.data(), slots.size_bytes());
             ready = reinterpret_cast<AddGroup>(image + 0x54bb60)(package, group.data()) && still_open();
         }
-        if (ready)
+        if (ready) {
+            feedback_ticket = command_feedback::before_append(image, package, payload);
             appended = reinterpret_cast<AddCommand>(image + 0x54bae0)(package, payload.data(),
                 static_cast<std::int16_t>(payload.size())) != 0;
+        }
     } catch (...) {
         // A failed call can restore only a package that has not been consumed.
     }
+    command_feedback::after_append(feedback_ticket, appended);
     if (!still_open()) return appended ? AppendResult::appended_before_close : AppendResult::closed;
     if (appended) return AppendResult::appended;
 

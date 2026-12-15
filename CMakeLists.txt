@@ -39,6 +39,8 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/hooks/simulation_state.cpp
   src/hooks/river_search.cpp
   src/game/ee2024/minimap_mountains.cpp src/game/ee2024/minimap_drag.cpp
+  src/game/ee2024/audio_backend.cpp src/game/ee2024/nuke_screen_effects.cpp src/game/ee2024/local_colored_pings.cpp src/game/ee2024/unit_slot_room.cpp
+  src/game/ee2024/object_capacity.cpp
   src/game/ee2024/minimap_projection.cpp
   src/game/ee2024/minimap_zoom.cpp src/game/ee2024/minimap_zoom_uv.cpp
   src/game/ee2024/minimap_blip_filter.cpp src/game/ee2024/map_target_input.cpp
@@ -49,18 +51,19 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/game/ee2024/selection_order_capture.cpp src/game/ee2024/selection_orders.cpp
   src/game/ee2024/selection_build_capture.cpp
   src/game/ee2024/selection_orders_service.cpp src/game/ee2024/selection_spell.cpp
-  src/game/ee2024/host_commands.cpp
+  src/game/ee2024/host_commands.cpp src/game/ee2024/command_feedback.cpp
   src/game/ee2024/command_framing.cpp src/game/ee2024/random_ranges.cpp
   src/game/ee2024/replay_recording.cpp src/game/ee2024/replay_header.cpp
   src/game/ee2024/replay_selection.cpp
   src/game/ee2024/replay_playback.cpp
   src/game/ee2024/selection_spell_command.cpp
   src/game/ee2024/selection_spell_receive.cpp
+  src/game/ee2024/selection_named_spells.cpp
   src/game/ee2024/object_lifetimes.cpp
   src/game/ee2024/mountain_placement.cpp src/game/ee2024/terrain_transition_budget.cpp
   src/game/ee2024/terrain_surface.cpp src/game/ee2024/terrain_picking.cpp src/game/ee2024/smoke_underlay.cpp
   src/game/ee2024/terrain_blends.cpp src/game/ee2024/world_layout.cpp src/game/ee2024/world_generation.cpp src/game/ee2024/world_ground.cpp
-  src/game/ee2024/world_coordinates.cpp src/game/ee2024/path_search_budget.cpp src/game/ee2024/caravan_search_budget.cpp src/game/ee2024/caravan_search_resume.cpp src/game/ee2024/boat_collision.cpp
+  src/game/ee2024/world_coordinates.cpp src/game/ee2024/map_size_profiles.cpp src/game/ee2024/path_search_budget.cpp src/game/ee2024/unit_path_slices.cpp src/game/ee2024/army_mustering.cpp src/game/ee2024/caravan_search_budget.cpp src/game/ee2024/caravan_search_resume.cpp src/game/ee2024/boat_collision.cpp
   src/game/ee2024/tree_data.cpp src/game/ee2024/tree_visuals.cpp
   src/game/ee2024/path_tree_cache.cpp
   src/game/ee2024/border_morph.cpp src/game/ee2024/border_morph_producers.cpp
@@ -249,6 +252,14 @@ if(BUILD_TESTING)
     target_link_libraries(TerrainPickingTests PRIVATE RONModBase::SDK)
     add_test(NAME terrain_picking_native COMMAND TerrainPickingTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
     set_tests_properties(terrain_picking_native PROPERTIES LABELS "game")
+    add_executable(NukeScreenEffectsTests tests/nuke_screen_effects_tests.cpp)
+    target_link_libraries(NukeScreenEffectsTests PRIVATE RONModBase::SDK)
+    add_test(NAME nuke_screen_effects_native COMMAND NukeScreenEffectsTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(nuke_screen_effects_native PROPERTIES LABELS "game")
+    add_executable(LocalColoredPingsTests tests/local_colored_pings_tests.cpp)
+    target_link_libraries(LocalColoredPingsTests PRIVATE RONModBase::SDK)
+    add_test(NAME local_colored_pings_native COMMAND LocalColoredPingsTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+    set_tests_properties(local_colored_pings_native PROPERTIES LABELS "game")
     add_executable(MinimapDragTests tests/minimap_drag_tests.cpp)
     target_link_libraries(MinimapDragTests PRIVATE RONModBase::SDK)
     add_test(NAME minimap_drag_native COMMAND MinimapDragTests "${RONMODBASE_GAME_DIR}/riseofnations.exe")

@@ -145,6 +145,38 @@ int wmain(int argc,wchar_t** argv) {
         check(manager.remove("late_owner") && !original && call(0) == 7 && call(64) == 11,
               "Removal includes all separately installed groups owned by the plugin");
 
+        const std::array capacity_raw{
+            rf::HookRequest{"first operand", 1, {7}, rf::HookKind::bytes, nullptr, nullptr, "capacity", "fixture", {17}},
+            rf::HookRequest{"second operand", 65, {11}, rf::HookKind::bytes, nullptr, nullptr, "capacity", "fixture", {21}},
+        };
+        manager.install("layout", capacity_raw);
+        manager.install_additional("layout", std::span(&middle, 1));
+        auto updated = capacity_raw;
+        updated[0].expected = {17};
+        updated[0].replacement = {27};
+        updated[1].expected = {21};
+        updated[1].replacement = {31};
+        check(!manager.rewrite_byte_group_test_failure("layout", "capacity", updated, 1) &&
+              call(0) == 17 && call(64) == 21 && call(128) == 41 && manager.recheck() == 0,
+              "Restore the previous live state after a later write fails");
+        check(!manager.rewrite_byte_group("layout", "capacity", std::span(updated).first(1)),
+              "Reject a partial retarget of an owned group");
+        auto duplicate = updated;
+        duplicate[1] = duplicate[0];
+        check(!manager.rewrite_byte_group("layout", "capacity", duplicate),
+              "Each owned span can appear only once in a retarget transaction");
+        code[65] = 22;
+        check(!manager.rewrite_byte_group("layout", "capacity", updated) && call(0) == 17 && call(64) == 22,
+              "An unknown writer at a later site prevents all writes");
+        code[65] = 21;
+        check(manager.rewrite_byte_group("layout", "capacity", updated) &&
+              call(0) == 27 && call(64) == 31 && call(128) == 41 && manager.recheck() == 0,
+              "Retarget both owned sites while leaving the other feature intact");
+        check(!manager.rewrite_byte_group("layout", "capacity", updated) && call(0) == 27 && call(64) == 31,
+              "Replaying an obsolete plan leaves the new layout intact");
+        check(manager.remove("layout") && call(0) == 7 && call(64) == 11 && call(128) == 7,
+              "Removal after a retarget restores the actual stock bytes and the adjacent feature");
+
         DWORD old_protection{};
         check(VirtualProtect(code + page_size, page_size, PAGE_READONLY, &old_protection) != FALSE,
               "Set the fixture's second page to read-only");

@@ -52,6 +52,8 @@ struct Pending {
     Streams streams;
     std::uintptr_t game{};
     std::optional<PacketFormat> format;
+    std::optional<object_capacity::Layout> object_layout;
+    std::optional<map_size_profiles::LiveStart> map_start;
     std::string executable;
     std::string simulation;
     std::string selected_packages;
@@ -258,6 +260,18 @@ bool collect(Source source, std::uintptr_t package) {
     const auto game = *reinterpret_cast<const std::uintptr_t*>(image + game_slot_rva);
     if (!game || (pending->game && pending->game != game)) return false;
     pending->game = game;
+    // The header can precede object initialization. The first accepted packet fixes the layout.
+    std::optional<object_capacity::Layout> object_layout;
+    if (object_capacity::FreshInitialization::for_image(image)) {
+        const auto live = object_capacity::read_live_layout(image, reinterpret_cast<const void*>(game));
+        if (!live) return false;
+        if (*live != object_capacity::Layout{}) object_layout = live;
+    }
+    if (pending->format && pending->object_layout != object_layout) return false;
+    pending->object_layout = object_layout;
+    const auto map = map_size_profiles::Dispatch::observe_recording(image, reinterpret_cast<const void*>(game));
+    if (!map.consistent || (pending->format && pending->map_start != map.applied)) return false;
+    pending->map_start = map.applied;
     const auto flags = *reinterpret_cast<const std::uint8_t*>(game + game_flags_offset);
     const bool network = (flags & 4) != 0;
     if ((source == Source::solo && network) || (source == Source::incoming && !network))
@@ -346,7 +360,7 @@ std::optional<Capture> verify_raw(const std::uint8_t* bytes, std::uint32_t count
         return std::nullopt;
     const std::span raw{bytes, count};
     const auto header = raw.first(count - pending->packet_bytes);
-    if (!pending->schemas.empty()) {
+    if (!pending->schemas.empty() || pending->object_layout || pending->map_start) {
         const auto& prefix = pending->header_prefix;
         if (pending->input_observation_failed || pending->simulation.empty() || pending->selected_packages.empty() ||
             prefix.empty() ||
@@ -359,13 +373,24 @@ std::optional<Capture> verify_raw(const std::uint8_t* bytes, std::uint32_t count
         if (!selection ||
             replay_playback::selected_packages_fingerprint(image, package_environment, *selection) != pending->selected_packages)
             return std::nullopt;
+        if (pending->object_layout || pending->map_start) {
+            const auto start = replay_header::read_world_start(header);
+            if (!start) return std::nullopt;
+            if (pending->map_start) {
+                const auto& measured = pending->map_start->start;
+                if (start->starts_from_save || start->map_style != measured.style ||
+                    start->map_size_slot != measured.slot || start->half_world != pending->map_start->half_world ||
+                    start->alternate_start) return std::nullopt;
+            }
+        }
     }
     const auto packets = raw.last(pending->packet_bytes);
     if (sha256(packets) != pending->packet_hash->finish()) return std::nullopt;
     return Capture{std::move(pending->executable), std::move(pending->simulation), std::move(pending->selected_packages),
                    *pending->format,
                    std::move(pending->schemas), private_recording->source, private_recording->original,
-                   std::move(pending->observed_inputs)};
+                   std::move(pending->observed_inputs), pending->object_layout,
+                   pending->map_start ? std::optional(pending->map_start->start) : std::nullopt};
 }
 
 std::uint32_t __fastcall verify_compression(std::uintptr_t output, void*, const std::uint8_t* bytes,

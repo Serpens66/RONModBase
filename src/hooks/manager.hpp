@@ -71,6 +71,9 @@ public:
     void install_additional(std::string_view module, std::span<const HookRequest> requests);
     // Only during bootstrap rollback or at an audited, quiescent unload point.
     bool remove(std::string_view module);
+    // Retarget an entire installed byte group while its instruction readers are quiescent.
+    // The request supplies the current and replacement bytes. Removal still restores the original bytes.
+    bool rewrite_byte_group(std::string_view module, std::string_view feature_id, std::span<const HookRequest> requests);
     bool has_group(std::string_view module) const;
     std::vector<HookRange> overlapping(std::uint32_t rva, std::uint32_t length) const;
     std::uint32_t recheck() noexcept;
@@ -78,11 +81,15 @@ public:
     std::size_t count() const { return installed_.size(); }
 #ifdef RONFIXES_TESTING
     void install_test_failure(std::string_view module,std::span<const HookRequest> requests,std::size_t fail_index);
+    bool rewrite_byte_group_test_failure(std::string_view module, std::string_view feature_id,
+                                        std::span<const HookRequest> requests, std::size_t fail_index);
 #endif
 private:
     void validate(std::span<const HookRequest> requests, std::string_view transaction) const;
     void prepare(std::string_view module, std::span<const HookRequest> requests, bool additional);
     void activate(std::size_t fail_index);
+    bool rewrite_byte_group(std::string_view module, std::string_view feature_id,
+                            std::span<const HookRequest> requests, std::size_t fail_index);
     static bool write_bytes(Installed& item, std::span<const std::uint8_t> bytes) noexcept;
     bool restore(Installed& item);
     bool intact(Installed& item) noexcept;

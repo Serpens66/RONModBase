@@ -511,6 +511,18 @@ int wmain(int argc, wchar_t** argv) {
                         "Indexed seek diverged from native tree, node or recycler state");
             require(run_growth(fixture, GrowthMode::indexed) == vanilla_growth,
                     "Cache growth changed the native differential baseline");
+            RONModBasePathTreeCacheStatsV2 extended{sizeof extended};
+            require(rf::PathTreeCache::read_stats(extended) && extended.observed_inserts &&
+                    extended.discarded_indexes && extended.empty_lookups &&
+                    extended.empty_lookups <= extended.base.native_lookups && !extended.memory_refusals,
+                    "Extended statistics lost insert, empty seek or invalidation events");
+            const auto baseline = stats();
+            require(extended.base.size == sizeof baseline && extended.base.indexed_hits == baseline.indexed_hits &&
+                    extended.base.indexed_misses == baseline.indexed_misses &&
+                    extended.base.native_lookups == baseline.native_lookups &&
+                    extended.base.storage_bytes == baseline.storage_bytes &&
+                    extended.base.storage_bytes > extended.table_bytes,
+                    "V2 statistics changed the V1 snapshot contract");
             require(cache_manager.remove("shared path tree cache"), "Cache group rollback failed");
             require_rollback(plans, image.get());
         }
@@ -523,6 +535,14 @@ int wmain(int argc, wchar_t** argv) {
             run_eviction(fixture);
             require(run_growth(fixture, GrowthMode::denied) == vanilla_growth,
                     "Denied cache growth changed the native differential baseline");
+            RONModBasePathTreeCacheStatsV2 extended{sizeof extended};
+            require(rf::PathTreeCache::read_stats(extended) && extended.memory_refusals &&
+                    extended.table_bytes <= 512 && extended.discarded_indexes >= extended.base.evictions,
+                    "Extended statistics did not report bounded table growth and reclamation");
+            extended.size = 0;
+            const auto preserved = extended.memory_refusals;
+            require(!rf::PathTreeCache::read_stats(extended) && extended.memory_refusals == preserved,
+                    "Invalid extended snapshot size changed the output");
             require(cache_manager.remove("bounded path tree cache"), "Bounded cache rollback failed");
             require_rollback(plans, image.get());
         }

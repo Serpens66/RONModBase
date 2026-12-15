@@ -305,7 +305,8 @@ int wmain(int argc, wchar_t** argv) {
         require(static_cast<bool>(image), "Could not map fixture image");
 
         const auto probes = fixture_probes(image.get());
-        const auto plans = rf::minimap_drag::plans(reinterpret_cast<std::uintptr_t>(image.get()));
+        rf::minimap_drag::Dispatch dispatch;
+        const auto plans = rf::minimap_drag::Dispatch::plans();
         require(std::count_if(plans.begin(), plans.end(), [](const auto& plan) {
                     return plan.rva == call_rva && plan.kind == rf::HookKind::mid_hook;
                 }) == 1, "The minimap plan must own the verified periodic native call");
@@ -319,6 +320,11 @@ int wmain(int argc, wchar_t** argv) {
         manager.install_additional("shared minimap drag", plans);
         require(manager.count() == probes.size() + plans.size() && manager.recheck() == 0,
                 "Minimap drag plan did not install intact");
+        dispatch.attach(reinterpret_cast<std::uintptr_t>(image.get()), false);
+        const auto hud_only = fixture.run({});
+        require(hud_only.updates == 1 && hud_only.moving_flag == 1 && !hud_only.moves,
+                "A HUD-only hook preserves the stock periodic camera update");
+        dispatch.attach(reinterpret_cast<std::uintptr_t>(image.get()), true);
         verify_patched(fixture);
 
         require(manager.remove("shared minimap drag"), "Minimap drag rollback failed");

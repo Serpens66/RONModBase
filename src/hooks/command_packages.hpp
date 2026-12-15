@@ -2,8 +2,11 @@
 
 #include "hooks/manager.hpp"
 #include <RoNFixes/command_packages.h>
+#include <array>
 
 namespace rf {
+std::array<HookRequest, 4> solo_checksum_plans(std::uintptr_t base);
+
 class CommandPackageDispatch {
     struct Observer {
         RONModBaseOnCommandPackageV1Fn before;

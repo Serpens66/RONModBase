@@ -14,7 +14,7 @@ constexpr int identity_size = 13;
 constexpr int spell_offset = 2 * identity_size;
 constexpr int x_offset = spell_offset + 2;
 constexpr int y_offset = x_offset + 4;
-constexpr int body_size = y_offset + 4;
+static_assert(body_size == y_offset + 4);
 
 template <class T>
 void store(std::uint8_t* bytes, T value) noexcept {
@@ -49,17 +49,22 @@ ObjectIdentity load_identity(const std::uint8_t* bytes) noexcept {
 
 }
 
-std::size_t encode(const NamedCast& command, std::span<std::uint8_t> output) noexcept {
-    if (!valid_object(command.caster, 8) || (command.target && !valid_object(*command.target, 10)) ||
-        !valid_spell(command.spell))
+std::size_t encode_body(const NamedCast& command, std::span<std::uint8_t> output) noexcept {
+    if (output.size() < body_size || !valid_object(command.caster, 8) ||
+        (command.target && !valid_object(*command.target, 10)) || !valid_spell(command.spell))
         return 0;
-    std::array<std::uint8_t, body_size> body{};
-    store_identity(body.data(), command.caster);
-    if (command.target)
-        store_identity(body.data() + identity_size, *command.target);
-    store(body.data() + spell_offset, command.spell);
-    store(body.data() + x_offset, command.x);
-    store(body.data() + y_offset, command.y);
+    auto* body = output.data();
+    store_identity(body, command.caster);
+    store_identity(body + identity_size, command.target.value_or(ObjectIdentity{}));
+    store(body + spell_offset, command.spell);
+    store(body + x_offset, command.x);
+    store(body + y_offset, command.y);
+    return body_size;
+}
+
+std::size_t encode(const NamedCast& command, std::span<std::uint8_t> output) noexcept {
+    std::array<std::uint8_t, body_size> body;
+    if (!encode_body(command, body)) return 0;
     return host_commands::encode(kind, version, body, output);
 }
 

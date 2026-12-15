@@ -7,6 +7,7 @@
 
 namespace rf::selection_spell {
 
+std::uintptr_t loaded_rule(std::uintptr_t base, int type) noexcept;
 bool independent_ability(std::uintptr_t base, int type) noexcept;
 
 // Both callers use the sign of the native object index. The fallback runs on the game thread.

@@ -7,7 +7,7 @@
 
 namespace rf::selection_spell_command {
 
-// These identifiers are private to the host command registry until replay admission is available.
+// Private identifiers in the host command registry and checked replay manifest.
 inline constexpr std::uint8_t kind = 1;
 inline constexpr std::uint8_t version = 1;
 
@@ -28,6 +28,8 @@ struct NamedCast {
     bool operator==(const NamedCast&) const = default;
 };
 
+inline constexpr std::size_t body_size = 36;
+std::size_t encode_body(const NamedCast& command, std::span<std::uint8_t> output) noexcept;
 std::size_t encode(const NamedCast& command, std::span<std::uint8_t> output) noexcept;
 std::optional<NamedCast> decode(std::span<const std::uint8_t> body) noexcept;
 

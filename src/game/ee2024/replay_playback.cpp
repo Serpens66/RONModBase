@@ -6,6 +6,7 @@
 #include "replay_header.hpp"
 #include "fixes/multiplayer_fingerprint/native_lobby.hpp"
 #include "mods/game_language.hpp"
+#include "hooks/preserve_thread_state.hpp"
 #include <format>
 #include <iterator>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <memory>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <objbase.h>
 
 namespace rf::replay_playback {
@@ -61,6 +63,16 @@ constexpr unsigned cloud_seek_rva = 0x63a560;
 constexpr unsigned cloud_tell_rva = 0x63a5a0;
 constexpr std::uintptr_t file_offset = 0x40;
 constexpr unsigned game_seed_offset = 0x10;
+constexpr unsigned game_setup_script_offset = 0x500;
+constexpr unsigned scenario_script_flags_rva = 0x8c21b0;
+constexpr unsigned game_setup_path_offset = 0x514;
+constexpr unsigned game_setup_directory_offset = 0x528;
+constexpr unsigned setup_script_decision_rva = 0x1ad7ba;
+constexpr unsigned setup_script_compile_call_rva = 0x1ad83a;
+constexpr unsigned script_compile_rva = 0x5bf160;
+constexpr unsigned setup_script_cache_decision_rva = 0x5bf2d3;
+constexpr unsigned script_file_table_rva = 0x88cbb0;
+constexpr unsigned setup_script_flag = 0x80;
 constexpr unsigned package_seat_offset = 4;
 constexpr unsigned package_size_offset = 0x10;
 constexpr unsigned package_data_offset = package_size_offset + sizeof(std::uint16_t);
@@ -84,6 +96,7 @@ std::uintptr_t record_bytes;
 CurrentSession current_session;
 NetworkAgreement network_agreed;
 bool gameplay_input_observation_enabled;
+bool setup_script_restore_enabled;
 PackageEnvironment package_environment;
 std::vector<host_commands::Registration> registrations;
 multiplayer_fingerprint::ConsumeReplayLobby consume_network_start;
@@ -236,6 +249,46 @@ struct SoloEvidence {
     std::string selected_packages;
 };
 
+struct PinnedSetupScript {
+    std::wstring name;
+    std::filesystem::path path;
+    Handle file;
+};
+
+bool same_text(std::wstring_view first, std::wstring_view second) noexcept {
+    return first.size() == second.size() && (first.empty() ||
+        CompareStringOrdinal(first.data(), static_cast<int>(first.size()), second.data(),
+                             static_cast<int>(second.size()), TRUE) == CSTR_EQUAL);
+}
+
+constexpr std::uint32_t max_setup_script_size = 16 * 1024 * 1024;
+
+std::optional<PinnedSetupScript> pin_setup_script(const replay_header::Selection& selection,
+    const replay_header::WorldStart& start, const mods::ActivePackage& game_package,
+    const replay_archive::ObservedInput& expected) {
+    const auto& name = selection.scenario_script;
+    if (start.starts_from_save || start.alternate_start || selection.scenario.id ||
+        !selection.scenario.directory.empty() || !selection.scenario_path.empty() || name.empty() ||
+        name.size() > 200 || name.find_first_of(L"\\/:*?\"<>|") != name.npos || name.back() == L'.' ||
+        name.back() == L' ' || !expected.size || expected.size > max_setup_script_size)
+        return std::nullopt;
+
+    auto file_name = std::filesystem::path(name);
+    if (!same_text(file_name.extension().native(), L".bhs")) file_name += L".bhs";
+    std::error_code error;
+    auto path = std::filesystem::absolute(game_package.root / L"scenario" / L"scripts" / file_name, error);
+    if (error) return std::nullopt;
+    path = path.lexically_normal();
+    Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!file || GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        info.nFileSizeHigh || info.nFileSizeLow != expected.size || file_handle_sha256(file.get()) != expected.sha256)
+        return std::nullopt;
+    return PinnedSetupScript{name, std::move(path), std::move(file)};
+}
+
 class StagedFile {
     std::filesystem::path directory_;
     std::filesystem::path path_;
@@ -246,10 +299,34 @@ class StagedFile {
     command_framing::PacketFormat format_{};
     std::vector<host_commands::Schema> schemas_;
     std::optional<SoloEvidence> expected_solo_;
+    std::optional<object_capacity::Layout> object_layout_;
+    std::uintptr_t bound_game_{};
+    std::optional<map_size_profiles::ReplayStart> map_start_;
+    std::optional<map_size_profiles::LiveStart> applied_start_;
     std::vector<replay_archive::ObservedInput> required_inputs_;
     std::size_t next_input_{};
     std::uint32_t packet_count_{};
     bool input_failed_{};
+    bool header_named_setup_script_{};
+    std::optional<PinnedSetupScript> setup_script_;
+    std::uint32_t* owned_setup_script_flags_{};
+
+    void report_initial_bhs(const replay_archive::ObservedInput& expected,
+                            const std::uint8_t* bytes, std::uint32_t count,
+                            std::string_view digest = {}) const {
+        if (network_ || next_input_ || packet_count_ || expected.source != RF_MOD_BHS_READ || !bound_game_ ||
+            *reinterpret_cast<const std::uintptr_t*>(game_slot) != bound_game_) return;
+        constexpr unsigned maximum_diagnostic_hash_bytes = 16 * 1024 * 1024;
+        const auto calculated = digest.empty() && bytes && count && count <= maximum_diagnostic_hash_bytes
+            ? sha256({bytes, count}) : std::string{};
+        const auto read_digest = calculated.empty() ? digest : std::string_view(calculated);
+        const auto script = reinterpret_cast<const NativeString*>(bound_game_ + game_setup_script_offset);
+        const auto flags = *reinterpret_cast<const std::uint32_t*>(image + scenario_script_flags_rva);
+        runtime_event(std::format("REPLAY initial BHS: header named setup script {}, live name length {}, "
+                                  "native load flags 0x{:08x}, expected sha256 {}, actual sha256 {}",
+                                  header_named_setup_script_, script->length, flags, expected.sha256,
+                                  read_digest.empty() ? std::string_view("unavailable") : read_digest));
+    }
 
 public:
     explicit StagedFile(bool network) : network_(network) {
@@ -264,6 +341,7 @@ public:
             throw std::runtime_error("Cannot create a private replay directory");
     }
     ~StagedFile() {
+        release_setup_script_flags();
         pinned_ = {};
         std::error_code error;
         std::filesystem::remove(path_, error);
@@ -272,6 +350,7 @@ public:
     }
     void pin(const replay_archive::Playback& playback) {
         format_ = playback.packet_format();
+        object_layout_ = playback.object_layout();
         const auto schemas = playback.required_schemas();
         schemas_.assign(schemas.begin(), schemas.end());
         const auto inputs = playback.required_inputs();
@@ -316,16 +395,20 @@ public:
         if (required_inputs_.empty() || input_failed_) return;
         try {
             if (!bytes || next_input_ == required_inputs_.size()) {
+                if (!bytes && next_input_ < required_inputs_.size())
+                    report_initial_bhs(required_inputs_[next_input_], nullptr, 0);
                 runtime_event(std::format("REPLAY {} gameplay read after packet {} (source {}, {} bytes)",
                                           bytes ? "unexpected" : "incomplete", packet_count_,
                                           static_cast<unsigned>(source), count));
             } else {
                 const auto& expected = required_inputs_[next_input_];
-                if (expected.source == source && expected.size == count && expected.after_packets == packet_count_ &&
-                    expected.sha256 == sha256({bytes, count})) {
+                const auto digest = expected.source == source && expected.size == count &&
+                    expected.after_packets == packet_count_ ? sha256({bytes, count}) : std::string{};
+                if (!digest.empty() && expected.sha256 == digest) {
                     ++next_input_;
                     return;
                 }
+                report_initial_bhs(expected, bytes, count, digest);
                 runtime_event(std::format("REPLAY gameplay read {} differed: got source {}, {} bytes, after packet {}; "
                                           "expected source {}, {} bytes, after packet {}",
                                           next_input_, static_cast<unsigned>(source), count, packet_count_,
@@ -343,6 +426,7 @@ public:
         if (input_failed_ || next_input_ == required_inputs_.size()) return;
         const auto& expected = required_inputs_[next_input_];
         try {
+            report_initial_bhs(expected, nullptr, 0);
             runtime_event(std::format("REPLAY missing gameplay read {} at packet boundary {}: "
                                       "expected source {}, {} bytes, after packet {}",
                                       next_input_, packet_count_, static_cast<unsigned>(expected.source),
@@ -350,11 +434,90 @@ public:
         } catch (const std::exception&) {
         }
     }
+    void admit_setup_script(PinnedSetupScript script) { setup_script_ = std::move(script); }
+    void begin_setup_script(std::uintptr_t game) noexcept {
+        if (!setup_script_ || owned_setup_script_flags_ || next_input_ || input_failed_ || !game ||
+            game != bound_game_ || !(*reinterpret_cast<const std::uint8_t*>(game + 0x820) & 0x10) ||
+            (*reinterpret_cast<const std::uint8_t*>(game + 0x822) & 2)) return;
+        const auto* name = reinterpret_cast<const NativeString*>(game + game_setup_script_offset);
+        const auto* path = reinterpret_cast<const NativeString*>(game + game_setup_path_offset);
+        const auto* directory = reinterpret_cast<const NativeString*>(game + game_setup_directory_offset);
+        if (path->length || directory->length || !same_text(string_view(*name), setup_script_->name)) return;
+        auto& flags = *reinterpret_cast<std::uint32_t*>(image + scenario_script_flags_rva);
+        if (flags) return;
+        owned_setup_script_flags_ = &flags;
+        flags = setup_script_flag;
+    }
+    bool owns_setup_script_start() const noexcept { return owned_setup_script_flags_ && setup_script_; }
+    bool matches_resolved_setup_script(const NativeString& native) const {
+        const auto resolved = string_view(native);
+        if (resolved.empty()) return false;
+        std::error_code error;
+        const auto path = std::filesystem::absolute(std::filesystem::path(resolved), error).lexically_normal();
+        if (error || !same_text(path.native(), setup_script_->path.native())) return false;
+        Handle current(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION pinned{}, now{};
+        return current && GetFileInformationByHandle(setup_script_->file.get(), &pinned) &&
+            GetFileInformationByHandle(current.get(), &now) && !(now.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+            pinned.dwVolumeSerialNumber == now.dwVolumeSerialNumber &&
+            pinned.nFileIndexHigh == now.nFileIndexHigh && pinned.nFileIndexLow == now.nFileIndexLow;
+    }
+    bool finish_setup_script(int result) noexcept {
+        if (result || input_failed_ || !next_input_) {
+            input_failed_ = true;
+            release_setup_script_flags();
+            setup_script_.reset();
+            runtime_event("REPLAY could not verify the native setup script before running it");
+            return false;
+        }
+        // Keep the flag through the replay. The first read now has its own verified evidence.
+        setup_script_.reset();
+        return true;
+    }
+    void release_setup_script_flags() noexcept {
+        if (owned_setup_script_flags_ && *owned_setup_script_flags_ == setup_script_flag)
+            *owned_setup_script_flags_ = 0;
+        owned_setup_script_flags_ = nullptr;
+    }
+    void admit_map_start(map_size_profiles::ReplayStart start) noexcept { map_start_ = start; }
+    bool bind_game(std::uintptr_t game) noexcept {
+        if ((object_layout_ || map_start_) && !game) return false;
+        if (map_start_) {
+            const auto* fields = reinterpret_cast<const std::uint8_t*>(game);
+            if (fields[0x25] != map_start_->start.style || fields[0x26] != map_start_->start.slot ||
+                ((fields[0x821] & 2) != 0) != map_start_->half_world || (fields[0x822] & 2) != 0) return false;
+        }
+        bound_game_ = game;
+        return true;
+    }
+    std::optional<object_capacity::Layout> object_layout(std::uintptr_t game) const noexcept {
+        return game && game == bound_game_ ? object_layout_ : std::nullopt;
+    }
+    std::optional<map_size_profiles::ReplayStart> map_start(std::uintptr_t game) const noexcept {
+        return game && game == bound_game_ ? map_start_ : std::nullopt;
+    }
+    bool matches_world_layout() const noexcept {
+        return !object_layout_ || (*reinterpret_cast<const std::uintptr_t*>(game_slot) == bound_game_ &&
+            object_capacity::read_live_layout(image, reinterpret_cast<const void*>(bound_game_)) == object_layout_);
+    }
+    bool matches_map_start() noexcept {
+        if (!map_start_) return true;
+        const auto live = map_size_profiles::Dispatch::observe_recording(image, reinterpret_cast<const void*>(bound_game_));
+        if (!live.consistent || !live.applied || live.applied->start != map_start_->start ||
+            live.applied->half_world != map_start_->half_world || (applied_start_ && applied_start_ != live.applied))
+            return false;
+        applied_start_ = live.applied;
+        return true;
+    }
     void accept_packet() noexcept { ++packet_count_; }
     bool consumed_all_inputs() const noexcept { return !input_failed_ && next_input_ == required_inputs_.size(); }
     const wchar_t* name() const noexcept { return metadata_only_ ? prefix_path_.c_str() : path_.c_str(); }
     std::span<const host_commands::Schema> schemas() const noexcept { return schemas_; }
-    void expect_solo(SoloEvidence expected) { expected_solo_ = std::move(expected); }
+    void expect_solo(SoloEvidence expected) {
+        header_named_setup_script_ = !expected.selection.scenario_script.empty() && expected.selection.scenario_path.empty();
+        expected_solo_ = std::move(expected);
+    }
     bool confirm_loaded_solo() noexcept {
         if (!expected_solo_) return true;
         try {
@@ -382,6 +545,64 @@ thread_local std::uintptr_t metadata_file;
 thread_local std::unique_ptr<StagedFile> metadata_stage;
 thread_local bool network_header_ok;
 thread_local bool network_request_refused;
+
+void restore_setup_script_at_native_gate(safetyhook::Context& context) noexcept {
+    // Game::init holds its first argument in EDI here, after aligning EBP's stack frame.
+    if (!staged || !playing_file || opening_file || context.edi != 0) return;
+    const PreserveThreadState preserve;
+    staged->begin_setup_script(*reinterpret_cast<const std::uintptr_t*>(game_slot));
+}
+
+struct SetupCompileScope;
+thread_local SetupCompileScope* setup_compile_scope;
+
+struct SetupCompileScope {
+    const StagedFile* replay;
+    const void* compiler;
+    const NativeString* name;
+    SetupCompileScope* previous;
+
+    SetupCompileScope(const StagedFile* replay, const void* compiler, const NativeString* name) noexcept
+        : replay(replay), compiler(compiler), name(name), previous(std::exchange(setup_compile_scope, this)) {}
+    ~SetupCompileScope() { setup_compile_scope = previous; }
+};
+
+void reload_setup_script_at_native_cache_gate(safetyhook::Context& context) noexcept {
+    const auto scope = setup_compile_scope;
+    if (!scope || !scope->name || staged.get() != scope->replay ||
+        context.ebx != reinterpret_cast<std::uintptr_t>(scope->compiler) ||
+        *reinterpret_cast<const NativeString* const*>(context.ebp + 8) != scope->name) return;
+    scope->name = nullptr;
+    // The native negative-index branch recompiles using the original input and reload type.
+    context.eax = static_cast<std::uintptr_t>(-1);
+}
+
+int __fastcall compile_setup_script(void* compiler, void*, NativeString* name, int reload) noexcept {
+    using Compile = int (__thiscall *)(void*, NativeString*, int);
+    const auto compile = reinterpret_cast<Compile>(image + script_compile_rva);
+    if (!staged || !staged->owns_setup_script_start()) return compile(compiler, name, reload);
+
+    const auto* const selected = staged.get();
+    const auto selected_file = playing_file;
+    int result = 1;
+    try {
+        bool verified = false;
+        if (name && reload == 1) {
+            const PreserveThreadState preserve;
+            GameString resolved{};
+            using Resolve = NativeString* (__thiscall *)(NativeString*, NativeString*, int, const char*, int);
+            reinterpret_cast<Resolve>(image + resolve_name_rva)(name, &resolved.value, 0, "script\\compiler.cpp", 100);
+            verified = selected->matches_resolved_setup_script(resolved.value);
+        }
+        if (verified) {
+            SetupCompileScope scope(selected, compiler, name);
+            result = compile(compiler, name, reload);
+        }
+    } catch (const std::exception&) {
+    }
+    if (staged.get() != selected || playing_file != selected_file || !staged->finish_setup_script(result)) return 1;
+    return 0;
+}
 
 void end_playback(std::uintptr_t file) noexcept {
     if (playing_file != file) return;
@@ -416,7 +637,8 @@ static_assert(sizeof(ReplayProbeFile) == 8 && offsetof(ReplayProbeFile, plain) =
 
 std::optional<replay_header::Selection> read_native_selection(const wchar_t* name, const wchar_t* wide_mode,
                                                                const char* mode,
-                                                               std::vector<std::uint8_t>* metadata = nullptr) {
+                                                               std::vector<std::uint8_t>* metadata = nullptr,
+                                                               replay_header::WorldStart* start = nullptr) {
     auto* stream = invoke_gzip(name, wide_mode, mode, name);
     if (!stream) return std::nullopt;
     struct Probe {
@@ -433,7 +655,7 @@ std::optional<replay_header::Selection> read_native_selection(const wchar_t* nam
             catch (const std::exception&) { return false; }
         }
         return true;
-    });
+    }, start);
 }
 
 struct SoloAdmission {
@@ -441,12 +663,33 @@ struct SoloAdmission {
     const char* mode;
     std::vector<std::uint8_t>* metadata;
     std::unique_ptr<StagedFile> stage;
+    std::optional<replay_header::WorldStart> native_start;
+
+    static bool accept_map_start(void* context, const replay_archive::Playback&, map_size_profiles::RecordedStart start) {
+        auto& self = *static_cast<SoloAdmission*>(context);
+        if (!self.stage || !self.native_start || self.native_start->starts_from_save ||
+            self.native_start->alternate_start || self.native_start->map_style != start.style ||
+            self.native_start->map_size_slot != start.slot) return false;
+        const map_size_profiles::ReplayStart candidate{start, self.native_start->half_world};
+        if (!map_size_profiles::Dispatch::permits_replay(image, candidate)) return false;
+        self.stage->admit_map_start(candidate);
+        return true;
+    }
 
     static bool verify(void* context, const replay_archive::Playback& playback, std::string_view recorded_digest) {
         auto& self = *static_cast<SoloAdmission*>(context);
         self.stage = std::make_unique<StagedFile>(false);
         self.stage->pin(playback);
-        auto selection = read_native_selection(self.stage->name(), self.wide_mode, self.mode, self.metadata);
+        const auto inputs = playback.required_inputs();
+        const bool setup_candidate = setup_script_restore_enabled && !self.metadata && !inputs.empty() &&
+            inputs.front().source == RF_MOD_BHS_READ && !inputs.front().after_packets;
+        if ((playback.map_start() || setup_candidate) && !self.metadata) self.native_start.emplace();
+        auto selection = read_native_selection(self.stage->name(), self.wide_mode, self.mode, self.metadata,
+                                               self.native_start ? &*self.native_start : nullptr);
+        if (!selection && setup_candidate && !playback.map_start()) {
+            self.native_start.reset();
+            selection = read_native_selection(self.stage->name(), self.wide_mode, self.mode);
+        }
         if (!selection) {
             if (!self.metadata) runtime_event("REPLAY could not read the native package selection");
             return false;
@@ -472,6 +715,11 @@ struct SoloAdmission {
         if (mods::effective_gameplay_fingerprint(inventory, projected.effective.registration, contents) != recorded_digest) {
             if (!self.metadata) runtime_event("REPLAY projected gameplay fingerprint differs from the archive");
             return false;
+        }
+        if (setup_candidate && self.native_start && projected.selected.game &&
+            !projected.selected.scenario && !expected_packages.empty()) {
+            if (auto script = pin_setup_script(*selection, *self.native_start, *projected.selected.game, inputs.front()))
+                self.stage->admit_setup_script(std::move(*script));
         }
         self.stage->expect_solo({std::move(*selection), std::string(recorded_digest), std::string(expected_packages)});
         return true;
@@ -502,7 +750,14 @@ void* __cdecl open_stream(std::uintptr_t file, const wchar_t* name, const wchar_
               }}
             : replay_archive::GameplayInputCheck{};
         const auto purpose = opening_metadata ? replay_archive::ReadPurpose::metadata : replay_archive::ReadPurpose::playback;
-        auto replay = replay_archive::admit(name, session, registrations, check, input_check, purpose);
+        const auto layout_check = !opening_network && !opening_metadata
+            ? replay_archive::ObjectLayoutCheck{nullptr, +[](void*, object_capacity::Layout) {
+                  return object_capacity::FreshInitialization::for_image(image) != nullptr;
+              }}
+            : replay_archive::ObjectLayoutCheck{};
+        const auto map_check = check.verify && !opening_metadata
+            ? replay_archive::MapStartCheck{&solo, SoloAdmission::accept_map_start} : replay_archive::MapStartCheck{};
+        auto replay = replay_archive::admit(name, session, registrations, check, input_check, purpose, layout_check, map_check);
         if (!replay) {
             if (replay.error() != replay_archive::Rejection::not_archive ||
                 (bound_network && expects_archive) || archive_extension(name)) {
@@ -633,8 +888,8 @@ int read_record(std::uintptr_t record, bool network) noexcept {
         return result;
     }
     if (staged) {
-        if (!staged->confirm_loaded_solo()) {
-            runtime_event("REPLAY loaded gameplay fingerprint differs from the archive");
+        if (!staged->confirm_loaded_solo() || !staged->bind_game(*reinterpret_cast<const std::uintptr_t*>(game_slot))) {
+            runtime_event("REPLAY could not bind the loaded game to the archive");
             close_stream(file, nullptr);
             // Clear the active name as RecordGame::close does, without finalizing a recording.
             using Assign = NativeString* (__thiscall *)(NativeString*, const NativeString*);
@@ -743,6 +998,16 @@ int __stdcall read_field(std::uintptr_t file, void* output, int size, std::uintp
 
 bool __stdcall prepare_record(std::uintptr_t file, std::uintptr_t package) noexcept {
     if (file != playing_file || !staged) return true;
+    if (!staged->matches_world_layout()) {
+        runtime_event("REPLAY live object limits differ from the archive");
+        reject_package(package);
+        return false;
+    }
+    if (!staged->matches_map_start()) {
+        runtime_event("REPLAY live map size or world epoch differs from the archive");
+        reject_package(package);
+        return false;
+    }
     std::uint16_t size;
     auto* size_field = reinterpret_cast<void*>(package + package_size_offset);
     std::memcpy(&size, size_field, sizeof(size));
@@ -881,7 +1146,51 @@ std::string current_gameplay_fingerprint(std::uintptr_t base, const PackageEnvir
         static_cast<std::uint32_t>(base), *packages.gameplay_inventory, loader, packages.additive_mods);
 }
 
+std::optional<object_capacity::Layout> object_layout_for_world(std::uintptr_t base, const void* game) noexcept {
+    if (base != image || !game || !playing_file || opening_file || !staged ||
+        *reinterpret_cast<const std::uintptr_t*>(game_slot) != reinterpret_cast<std::uintptr_t>(game)) return std::nullopt;
+    return staged->object_layout(reinterpret_cast<std::uintptr_t>(game));
+}
+
+std::optional<map_size_profiles::ReplayStart> map_start_for_world(std::uintptr_t base, const void* game) noexcept {
+    if (base != image || !game || !playing_file || opening_file || !staged ||
+        *reinterpret_cast<const void* const*>(game_slot) != game) return std::nullopt;
+    return staged->map_start(reinterpret_cast<std::uintptr_t>(game));
+}
+
+bool is_playback_stream(std::uintptr_t base, const void* stream) noexcept {
+    return base == image && playing_file && !opening_file && playing_file == reinterpret_cast<std::uintptr_t>(stream);
+}
+
+std::optional<object_capacity::Layout> object_layout_for_load(std::uintptr_t base, const void* stream) noexcept {
+    if (!is_playback_stream(base, stream)) return std::nullopt;
+    return object_layout_for_world(base, *reinterpret_cast<const void* const*>(game_slot));
+}
+
 void enable_gameplay_input_observation(bool enabled) noexcept { gameplay_input_observation_enabled = enabled; }
+
+void enable_setup_script_restore(bool enabled) noexcept { setup_script_restore_enabled = enabled; }
+
+std::array<HookRequest, 3> setup_script_plans(std::uintptr_t base) {
+    std::vector<std::uint8_t> decision{0x83,0x3d,0,0,0,0,0};
+    const auto flags = base + scenario_script_flags_rva;
+    std::memcpy(decision.data() + 2, &flags, sizeof(flags));
+    auto compile = replace_call("check the resolved replay setup script", setup_script_compile_call_rva, script_compile_rva,
+                                reinterpret_cast<std::uintptr_t>(compile_setup_script));
+    compile.feature_id = "replay_setup_script";
+    std::vector<std::uint8_t> cache_decision{0x85,0xc0,0x78,0x36,0x8b,0x0d,0,0,0,0};
+    const auto table = base + script_file_table_rva;
+    std::memcpy(cache_decision.data() + 6, &table, sizeof(table));
+    return {{
+        {"restore the checked replay setup script", setup_script_decision_rva, std::move(decision),
+         HookKind::mid_hook, reinterpret_cast<void*>(restore_setup_script_at_native_gate), nullptr,
+         "replay_setup_script", "ronmodbase"},
+        std::move(compile),
+        {"reload the verified setup script on a cache hit", setup_script_cache_decision_rva, std::move(cache_decision),
+         HookKind::mid_hook, reinterpret_cast<void*>(reload_setup_script_at_native_cache_gate), nullptr,
+         "replay_setup_script", "ronmodbase"},
+    }};
+}
 
 void observe_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept {
     // Recorder and player both start observing after their native header has finished.
@@ -908,6 +1217,7 @@ std::vector<HookRequest> plans(std::uintptr_t base, CurrentSession session,
                                NetworkAgreement network_agreement, PackageEnvironment packages) {
     if (!base || !session) throw std::invalid_argument("Missing replay session source");
     configure(installed, std::move(packages));
+    setup_script_restore_enabled = false;
     image = base;
     gzip_open_address = base + gzip_open_rva;
     get_preference = base + prefs2_get_rva;

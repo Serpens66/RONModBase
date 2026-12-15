@@ -83,7 +83,17 @@ Der Tooltip einer ausgegrauten RONModBase-Schaltfläche nennt den Grund. Der Too
 
 Verwende das normale Modpaket mit `info.xml` und dem Pfad der Spieldatei im Paket. Füge vor `.xml` den Namensbestandteil `.patch` ein. Beispiele sind `Data/unitrules.patch.xml` und `Data/help.patch.xml.7`. Das Sprachsuffix entspricht der tatsächlich geladenen Datei. Der Patch ohne Suffix gilt für die englische Basis und für RoNs Rückfall auf diese Basis. Eine vollständige XML-Datei im selben Mod hat bei der aufgelösten Variante Vorrang.
 
-Für `rules.patch.xml` gilt das oben gezeigte Format unter `ROOT/CONSTANTS`. Bestehende reine Regelpatch-Pakete mit `ronfixes-info.xml` verwenden weiterhin ihren bisherigen Solo-Ladepfad.
+Für Konstanten in `rules.patch.xml` gilt das oben gezeigte Format unter `ROOT/CONSTANTS`. Eine Datei kann zusätzlich oder für sich allein Werte in vorhandenen Auswahlkategorien ändern. Der Patch adressiert die Kategorie über ihre ID und den vorhandenen Eintrag über seinen genauen XML-Namen.
+
+```xml
+<ROOT>
+  <CATEGORIES id="mapsizes">
+    <CATEGORY name="Big Huge"><DATA>105</DATA></CATEGORY>
+  </CATEGORIES>
+</ROOT>
+```
+
+Der Patch ersetzt nur den Text von `DATA`. Reihenfolge, Eintragsnamen und die übrigen Felder bleiben erhalten. Ein fehlender oder mehrdeutiger Name schlägt fehl. Im Kombinierer bilden Änderungen derselben Kategorie und desselben Namens einen gemeinsamen Konflikt. Das Beispiel ändert einen simulierungsrelevanten Spielwert und gehört daher in ein Paket mit Netzwerkpflicht. Bestehende reine Regelpatch-Pakete mit `ronfixes-info.xml` verwenden weiterhin ihren bisherigen Solo-Ladepfad.
 
 `Data/help.patch.xml` verwendet Kategorie und Eintragsnamen in Großbuchstaben aus der Spielhilfe. Der Patch ersetzt den gesamten angegebenen Eintrag oder fügt ihn innerhalb einer bestehenden Kategorie hinzu.
 

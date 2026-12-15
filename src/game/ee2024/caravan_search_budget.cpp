@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <windows.h>
 
 namespace rf::caravan_search_budget {
 namespace {
@@ -13,12 +14,17 @@ constexpr std::uintptr_t native_search = 0x285990;
 constexpr std::uintptr_t call_site = 0x288de3;
 std::uintptr_t image;
 FrameBudget* budget;
+SRWLOCK report_lock = SRWLOCK_INIT;
+RONModBaseCaravanSearchDiagnosticsV1 report{};
+std::int32_t last_budgeted_frame{-1};
 using Checkpoint = FrameBudget::Checkpoint;
 static_assert(sizeof(Checkpoint) == 8);
 
 struct Search {
     std::uint32_t limit;
     std::uint32_t work{};
+    bool work_confirmed{};
+    bool deferred{};
 };
 thread_local Search* current_search;
 
@@ -30,13 +36,27 @@ struct SearchScope {
 
 int __fastcall search_road(void* finder, void*, void* route, int from, int from_owner, int to, int to_owner,
                            int caravan_index, int player) {
-    const auto frame = budget && caravan_index >= 0 ? simulation_work::admitted_frame() : -1;
-    Search search{frame >= 0 ? budget->slice(frame) : 0};
+    const auto frame = budget ? simulation_work::admitted_frame() : -1;
+    Search search{frame >= 0 && caravan_index >= 0 ? budget->slice(frame) : 0};
     const SearchScope scope{search};
     using Native = int(__thiscall*)(void*, void*, int, int, int, int, int, int);
     const auto result = reinterpret_cast<Native>(image + native_search)(
         finder, route, from, from_owner, to, to_owner, caravan_index, player);
-    if (search.limit && simulation_work::admitted_frame() == frame) budget->charge(frame, search.work);
+    if (frame >= 0 && simulation_work::admitted_frame() == frame) {
+        if (search.limit) budget->charge(frame, search.work);
+        AcquireSRWLockExclusive(&report_lock);
+        ++report.completed_calls;
+        if (search.work_confirmed) {
+            ++report.budgeted_calls;
+            report.evaluated_candidates += search.work;
+            if (search.deferred && search.limit < native_limit) ++report.narrowed_deferrals;
+            if (last_budgeted_frame != frame) {
+                last_budgeted_frame = frame;
+                ++report.budgeted_frames;
+            }
+        }
+        ReleaseSRWLockExclusive(&report_lock);
+    }
     return result;
 }
 
@@ -66,8 +86,12 @@ void compare_slice(safetyhook::Context& context) noexcept {
     context.eip = image + Branch;
 }
 
+template<bool Deferred>
 void capture_final_work(safetyhook::Context& context) noexcept {
-    if (current_search && current_search->limit) current_search->work = work_at(context.ebp);
+    if (!current_search || !current_search->limit) return;
+    current_search->work = work_at(context.ebp);
+    current_search->work_confirmed = true;
+    current_search->deferred = Deferred;
 }
 
 std::int32_t native_frame() noexcept {
@@ -90,6 +114,9 @@ std::uint32_t __stdcall validate_budget(const std::uint8_t* bytes, std::uint32_t
 
 void __stdcall restore_budget(const std::uint8_t* bytes, std::uint32_t length) noexcept {
     if (!budget) return;
+    AcquireSRWLockExclusive(&report_lock);
+    last_budgeted_frame = -1;
+    ReleaseSRWLockExclusive(&report_lock);
     if (length == sizeof(Checkpoint)) {
         Checkpoint saved;
         std::memcpy(&saved, bytes, sizeof(saved));
@@ -135,9 +162,10 @@ bool FrameBudget::restore(Checkpoint saved, std::int32_t frame) noexcept {
 
 std::array<HookRequest, 7> plans(std::uintptr_t base) {
     image = base;
-    const auto exit = [](std::uint32_t rva, const char* name) -> HookRequest {
+    const auto exit = [](std::uint32_t rva, const char* name, bool deferred = false) -> HookRequest {
         return {name, rva, {0x8b,0x4d,0xf4,0x64,0x89,0x0d,0,0,0,0}, HookKind::mid_hook,
-                reinterpret_cast<void*>(capture_final_work), nullptr, feature, "ronmodbase"};
+                reinterpret_cast<void*>(deferred ? capture_final_work<true> : capture_final_work<false>),
+                nullptr, feature, "ronmodbase"};
     };
     return {{
         {"run_caravan_road_search", call_site, {0xe8,0xa8,0xcb,0xff,0xff}, HookKind::bytes, nullptr, nullptr,
@@ -147,11 +175,29 @@ std::array<HookRequest, 7> plans(std::uintptr_t base) {
         {"limit_caravan_road_completion", 0x2860af, {0x81,0x7d,0xd8,0x80,0x0c,0,0,0x0f,0x8c,0x47,0x01,0,0},
          HookKind::mid_hook, reinterpret_cast<void*>(compare_slice<0x2860b6>), nullptr, feature, "ronmodbase"},
         exit(0x28609c, "account_exhausted_caravan_road"),
-        exit(0x2861a8, "account_deferred_caravan_road"),
+        exit(0x2861a8, "account_deferred_caravan_road", true),
         exit(0x2861f0, "account_non_caravan_road"),
         exit(0x2862ea, "account_completed_caravan_road"),
     }};
 }
 
-void attach(FrameBudget* state) noexcept { budget = state; }
+void attach(FrameBudget* state) noexcept {
+    budget = state;
+    AcquireSRWLockExclusive(&report_lock);
+    report = {};
+    last_budgeted_frame = -1;
+    if (state) {
+        report.allowance_per_frame = state->allowance();
+        report.minimum_slice = state->minimum_slice();
+    }
+    ReleaseSRWLockExclusive(&report_lock);
+}
+
+bool read_diagnostics(RONModBaseCaravanSearchDiagnosticsV1& out) noexcept {
+    AcquireSRWLockShared(&report_lock);
+    const bool active = report.minimum_slice != 0;
+    if (active) out = report;
+    ReleaseSRWLockShared(&report_lock);
+    return active;
+}
 }
