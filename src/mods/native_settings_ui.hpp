@@ -6,7 +6,12 @@
 
 namespace rf::mod_settings {
 
-std::vector<std::string> loaded_native_settings_plugins();
+struct LoadedNativeSettings {
+    std::string id;
+    std::filesystem::path manifest;
+};
+
+std::vector<LoadedNativeSettings> loaded_native_settings_plugins();
 
 // Returns false for a plugin without an available custom editor. The caller
 // can then show the standard editor with the same manifest and preset.

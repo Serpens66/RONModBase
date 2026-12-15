@@ -179,23 +179,34 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 
 template<class Visit>
 void visit_loaded_editors(Visit visit) {
+    const auto list_v2 = runtime_function<RONModBaseGetLoadedPluginSettingsV2Fn>(
+        RONMODBASE_GET_LOADED_PLUGIN_SETTINGS_V2_EXPORT);
+    if (list_v2) {
+        for (std::uint32_t index = 0;; ++index) {
+            RONModBaseLoadedPluginSettingsV2 entry{sizeof(entry), nullptr, nullptr, nullptr};
+            if (!list_v2(index, &entry) || !visit(entry)) break;
+        }
+        return;
+    }
     const auto list = runtime_function<RONModBaseGetLoadedPluginSettingsV1Fn>(
         RONMODBASE_GET_LOADED_PLUGIN_SETTINGS_V1_EXPORT);
     if (!list) return;
     for (std::uint32_t index = 0;; ++index) {
         RONModBaseLoadedPluginSettingsV1 entry{sizeof(entry), nullptr, nullptr};
-        if (!list(index, &entry) || !visit(entry)) break;
+        if (!list(index, &entry)) break;
+        if (!visit(RONModBaseLoadedPluginSettingsV2{sizeof(RONModBaseLoadedPluginSettingsV2),
+                entry.plugin_id, entry.editor, nullptr})) break;
     }
 }
 }
 
-std::vector<std::string> loaded_native_settings_plugins() {
-    std::vector<std::string> ids;
+std::vector<LoadedNativeSettings> loaded_native_settings_plugins() {
+    std::vector<LoadedNativeSettings> settings;
     visit_loaded_editors([&](const auto& entry) {
-        ids.emplace_back(entry.plugin_id);
+        settings.push_back({entry.plugin_id, entry.manifest_path ? entry.manifest_path : L""});
         return true;
     });
-    return ids;
+    return settings;
 }
 
 bool edit_custom_native_settings(HWND owner, const Manifest& manifest, const Values& values,

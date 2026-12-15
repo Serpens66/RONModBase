@@ -7,6 +7,7 @@
 
 #define RONMODBASE_GET_SETTINGS_EDITOR_V1_EXPORT "RoNModBaseGetSettingsEditorV1"
 #define RONMODBASE_GET_LOADED_PLUGIN_SETTINGS_V1_EXPORT "RoNModBaseGetLoadedPluginSettingsV1"
+#define RONMODBASE_GET_LOADED_PLUGIN_SETTINGS_V2_EXPORT "RoNModBaseGetLoadedPluginSettingsV2"
 
 /* Use the session functions only on the game's UI thread. The host owns the
    preset and the Save and Cancel actions. */
@@ -51,5 +52,16 @@ typedef struct RONModBaseLoadedPluginSettingsV1 {
    Borrowed strings and descriptors remain valid until process exit. */
 typedef uint32_t (__stdcall *RONModBaseGetLoadedPluginSettingsV1Fn)(uint32_t index,
                                                                   RONModBaseLoadedPluginSettingsV1* entry);
+
+typedef struct RONModBaseLoadedPluginSettingsV2 {
+    uint32_t size;
+    const char* plugin_id;
+    const RONModBaseSettingsEditorV1* editor;
+    const wchar_t* manifest_path; /* Absolute path to the definition used at startup. */
+} RONModBaseLoadedPluginSettingsV2;
+
+/* As in V1, with the manifest used for the loaded plugin. */
+typedef uint32_t (__stdcall *RONModBaseGetLoadedPluginSettingsV2Fn)(uint32_t index,
+                                                                  RONModBaseLoadedPluginSettingsV2* entry);
 
 #endif

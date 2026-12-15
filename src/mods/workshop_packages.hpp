@@ -22,6 +22,7 @@ struct Package {
     std::uint32_t game_build{}, sdk_abi{};
     std::map<std::string, bool, std::less<>> plugins, fixes;
     std::vector<std::string> dlls;
+    std::map<std::string, std::filesystem::path, std::less<>> native_settings;
     std::map<std::string, FeatureCapability, std::less<>> claims, prerequisites;
 
     bool compatible() const noexcept;

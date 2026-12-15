@@ -186,7 +186,7 @@ public:
                               RONModBaseNativeHookV1* entries, std::uint32_t capacity, std::uint32_t& count);
     std::uint32_t check_hooks();
     std::uint32_t status(std::string_view feature, std::uint32_t published) const noexcept;
-    bool settings_editor(std::uint32_t index, RONModBaseLoadedPluginSettingsV1& entry) const noexcept;
+    bool settings_editor(std::uint32_t index, RONModBaseLoadedPluginSettingsV2& entry) const noexcept;
     FARPROC find_export(std::string_view plugin, const char* name) const noexcept;
 };
 }

@@ -250,7 +250,11 @@ The [simulation SDK](../include/RoNFixes/simulation.h) delivers the synchronized
 
 `RoNModBaseReadSimulationPlayersV1` returns the active owners and active human owners as masks. Its enemy masks use both owners' current diplomacy. A second set of masks preserves each owner's outgoing war state. `RoNModBaseReadResidentUnitsV1` returns the exact unit identities and types for a regular owner, including verified contained units. Pass a movement domain to filter the results. Both queries run in the same live simulation callback.
 
+`RoNModBaseReadResidentUnitLocationV1` reads an identified resident's coordinates, movement domain and current containment. Coordinates of contained units do not establish terrain presence.
+
 `RoNModBaseMatchResidentUnitTypeV1` checks an exact resident unit's family using the game's non-strict type match. It shares the verified native type lookup used by the aircraft order filter.
+
+`RoNModBaseReadFilteredSimulationUnitsV1` reads one owner's active units within the map and outside containers, with optional movement-domain and native type-role filtering. `RoNModBaseReadSimulationBuildingsV1` reads active mapped buildings by owner and optional type, including buildings outside cities, in native slot order.
 
 `RoNModBaseReadCityBuildingsV1` reads a city by owner and city slot during the simulation callback. It returns the center identity, native city flags and race, followed by its buildings in native order. Building records contain their identities, types, coordinates, hit points in the current construction state and damage. A null building buffer queries the length. A short buffer receives no building entries.
 
@@ -258,9 +262,19 @@ The [simulation SDK](../include/RoNFixes/simulation.h) delivers the synchronized
 
 `RoNModBaseReadBuildingGarrisonRoomV1` returns the live capacity, weighted occupancy and remaining room for a building of a regular player. Uses the same callback and identity requirements. Use `RoNModBaseCheckBuildingGarrisonV1` in the same callback to check a specific unit against a specific building. Pass both object identities, including their UIDs. The result distinguishes ownership, state, type, duplicate and capacity failures. A successful check or capacity failure also reports the unit's weighted cost. The check is read-only and reserves no capacity.
 
+`RoNModBaseStartBasedAircraftAttackV1` gives one aircraft an attack order from its verified own launch building against an exact target identity. It shares the verified native entry with the airborne strafe and the aircraft order filter. Native simulation controls takeoff, target eligibility, fuel and landing.
+
 `RoNModBaseStartBasedAircraftPatrolV2` also accepts an explicit world-point anchor. It still verifies the physical launch building but stores a negative home slot. Native flight may select its own fallback base if fuel runs out. The source anchor selects V1 behavior.
 
 `RoNModBaseStartBasedAircraftPatrolV1` replaces the orders of one fixed-wing aircraft parked in a specified friendly building with the native single-point patrol. It runs in the same frame callback, validates both object identities and uses 768 coordinate units per world cell. The native simulation resolves takeoff, fuel and movement. A calling mod must supply the same admitted intent on all peers and declare a multiplayer-required feature.
+
+`RoNModBaseCancelParkedAircraftOrderV1` cancels one matching patrol, attack or return order on an identified parked aircraft. The caller supplies the original order descriptor. Unrelated or indistinguishable duplicate orders remain in the native queue.
+
+`RoNModBaseReplaceAirborneAircraftOrderV1` issues a world-point patrol, a strafe against an exact target, or a return to an identified owned building for a verified airborne aircraft. Vanilla continues to handle target eligibility, fuel and landing. `RoNModBaseReturnIdleAircraftV1` uses that return path only for an empty native order list. `RoNModBaseClearBuildingGatherRouteV1` removes the identified building's saved route through the native list and allocator. V2 can also recover aircraft with a sole native order matching the route and accepts exact identities that must be preserved. These commands mutate shared simulation state.
+
+`RoNModBaseStartIdleBasedAircraftPatrolV1` starts a source-anchored or world-point patrol for a verified physically parked aircraft only when its order list is empty. `RoNModBaseReadSimulationCityCentersV1` returns the active center building identity, current position, and native city flags in owner and city-slot order.
+
+`RoNModBaseCountResidentUnitFamiliesV1` counts all resident units within the specified domain and role mask, and classifies each into the first matching family. `RoNModBaseReadAiTrainersV1` reads completed trainers in a native family and their full queue lengths. `RoNModBaseReadAiPopulationV1` exposes the AI population cap, weighted current population and the cached native production estimate. `RoNModBaseReadPlayerUnitBudgetV1` also reports live and confirmed free unit slots, plus pending native production weighted by squad size and population cost. `RoNModBaseReadAiUnitTrainingV2` exposes those weights for the current national variant.
 
 `RoNModBaseStartBasedAircraftTransferV1` replaces that aircraft's orders with the native transfer order to a second building of the same owner. It validates all three object identities and calls the game's type and capacity predicate before replacing the order. The native order stores the destination slot and owner. When subsequent logic depends on arrival, verify the expected destination UID and the aircraft's direct membership there. The same simulation-frame and multiplayer requirements apply.
 
@@ -273,6 +287,12 @@ Request `RoNModBaseRequestObjectLifetimesV1` during preparation to share the obj
 `RoNModBaseReadRegionClampDiagnosticsV1` from [world_region.h](../include/RoNFixes/world_region.h) reads the process-local count and last completed clamp from the existing region-lookup adapter. It copies the requested and effective tile coordinates, map dimensions in tiles and native region result. In-bounds requests and unavailable grids leave the snapshot alone. The observer is local. The fix that changes the lookup result remains multiplayer-required.
 
 `RoNModBaseQueueSimulationMessageV1` from [simulation.h](../include/RoNFixes/simulation.h) accepts a short copied message during a simulation-frame callback. The host displays accepted messages locally after callback dispatch, in submission order, for the current console player. The local queue has eight entries per dispatch and shares the existing frame adapter.
+
+`RoNModBaseQueueSimulationPingV1` in the same header queues a stock audible world-map and minimap ping for the current console player. Pass a stock player index for the color and world coordinates at 768 units per world cell. The host checks the map bounds, recipient and native entry, then displays accepted pings after dispatch. The queue holds eight pings locally per dispatch. Each native ping replaces the previous scene marker. The service sends no command or packet.
+
+`RoNModBaseProduceAiCityBuildingV1` in the same header requests native AI construction during an admitted simulation callback. Supply the city slot, exact current center identity and a building type. The host checks the active AI owner, stock building room, current type availability and unreserved funds. The game places the building and assigns the builder. An unsupported capacity layout declines the request. Native refusal can follow RNG consumption or payment. A consumer must classify this feature as required for multiplayer.
+
+`RoNModBaseReadAiUnitTrainingV1` resolves a native unit lineage to its current AI variant and reads its queue count, availability and weighted population. `RoNModBaseCountResidentUnitsV1` counts resident units, including contained units, by domain and a required native role mask. `RoNModBaseQueueAiUnitTrainingV1` validates the trainer identity and available unreserved funds, then asks the native queue to train one unit. `RoNModBaseRaiseAiAirWeightV1` applies a minimum to the existing AI air production weight. The highest applicable minimum wins. Both mutating calls require an admitted simulation callback and a multiplayer-required feature.
 
 `RoNModBaseSubscribeSimulationRulesV1` reserves the frame, construction, economy and optional saved-state hooks as one request. A native overlap reports the earlier owner and site. For saved state, the host uses named versioned records in a block after the native save data. It validates all participants before restoration. An older save without the block rewinds the stream and resets subscribers. The host clears state at live world close, fingerprints the state schema and mixes the serialized contents into the native multiplayer checksum. Restore callbacks must apply a validated record or reset, and write callbacks must be deterministic and side-effect free. Saved replays require the same effective mod configuration.
 
@@ -381,7 +401,11 @@ Das [Simulations-SDK](../include/RoNFixes/simulation.h) meldet den synchronisier
 
 `RoNModBaseReadSimulationPlayersV1` liefert aktive Besitzer und aktive menschliche Besitzer als Masken. Die Feindmasken berücksichtigen die Diplomatie beider Seiten. Ein zweiter Satz Masken liefert den ausgehenden Kriegsstatus jedes Besitzers. `RoNModBaseReadResidentUnitsV1` liefert die genauen Identitäten und Typen der Einheiten eines regulären Besitzers, einschließlich bestätigter Garnisonsinsassen. Die Abfrage kann nach Bewegungsdomäne filtern. Beide Abfragen stehen im laufenden Simulationscallback zur Verfügung.
 
+`RoNModBaseReadResidentUnitLocationV1` liest Koordinaten, Bewegungsdomäne und den aktuellen Garnisonszustand einer exakt identifizierten Einheit. Die Koordinaten enthaltener Einheiten belegen keine Geländezugehörigkeit.
+
 `RoNModBaseMatchResidentUnitTypeV1` prüft die Familie einer per Identität angegebenen Einheit über die nicht strikte Typabfrage des Spiels. Dafür verwendet sie dieselbe geprüfte native Routine wie der Flugbefehlsfilter.
+
+`RoNModBaseReadFilteredSimulationUnitsV1` liest die aktiven Einheiten eines Besitzers innerhalb der Karte und außerhalb von Behältern. Die Abfrage kann nach Bewegungsdomäne und nativen Typrollen filtern. `RoNModBaseReadSimulationBuildingsV1` liest aktive Gebäude in Slotreihenfolge, einschließlich Gebäuden außerhalb von Städten, und kann nach Typ filtern.
 
 `RoNModBaseReadCityBuildingsV1` liest eine Stadt anhand von Besitzer und Stadtslot im Simulationscallback. Die Abfrage liefert Zentrum, native Stadtflags und `race` sowie die Gebäude in ihrer nativen Reihenfolge. Gebäude enthalten Identität, Typ, Koordinaten, Trefferpunkte im aktuellen Bauzustand und Schaden. Ein Nullpuffer ermittelt die benötigte Länge. Ein zu kleiner Puffer erhält keine Gebäudeeinträge.
 
@@ -389,9 +413,19 @@ Das [Simulations-SDK](../include/RoNFixes/simulation.h) meldet den synchronisier
 
 `RoNModBaseReadBuildingGarrisonRoomV1` liefert im selben Callback Kapazität, gewichtete Belegung und Restplatz eines Gebäudes eines regulären Spielers. `RoNModBaseCheckBuildingGarrisonV1` prüft im selben Callback eine konkrete Einheit und ein konkretes Gebäude anhand ihrer Objektidentitäten einschließlich UIDs. Das Ergebnis unterscheidet Besitz, Zustand, Typ, doppelte Belegung und fehlenden Platz. Bei Erfolg oder Platzmangel wird zusätzlich der gewichtete Platzbedarf ausgegeben. Die Abfrage liest den aktuellen Zustand und reserviert keinen Platz.
 
+`RoNModBaseStartBasedAircraftAttackV1` erteilt einem Flugzeug einen Angriffsbefehl aus seinem bestätigten eigenen Startgebäude auf ein geprüftes Objekt. Der Dienst verwendet dieselbe native Auftragsroutine wie der Angriff im Flug und der Bomberfilter. Start, Zielzulässigkeit, Treibstoff und Landung verarbeitet Vanilla.
+
 `RoNModBaseStartBasedAircraftPatrolV2` unterstützt zusätzlich einen Weltpunkt als Patrouillenanker. Der Aussteller prüft den tatsächlichen Startbehälter und speichert für diesen Modus einen negativen Heimatslot. Bei Treibstoffmangel kann Vanilla eine Ersatzbasis suchen. Der Basisanker entspricht dem Verhalten von V1.
 
 `RoNModBaseStartBasedAircraftPatrolV1` ersetzt im selben Callback die Aufträge eines einzelnen Festflüglers in einem angegebenen eigenen Gebäude durch die native Einpunktpatrouille. Das SDK prüft beide Objektidentitäten. Eine Weltzelle entspricht 768 Koordinateneinheiten. Abflug, Treibstoff und Bewegung verarbeitet die native Simulation. Die aufrufende Mod muss auf allen Teilnehmern dieselbe zugelassene Absicht verwenden und das Feature als mehrspielerpflichtig deklarieren.
+
+`RoNModBaseCancelParkedAircraftOrderV1` entfernt einen anhand der ursprünglichen Auftragsdaten identifizierten Patrouillen-, Angriffs- oder Rückkehrbefehl eines geparkten Flugzeugs. Weitere Aufträge und nicht unterscheidbare Duplikate bleiben in der Befehlsliste.
+
+`RoNModBaseReplaceAirborneAircraftOrderV1` erteilt einem bestätigten fliegenden Flugzeug eine Weltpunktpatrouille, einen Strafing-Befehl gegen ein identifiziertes Ziel oder einen Rückkehrbefehl zu einem eigenen Gebäude. Zielzulässigkeit, Treibstoff und Landung verarbeitet Vanilla. `RoNModBaseReturnIdleAircraftV1` nutzt den Rückkehrpfad nur bei leerer nativer Auftragsliste. `RoNModBaseClearBuildingGatherRouteV1` entfernt gespeicherte Sammelpunkte des identifizierten Gebäudes über die native Liste und Speicherverwaltung. V2 kann zusätzlich Flugzeuge mit einem einzigen genau passenden Auftrag zurückrufen oder am Boden stoppen und berücksichtigt übergebene Reservierungen. Diese Dienste ändern den gemeinsamen Simulationszustand.
+
+`RoNModBaseStartIdleBasedAircraftPatrolV1` startet eine verankerte Patrouille oder Weltpunktpatrouille für ein nachweislich garagiertes Flugzeug mit leerer Befehlsliste. `RoNModBaseReadSimulationCityCentersV1` liefert die Identität und Position des aktiven Stadtzentrums sowie native Stadtflags in Besitzer- und Stadtslotreihenfolge.
+
+`RoNModBaseCountResidentUnitFamiliesV1` zählt residente Einheiten nach Domäne und Rollenmaske und ordnet sie der ersten passenden Typfamilie zu. `RoNModBaseReadAiTrainersV1` liefert fertige Ausbildungsgebäude einer nativen Typfamilie samt Anzahl aller Warteschlangeneinträge. `RoNModBaseReadAiPopulationV1` liefert Bevölkerungsgrenze, gewichtete aktuelle Bevölkerung und die zuletzt vom Spiel berechnete Produktionsschätzung. `RoNModBaseReadPlayerUnitBudgetV1` erfasst zusätzlich belegte und nachweislich freie Einheitenslots sowie laufende Ausbildung gewichtet nach Truppgröße und Bevölkerungsbedarf. `RoNModBaseReadAiUnitTrainingV2` liefert diese Gewichte für die aktuelle nationale Variante.
 
 `RoNModBaseStartBasedAircraftTransferV1` ersetzt die Aufträge der Maschine durch den nativen Transferauftrag zu einem zweiten eigenen Gebäude. Der Host prüft alle drei Objektidentitäten sowie Eignung und Kapazität über die native Prüfung. Der Auftrag speichert Zielslot und Besitzer. Wenn weitere Logik von der Ankunft abhängt, muss sie die erwartete Ziel-UID und die direkte Mitgliedschaft der Maschine in der Zielgarnison bestätigen. Dieselben Regeln für Simulationscallback und Mehrspielerfreigabe gelten.
 

@@ -202,6 +202,33 @@ void validate_feature_capabilities() {
     }
 }
 
+void validate_native_setting_content() {
+    TestRoot temporary;
+    const auto root = temporary.path / L"item";
+    const auto plugins = root / L"plugins";
+    const auto file = plugins / L"pilot.settings.xml";
+    const auto state = temporary.path / L"state";
+    fs::create_directories(plugins);
+    write(root / workshop::manifest_name, manifest);
+    sample_dll(plugins / "pilot.dll", 'a');
+    const auto without_settings = workshop::inspect(item, root).value();
+    write(file, "<SETTINGS format=\"1\" id=\"pilot.native\" plugin=\"pilot\"/>");
+    const auto package = workshop::inspect(item, root).value();
+    expect(package.native_settings.at("pilot") == file && package.digest != without_settings.digest,
+        "An optional native settings manifest must be included in the package approval");
+    workshop::approve(package, state);
+    const auto staged = workshop::stage(package, state);
+    const auto staged_file = staged.plugins / file.filename();
+    expect(rf::file_sha256(staged_file) == rf::file_sha256(file), "The staged settings definition differs from its approval");
+    write(file, "<SETTINGS format=\"1\" id=\"pilot.modified\" plugin=\"pilot\"/>");
+    const auto edited = workshop::inspect(item, root).value();
+    expect(!workshop::is_approved(edited, state) && rf::file_sha256(staged_file) != rf::file_sha256(file),
+        "A changed native settings definition must require approval and preserve the running session's copy");
+    rejects([&] { workshop::stage(package, state); }, "Staging accepted changed settings bytes");
+    write(plugins / L"unowned.settings.xml", "<SETTINGS/>");
+    rejects([&] { workshop::inspect(item, root); }, "Package accepted an undeclared plugin's settings file");
+}
+
 void validate_local_package_and_metadata() {
     TestRoot temporary;
     const auto root = temporary.path / L"patch-mods" / L"example.test";
@@ -262,6 +289,7 @@ int main() {
         validate_invalid_packages();
         validate_feature_capabilities();
         validate_local_package_and_metadata();
+        validate_native_setting_content();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

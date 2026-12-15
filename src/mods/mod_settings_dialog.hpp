@@ -36,4 +36,6 @@ std::optional<StartupSwitchEdits> edit_startup_switches(HWND owner, std::wstring
 std::vector<std::string> configured_native_plugins(const std::filesystem::path& profile, const Config& config);
 void edit_configured_native_settings(HWND owner, const std::filesystem::path& profile,
     std::span<const std::string> plugins, bool german);
+void edit_managed_native_settings(HWND owner, const std::filesystem::path& profile,
+    const std::filesystem::path& manifest, std::string_view plugin, bool german);
 }

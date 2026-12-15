@@ -8,9 +8,23 @@
 #define RONMODBASE_SUBSCRIBE_SIMULATION_FRAME_V1_EXPORT "RoNModBaseSubscribeSimulationFrameV1"
 #define RONMODBASE_READ_TERRITORY_SNAPSHOT_V1_EXPORT "RoNModBaseReadTerritorySnapshotV1"
 #define RONMODBASE_READ_CITY_BUILDINGS_V1_EXPORT "RoNModBaseReadCityBuildingsV1"
+#define RONMODBASE_PRODUCE_AI_CITY_BUILDING_V1_EXPORT "RoNModBaseProduceAiCityBuildingV1"
 #define RONMODBASE_READ_SIMULATION_UNITS_V1_EXPORT "RoNModBaseReadSimulationUnitsV1"
+#define RONMODBASE_READ_FILTERED_SIMULATION_UNITS_V1_EXPORT "RoNModBaseReadFilteredSimulationUnitsV1"
+#define RONMODBASE_READ_SIMULATION_BUILDINGS_V1_EXPORT "RoNModBaseReadSimulationBuildingsV1"
+#define RONMODBASE_READ_SIMULATION_CITY_CENTERS_V1_EXPORT "RoNModBaseReadSimulationCityCentersV1"
+#define RONMODBASE_COUNT_RESIDENT_UNIT_FAMILIES_V1_EXPORT "RoNModBaseCountResidentUnitFamiliesV1"
+#define RONMODBASE_READ_AI_TRAINERS_V1_EXPORT "RoNModBaseReadAiTrainersV1"
+#define RONMODBASE_READ_AI_POPULATION_V1_EXPORT "RoNModBaseReadAiPopulationV1"
 #define RONMODBASE_READ_SIMULATION_PLAYERS_V1_EXPORT "RoNModBaseReadSimulationPlayersV1"
 #define RONMODBASE_READ_RESIDENT_UNITS_V1_EXPORT "RoNModBaseReadResidentUnitsV1"
+#define RONMODBASE_COUNT_RESIDENT_UNITS_V1_EXPORT "RoNModBaseCountResidentUnitsV1"
+#define RONMODBASE_READ_AI_UNIT_TRAINING_V1_EXPORT "RoNModBaseReadAiUnitTrainingV1"
+#define RONMODBASE_READ_AI_UNIT_TRAINING_V2_EXPORT "RoNModBaseReadAiUnitTrainingV2"
+#define RONMODBASE_READ_PLAYER_UNIT_BUDGET_V1_EXPORT "RoNModBaseReadPlayerUnitBudgetV1"
+#define RONMODBASE_QUEUE_AI_UNIT_TRAINING_V1_EXPORT "RoNModBaseQueueAiUnitTrainingV1"
+#define RONMODBASE_RAISE_AI_AIR_WEIGHT_V1_EXPORT "RoNModBaseRaiseAiAirWeightV1"
+#define RONMODBASE_READ_RESIDENT_UNIT_LOCATION_V1_EXPORT "RoNModBaseReadResidentUnitLocationV1"
 #define RONMODBASE_MATCH_RESIDENT_UNIT_TYPE_V1_EXPORT "RoNModBaseMatchResidentUnitTypeV1"
 #define RONMODBASE_READ_GARRISON_V1_EXPORT "RoNModBaseReadGarrisonV1"
 #define RONMODBASE_READ_UNIT_GARRISON_BUILDING_V1_EXPORT "RoNModBaseReadUnitGarrisonBuildingV1"
@@ -24,9 +38,18 @@
 #define RONMODBASE_START_BASED_AIRCRAFT_PATROL_V1_EXPORT "RoNModBaseStartBasedAircraftPatrolV1"
 #define RONMODBASE_START_BASED_AIRCRAFT_PATROL_V2_EXPORT "RoNModBaseStartBasedAircraftPatrolV2"
 #define RONMODBASE_START_BASED_AIRCRAFT_TRANSFER_V1_EXPORT "RoNModBaseStartBasedAircraftTransferV1"
+#define RONMODBASE_START_IDLE_BASED_AIRCRAFT_TRANSFER_V1_EXPORT "RoNModBaseStartIdleBasedAircraftTransferV1"
+#define RONMODBASE_START_BASED_AIRCRAFT_ATTACK_V1_EXPORT "RoNModBaseStartBasedAircraftAttackV1"
+#define RONMODBASE_REPLACE_AIRBORNE_AIRCRAFT_ORDER_V1_EXPORT "RoNModBaseReplaceAirborneAircraftOrderV1"
+#define RONMODBASE_RETURN_IDLE_AIRCRAFT_V1_EXPORT "RoNModBaseReturnIdleAircraftV1"
+#define RONMODBASE_START_IDLE_BASED_AIRCRAFT_PATROL_V1_EXPORT "RoNModBaseStartIdleBasedAircraftPatrolV1"
+#define RONMODBASE_CLEAR_BUILDING_GATHER_ROUTE_V1_EXPORT "RoNModBaseClearBuildingGatherRouteV1"
+#define RONMODBASE_CLEAR_BUILDING_GATHER_ROUTE_V2_EXPORT "RoNModBaseClearBuildingGatherRouteV2"
+#define RONMODBASE_CANCEL_PARKED_AIRCRAFT_ORDER_V1_EXPORT "RoNModBaseCancelParkedAircraftOrderV1"
 #define RONMODBASE_READ_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseReadGroundGarrisonSquadV1"
 #define RONMODBASE_MOVE_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseMoveGroundGarrisonSquadV1"
 #define RONMODBASE_QUEUE_SIMULATION_MESSAGE_V1_EXPORT "RoNModBaseQueueSimulationMessageV1"
+#define RONMODBASE_QUEUE_SIMULATION_PING_V1_EXPORT "RoNModBaseQueueSimulationPingV1"
 #define RONMODBASE_SUBSCRIBE_SIMULATION_RULES_V1_EXPORT "RoNModBaseSubscribeSimulationRulesV1"
 #define RONMODBASE_SUBSCRIBE_NAMED_SIMULATION_STATE_V1_EXPORT "RoNModBaseSubscribeNamedSimulationStateV1"
 
@@ -60,6 +83,14 @@ enum RONModBaseSimulationMessageResult {
    The host accepts at most eight local messages per callback dispatch. */
 typedef uint32_t (__stdcall *RONModBaseQueueSimulationMessageV1Fn)(int32_t player,
     const char* message, uint32_t length);
+
+/* Uses the simulation message results. Queue a stock audible world-map and
+   minimap ping for the currently viewed player. Color player is a stock
+   player index. X and Y are world coordinates (768 units per world cell).
+   At most eight per callback dispatch. Each native ping replaces the
+   previous scene marker. No command or network packet is sent. */
+typedef uint32_t (__stdcall *RONModBaseQueueSimulationPingV1Fn)(int32_t player,
+    int32_t color_player, int32_t world_x, int32_t world_y);
 
 typedef uint32_t (__stdcall *RONModBaseWriteSimulationStateV1Fn)(uint8_t* data, uint32_t length);
 typedef uint32_t (__stdcall *RONModBaseValidateSimulationStateV1Fn)(const uint8_t* data, uint32_t length);
@@ -163,6 +194,14 @@ enum RONModBaseSimulationUnitsResult {
 typedef uint32_t (__stdcall *RONModBaseReadSimulationUnitsV1Fn)(uint32_t flags,
     RONModBaseSimulationUnitV1* units, uint32_t capacity, uint32_t* count);
 
+/* During a live simulation frame, read one regular owner's active units
+   outside containers and within the map. Domain -1 matches any movement
+   domain. All bits in role_mask must be present in the native unit type
+   role. Uses the simulation-units result codes and count/buffer convention. */
+typedef uint32_t (__stdcall *RONModBaseReadFilteredSimulationUnitsV1Fn)(
+    int32_t owner, int32_t domain, uint32_t role_mask,
+    RONModBaseSimulationUnitV1* units, uint32_t capacity, uint32_t* count);
+
 typedef struct RONModBaseGarrisonOccupantV1 {
     int32_t owner;
     int32_t object_slot;
@@ -231,6 +270,19 @@ typedef struct RONModBaseGarrisonObjectV1 {
     uint32_t object_uid;
 } RONModBaseGarrisonObjectV1;
 
+typedef struct RONModBaseResidentUnitLocationV1 {
+    int32_t world_x;
+    int32_t world_y;
+    int32_t domain;
+    uint32_t contained; /* The native inside link is set. Coordinates need not describe world presence. */
+} RONModBaseResidentUnitLocationV1;
+
+/* During a live simulation frame, read the current coordinate and physical
+   containment state of an exact unit. Uses RONModBaseReadGarrisonResult.
+   Clears the output on failure. */
+typedef uint32_t (__stdcall *RONModBaseReadResidentUnitLocationV1Fn)(
+    const RONModBaseGarrisonObjectV1* unit, RONModBaseResidentUnitLocationV1* location);
+
 /* During a live simulation frame, check the exact resident unit's native type
    family (non-strict ObjectTypeData::is). Uses RONModBaseReadGarrisonResult.
    On success matched is zero or one. Otherwise it is cleared. */
@@ -259,6 +311,136 @@ typedef struct RONModBaseCityBuildingV1 {
     int32_t damage;
     uint32_t active;
 } RONModBaseCityBuildingV1;
+
+/* Count resident owner units, including contained units. Domain -1 accepts
+   every domain. Each selected role bit must be present. Uses the simulation
+   units results and reads only during a live simulation callback. */
+typedef uint32_t (__stdcall *RONModBaseCountResidentUnitsV1Fn)(
+    int32_t owner, int32_t domain, uint32_t role_mask, uint32_t* count);
+
+/* The total includes every resident matching domain and role_mask, including
+   contained units. Each resident counts in its first matching family only.
+   Pass 1 to 364 unit family IDs, with one result slot per family. */
+typedef uint32_t (__stdcall *RONModBaseCountResidentUnitFamiliesV1Fn)(
+    int32_t owner, int32_t domain, uint32_t role_mask, const int32_t* families, uint32_t family_count,
+    uint32_t* counts, uint32_t* total);
+
+typedef struct RONModBaseAiTrainerV1 {
+    RONModBaseGarrisonObjectV1 identity;
+    uint32_t queued; /* All native entries, including the current order. */
+    uint32_t capacity;
+} RONModBaseAiTrainerV1;
+
+/* Snapshot completed buildings in the native type family in owner slot order
+   during a simulation frame. Uses the simulation-units result codes. */
+typedef uint32_t (__stdcall *RONModBaseReadAiTrainersV1Fn)(
+    int32_t owner, int32_t family, RONModBaseAiTrainerV1* trainers, uint32_t capacity, uint32_t* count);
+
+typedef struct RONModBaseAiPopulationV1 {
+    int32_t cap;
+    int32_t controlled_population; /* Current native population with unit weights. */
+    int32_t effective_population;  /* Cached native estimate including pending production. */
+} RONModBaseAiPopulationV1;
+
+/* Read the native population values of an active AI player in a simulation frame.
+   The effective estimate is refreshed by the native AI production pass. */
+typedef uint32_t (__stdcall *RONModBaseReadAiPopulationV1Fn)(int32_t owner, RONModBaseAiPopulationV1* population);
+
+typedef struct RONModBaseAiUnitTrainingV1 {
+    int32_t type_index; /* Player's current variant, or -1. */
+    uint32_t queued;
+    uint32_t available;
+    int32_t controlled_population; /* Native population used, with unit weights. */
+} RONModBaseAiUnitTrainingV1;
+
+/* Read the player's current variant and its exact native queue count.
+   Uses the simulation units results. Only for an active AI player. */
+typedef uint32_t (__stdcall *RONModBaseReadAiUnitTrainingV1Fn)(
+    int32_t owner, int32_t family, RONModBaseAiUnitTrainingV1* training);
+
+typedef struct RONModBaseAiUnitTrainingV2 {
+    RONModBaseAiUnitTrainingV1 unit;
+    uint32_t population_cost;
+    uint32_t unit_slots; /* Physical slots for the native squad, including its leader. */
+} RONModBaseAiUnitTrainingV2;
+
+typedef uint32_t (__stdcall *RONModBaseReadAiUnitTrainingV2Fn)(
+    int32_t owner, int32_t family, RONModBaseAiUnitTrainingV2* training);
+
+typedef struct RONModBasePlayerUnitBudgetV1 {
+    uint32_t live_slots;           /* Includes contained units and squad members. */
+    uint32_t free_slots;           /* Confirmed allocation room before pending orders. */
+    uint64_t queued_slots;         /* Native unit queues multiplied by squad size. */
+    uint64_t queued_population;    /* Native unit queues multiplied by population cost. */
+} RONModBasePlayerUnitBudgetV1;
+
+/* During a live simulation frame, read the unit allocation budget of an active
+   regular owner, including humans. Pending carrier aircraft and script-spawned
+   units are outside this estimate. Uses the simulation-units result codes. */
+typedef uint32_t (__stdcall *RONModBaseReadPlayerUnitBudgetV1Fn)(
+    int32_t owner, RONModBasePlayerUnitBudgetV1* budget);
+
+enum RONModBaseQueueAiUnitTrainingResult {
+    RONMODBASE_AI_UNIT_TRAINING_QUEUED = 0,
+    RONMODBASE_AI_UNIT_TRAINING_INVALID_ARGUMENT = 1,
+    RONMODBASE_AI_UNIT_TRAINING_UNAVAILABLE = 2,
+    RONMODBASE_AI_UNIT_TRAINING_TRAINER_MISSING = 3,
+    RONMODBASE_AI_UNIT_TRAINING_TYPE_UNAVAILABLE = 4,
+    RONMODBASE_AI_UNIT_TRAINING_CANNOT_PAY = 5,
+    RONMODBASE_AI_UNIT_TRAINING_NATIVE_REFUSAL = 6
+};
+
+/* Ask the admitted native trainer to queue one unit for an active AI owner.
+   Preserves resources reserved for other native orders. Multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseQueueAiUnitTrainingV1Fn)(
+    const RONModBaseGarrisonObjectV1* trainer, int32_t type_index);
+
+/* Raise the effective native air production weight to at least minimum in
+   units of 1/256 (range 1 to 32768). Higher simultaneous floors prevail.
+   Uses the simulation units results. AI-only and multiplayer-required. */
+typedef uint32_t (__stdcall *RONModBaseRaiseAiAirWeightV1Fn)(int32_t owner, int32_t minimum);
+
+enum RONModBaseProduceAiCityBuildingResult {
+    RONMODBASE_AI_CITY_BUILDING_CREATED = 0,
+    RONMODBASE_AI_CITY_BUILDING_INVALID_ARGUMENT = 1,
+    RONMODBASE_AI_CITY_BUILDING_UNAVAILABLE = 2,
+    RONMODBASE_AI_CITY_BUILDING_CITY_MISSING = 3,
+    RONMODBASE_AI_CITY_BUILDING_TYPE_UNAVAILABLE = 4,
+    RONMODBASE_AI_CITY_BUILDING_NO_ROOM = 5,
+    RONMODBASE_AI_CITY_BUILDING_CANNOT_PAY = 6,
+    RONMODBASE_AI_CITY_BUILDING_NATIVE_REFUSAL = 7
+};
+
+/* Only during an admitted simulation callback. Request native site selection,
+   payment and builder assignment for a currently active AI city. Revalidate
+   the exact center identity. Use current type rules and unreserved funds.
+   Native refusal can consume RNG and may occur after native payment. This
+   mutates shared gameplay and requires multiplayer agreement. */
+typedef uint32_t (__stdcall *RONModBaseProduceAiCityBuildingV1Fn)(
+    const RONModBaseGarrisonObjectV1* center, int32_t city_slot, int32_t building_type);
+
+typedef RONModBaseCityBuildingV1 RONModBaseSimulationBuildingV1;
+
+/* During a live simulation frame, read one regular owner's active mapped
+   buildings in native slot order. Use type_index -1 for all building types.
+   Buildings can be outside cities. Uses the simulation-units result codes
+   and count/buffer convention. The native building hit-point getter supplies hits. */
+typedef uint32_t (__stdcall *RONModBaseReadSimulationBuildingsV1Fn)(
+    int32_t owner, int32_t type_index, RONModBaseSimulationBuildingV1* buildings, uint32_t capacity, uint32_t* count);
+
+typedef struct RONModBaseSimulationCityCenterV1 {
+    RONModBaseGarrisonObjectV1 identity;
+    int32_t city_slot;
+    uint32_t flags; /* Native unsigned CityData flags. */
+    int32_t world_x;
+    int32_t world_y;
+} RONModBaseSimulationCityCenterV1;
+
+/* During a live simulation frame, read active city center buildings in owner
+   and city slot order. Coordinates refer to the current center object.
+   Uses the simulation-units result codes and count/buffer convention. */
+typedef uint32_t (__stdcall *RONModBaseReadSimulationCityCentersV1Fn)(
+    RONModBaseSimulationCityCenterV1* cities, uint32_t capacity, uint32_t* count);
 
 enum RONModBaseReadCityBuildingsResult {
     RONMODBASE_READ_CITY_BUILDINGS_OK = 0,
@@ -396,7 +578,9 @@ enum RONModBaseAircraftPatrolResult {
     RONMODBASE_AIRCRAFT_PATROL_SOURCE_MISSING = 3,
     RONMODBASE_AIRCRAFT_PATROL_AIRCRAFT_MISSING = 4,
     RONMODBASE_AIRCRAFT_PATROL_NOT_PARKED = 5,
-    RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE = 6
+    RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE = 6,
+    RONMODBASE_AIRCRAFT_PATROL_TARGET_MISSING = 7,
+    RONMODBASE_AIRCRAFT_PATROL_BUSY = 8
 };
 
 /* In a simulation-frame callback, give one fixed-wing aircraft parked in
@@ -423,6 +607,102 @@ typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftPatrolV2Fn)(
     const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
     int32_t coord_x, int32_t coord_y, uint32_t anchor);
 
+/* During a simulation-frame callback, give an identified parked fixed-wing
+   aircraft a native attack from its verified own launch building. Records the
+   current target and source slots. Uses RONModBaseAircraftPatrolResult.
+   Vanilla controls takeoff, target eligibility, fuel and landing. All peers
+   must supply the same intent for a multiplayer-required feature. */
+typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftAttackV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    const RONModBaseGarrisonObjectV1* target);
+
+/* The V2 source and point validation with a guard against every existing
+   native order. Supports both anchors for verified physically parked units.
+   Use only in a live simulation frame for an agreed gameplay feature. */
+typedef uint32_t (__stdcall *RONModBaseStartIdleBasedAircraftPatrolV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    int32_t coord_x, int32_t coord_y, uint32_t anchor);
+
+enum RONModBaseAirborneAircraftOrderKind {
+    RONMODBASE_AIRBORNE_AIRCRAFT_PATROL = 1,
+    RONMODBASE_AIRBORNE_AIRCRAFT_ATTACK = 2,
+    RONMODBASE_AIRBORNE_AIRCRAFT_RETURN = 3
+};
+
+enum RONModBaseAirborneAircraftOrderResult {
+    RONMODBASE_AIRBORNE_AIRCRAFT_ORDERED = 0,
+    RONMODBASE_AIRBORNE_AIRCRAFT_UNAVAILABLE = 1,
+    RONMODBASE_AIRBORNE_AIRCRAFT_INVALID_ARGUMENT = 2,
+    RONMODBASE_AIRBORNE_AIRCRAFT_MISSING = 3,
+    RONMODBASE_AIRBORNE_AIRCRAFT_NOT_AIRBORNE = 4,
+    RONMODBASE_AIRBORNE_AIRCRAFT_UNSUPPORTED_TYPE = 5,
+    RONMODBASE_AIRBORNE_AIRCRAFT_TARGET_MISSING = 6,
+    RONMODBASE_AIRBORNE_AIRCRAFT_HOME_MISSING = 7,
+    RONMODBASE_AIRBORNE_AIRCRAFT_BUSY = 8
+};
+
+typedef struct RONModBaseAirborneAircraftOrderV1 {
+    uint32_t size;
+    uint32_t kind;
+    int32_t coord_x;
+    int32_t coord_y;
+    const RONModBaseGarrisonObjectV1* target;
+    const RONModBaseGarrisonObjectV1* home;
+} RONModBaseAirborneAircraftOrderV1;
+
+/* During a simulation-frame callback, replace one airborne fixed-wing
+   aircraft's orders. Patrol uses only world coordinates. Attack requires an
+   exact target and permits an optional owned home building. Return requires
+   an owned home building and no target. The native simulation resolves
+   target eligibility, movement, fuel, landing and any fallback base. ORDERED means
+   the issuer ran. All peers must supply the same intent for a required feature. */
+typedef uint32_t (__stdcall *RONModBaseReplaceAirborneAircraftOrderV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseAirborneAircraftOrderV1* order);
+
+/* The same return path as ReplaceAirborneAircraftOrderV1, but only if
+   the airborne unit's native order list is empty. BUSY preserves all orders. */
+typedef uint32_t (__stdcall *RONModBaseReturnIdleAircraftV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* home);
+
+enum RONModBaseBuildingGatherRouteResult {
+    RONMODBASE_BUILDING_GATHER_ROUTE_CLEARED = 0,
+    RONMODBASE_BUILDING_GATHER_ROUTE_EMPTY = 1,
+    RONMODBASE_BUILDING_GATHER_ROUTE_UNAVAILABLE = 2,
+    RONMODBASE_BUILDING_GATHER_ROUTE_INVALID_ARGUMENT = 3,
+    RONMODBASE_BUILDING_GATHER_ROUTE_MISSING = 4
+};
+
+/* During an admitted simulation callback, clear the currently stored gather
+   points of the exact active building. Aircraft and their orders are untouched.
+   This mutates shared gameplay and requires multiplayer agreement. */
+typedef uint32_t (__stdcall *RONModBaseClearBuildingGatherRouteV1Fn)(
+    const RONModBaseGarrisonObjectV1* building);
+
+/* As V1, with recovery of fixed-wing aircraft whose sole order matches
+   the current route. Return an airborne match to this building and cancel a
+   parked match in the building. Preserve every supplied exact identity.
+   Mixed routes and orders without a provable match are left in flight. */
+typedef uint32_t (__stdcall *RONModBaseClearBuildingGatherRouteV2Fn)(
+    const RONModBaseGarrisonObjectV1* building, const RONModBaseGarrisonObjectV1* reserved, uint32_t reserved_count);
+
+enum RONModBaseParkedAircraftCancelResult {
+    RONMODBASE_PARKED_AIRCRAFT_ORDER_REMOVED = 0,
+    RONMODBASE_PARKED_AIRCRAFT_ORDER_NOT_MATCHED = 1,
+    RONMODBASE_PARKED_AIRCRAFT_ORDER_UNAVAILABLE = 2,
+    RONMODBASE_PARKED_AIRCRAFT_ORDER_INVALID_ARGUMENT = 3,
+    RONMODBASE_PARKED_AIRCRAFT_ORDER_AIRCRAFT_MISSING = 4,
+    RONMODBASE_PARKED_AIRCRAFT_ORDER_NOT_PARKED = 5,
+    RONMODBASE_PARKED_AIRCRAFT_ORDER_AMBIGUOUS = 6
+};
+
+/* During a live simulation frame, cancel the one matching flight order of a
+   verified contained aircraft. Reuse the previously issued order descriptor.
+   Match the native world point or exact target identity and home fields.
+   No other order is removed. Identical queued entries are ambiguous and left
+   intact. Supply the same intent on all peers as a multiplayer-required feature. */
+typedef uint32_t (__stdcall *RONModBaseCancelParkedAircraftOrderV1Fn)(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseAirborneAircraftOrderV1* expected);
+
 enum RONModBaseAircraftTransferResult {
     RONMODBASE_AIRCRAFT_TRANSFER_ORDERED = RONMODBASE_AIRCRAFT_PATROL_ORDERED,
     RONMODBASE_AIRCRAFT_TRANSFER_UNAVAILABLE = RONMODBASE_AIRCRAFT_PATROL_UNAVAILABLE,
@@ -432,7 +712,8 @@ enum RONModBaseAircraftTransferResult {
     RONMODBASE_AIRCRAFT_TRANSFER_NOT_PARKED = RONMODBASE_AIRCRAFT_PATROL_NOT_PARKED,
     RONMODBASE_AIRCRAFT_TRANSFER_UNSUPPORTED_TYPE = RONMODBASE_AIRCRAFT_PATROL_UNSUPPORTED_TYPE,
     RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_MISSING = 7,
-    RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_REFUSED = 8
+    RONMODBASE_AIRCRAFT_TRANSFER_DESTINATION_REFUSED = 8,
+    RONMODBASE_AIRCRAFT_TRANSFER_BUSY = 9
 };
 
 /* In a simulation-frame callback, give one parked fixed-wing aircraft a new
@@ -444,5 +725,9 @@ enum RONModBaseAircraftTransferResult {
 typedef uint32_t (__stdcall *RONModBaseStartBasedAircraftTransferV1Fn)(
     const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
     const RONModBaseGarrisonObjectV1* destination);
+
+/* Same transfer for a verified physically parked aircraft with an empty
+   native order list. BUSY preserves all pending and active orders. */
+typedef RONModBaseStartBasedAircraftTransferV1Fn RONModBaseStartIdleBasedAircraftTransferV1Fn;
 
 #endif

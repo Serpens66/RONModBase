@@ -115,7 +115,8 @@ void details(HWND window, const ManagerDialog& dialog) {
         row && row->can_enable() && (!row->selected || confirm));
     EnableWindow(GetDlgItem(window, IDC_DISABLE_MOD), row && row->selected);
     EnableWindow(GetDlgItem(window, IDC_EDIT_MOD_SETTINGS),
-        row ? row->can_enable() && !row->features.empty() : !dialog.native_plugins.empty());
+        row ? row->can_enable() && (!row->features.empty() || !row->package.native_settings.empty())
+            : !dialog.native_plugins.empty());
     const auto competing = std::ranges::any_of(model.modes, [](const auto& entry) {
         return entry.second.providers.size() > 1;
     });
@@ -158,7 +159,41 @@ void edit_settings(HWND window, ManagerDialog& dialog, const Row* row) {
         mod_settings::edit_configured_native_settings(window, model.profile, dialog.native_plugins, model.german);
         return;
     }
-    if (!row->can_enable() || row->features.empty()) return;
+    if (!row->can_enable()) return;
+    const auto& manifests = row->package.native_settings;
+    if (row->features.empty() && manifests.size() == 1) {
+        const auto& [plugin, file] = *manifests.begin();
+        mod_settings::edit_managed_native_settings(window, model.profile, file, plugin, model.german);
+        return;
+    }
+    if (!manifests.empty()) {
+        const auto menu = CreatePopupMenu();
+        if (!menu) throw std::runtime_error("Cannot open mod settings menu");
+        struct MenuOwner {
+            HMENU handle;
+            ~MenuOwner() { DestroyMenu(handle); }
+        } owner{menu};
+        if (!row->features.empty() && !AppendMenuW(menu, MF_STRING, 1, model.t(L"Startup switches", L"Startschalter")))
+            throw std::runtime_error("Cannot add startup switches to the settings menu");
+        UINT_PTR command = 2;
+        for (const auto& [plugin, file] : manifests) {
+            const auto title = manifests.size() == 1
+                ? std::wstring(model.t(L"Startup values", L"Startwerte"))
+                : std::wstring(model.t(L"Startup values for ", L"Startwerte für ")) + wide(plugin);
+            if (!AppendMenuW(menu, MF_STRING, command++, title.c_str()))
+                throw std::runtime_error("Cannot add startup values to the settings menu");
+        }
+        RECT button{};
+        GetWindowRect(GetDlgItem(window, IDC_EDIT_MOD_SETTINGS), &button);
+        const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, button.left, button.bottom, 0, window, nullptr);
+        if (!choice) return;
+        if (choice >= 2 && static_cast<std::size_t>(choice - 2) < manifests.size()) {
+            const auto& [plugin, file] = *std::next(manifests.begin(), choice - 2);
+            mod_settings::edit_managed_native_settings(window, model.profile, file, plugin, model.german);
+            return;
+        }
+    }
+    if (row->features.empty()) return;
     std::vector<mod_settings::StartupSwitch> switches;
     switches.reserve(row->features.size());
     for (const auto& [id, feature] : row->features)

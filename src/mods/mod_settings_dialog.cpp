@@ -402,18 +402,18 @@ INT_PTR CALLBACK choose_plugin(HWND window, UINT message, WPARAM wparam, LPARAM 
     return FALSE;
 }
 
-fs::path choose_native_manifest(HWND owner, const fs::path& profile,
-                                std::span<const std::string> plugins, std::string_view language) {
-    if (plugins.empty()) return {};
-    if (plugins.size() == 1) return native_manifest(profile, plugins.front());
+std::optional<std::size_t> choose_native_plugin(HWND owner, std::span<const std::string> plugins,
+                                                std::string_view language) {
+    if (plugins.empty()) return std::nullopt;
+    if (plugins.size() == 1) return 0;
     const PluginChoices choices{plugins, language};
     const DialogTemplate layout{{WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | DS_MODALFRAME | DS_CENTER,
                                 0, 0, 0, 0, 265, 150}, 0, 0, 0};
     const auto choice = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &layout.header, owner, choose_plugin,
                                                reinterpret_cast<LPARAM>(&choices));
     if (choice == -1) throw std::runtime_error("Could not open mod settings selector");
-    return choice > 0 && static_cast<std::size_t>(choice) <= plugins.size()
-        ? native_manifest(profile, plugins[choice - 1]) : fs::path{};
+    if (choice <= 0 || static_cast<std::size_t>(choice) > plugins.size()) return std::nullopt;
+    return static_cast<std::size_t>(choice - 1);
 }
 
 INT_PTR run_editor(HWND owner, Editor& editor) {
@@ -426,11 +426,10 @@ INT_PTR run_editor(HWND owner, Editor& editor) {
 }
 
 void edit_manifest(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& file,
-                   bool native, bool allow_custom, std::string_view language) {
+                   std::string_view plugin, bool allow_custom, std::string_view language) {
     auto manifest = load_manifest(file);
-    if (native ? manifest.plugin != file.parent_path().filename().string() : !manifest.plugin.empty())
-        throw std::runtime_error("Settings manifest does not belong to this package");
-    if (native && (!manifest.bindings.empty() || std::ranges::any_of(manifest.options, [](const auto& option) {
+    if (manifest.plugin != plugin) throw std::runtime_error("Settings manifest does not belong to this package");
+    if (!plugin.empty() && (!manifest.bindings.empty() || std::ranges::any_of(manifest.options, [](const auto& option) {
             return option.scope != Scope::startup;
         })))
         throw std::runtime_error("Native plugin settings require startup scope and cannot bind game data");
@@ -459,14 +458,19 @@ bool has_native_settings(const fs::path&) noexcept {
 
 void edit_package_settings(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& selection) {
     if (has_package_settings(selection))
-        edit_manifest(owner, game, profile, selection / manifest_filename, false, false, game_language::active_or_english());
+        edit_manifest(owner, game, profile, selection / manifest_filename, {}, false, game_language::active_or_english());
 }
 
 void edit_native_settings(HWND owner, const fs::path& game, const fs::path& profile) {
     const auto language = game_language::active_or_english();
     const auto plugins = loaded_native_settings_plugins();
-    const auto file = choose_native_manifest(owner, profile, plugins, language);
-    if (!file.empty()) edit_manifest(owner, game, profile, file, true, true, language);
+    std::vector<std::string> ids;
+    for (const auto& plugin : plugins) ids.push_back(plugin.id);
+    const auto choice = choose_native_plugin(owner, ids, language);
+    if (!choice) return;
+    const auto& plugin = plugins[*choice];
+    const auto file = plugin.manifest.empty() ? native_manifest(profile, plugin.id) : plugin.manifest;
+    edit_manifest(owner, game, profile, file, plugin.id, true, language);
 }
 
 std::optional<StartupSwitchEdits> edit_startup_switches(HWND owner, std::wstring_view package_name,
@@ -517,7 +521,14 @@ std::vector<std::string> configured_native_plugins(const fs::path& profile, cons
 void edit_configured_native_settings(HWND owner, const fs::path& profile,
     std::span<const std::string> plugins, bool german) {
     const auto language = german ? "de" : "en";
-    const auto file = choose_native_manifest(owner, profile, plugins, language);
-    if (!file.empty()) edit_manifest(owner, {}, profile, file, true, false, language);
+    if (const auto choice = choose_native_plugin(owner, plugins, language)) {
+        const auto& plugin = plugins[*choice];
+        edit_manifest(owner, {}, profile, native_manifest(profile, plugin), plugin, false, language);
+    }
+}
+
+void edit_managed_native_settings(HWND owner, const fs::path& profile, const fs::path& manifest,
+    std::string_view plugin, bool german) {
+    edit_manifest(owner, {}, profile, manifest, plugin, false, german ? "de" : "en");
 }
 }

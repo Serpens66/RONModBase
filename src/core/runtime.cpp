@@ -579,6 +579,11 @@ extern "C" std::uint32_t WINAPI RoNModBaseQueueSimulationMessageV1(
     return rf::SimulationDispatch::queue_message(player, message, length);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseQueueSimulationPingV1(
+    std::int32_t player, std::int32_t color_player, std::int32_t x, std::int32_t y) noexcept {
+    return rf::SimulationDispatch::queue_ping(player, color_player, x, y);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadTerritorySnapshotV1(RONModBaseTerritoryCellV1* cells,
     std::uint32_t cell_capacity, std::uint32_t* cell_count, RONModBaseTerritoryCityV1* cities,
     std::uint32_t city_capacity, std::uint32_t* city_count) noexcept {
@@ -633,9 +638,49 @@ extern "C" std::uint32_t WINAPI RoNModBaseReadSimulationPlayersV1(
     return rf::SimulationDispatch::read_simulation_players(players);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseReadResidentUnitLocationV1(const RONModBaseGarrisonObjectV1* unit,
+    RONModBaseResidentUnitLocationV1* location) noexcept {
+    return rf::SimulationDispatch::read_resident_unit_location(unit, location);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseCountResidentUnitsV1(std::int32_t owner, std::int32_t domain,
+    std::uint32_t role_mask, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::count_resident_units(owner, domain, role_mask, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadAiUnitTrainingV1(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV1* training) noexcept {
+    return rf::SimulationDispatch::read_ai_unit_training(owner, family, training);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseQueueAiUnitTrainingV1(
+    const RONModBaseGarrisonObjectV1* trainer, std::int32_t type_index) noexcept {
+    return rf::SimulationDispatch::queue_ai_unit_training(trainer, type_index);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRaiseAiAirWeightV1(std::int32_t owner, std::int32_t minimum) noexcept {
+    return rf::SimulationDispatch::raise_ai_air_weight(owner, minimum);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadResidentUnitsV1(std::int32_t owner, std::int32_t domain,
     RONModBaseGarrisonOccupantV1* units, std::uint32_t capacity, std::uint32_t* count) noexcept {
     return rf::SimulationDispatch::read_resident_units(owner, domain, units, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadFilteredSimulationUnitsV1(std::int32_t owner,
+    std::int32_t domain, std::uint32_t role_mask, RONModBaseSimulationUnitV1* units,
+    std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_filtered_units(owner, domain, role_mask, units, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadSimulationBuildingsV1(std::int32_t owner, std::int32_t type_index,
+    RONModBaseSimulationBuildingV1* buildings, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_simulation_buildings(owner, type_index, buildings, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseProduceAiCityBuildingV1(const RONModBaseGarrisonObjectV1* center,
+    std::int32_t city_slot, std::int32_t building_type) noexcept {
+    return rf::SimulationDispatch::produce_ai_city_building(center, city_slot, building_type);
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseReadCityBuildingsV1(std::int32_t owner, std::int32_t city_slot,
@@ -669,9 +714,82 @@ extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftPatrolV2(const RONMo
     return rf::SimulationDispatch::start_based_aircraft_patrol_v2(aircraft, source, x, y, anchor);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseCountResidentUnitFamiliesV1(std::int32_t owner, std::int32_t domain,
+    std::uint32_t role_mask, const std::int32_t* families, std::uint32_t family_count, std::uint32_t* counts,
+    std::uint32_t* total) noexcept {
+    return rf::SimulationDispatch::count_resident_unit_families(owner, domain, role_mask, families, family_count,
+        counts, total);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadAiUnitTrainingV2(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV2* training) noexcept {
+    return rf::SimulationDispatch::read_ai_unit_training_v2(owner, family, training);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadPlayerUnitBudgetV1(std::int32_t owner,
+    RONModBasePlayerUnitBudgetV1* budget) noexcept {
+    return rf::SimulationDispatch::read_player_unit_budget(owner, budget);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadAiTrainersV1(std::int32_t owner, std::int32_t family,
+    RONModBaseAiTrainerV1* trainers, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_ai_trainers(owner, family, trainers, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadAiPopulationV1(std::int32_t owner,
+    RONModBaseAiPopulationV1* population) noexcept {
+    return rf::SimulationDispatch::read_ai_population(owner, population);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadSimulationCityCentersV1(
+    RONModBaseSimulationCityCenterV1* cities, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_simulation_city_centers(cities, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseStartIdleBasedAircraftPatrolV1(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* source,
+    std::int32_t x, std::int32_t y, std::uint32_t anchor) noexcept {
+    return rf::SimulationDispatch::start_idle_based_aircraft_patrol(aircraft, source, x, y, anchor);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReplaceAirborneAircraftOrderV1(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseAirborneAircraftOrderV1* order) noexcept {
+    return rf::SimulationDispatch::replace_airborne_aircraft_order(aircraft, order);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReturnIdleAircraftV1(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseGarrisonObjectV1* home) noexcept {
+    return rf::SimulationDispatch::return_idle_aircraft(aircraft, home);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseClearBuildingGatherRouteV1(
+    const RONModBaseGarrisonObjectV1* building) noexcept {
+    return rf::SimulationDispatch::clear_building_gather_route(building);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseClearBuildingGatherRouteV2(const RONModBaseGarrisonObjectV1* building,
+    const RONModBaseGarrisonObjectV1* reserved, std::uint32_t reserved_count) noexcept {
+    return rf::SimulationDispatch::recover_building_gather_route(building, reserved, reserved_count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseCancelParkedAircraftOrderV1(
+    const RONModBaseGarrisonObjectV1* aircraft, const RONModBaseAirborneAircraftOrderV1* expected) noexcept {
+    return rf::SimulationDispatch::cancel_parked_aircraft_order(aircraft, expected);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftAttackV1(const RONModBaseGarrisonObjectV1* aircraft,
+    const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* target) noexcept {
+    return rf::SimulationDispatch::start_based_aircraft_attack(aircraft, source, target);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseStartBasedAircraftTransferV1(const RONModBaseGarrisonObjectV1* aircraft,
     const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* destination) noexcept {
     return rf::SimulationDispatch::start_based_aircraft_transfer(aircraft, source, destination);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseStartIdleBasedAircraftTransferV1(const RONModBaseGarrisonObjectV1* aircraft,
+    const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* destination) noexcept {
+    return rf::SimulationDispatch::start_idle_based_aircraft_transfer(aircraft, source, destination);
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseReadGroundGarrisonSquadV1(const RONModBaseGarrisonObjectV1* captain,
@@ -1090,6 +1208,15 @@ extern "C" std::uint32_t WINAPI RoNModBaseCheckNativeHooksV1(std::uint32_t* conf
 extern "C" std::uint32_t WINAPI RoNModBaseGetLoadedPluginSettingsV1(
     std::uint32_t index, RONModBaseLoadedPluginSettingsV1* entry) noexcept {
     if (!entry || entry->size != sizeof(*entry) || !initialized.load(std::memory_order_acquire)) return 0;
+    RONModBaseLoadedPluginSettingsV2 settings{};
+    if (!active_plugins->settings_editor(index, settings)) return 0;
+    *entry = {sizeof(*entry), settings.plugin_id, settings.editor};
+    return 1;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseGetLoadedPluginSettingsV2(
+    std::uint32_t index, RONModBaseLoadedPluginSettingsV2* entry) noexcept {
+    if (!entry || entry->size != sizeof(*entry) || !active_plugins) return 0;
     return active_plugins->settings_editor(index, *entry) ? 1u : 0u;
 }
 

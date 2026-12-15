@@ -160,11 +160,21 @@ void verify_native_editor(const fs::path& root) {
     const auto preset = load_preset(manifest, preset_path);
     check(preset.at("startup_value") == "31", "Shared typed preset not persisted");
 
+    const auto managed_manifest = dll.parent_path() / "fixture_plugin.settings.xml";
+    fs::copy_file(manifest_file, managed_manifest);
+    save_preset(manifest, preset_path, {{"startup_value", "42"}});
+    with_dialog(Action::change_native, [&] {
+        edit_managed_native_settings(nullptr, profile, managed_manifest, plugin, true);
+        return 0;
+    });
+    check(load_preset(manifest, preset_path).at("startup_value") == "31",
+        "The managed dialog must edit the same typed preset without loading the package DLL");
+
     std::error_code error;
     const std::array paths{preset_path / "package-fixture.startup.ini", preset_path, preset_path.parent_path(),
         preset_path.parent_path().parent_path(), manifest_file, manifest_file.parent_path(),
         manifest_file.parent_path().parent_path(),
-        root / "settings", dll, dll.parent_path(), root};
+        root / "settings", managed_manifest, dll, dll.parent_path(), root};
     for (const auto& path : paths) fs::remove(path, error);
 }
 }

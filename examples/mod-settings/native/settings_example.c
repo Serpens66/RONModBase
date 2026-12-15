@@ -3,6 +3,7 @@
 #include <string.h>
 #include <wchar.h>
 #include <RoNFixes/dialog_ui.h>
+#include <RoNFixes/feature_status.h>
 #include <RoNFixes/game_language.h>
 #include <RoNFixes/plugins.h>
 #include <RoNFixes/settings.h>
@@ -11,11 +12,15 @@
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
 #pragma comment(linker, "/EXPORT:RoNModBaseApplyStartupSettingsV1=_RoNModBaseApplyStartupSettingsV1@8")
 #pragma comment(linker, "/EXPORT:RoNModBaseGetSettingsEditorV1=_RoNModBaseGetSettingsEditorV1@0")
+#pragma comment(linker, "/EXPORT:RoNFixesGetPluginNetworkModeV1=_RoNFixesGetPluginNetworkModeV1@4")
 #pragma comment(lib, "User32.lib")
 #pragma comment(lib, "Gdi32.lib")
 
 static int64_t startup_value;
 static BOOL settings_applied;
+static uint32_t shared_feature_status;
+static const char shared_feature[] = "settings_example_shared";
+static const char* const features[] = {shared_feature, NULL};
 static const char option_id[] = "startup_value";
 static const int edit_id = 100;
 
@@ -107,6 +112,7 @@ const RONModBaseSettingsEditorV1* __stdcall RoNModBaseGetSettingsEditorV1(void) 
 static uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) {
     if (!host || host->size != sizeof(*host) || !host->log_path || !settings_applied)
         return ERROR_INVALID_DATA;
+    shared_feature_status = host->feature_enabled(host->context, shared_feature) ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     return ERROR_SUCCESS;
 }
 
@@ -124,10 +130,18 @@ static uint32_t __stdcall start(const RoNFixesPluginHostV1* host) {
     return success && written == (DWORD)size ? ERROR_SUCCESS : ERROR_WRITE_FAULT;
 }
 
+uint32_t __stdcall RoNFixesGetPluginNetworkModeV1(const char* id) {
+    return id && strcmp(id, shared_feature) == 0 ? RF_NETWORK_REQUIRED : RF_NETWORK_LOCAL;
+}
+
+static uint32_t __stdcall feature_status(const char* id) {
+    return id && strcmp(id, shared_feature) == 0 ? shared_feature_status : RF_FEATURE_UNKNOWN;
+}
+
 const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) {
     static const RoNFixesPluginV1 plugin = {
         sizeof(RoNFixesPluginV1), "settings_example", "1.0.0", 0, NULL, NULL,
-        prepare, start, NULL, NULL, NULL
+        prepare, start, feature_status, NULL, features
     };
     return &plugin;
 }

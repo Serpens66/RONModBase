@@ -7,7 +7,7 @@ Open the game's **Tools & Extras → Steam Workshop** menu, select an XML or scr
 The first version covers Solo data packages and startup settings for native plugins installed beside the selected profile. Host transfer, settings that change on entering a match, and saving or replaying a configuration have separate verification requirements.
 
 In **RONModBaseLauncher**, select a managed patch mod and choose **Mod settings**
-to edit its startup switches. Select the RONModBase row for standard settings of
+to edit its startup switches or typed startup values. Select the RONModBase row for standard settings of
 plugins installed directly through the profile. The launcher uses the same
 saved typed settings as the in-game editor. Package-specific DLL editors are
 available in-game.
@@ -31,7 +31,7 @@ Restart RoN after replacing any package files in place. RONModBase caches the di
 
 An option can specify `widget="checkbox"` for Boolean values or `text`, `number`, `slider`, or `slider-number` for numbers. The default is a checkbox or a number field with step buttons. Optional `group` and `help` attributes add a section heading and help text. A child `<TEXT lang="de" name="…" group="…" help="…" unit="…"/>` replaces only the supplied texts for that language. Untranslated fields use their option attributes. Numeric input is corrected when committed, and the corrected value is shown in the field.
 
-For a native plugin, install its definition under `settings/plugins/<plugin-id>/ronmodbase-settings.xml` beside the profile. Declare its matching `plugin` ID and use startup scope. Implement the optional, versioned [startup callback](../include/RoNFixes/settings.h). The host supplies the validated values before `prepare`. Players open **Plugin Settings** to edit the settings of loaded native plugins.
+For a native plugin, install its definition under `settings/plugins/<plugin-id>/ronmodbase-settings.xml` beside the profile. Declare its matching `plugin` ID and use startup scope. Implement the optional, versioned [startup callback](../include/RoNFixes/settings.h). The host supplies the validated values before `prepare`. A managed native package can ship `plugins/<plugin-id>.settings.xml` alongside its declared DLL. The package digest and read-only launch copy cover that file. Its saved values use the same profile presets as the in-game **Plugin Settings** editor. For a required startup option, `requiresFeature="feature_id"` ties its multiplayer setting value to an effective required feature owned by the same plugin.
 
 An approved native plugin can also export [`RoNModBaseGetSettingsEditorV1`](../include/RoNFixes/settings_ui.h). Its editor creates controls inside a panel owned by RONModBase and collects typed values only when the user saves. RONModBase validates and persists the values. The session exposes the game language and numeric constraints. The [native example](../examples/mod-settings/native/settings_example.c) uses the public language, style, settings editor and normalization APIs.
 
@@ -44,7 +44,7 @@ The [setting widget API](../include/RoNFixes/setting_widgets.h) creates the same
 Öffne **Extras → Steam Workshop** im Spiel, wähle ein XML- oder Skriptpaket mit eigenen Optionen und klicke **Mod-Einstellungen**. Nach dem Speichern liegt ein lokales **Configured**-Paket vor. Klicke **Assets neu laden** und wähle in der Solo-Schnellschlacht dieses Paket oder sein erzeugtes Skript. Die Prüfsumme im Namen kennzeichnet den erzeugten Stand. Frühere Varianten bleiben auswählbar. Startwerte nativer Plugins gelten ab dem nächsten Spielprozess.
 
 Wähle im **RONModBase-Launcher** ein verwaltetes Patch-Paket und öffne
-**Mod-Einstellungen** für seine Startschalter. In der Zeile **RONModBase**
+**Mod-Einstellungen** für seine Startschalter oder typisierten Startwerte. In der Zeile **RONModBase**
 öffnet dieselbe Schaltfläche die Standard-Einstellungen der direkt im
 Profil eingetragenen Plugins. Der Launcher und das Spiel lesen dieselben
 gespeicherten typisierten Werte. Benutzerdefinierte DLL-Editoren sind im
@@ -62,7 +62,7 @@ die wirksame Konfiguration ab. Verwende Launcher und Runtime aus demselben Paket
 
 Die erste Fassung unterstützt Datenpakete in Solo und Startwerte lokal installierter nativer Plugins. Für die automatische Hostübertragung, Partiewerte nativer Plugins und die Wiederverwendung in Spielständen oder Replays sind weitere Spielprüfungen erforderlich.
 
-Die [Beispielpakete](../examples/mod-settings/) zeigen Population, Einheitenkosten, Auto Ages und ein natives Plugin. Native Startwerte kommen über den [optionalen SDK-Einstieg](../include/RoNFixes/settings.h) vor `prepare` an. **Plugin-Einstellungen** öffnet die Einstellungen der geladenen nativen Plugins.
+Die [Beispielpakete](../examples/mod-settings/) zeigen Population, Einheitenkosten, Auto Ages und ein natives Plugin. Native Startwerte kommen über den [optionalen SDK-Einstieg](../include/RoNFixes/settings.h) vor `prepare` an. **Plugin-Einstellungen** öffnet die Einstellungen der geladenen nativen Plugins. Ein verwaltetes natives Paket kann `plugins/<plugin-id>.settings.xml` neben seiner deklarierten DLL mitliefern. Freigabe und schreibgeschützte Startkopie umfassen auch dieses Manifest. Launcher und Spiel verwenden dieselben Profilvorgaben. Bei einem gemeinsamen Startwert bindet `requiresFeature="feature_id"` den Vergleich an ein wirksames Pflichtfeature desselben Plugins.
 
 Eine Option erbt den Netzwerkmodus ihres Pakets und kann `networkMode="0"` für einen lokalen Wert oder `networkMode="1"` für einen gemeinsamen Wert angeben. Datenbindungen schreiben Paketdateien und müssen daher denselben Modus wie ihr Paket verwenden. Lokale Datenoptionen gehören in ein separates Paket mit `networkMode="0"`. Der Fingerabdruck eines aktiven gemeinsamen **Configured**-Pakets enthält die normalisierten gebundenen Werte und die erzeugten Dateien. Die Spieler bereiten übereinstimmende Pakete vor dem Lobbybeitritt vor.
 

@@ -45,6 +45,7 @@ public:
     static bool apply_command(std::uintptr_t base, const CommandWorld& expected, ExecuteCommand execute,
         void* context) noexcept;
     static std::uint32_t queue_message(std::int32_t player, const char* message, std::uint32_t length) noexcept;
+    static std::uint32_t queue_ping(std::int32_t player, std::int32_t color_player, std::int32_t x, std::int32_t y) noexcept;
     static std::uint32_t read_units(std::uint32_t flags, RONModBaseSimulationUnitV1* units,
         std::uint32_t capacity, std::uint32_t* count) noexcept;
     static std::uint32_t read_garrison(std::int32_t owner, std::int32_t slot, std::uint32_t uid,
@@ -65,8 +66,32 @@ public:
     static std::uint32_t match_resident_unit_type(const RONModBaseGarrisonObjectV1* unit,
         std::int32_t family, std::uint32_t* matched) noexcept;
     static std::uint32_t read_simulation_players(RONModBaseSimulationPlayersV1* players) noexcept;
+    static std::uint32_t read_resident_unit_location(const RONModBaseGarrisonObjectV1* unit,
+        RONModBaseResidentUnitLocationV1* location) noexcept;
     static std::uint32_t read_resident_units(std::int32_t owner, std::int32_t domain,
         RONModBaseGarrisonOccupantV1* units, std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t count_resident_units(std::int32_t owner, std::int32_t domain,
+        std::uint32_t role_mask, std::uint32_t* count) noexcept;
+    static std::uint32_t count_resident_unit_families(std::int32_t owner, std::int32_t domain, std::uint32_t role_mask,
+        const std::int32_t* families, std::uint32_t family_count, std::uint32_t* counts, std::uint32_t* total) noexcept;
+    static std::uint32_t read_ai_trainers(std::int32_t owner, std::int32_t family, RONModBaseAiTrainerV1* trainers,
+        std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t read_ai_population(std::int32_t owner, RONModBaseAiPopulationV1* population) noexcept;
+    static std::uint32_t read_ai_unit_training(std::int32_t owner, std::int32_t family,
+        RONModBaseAiUnitTrainingV1* training) noexcept;
+    static std::uint32_t read_ai_unit_training_v2(std::int32_t owner, std::int32_t family,
+        RONModBaseAiUnitTrainingV2* training) noexcept;
+    static std::uint32_t read_player_unit_budget(std::int32_t owner, RONModBasePlayerUnitBudgetV1* budget) noexcept;
+    static std::uint32_t queue_ai_unit_training(const RONModBaseGarrisonObjectV1* trainer, std::int32_t type_index) noexcept;
+    static std::uint32_t raise_ai_air_weight(std::int32_t owner, std::int32_t minimum) noexcept;
+    static std::uint32_t read_filtered_units(std::int32_t owner, std::int32_t domain, std::uint32_t role_mask,
+        RONModBaseSimulationUnitV1* units, std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t produce_ai_city_building(const RONModBaseGarrisonObjectV1* center, std::int32_t city_slot,
+        std::int32_t building_type) noexcept;
+    static std::uint32_t read_simulation_buildings(std::int32_t owner, std::int32_t type_index,
+        RONModBaseSimulationBuildingV1* buildings, std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t read_simulation_city_centers(RONModBaseSimulationCityCenterV1* cities,
+        std::uint32_t capacity, std::uint32_t* count) noexcept;
     static std::uint32_t read_city_buildings(std::int32_t owner, std::int32_t city_slot,
         RONModBaseCityBuildingsHeaderV1* city, RONModBaseCityBuildingV1* buildings,
         std::uint32_t capacity, std::uint32_t* count) noexcept;
@@ -80,7 +105,22 @@ public:
         const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y) noexcept;
     static std::uint32_t start_based_aircraft_patrol_v2(const RONModBaseGarrisonObjectV1* aircraft,
         const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y, std::uint32_t anchor) noexcept;
+    static std::uint32_t start_idle_based_aircraft_patrol(const RONModBaseGarrisonObjectV1* aircraft,
+        const RONModBaseGarrisonObjectV1* source, std::int32_t x, std::int32_t y, std::uint32_t anchor) noexcept;
+    static std::uint32_t replace_airborne_aircraft_order(const RONModBaseGarrisonObjectV1* aircraft,
+        const RONModBaseAirborneAircraftOrderV1* order, bool require_idle = false) noexcept;
+    static std::uint32_t return_idle_aircraft(const RONModBaseGarrisonObjectV1* aircraft,
+        const RONModBaseGarrisonObjectV1* home) noexcept;
+    static std::uint32_t clear_building_gather_route(const RONModBaseGarrisonObjectV1* building) noexcept;
+    static std::uint32_t recover_building_gather_route(const RONModBaseGarrisonObjectV1* building,
+        const RONModBaseGarrisonObjectV1* reserved, std::uint32_t reserved_count) noexcept;
+    static std::uint32_t cancel_parked_aircraft_order(const RONModBaseGarrisonObjectV1* aircraft,
+        const RONModBaseAirborneAircraftOrderV1* expected) noexcept;
+    static std::uint32_t start_based_aircraft_attack(const RONModBaseGarrisonObjectV1* aircraft,
+        const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* target) noexcept;
     static std::uint32_t start_based_aircraft_transfer(const RONModBaseGarrisonObjectV1* aircraft,
+        const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* destination) noexcept;
+    static std::uint32_t start_idle_based_aircraft_transfer(const RONModBaseGarrisonObjectV1* aircraft,
         const RONModBaseGarrisonObjectV1* source, const RONModBaseGarrisonObjectV1* destination) noexcept;
     static std::uint32_t read_ground_garrison_squad(const RONModBaseGarrisonObjectV1* captain,
         const RONModBaseGarrisonObjectV1* source, RONModBaseGarrisonObjectV1* members,

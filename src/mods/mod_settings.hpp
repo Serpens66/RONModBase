@@ -40,6 +40,7 @@ struct Option {
     Scope scope{Scope::match};
     Control control{};
     std::optional<additive_mods::NetworkMode> network_mode;
+    std::string required_feature;
     std::wstring help;
     std::wstring group;
     std::map<std::string, OptionText, std::less<>> translations;

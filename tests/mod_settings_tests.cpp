@@ -142,6 +142,12 @@ int main() {
             "default=\"2\" min=\"0\" max=\"10\" step=\"2\"/><BINDINGS>"
             "<BHS option=\"unknown\" file=\"scenario/Scripts/test.bhs\"/></BINDINGS></SETTINGS>");
         rejects([&] { load_manifest(files.xml); }, "Unknown binding option accepted");
+        files.write("<SETTINGS format=\"1\" id=\"serp.settings\"><OPTION id=\"x\" type=\"boolean\" name=\"X\" "
+            "default=\"true\" requiresFeature=\"some_feature\"/></SETTINGS>");
+        rejects([&] { load_manifest(files.xml); }, "A data option accepted a native feature predicate");
+        files.write("<SETTINGS format=\"1\" id=\"serp.settings\" plugin=\"pilot\"><OPTION id=\"x\" type=\"boolean\" "
+            "name=\"X\" default=\"true\" networkMode=\"0\" requiresFeature=\"some_feature\"/></SETTINGS>");
+        rejects([&] { load_manifest(files.xml); }, "A local setting accepted a shared feature predicate");
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -213,7 +213,8 @@ struct NativePlugins::State {
         std::string id;
         std::wstring path;
         std::string configuration;
-        std::string settings_configuration;
+        std::map<std::string, std::pair<std::string, std::string>, std::less<>> network_settings;
+        std::wstring settings_manifest;
         std::set<std::string_view, std::less<>> required_features;
         bool networked{};
         std::uint32_t workshop_package{};
@@ -705,17 +706,20 @@ struct NativePlugins::State {
         for (auto& entry : plugins) {
             auto& plugin = *entry;
             plugin.configuration.clear();
+            const auto enabled = [&](std::string_view id) {
+                if (!installed) return config->enabled(id);
+                const auto status = installed->status(id);
+                return status == RF_FEATURE_ACTIVE || status == RF_FEATURE_ACTIVE_VIA_BUNDLE;
+            };
             for (const auto id : plugin.required_features) {
-                if (installed) {
-                    const auto status = installed->status(id);
-                    if (status != RF_FEATURE_ACTIVE && status != RF_FEATURE_ACTIVE_VIA_BUNDLE) continue;
-                } else if (!config->enabled(id)) {
-                    continue;
-                }
+                if (!enabled(id)) continue;
                 plugin.configuration.append(id);
                 plugin.configuration.push_back('\n');
             }
-            plugin.configuration.append(plugin.settings_configuration);
+            for (const auto& [id, setting] : plugin.network_settings) {
+                const auto& [feature, value] = setting;
+                if (feature.empty() || enabled(feature)) plugin.configuration.append("setting:" + id + "=" + value + "\n");
+            }
             plugin.configuration.append(xml_paths.fingerprint(plugin.id));
             if (plugin.object_lifetimes) plugin.configuration.append("engine:object_lifetimes=v1/optional\n");
             if (plugin.city_capture_policy) plugin.configuration.append("engine:city_capture_policy\n");
@@ -3253,7 +3257,11 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             GetProcAddress(plugin.library, RONMODBASE_STARTUP_SETTINGS_V1_EXPORT));
         if (!apply) continue;
 
-        const auto manifest_file = mod_settings::native_manifest(state_->profile, plugin.id);
+        auto manifest_file = mod_settings::native_manifest(state_->profile, plugin.id);
+        if (plugin.workshop_package) {
+            const auto staged = std::filesystem::path(plugin.path).parent_path() / (plugin.id + ".settings.xml");
+            if (std::filesystem::is_regular_file(staged)) manifest_file = staged;
+        }
         const auto manifest = mod_settings::load_manifest(manifest_file);
         if (manifest.plugin != plugin.id || !manifest.bindings.empty())
             throw std::runtime_error(plugin.id + ": startup settings manifest has the wrong owner or data bindings");
@@ -3261,7 +3269,6 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             mod_settings::load_preset(manifest, mod_settings::preset_directory(state_->profile, plugin.id)));
         const auto fallback_mode = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED
             ? additive_mods::NetworkMode::networked : additive_mods::NetworkMode::clientside;
-        mod_settings::Values network_values;
         std::vector<RONModBaseSettingV1> settings;
         for (const auto& option : manifest.options) {
             if (option.scope != mod_settings::Scope::startup)
@@ -3271,13 +3278,14 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
                 option.kind == mod_settings::Kind::integer ? RMB_SETTING_INTEGER : RMB_SETTING_DECIMAL;
             settings.push_back({option.id.c_str(), static_cast<std::uint32_t>(kind),
                 mod_settings::numeric_value(option, value)});
-            if (option.network_mode.value_or(fallback_mode) == additive_mods::NetworkMode::networked)
-                network_values.emplace(option.id, value);
+            const bool networked = option.network_mode.value_or(fallback_mode) == additive_mods::NetworkMode::networked;
+            if (!option.required_feature.empty() && (!networked || !plugin.required_features.contains(option.required_feature)))
+                throw std::runtime_error(plugin.id + ": required setting does not reference an owned shared feature");
+            if (networked) plugin.network_settings.emplace(option.id, std::pair{option.required_feature, value});
         }
-        for (const auto& [id, value] : network_values)
-            plugin.settings_configuration.append("setting:" + id + "=" + value + "\n");
         if (apply(settings.data(), static_cast<std::uint32_t>(settings.size())) != 0)
             throw std::runtime_error(plugin.id + ": startup settings rejected");
+        plugin.settings_manifest = manifest_file.wstring();
         plugin.has_settings = true;
         const auto describe_editor = reinterpret_cast<RONModBaseGetSettingsEditorV1Fn>(
             GetProcAddress(plugin.library, RONMODBASE_GET_SETTINGS_EDITOR_V1_EXPORT));
@@ -3541,10 +3549,10 @@ FARPROC NativePlugins::find_export(std::string_view id, const char* name) const 
     return nullptr;
 }
 
-bool NativePlugins::settings_editor(std::uint32_t index, RONModBaseLoadedPluginSettingsV1& entry) const noexcept {
+bool NativePlugins::settings_editor(std::uint32_t index, RONModBaseLoadedPluginSettingsV2& entry) const noexcept {
     for (const auto& plugin : state_->plugins) {
         if (!plugin->has_settings || index-- != 0) continue;
-        entry = {sizeof(entry), plugin->id.c_str(), plugin->settings_editor};
+        entry = {sizeof(entry), plugin->id.c_str(), plugin->settings_editor, plugin->settings_manifest.c_str()};
         return true;
     }
     return false;

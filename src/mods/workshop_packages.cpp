@@ -328,7 +328,7 @@ void check_pe(HANDLE file, std::uint64_t size, const fs::path& path) {
 }
 
 struct Source {
-    struct Dll {
+    struct File {
         std::string hash;
         Handle file;
         fs::path path;
@@ -336,7 +336,7 @@ struct Source {
     };
     Package package;
     std::vector<Handle> directories;
-    std::vector<Dll> dlls;
+    std::vector<File> files;
 };
 
 std::optional<Source> capture(const std::string& item_id, const fs::path& item_root, bool local = false) {
@@ -355,11 +355,16 @@ std::optional<Source> capture(const std::string& item_id, const fs::path& item_r
     const auto plugins = root / L"plugins";
     source.directories.push_back(open_regular(plugins, true));
     std::set<std::wstring, std::less<>> expected;
-    for (const auto& dll : source.package.dlls)
+    std::map<std::wstring, std::string, std::less<>> settings_names;
+    for (const auto& dll : source.package.dlls) {
         expected.insert(fs::path(dll + ".dll").wstring());
+        settings_names.emplace(fs::path(dll + ".settings.xml").wstring(), dll);
+    }
     for (const auto& entry : fs::directory_iterator(plugins)) {
         const auto name = entry.path().filename().wstring();
-        if (expected.erase(name) != 1)
+        if (expected.erase(name) == 1) continue;
+        const auto declared = settings_names.find(name);
+        if (declared == settings_names.end() || !source.package.native_settings.emplace(declared->second, entry.path()).second)
             throw std::runtime_error("Unexpected file in package plugins folder: " + utf8(name));
     }
     if (!expected.empty()) throw std::runtime_error("Package plugin file is missing");
@@ -374,7 +379,17 @@ std::optional<Source> capture(const std::string& item_id, const fs::path& item_r
         check_pe(file.get(), size, path);
         auto hash = file_handle_sha256(file.get());
         identity += dll + ".dll " + hash + '\n';
-        source.dlls.push_back({std::move(hash), std::move(file), path, size});
+        source.files.push_back({std::move(hash), std::move(file), path, size});
+    }
+    for (const auto& [id, path] : source.package.native_settings) {
+        auto file = open_regular(path, false);
+        const auto size = size_of(file.get(), path);
+        if (!size || size > manifest_limit || size > package_limit - total)
+            throw std::runtime_error("Invalid or oversized native settings manifest: " + utf8(path.wstring()));
+        total += size;
+        auto hash = file_handle_sha256(file.get());
+        identity += id + ".settings.xml " + hash + '\n';
+        source.files.push_back({std::move(hash), std::move(file), path, size});
     }
     source.package.digest = text_digest(identity);
     return source;
@@ -523,27 +538,27 @@ StagedPackage stage(const Package& package, const fs::path& state_root) {
     if (!CreateDirectoryW(plugins.c_str(), nullptr)) io_error("Cannot create plugin directory", plugins, GetLastError());
     result.plugins = plugins;
     result.directories_.push_back(open_regular(plugins, true));
-    result.created_files_.reserve(source->dlls.size());
-    result.files_.reserve(source->dlls.size());
+    result.created_files_.reserve(source->files.size());
+    result.files_.reserve(source->files.size());
     std::array<std::uint8_t, 64 * 1024> buffer{};
-    for (const auto& dll : source->dlls) {
-        const auto target = plugins / dll.path.filename();
+    for (const auto& file : source->files) {
+        const auto target = plugins / file.path.filename();
         {
             auto out = new_file(target);
             result.created_files_.push_back(target);
-            seek(dll.file.get(), 0, dll.path);
-            auto remaining = dll.size;
+            seek(file.file.get(), 0, file.path);
+            auto remaining = file.size;
             while (remaining) {
                 const auto count = static_cast<DWORD>(std::min<std::uint64_t>(remaining, buffer.size()));
-                read_exact(dll.file.get(), buffer.data(), count, dll.path);
+                read_exact(file.file.get(), buffer.data(), count, file.path);
                 write_exact(out.get(), buffer.data(), count, target);
                 remaining -= count;
             }
             flush(out.get(), target);
         }
         auto lock = open_regular(target, false);
-        if (file_handle_sha256(lock.get()) != dll.hash)
-            throw std::runtime_error("Copied package DLL differs from approved content");
+        if (file_handle_sha256(lock.get()) != file.hash)
+            throw std::runtime_error("Copied package file differs from approved content");
         result.files_.push_back(std::move(lock));
     }
     return result;

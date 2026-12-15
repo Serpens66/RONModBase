@@ -327,7 +327,8 @@ if(BUILD_TESTING)
   add_executable(WorkshopPlanTests tests/workshop_plan_tests.cpp)
   target_link_libraries(WorkshopPlanTests PRIVATE RONModBase::SDK)
   add_dependencies(WorkshopPlanTests RoNFixesFixturePlugin)
-  add_test(NAME workshop_bootstrap_plan COMMAND WorkshopPlanTests "$<TARGET_FILE:RoNFixesFixturePlugin>")
+  add_test(NAME workshop_bootstrap_plan COMMAND WorkshopPlanTests "$<TARGET_FILE:RoNFixesFixturePlugin>"
+    "$<TARGET_FILE:ModSettingsExample>")
   foreach(owner IN ITEMS 1 2)
     if(owner EQUAL 1)
       set(owner_id fixture_group_a)
@@ -377,11 +378,12 @@ if(BUILD_TESTING)
     -- "space argument" "quote\"argument" "trailing\\" "--search-bundle")
   set_tests_properties(core launcher_bootstrap feature_status_profiles feature_status_before_bootstrap
     launcher_all_features_off feature_status_via_bundle PROPERTIES TIMEOUT 40)
+  add_library(ModSettingsExample SHARED examples/mod-settings/native/settings_example.c)
+  target_include_directories(ModSettingsExample PRIVATE include)
+  target_compile_options(ModSettingsExample PRIVATE /utf-8)
+  set_target_properties(ModSettingsExample PROPERTIES OUTPUT_NAME settings_example)
+  add_dependencies(WorkshopPlanTests ModSettingsExample)
   if(RONMODBASE_PYTHON)
-    add_library(ModSettingsExample SHARED examples/mod-settings/native/settings_example.c)
-    target_include_directories(ModSettingsExample PRIVATE include)
-    target_compile_options(ModSettingsExample PRIVATE /utf-8)
-    set_target_properties(ModSettingsExample PROPERTIES OUTPUT_NAME settings_example)
     add_test(NAME mod_settings_plugin_startup COMMAND "${RONMODBASE_PYTHON}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/mod_settings_bootstrap_test.py"
       --launcher "$<TARGET_FILE:RONModBaseLauncher>" --probe "$<TARGET_FILE:RoNFixesProbe>"

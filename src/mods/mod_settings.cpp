@@ -251,6 +251,12 @@ Option read_option(IXMLDOMNode& node, bool native) {
         result.network_mode = mode == L"1" ? additive_mods::NetworkMode::networked
                                             : additive_mods::NetworkMode::clientside;
     }
+    if (attrs.contains(L"requiresFeature")) {
+        result.required_feature = utf8(take(attrs, L"requiresFeature"));
+        require(native && result.scope == Scope::startup && valid_feature_id(result.required_feature) &&
+                result.network_mode != additive_mods::NetworkMode::clientside,
+                "Invalid required feature for setting " + result.id);
+    }
     if (result.kind != Kind::boolean) {
         result.minimum = parse_number(result.kind, utf8(take(attrs, L"min")));
         result.maximum = parse_number(result.kind, utf8(take(attrs, L"max")));
