@@ -459,6 +459,30 @@ void verify_xml_path_claims(const fs::path& root) {
     const RONModBaseXmlPathClaimV1 duplicate{L"terrain art/tilesets/dirty/world-test.tga", texture.c_str(), nullptr};
     check(dispatch.claim("later", std::span(&duplicate, 1), &conflict, reserve, true) == RONMODBASE_HOOK_GROUP_CONFLICT &&
           std::string_view(conflict.owner) == "world" && reserves == 2, "Equivalent texture paths were claimed twice");
+
+    const auto copy = root / L"separate-package" / L"matching.tga";
+    const auto distinct = root / L"separate-package" / L"different.tga";
+    const auto unused_xml = root / L"separate-package" / L"not-needed.xml";
+    write(copy, "fixture texture bytes");
+    write(distinct, "different fixture texture bytes");
+    const RONModBaseXmlPathClaimV1 shared_default{core.logical_path, unused_xml.c_str(), digest.c_str()};
+    const RONModBaseXmlPathClaimV1 additional{L"mapstyles/next-map.xml", source.c_str(), digest.c_str()};
+    std::array shared{additional, shared_default, RONModBaseXmlPathClaimV1{texture_key, distinct.c_str(), nullptr}};
+    constexpr auto reuse = rf::XmlPathDispatch::ExistingRoute::same_content;
+    check(dispatch.claim("world-addon", shared, &conflict, reserve, true, reuse) == RONMODBASE_HOOK_GROUP_CONFLICT &&
+        conflict.candidate_index == 2 && std::string_view(conflict.owner) == "world" && reserves == 2 &&
+        dispatch.resolve(additional.logical_path, L"stock").empty(),
+        "Different texture contents must reject all new paths and report the existing owner");
+    shared[2].source_path = copy.c_str();
+    check(dispatch.claim("world-addon", shared, &conflict, reserve, true, reuse) == RONMODBASE_HOOK_GROUP_OK &&
+        reserves == 3 && dispatch.resolve(additional.logical_path, L"stock") == source.wstring() &&
+        dispatch.resolve(core.logical_path, L"stock") == source.wstring() &&
+        std::wstring_view(dispatch.resolve_texture(L"terrain art/tilesets/dirty/", L"world-test.tga")) == texture.wstring(),
+        "Equivalent content must reuse the pinned XML and texture while accepting the additional path");
+    check(dispatch.fingerprint("world-addon") == "xml-route:mapstyles/next-map.xml=" + digest + "\n" &&
+        dispatch.fingerprint("first") == "xml-route:./mapstyles/default.xml=" + digest + "\n" &&
+        dispatch.fingerprint("world").find("tileset-texture:terrain art/tilesets/dirty/world-test.tga=") != std::string::npos,
+        "Only the original owner contributes the reused paths to the fingerprint");
 }
 
 }

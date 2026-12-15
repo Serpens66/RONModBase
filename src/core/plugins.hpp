@@ -61,7 +61,8 @@ public:
     bool has_map_size_profiles() const noexcept;
     std::uint32_t claim_map_size_profiles(void* image, replay_playback::CurrentSession session,
         std::span<const map_size_profiles::Profile> profiles, RONModBaseMapSizeProfilesConflictV1* conflict,
-        std::span<const RONModBaseXmlPathClaimV1> paths = {}, RONModBaseXmlPathConflictV1* path_conflict = nullptr);
+        std::span<const RONModBaseXmlPathClaimV1> paths = {}, RONModBaseXmlPathConflictV1* path_conflict = nullptr,
+        bool share_identical_content = false);
     std::uint32_t set_map_size_profile_label(unsigned style, unsigned slot, std::wstring_view label,
                                               RONModBaseMapSizeProfilesConflictV1* conflict);
     void refresh_network_inventory(const FeatureSnapshot& snapshot);
@@ -189,7 +190,8 @@ public:
                                                     RONModBaseTerrainTransitionBudgetClaimV1* claim);
     std::uint32_t subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve);
     std::uint32_t claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
-                                  RONModBaseXmlPathConflictV1* conflict, bool textures = false);
+                                  RONModBaseXmlPathConflictV1* conflict, bool textures = false,
+                                  bool share_identical_content = false);
     std::uint32_t claim_category_labels(void* image, std::span<const RONModBaseCategoryLabelV1> labels,
         RONModBaseCategoryLabelConflictV1* conflict);
     std::uint32_t claim_map_style_label(void* image, std::uint32_t id, const wchar_t* key,

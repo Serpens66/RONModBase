@@ -8,6 +8,7 @@
 #include <array>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -68,6 +69,16 @@ constexpr unsigned saved_object_list_return = 0x25428d;
 constexpr unsigned objects_walker_return = 0x2543ac;
 constexpr unsigned native_table_allocation = 0x5d7b5;
 constexpr unsigned native_object_result = 0x5d853;
+constexpr unsigned native_object_payload = 0x5d8ba;
+constexpr unsigned native_object_path_result = 0x2478bf;
+constexpr unsigned native_path_array_caller = 0x24791e;
+constexpr unsigned native_path_array_start = 0x73143;
+constexpr unsigned native_path_array_return = 0x732dd;
+constexpr unsigned native_payload_next_object = 0x5d8c3;
+constexpr unsigned queue_pool_counts = 0xacd9d0;
+constexpr unsigned queue_node_recycler = 0x88d9c0;
+constexpr unsigned internal_strings_slot = 0x806378;
+constexpr std::size_t native_object_path_size = 0x20;
 constexpr unsigned native_list_walker_return = 0x5d8c8;
 constexpr unsigned native_factory_error_branch = 0x245219;
 constexpr unsigned native_factory_return = 0x2452c0;
@@ -99,6 +110,47 @@ void saved_object_factory_error(safetyhook::Context& context) noexcept {
 
 void after_saved_object_allocation(safetyhook::Context& context) noexcept {
     if (load_transition) load_transition->check_object_allocation(context);
+}
+
+void before_saved_object_payload(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->prepare_object_payload(context);
+}
+
+void after_saved_object_path_allocation(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->provide_object_path(context);
+}
+
+void before_saved_unit_movement(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->read_unit_movement(context);
+}
+
+void before_saved_unit_orders(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->read_unit_orders(context);
+}
+
+void before_saved_unit_figures(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->load_unit_figures(context);
+}
+
+void before_saved_building_queue(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->read_building_queue(context);
+}
+
+void after_queue_allocation(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->check_queue_allocation(context);
+}
+
+void before_saved_path_array(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->read_object_path_array(context);
+}
+
+template<unsigned Exit, bool LoaderInEbx = false>
+void after_saved_path_reader(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->unwind_object_path(context, LoaderInEbx ? context.ebx : context.edi, Exit);
+}
+
+void after_saved_object_payload(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->finish_object_payload(context);
 }
 
 void before_units_rebuild(safetyhook::Context& context) noexcept {
@@ -349,7 +401,7 @@ std::vector<HookRequest> FreshInitialization::plans(std::uintptr_t base, bool in
         HookKind::guard, nullptr, nullptr, initialization_feature, "ronmodbase", {}, true});
     plan.push_back({"object capacity native init entry", native_objects_init, {0x55,0x8b,0xec,0x6a,0xff},
         HookKind::guard, nullptr, nullptr, initialization_feature, "ronmodbase", {}, true});
-    auto load = LoadTransition::plans(include_shared_load_result);
+    auto load = LoadTransition::plans(base, include_shared_load_result);
     std::ranges::move(load, std::back_inserter(plan));
     auto integrity = SimulationStateDispatch::save_stream_integrity_plans();
     std::ranges::move(integrity, std::back_inserter(plan));
@@ -612,6 +664,7 @@ bool ListStorage::publish_descriptors() noexcept {
 LoadStorage::~LoadStorage() { cancel(); }
 
 void LoadStorage::cancel() noexcept {
+    if (path_reserve_) release_(std::exchange(path_reserve_, nullptr));
     for (auto* buffers : {&object_buffers_, &unit_buffers_}) {
         for (auto*& table : *buffers) {
             if (table) release_(table);
@@ -641,6 +694,12 @@ bool LoadStorage::reserve(std::uintptr_t base, SaveLayoutProbe probe, Layout con
         if (!table) { cancel(); return false; }
     }
     return true;
+}
+
+bool LoadStorage::reserve_object_path() noexcept {
+    if (!base_) return false;
+    if (!path_reserve_) path_reserve_ = allocate_(native_object_path_size);
+    return path_reserve_ != nullptr;
 }
 
 bool LoadStorage::publish() noexcept {
@@ -697,7 +756,7 @@ LoadTransition::~LoadTransition() {
     if (load_transition == this) load_transition = nullptr;
 }
 
-std::vector<HookRequest> LoadTransition::plans(bool include_shared_result) {
+std::vector<HookRequest> LoadTransition::plans(std::uintptr_t base, bool include_shared_result) {
     std::vector<HookRequest> requests{
         {"object capacity before saved objects", loaded_game_data, {0xe8,0x94,0xe9,0x3a,0}, HookKind::mid_hook,
             reinterpret_cast<void*>(before_saved_objects), nullptr, load_feature, "ronmodbase"},
@@ -728,6 +787,103 @@ std::vector<HookRequest> LoadTransition::plans(bool include_shared_result) {
     requests.push_back({"object capacity native object allocation result", native_object_result,
         {0x8b,0x4e,0x10,0x89,0x04,0xb9}, HookKind::mid_hook,
         reinterpret_cast<void*>(after_saved_object_allocation), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity reserve saved object path", native_object_payload,
+        {0x8b,0x01,0x53,0xff,0x50,0x7c}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_object_payload), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity saved object path result", native_object_path_result,
+        {0x89,0x45,0xf0,0xc7,0x45,0xfc,0,0,0,0}, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_saved_object_path_allocation), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity saved path array input", native_path_array_start,
+        {0x8d,0x4d,0xf4,0x51,0x8d,0x4d,0xf0}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_path_array), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity saved path array unwind", native_path_array_return,
+        {0x8b,0x4d,0xf4,0x5f,0x5e,0x64,0x89,0x0d,0,0,0,0,0x5b,0x8b,0xe5,0x5d,0xc2,0x08,0},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    const auto strings = static_cast<std::uint32_t>(base + internal_strings_slot);
+    std::vector<std::uint8_t> next_field{0xa1,0,0,0,0};
+    std::memcpy(next_field.data() + 1, &strings, sizeof(strings));
+    const auto register_reader = [&](const char* name, unsigned continuation, unsigned exit,
+                                     void (*callback)(safetyhook::Context&) noexcept,
+                                     std::vector<std::uint8_t> exit_bytes) {
+        requests.push_back({name, continuation, next_field, HookKind::mid_hook,
+            reinterpret_cast<void*>(callback), nullptr, load_feature, "ronmodbase"});
+        requests.push_back({name, exit, std::move(exit_bytes), HookKind::guard,
+            nullptr, nullptr, load_feature, "ronmodbase"});
+    };
+    register_reader("object capacity unit path result", 0x20cf50, 0x20d028, after_saved_path_reader<0x20d028>,
+        {0x5f,0x5e,0x5d,0xc2,0x04,0});
+    requests.push_back({"object capacity unit movement", 0x20cfbc,
+        {0x8b,0x17,0x8d,0x86,0xb7,0,0,0}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_unit_movement), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native unit movement transfer", 0x20cfc4,
+        {0x50,0x8d,0x46,0x48,0x8b,0xcf,0x50,0xff,0x12,0x57,0x8d,0x8e,0xb8,0,0,0,0xe8,0xd7,0x08,0xe6,0xff},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity unit order flag", 0x20cfd9, {0xf6,0x47,0x0c,0x04,0x74,0x0c},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase", {}, true});
+    requests.push_back({"object capacity unit orders", 0x20cfdf,
+        {0x57,0x8d,0x8e,0xc8,0,0,0}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_unit_orders), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native order transfer", 0x20cfe6,
+        {0xe8,0x85,0x32,0x12,0}, HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity unit graphics flag", 0x20cfeb, {0xf6,0x47,0x0c,8,0x74,0x37},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase", {}, true});
+    requests.push_back({"object capacity order factory", 0x330550, {0x55,0x8b,0xec,0x6a,0xff},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity unit figures", 0x20cff1,
+        {0x51,0x57,0x8d,0x8e,0xe4,0,0,0}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_unit_figures), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native figure transfer", 0x20cff9,
+        {0xe8,0x32,0x0f,0xe6,0xff}, HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity figure tail", 0x20cffe,
+        {0x83,0x7f,4,0,0x74,0x24,0x8b,0x8e,0xe8,0,0,0,0x3b,0x8e,0xec,0,0,0,0x7d,0x16,
+         0x8b,0x86,0xf4,0,0,0,0xc7,4,0x88,0,0,0,0,0x41,0x3b,0x8e,0xec,0,0,0,0x7c,0xea},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase", {}, true});
+    requests.push_back({"object capacity figure fields", 0x1e0210,
+        {0x55,0x8b,0xec,0x8b,0x55,8,0x8d,0x81,0xa3,0,0,0,0x56,0x50,0x8d,0x41,8,
+         0x8b,0xca,0x8b,0x32,0x50,0xff,0x16,0x5e,0x5d,0xc2,4,0},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    for (const auto site : {0x1dbc60u, 0x1e04c0u})
+        requests.push_back({"object capacity figure lifetime", site, {0x55,0x8b,0xec,0x6a,0xff},
+            HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    register_reader("object capacity animal path result", 0x1d7eb0, 0x1d7f26, after_saved_path_reader<0x1d7f26>,
+        {0x5f,0x5e,0x5d,0xc2,0x04,0});
+    register_reader("object capacity wall path result", 0x242520, 0x242586, after_saved_path_reader<0x242586>,
+        {0x5f,0x5e,0x5d,0xc2,0x04,0});
+    // EDI is saved only after the building's must_walk check, between these two returns.
+    requests.push_back({"object capacity building path result", 0x22f2a8, next_field, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_saved_path_reader<0x22f35b, true>), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity building queue result", 0x22f322,
+        {0x8b,0x13,0x8d,0x86,0xb6,0,0,0}, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_saved_path_reader<0x22f35a, true>), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity building exits", 0x22f35a,
+        {0x5f,0x5e,0x5b,0x8b,0xe5,0x5d,0xc2,0x04,0}, HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity saved queue input", 0x230610,
+        {0x8b,0x03,0x8d,0x4e,0x04}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_building_queue), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity saved queue exit", 0x23065e,
+        {0x5f,0x5e,0x5b,0x5d,0xc2,0x04,0}, HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    std::vector<std::uint8_t> pool_check{0x83,0x3c,0x85,0,0,0,0,0};
+    const auto counts = base + queue_pool_counts;
+    std::memcpy(pool_check.data() + 3, &counts, sizeof(counts));
+    requests.push_back({"object capacity queue pool sizes", 0x230952, pool_check, HookKind::guard,
+        nullptr, nullptr, load_feature, "ronmodbase", {}, true});
+    std::vector<std::uint8_t> node_check{0x8b,0x0d,0,0,0,0,0x3b,0x0d,0,0,0,0};
+    const auto length = base + queue_node_recycler + 8;
+    const auto capacity = base + queue_node_recycler + 4;
+    std::memcpy(node_check.data() + 2, &length, sizeof(length));
+    std::memcpy(node_check.data() + 8, &capacity, sizeof(capacity));
+    for (const auto site : {0x726e5u, 0x72759u})
+        requests.push_back({"object capacity queue node stack", site, node_check, HookKind::guard,
+            nullptr, nullptr, load_feature, "ronmodbase", {}, true});
+    requests.push_back({"object capacity queue allocation", 0x2309a7,
+        {0x8b,0x07,0x8d,0x04,0x80}, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_queue_allocation), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity queue allocation exit", 0x2309d0,
+        {0x8b,0x4d,0xf4,0x5f,0x64,0x89,0x0d,0,0,0,0,0x5e,0x8b,0xe5,0x5d,0xc2,0x04,0},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity object payload result", native_payload_next_object,
+        {0x47,0x3b,0xfa,0x7c,0xe8}, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_saved_object_payload), nullptr, load_feature, "ronmodbase"});
     requests.push_back({"object capacity native factory unwind", native_factory_return,
         {0x8b,0x4d,0xf4,0x8b,0xc7,0x5f,0x64,0x89,0x0d,0,0,0,0,0x8b,0xe5,0x5d,0xc2,0x04,0x00},
         HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
@@ -879,6 +1035,7 @@ void LoadTransition::finish_object_list(safetyhook::Context& context) noexcept {
     if (!loading_list_ || context.esi != reinterpret_cast<std::uintptr_t>(loading_list_) || !writing_objects(context))
         return;
     loading_list_ = nullptr;
+    loading_object_ = 0;
     if (phase_ == Phase::failed) context.eip = owner_->base_ + objects_walker_return;
 }
 
@@ -913,6 +1070,399 @@ void LoadTransition::check_object_allocation(safetyhook::Context& context) noexc
     std::fill(slots + context.edi, slots + length, nullptr);
     phase_ = Phase::failed;
     context.eip = owner_->base_ + native_list_walker_return;
+}
+
+void LoadTransition::prepare_object_payload(safetyhook::Context& context) noexcept {
+    if (!inside_object_list(context)) return;
+    const PreserveThreadState preserve;
+    if (!storage_.reserve_object_path()) {
+        // Every slot is a real pointer or null before the native payload loop starts.
+        phase_ = Phase::failed;
+        context.eip = owner_->base_ + native_list_walker_return;
+        return;
+    }
+    loading_object_ = context.ecx;
+}
+
+void LoadTransition::provide_object_path(safetyhook::Context& context) noexcept {
+    if (!context.eax && loading_object_ && phase_ == Phase::saved && context.edi == loading_object_ &&
+        context.esi == reinterpret_cast<std::uintptr_t>(loader_)) {
+        // The native constructor and vector destructor now own the same game-heap block.
+        context.eax = reinterpret_cast<std::uintptr_t>(storage_.take_object_path());
+    }
+}
+
+bool LoadTransition::read_path_contents(std::byte* array) noexcept {
+    // Object paths and patrol coordinates both use an empty descriptor and four-byte elements.
+    if (read<void*>(array, 0x10) || read<int>(array, 4) || read<int>(array, 8)) return false;
+    const auto exact = [&](std::span<std::uint8_t> bytes) {
+        return SimulationStateDispatch::read_saved_bytes(stream_, owner_->base_, bytes);
+    };
+    std::array<std::uint8_t, 4> count{};
+    if (!exact(count)) return false;
+    const auto length = read<int>(count.data());
+    if (!length) return true;
+    std::array<std::uint8_t, 7> header{};
+    if (length < 0 || !exact(header)) return false;
+    const auto capacity = read<int>(header.data());
+    if (capacity < length || capacity > std::numeric_limits<int>::max() / static_cast<int>(sizeof(int))) return false;
+
+    auto* const data = static_cast<std::uint8_t*>(storage_.allocate_(capacity * sizeof(int)));
+    if (!data) return false;
+    if (!exact({data, length * sizeof(int)})) {
+        storage_.release_(data);
+        return false;
+    }
+    write(array, 0x10, data);
+    write(array, 8, capacity);
+    write(array, 0xc, read<std::int16_t>(header.data(), 4));
+    write(array, 0x14, header[6]);
+    write(array, 4, length);
+    return true;
+}
+
+void LoadTransition::read_object_path_array(safetyhook::Context& context) noexcept {
+    if (!loading_list_ || !loading_object_ || phase_ != Phase::saved || !writing_objects(context)) return;
+    auto* const array = read<std::byte*>(reinterpret_cast<const void*>(loading_object_), 0x44);
+    if (!array || context.edi != reinterpret_cast<std::uintptr_t>(array)) return;
+    const auto* const frame = reinterpret_cast<const std::byte*>(context.ebp);
+    if (read<std::uintptr_t>(frame, 4) != owner_->base_ + native_path_array_caller) return;
+
+    const PreserveThreadState preserve;
+    if (!bound_input() || !read_path_contents(array)) {
+        phase_ = Phase::failed;
+    }
+    context.eip = owner_->base_ + native_path_array_return;
+}
+
+bool LoadTransition::bound_input() const noexcept {
+    const auto table = read<std::uintptr_t>(loader_);
+    return (table == owner_->base_ + 0x730c88 || table == owner_->base_ + 0x73c530) &&
+        read<std::uintptr_t>(reinterpret_cast<const void*>(table)) == owner_->base_ + 0x3d950 &&
+        stream_ && read<void*>(loader_, 0x14) == stream_;
+}
+
+bool LoadTransition::read_movement_contents(std::byte* unit) noexcept {
+    auto* const path = unit + 0xb8;
+    if (read<void*>(path) || read<int>(path, 4) || read<int>(path, 8)) return false;
+
+    // Unit::walk_data saves its fixed fields, then the path stack header without its pointer.
+    constexpr std::size_t fixed_size = 0xb7 - 0x48;
+    constexpr std::size_t point_size = 16;
+    std::array<std::uint8_t, fixed_size + 9> fields{};
+    if (!SimulationStateDispatch::read_saved_bytes(stream_, owner_->base_, fields)) return false;
+    const auto* const header = fields.data() + fixed_size;
+    const int capacity = read<int>(header);
+    const int length = read<int>(header, 4);
+    if (length < 0 || capacity < length || !header[8] ||
+        capacity > std::numeric_limits<int>::max() / static_cast<int>(point_size)) return false;
+
+    std::uint8_t* points{};
+    if (capacity) {
+        points = static_cast<std::uint8_t*>(storage_.allocate_(capacity * point_size));
+        if (!points) return false;
+        if (length && !SimulationStateDispatch::read_saved_bytes(stream_, owner_->base_, {points, length * point_size})) {
+            storage_.release_(points);
+            return false;
+        }
+        // Native construction zeroes the unused slots as well.
+        std::memset(points + length * point_size, 0, (capacity - length) * point_size);
+    }
+    std::memcpy(unit + 0x48, fields.data(), fixed_size);
+    write(path, 0, points);
+    std::memcpy(path + 4, header, 9);
+    return true;
+}
+
+void LoadTransition::read_unit_movement(safetyhook::Context& context) noexcept {
+    if (phase_ != Phase::saved || !loading_list_ || !loading_object_ || context.esi != loading_object_ ||
+        context.edi != reinterpret_cast<std::uintptr_t>(loader_) || read<int>(loader_, 4) != 1) return;
+    const PreserveThreadState preserve;
+    if (bound_input() && read_movement_contents(reinterpret_cast<std::byte*>(loading_object_))) {
+        context.eip = owner_->base_ + 0x20cfd9;
+    } else {
+        phase_ = Phase::failed;
+        context.eip = owner_->base_ + 0x20d028;
+    }
+}
+
+// The fixed order walkers call only slot zero. Keep their native virtual-base adjustments.
+struct OrderInput {
+    virtual void transfer(std::uint8_t* first, std::uint8_t* last) noexcept {
+        if (ok) ok = first && last > first &&
+            SimulationStateDispatch::read_saved_bytes(stream, base, {first, static_cast<std::size_t>(last - first)});
+    }
+    int loading{1};
+    void* stream{};
+    std::uintptr_t base{};
+    bool ok{true};
+};
+
+bool LoadTransition::read_patrol(std::byte* order, int type) noexcept {
+    // Both patrol classes serialize the shared UnitOrder flag twice, around the coordinate arrays.
+    auto* const root = order - (type == 17 ? 0x60 : 0x5c);
+    const auto exact = [&](std::byte* p, std::size_t size) {
+        return SimulationStateDispatch::read_saved_bytes(stream_, owner_->base_,
+            {reinterpret_cast<std::uint8_t*>(p), size});
+    };
+    if (!exact(order + 4, 1) || !exact(root + 0x3c, 4)) return false;
+    for (auto offset : {4, 0x20}) {
+        auto* const array = root + offset;
+        // PatrolOrder::clear reserves one element on each axis, even for an empty patrol.
+        auto* const initial = read<void*>(array, 0x10);
+        if (read<int>(array, 8) != 1 || read<int>(array, 4)) return false;
+        if (initial) storage_.release_(initial);
+        write(array, 0x10, static_cast<void*>(nullptr));
+        write(array, 8, 0);
+        if (!read_path_contents(array)) return false;
+    }
+    return exact(order + 4, 1) && exact(root + 0x44, type == 17 ? 24 : 20);
+}
+
+bool LoadTransition::read_order_contents(std::byte* list) noexcept {
+    if (read<void*>(list, 12) || read<int>(list, 16) || read<void*>(list, 20)) return false;
+    const auto base = owner_->base_;
+    std::array<std::uint8_t, 4> count{};
+    if (!SimulationStateDispatch::read_saved_bytes(stream_, base, count)) return false;
+    const int length = read<int>(count.data());
+    if (length < 0) return false;
+    auto* const pool = reinterpret_cast<std::byte*>(base + 0x88da90);
+    if (!length) return true;
+    const auto available = read<int>(pool, 8);
+    auto** const entries = read<std::byte**>(pool);
+    if (available < 0 || available > read<int>(pool, 4) || (available && !entries)) return false;
+    std::byte* head{};
+    int built{};
+    // The native list destructor recycles nodes only. Delete orders through their adjusted
+    // virtual destructors on failure, without needing any more allocations to roll back.
+    const auto rollback = [&]() noexcept {
+        while (built) {
+            auto* const node = head;
+            head = read<std::byte*>(node);
+            auto* const order = read<void*>(node, 8);
+            using Destroy = void*(__thiscall*)(void*, unsigned);
+            read<Destroy>(read<void*>(order))(order, 1);
+            if (--built >= available) storage_.release_(node - 4);
+            else std::memset(node, 0, 16);
+        }
+        return false;
+    };
+    for (int i = 0; i < length; ++i) {
+        std::array<std::uint8_t, 5> header{};
+        if (!SimulationStateDispatch::read_saved_bytes(stream_, base, header)) return rollback();
+        const auto type = read<int>(header.data());
+        if (type < 1 || type > 27 || type == 5) return rollback();
+
+        // Native pop writes through a failed allocation. Reserve its one-element vector ourselves.
+        const bool recycled = i < available;
+        auto* const block = recycled ? nullptr : static_cast<std::byte*>(storage_.allocate_(20));
+        if (!recycled && !block) return rollback();
+        auto* const node = recycled ? entries[available - i - 1] : block + 4;
+        if (!node) return rollback();
+        using Factory = std::byte*(__fastcall*)(int);
+        auto* const order = reinterpret_cast<Factory>(base + 0x330550)(type);
+        if (!order) {
+            if (block) storage_.release_(block);
+            return rollback();
+        }
+        if (block) write(block, 0, 1);
+        auto* const tail = head ? read<std::byte*>(head, 4) : node;
+        write(node, 0, head ? head : node);
+        write(node, 4, tail);
+        write(node, 8, order);
+        write(node, 12, header[4]);
+        if (head) {
+            write(tail, 0, node);
+            write(head, 4, node);
+        }
+        head = node;
+        ++built;
+        if (type == 17 || type == 22) {
+            if (!read_patrol(order, type)) return rollback();
+        } else {
+            OrderInput input;
+            input.stream = stream_;
+            input.base = base;
+            using Walk = void(__thiscall*)(void*, OrderInput*);
+            read<Walk>(read<void*>(order), 8)(order, &input);
+            if (!input.ok) return rollback();
+        }
+    }
+    write(pool, 8, std::max(available - length, 0));
+    write(list, 20, head);
+    write(list, 16, length);
+    write(list, 12, head);
+    write(list, 8, std::uint8_t{}); // Native cursor caches the reset metric before its transfer.
+    return true;
+}
+
+void LoadTransition::read_unit_orders(safetyhook::Context& context) noexcept {
+    if (phase_ != Phase::saved || !loading_list_ || !loading_object_ || context.esi != loading_object_ ||
+        context.edi != reinterpret_cast<std::uintptr_t>(loader_) || read<int>(loader_, 4) != 1) return;
+    const PreserveThreadState preserve;
+    if (bound_input() && read_order_contents(reinterpret_cast<std::byte*>(loading_object_) + 0xc8)) {
+        context.eip = owner_->base_ + 0x20cfeb;
+    } else {
+        phase_ = Phase::failed;
+        context.eip = owner_->base_ + 0x20d028;
+    }
+}
+
+bool LoadTransition::read_unit_figures(std::byte* array) noexcept {
+    if (read<int>(array, 4) || read<int>(array, 8) || read<void*>(array, 0x10)) return false;
+    const auto base = owner_->base_;
+    const auto exact = [&](std::span<std::uint8_t> bytes) {
+        return SimulationStateDispatch::read_saved_bytes(stream_, base, bytes);
+    };
+    std::array<std::uint8_t, 4> count{};
+    if (!exact(count)) return false;
+    const int length = read<int>(count.data());
+    if (!length) return true;
+    std::array<std::uint8_t, 7> header{};
+    if (length < 0 || !exact(header)) return false;
+    const int capacity = read<int>(header.data());
+    if (capacity < length || capacity > std::numeric_limits<int>::max() / 4) return false;
+
+    auto** const slots = static_cast<std::uint8_t**>(storage_.allocate_(capacity * sizeof(void*)));
+    if (!slots) return false;
+    // Keep presence bytes at the end of the table. Each pointer replaces only bytes already consumed.
+    auto* const present = reinterpret_cast<std::uint8_t*>(slots + capacity) - length;
+    std::array<std::uint8_t, 6> repeated{};
+    if (!exact({present, static_cast<std::size_t>(length)}) || !exact(repeated) ||
+        std::memcmp(repeated.data(), header.data(), repeated.size()) != 0) {
+        storage_.release_(slots);
+        return false;
+    }
+
+    using Construct = void*(__thiscall*)(void*, int);
+    using Destroy = void(__thiscall*)(void*);
+    int built{};
+    const auto rollback = [&]() noexcept {
+        while (built) {
+            if (auto* const guy = slots[--built]) {
+                reinterpret_cast<Destroy>(base + 0x1e04c0)(guy);
+                storage_.release_(guy - 4);
+            }
+        }
+        storage_.release_(slots);
+        return false;
+    };
+    for (int i = 0; i < length; ++i) {
+        const auto occupied = present[i];
+        if (occupied > 1) return rollback();
+        slots[i] = nullptr;
+        if (occupied) {
+            auto* const block = static_cast<std::uint8_t*>(storage_.allocate_(0xf4));
+            if (!block) return rollback();
+            write(block, 0, 1); // The game's vector destructor expects a one-element header.
+            reinterpret_cast<Construct>(base + 0x1dbc60)(block + 4, 1);
+            slots[i] = block + 4;
+        }
+        ++built;
+    }
+    for (int i = 0; i < length; ++i)
+        if (slots[i] && !exact({slots[i] + 8, 0x9b})) return rollback();
+
+    write(array, 0x10, slots);
+    std::memcpy(array + 8, header.data(), repeated.size());
+    write(array, 0x14, header[6]);
+    write(array, 4, length);
+    return true;
+}
+
+void LoadTransition::load_unit_figures(safetyhook::Context& context) noexcept {
+    if (phase_ != Phase::saved || !loading_list_ || !loading_object_ || context.esi != loading_object_ ||
+        context.edi != reinterpret_cast<std::uintptr_t>(loader_) || read<int>(loader_, 4) != 1) return;
+    const PreserveThreadState preserve;
+    if (bound_input() && read_unit_figures(reinterpret_cast<std::byte*>(loading_object_) + 0xe4)) {
+        context.eip = owner_->base_ + 0x20cffe; // Keep native clearing of unused slots.
+    } else {
+        phase_ = Phase::failed;
+        context.eip = owner_->base_ + 0x20d028;
+    }
+}
+
+bool LoadTransition::reserve_queue_node_slot(int size) noexcept {
+    const unsigned pool = size == 2 ? 0 : size == 10 ? 1 : 2;
+    const auto count = image_read<int>(owner_->base_, queue_pool_counts + pool * 0x1c);
+    if (!count) return true;
+
+    // Removing a pooled queue returns its node to a separate native pointer stack.
+    // Secure that slot before the list is unlinked, so a failed growth leaves both intact.
+    auto* const stack = reinterpret_cast<std::byte*>(owner_->base_ + queue_node_recycler);
+    auto* const entries = read<void**>(stack);
+    const auto capacity = read<int>(stack, 4);
+    const auto length = read<int>(stack, 8);
+    if (count < 0 || length < 0 || length > capacity || (capacity && !entries)) return false;
+    if (length < capacity) return true;
+
+    const int increment = read<std::int8_t>(stack, 12);
+    const int growth = increment < 0 ? std::max(capacity, 1) : increment;
+    constexpr int max_entries = std::numeric_limits<int>::max() / static_cast<int>(sizeof(void*));
+    if (!growth || capacity > max_entries - growth) return false;
+    const auto next = capacity + growth;
+    auto* const replacement = static_cast<void**>(storage_.allocate_(next * sizeof(void*)));
+    if (!replacement) return false;
+    if (length) std::memcpy(replacement, entries, length * sizeof(void*));
+    write(stack, 0, replacement);
+    write(stack, 4, next);
+    if (entries) storage_.release_(entries);
+    return true;
+}
+
+bool LoadTransition::read_queue_contents(std::byte* queue) noexcept {
+    if (read<int>(queue) || read<void*>(queue, 4)) return false;
+    std::array<std::uint8_t, 4> count{};
+    if (!SimulationStateDispatch::read_saved_bytes(stream_, owner_->base_, count)) return false;
+    const auto size = read<int>(count.data());
+    if (!size) return true;
+    if (size != 2 && size != 10 && size != 20) return false;
+
+    // Each native 20-byte slot has only 18 serialized bytes. Read all slots before touching the pool.
+    constexpr std::size_t stored = 18;
+    std::array<std::uint8_t, 20 * stored> packed;
+    if (!SimulationStateDispatch::read_saved_bytes(stream_, owner_->base_, {packed.data(), size * stored}))
+        return false;
+    if (!reserve_queue_node_slot(size)) return false;
+    using Init = void(__thiscall*)(void*, int);
+    initializing_queue_ = queue;
+    reinterpret_cast<Init>(owner_->base_ + 0x2307d0)(queue, size);
+    initializing_queue_ = nullptr;
+    auto* const slots = read<std::byte*>(queue, 4);
+    if (!slots || read<int>(queue) != size) return false;
+    for (int i = 0; i < size; ++i)
+        std::memcpy(slots + i * 20, packed.data() + i * stored, stored);
+    return true;
+}
+
+void LoadTransition::check_queue_allocation(safetyhook::Context& context) noexcept {
+    if (!initializing_queue_ || context.edi != reinterpret_cast<std::uintptr_t>(initializing_queue_) ||
+        read<void*>(initializing_queue_, 4)) return;
+    write(initializing_queue_, 0, 0);
+    context.eip = owner_->base_ + 0x2309d0;
+}
+
+void LoadTransition::read_building_queue(safetyhook::Context& context) noexcept {
+    if (!loading_list_ || !loading_object_ || phase_ != Phase::saved || !writing_objects(context) ||
+        context.esi != loading_object_ + 0x88 ||
+        read<std::uintptr_t>(reinterpret_cast<const void*>(context.ebp), 4) != owner_->base_ + 0x22f322) return;
+    const PreserveThreadState preserve;
+    if (!bound_input() || !read_queue_contents(reinterpret_cast<std::byte*>(context.esi))) phase_ = Phase::failed;
+    context.eip = owner_->base_ + 0x23065e;
+}
+
+void LoadTransition::unwind_object_path(safetyhook::Context& context, std::uintptr_t walker, unsigned exit) noexcept {
+    if (phase_ == Phase::failed && loading_list_ && loading_object_ && context.esi == loading_object_ &&
+        walker == reinterpret_cast<std::uintptr_t>(loader_)) {
+        context.eip = owner_->base_ + exit;
+    }
+}
+
+void LoadTransition::finish_object_payload(safetyhook::Context& context) noexcept {
+    if (phase_ == Phase::failed && loading_list_ && context.esi == reinterpret_cast<std::uintptr_t>(loading_list_) &&
+        writing_objects(context)) {
+        context.eip = owner_->base_ + native_list_walker_return;
+    }
 }
 
 void LoadTransition::publish_objects(safetyhook::Context& context) noexcept {

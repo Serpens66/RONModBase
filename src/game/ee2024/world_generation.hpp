@@ -6,6 +6,7 @@
 
 #include <array>
 #include <map>
+#include <optional>
 
 namespace rf::world_generation {
 
@@ -52,7 +53,21 @@ private:
 
 inline constexpr std::size_t ground_snapshot_limit = 1024 * 1024;
 std::vector<std::uint8_t> save_ground(std::uintptr_t image);
-bool restore_ground(std::uintptr_t image, std::span<const std::uint8_t> snapshot);
+class GroundCheckpoint {
+public:
+    // The wire data can be checked while native reconstruction has yet to build a world.
+    static std::optional<GroundCheckpoint> parse(std::span<const std::uint8_t> snapshot);
+    bool matches_world(std::uintptr_t image) const noexcept;
+    bool restore(std::uintptr_t image) && noexcept;
+private:
+    GroundCheckpoint() = default;
+    int width_{};
+    int height_{};
+    int variants_{};
+    std::uint32_t checksum_{};
+    std::wstring name_;
+    std::vector<std::uint8_t> textures_;
+};
 std::uint32_t ground_checksum(std::uintptr_t image) noexcept;
 void clear_ground() noexcept;
 

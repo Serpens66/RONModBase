@@ -192,17 +192,15 @@ std::uint16_t path_cell_bit(int x, int y) noexcept {
     return static_cast<std::uint16_t>(1u << ((y % path_scale) * path_scale + x % path_scale));
 }
 
-std::uint32_t checksum(const Ground& ground, std::wstring_view name, int variants) noexcept {
+std::uint32_t checksum(int width, int height, int variants, std::span<const std::byte> name,
+                       std::span<const std::uint8_t> textures) noexcept {
     std::uint32_t hash = 2166136261u;
     const auto mix = [&](std::uint8_t byte) { hash = (hash ^ byte) * 16777619u; };
-    for (const auto field : {ground.width, ground.height, variants})
+    for (const auto field : {width, height, variants})
         for (unsigned shift = 0; shift < 32; shift += 8)
             mix(static_cast<std::uint8_t>(static_cast<std::uint32_t>(field) >> shift));
-    for (const auto ch : name) {
-        mix(static_cast<std::uint8_t>(ch));
-        mix(static_cast<std::uint8_t>(ch >> 8));
-    }
-    for (const auto texture : ground.textures) mix(texture);
+    for (const auto byte : name) mix(std::to_integer<std::uint8_t>(byte));
+    for (const auto texture : textures) mix(texture);
     return hash ? hash : 1;
 }
 
@@ -395,7 +393,8 @@ bool Dispatch::try_generate(void* map, void* native_world, int players) const {
     generation->width = width;
     generation->height = height;
     generation->textures = std::move(textures);
-    generation->checksum = checksum(*generation, name, fertile_count);
+    generation->checksum = checksum(generation->width, generation->height, fertile_count,
+        std::as_bytes(std::span(name)), generation->textures);
     generation->forest_blocks = std::move(forest_blocks);
     generation->forest_path_grid = forest_path_grid;
     generation->starts = starts;
@@ -598,33 +597,48 @@ std::vector<std::uint8_t> save_ground(std::uintptr_t image) {
     return bytes;
 }
 
-bool restore_ground(std::uintptr_t image, std::span<const std::uint8_t> snapshot) {
-    if (generation || snapshot.size() < sizeof(SnapshotHeader) || snapshot.size() > ground_snapshot_limit) return false;
-    const auto world = read<std::uintptr_t>(image, world_slot);
-    const auto tileset = read<std::uintptr_t>(image, tileset_slot);
-    if (!world || !tileset) return false;
-    const auto width = read<int>(world);
-    const auto height = read<int>(world, 4);
-    const auto tiles = read<std::uintptr_t>(world, 0x134);
-    const auto variants = terrain_blends::subtype_count(tileset, 0);
-    const auto name = terrain_blends::tileset_name(tileset);
-    const auto cells = static_cast<std::int64_t>(width) * height;
+std::optional<GroundCheckpoint> GroundCheckpoint::parse(std::span<const std::uint8_t> snapshot) {
+    if (snapshot.size() < sizeof(SnapshotHeader) || snapshot.size() > ground_snapshot_limit) return std::nullopt;
     SnapshotHeader header{};
     std::memcpy(&header, snapshot.data(), sizeof(header));
-    if (!tiles || width <= 0 || height <= 0 || cells != read<std::uint32_t>(world, 8) ||
-        header.width != static_cast<std::uint32_t>(width) || header.height != static_cast<std::uint32_t>(height) ||
-        !variants || header.variants != static_cast<std::uint32_t>(variants) ||
-        name.empty() || header.name_length != name.size()) return false;
-    const auto offset = sizeof(header) + name.size() * sizeof(wchar_t);
-    if (offset > snapshot.size() || snapshot.size() - offset != static_cast<std::size_t>(cells) ||
-        std::memcmp(snapshot.data() + sizeof(header), name.data(), offset - sizeof(header))) return false;
-    const auto textures = snapshot.subspan(offset);
-    if (std::ranges::any_of(textures, [&](std::uint8_t texture) { return texture >= variants; })) return false;
+    const auto body = snapshot.subspan(sizeof(header));
+    const auto cells = static_cast<std::uint64_t>(header.width) * header.height;
+    const auto name_size = static_cast<std::uint64_t>(header.name_length) * sizeof(wchar_t);
+    if (!cells || !name_size || !header.variants || header.variants > 256 ||
+        name_size > body.size() || cells != body.size() - name_size) return std::nullopt;
+    const auto name = body.first(static_cast<std::size_t>(name_size));
+    const auto textures = body.subspan(name.size());
+    if (std::ranges::any_of(textures, [&](std::uint8_t texture) { return texture >= header.variants; }) ||
+        checksum(static_cast<int>(header.width), static_cast<int>(header.height), static_cast<int>(header.variants),
+            std::as_bytes(name), textures) != header.checksum) return std::nullopt;
 
-    Ground restored{nullptr, image, world, tileset, tiles, width, height, {textures.begin(), textures.end()}};
-    restored.checksum = checksum(restored, name, variants);
-    if (restored.checksum != header.checksum) return false;
-    completed_ground = std::move(restored);
+    GroundCheckpoint checkpoint;
+    checkpoint.width_ = static_cast<int>(header.width);
+    checkpoint.height_ = static_cast<int>(header.height);
+    checkpoint.variants_ = static_cast<int>(header.variants);
+    checkpoint.checksum_ = header.checksum;
+    checkpoint.name_.resize(header.name_length);
+    std::memcpy(checkpoint.name_.data(), name.data(), name.size());
+    checkpoint.textures_.assign(textures.begin(), textures.end());
+    return checkpoint;
+}
+
+bool GroundCheckpoint::matches_world(std::uintptr_t image) const noexcept {
+    if (!image || generation) return false;
+    const auto world = read<std::uintptr_t>(image, world_slot);
+    const auto tileset = read<std::uintptr_t>(image, tileset_slot);
+    return world && tileset && read<std::uintptr_t>(world, 0x134) &&
+        read<int>(world) == width_ && read<int>(world, 4) == height_ &&
+        read<std::uint32_t>(world, 8) == textures_.size() &&
+        terrain_blends::subtype_count(tileset, 0) == variants_ && terrain_blends::tileset_name(tileset) == name_;
+}
+
+bool GroundCheckpoint::restore(std::uintptr_t image) && noexcept {
+    if (!matches_world(image)) return false;
+    const auto world = read<std::uintptr_t>(image, world_slot);
+    const auto tileset = read<std::uintptr_t>(image, tileset_slot);
+    completed_ground = Ground{nullptr, image, world, tileset, read<std::uintptr_t>(world, 0x134),
+        width_, height_, std::move(textures_), checksum_};
     return true;
 }
 

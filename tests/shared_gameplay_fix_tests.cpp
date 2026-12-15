@@ -2786,6 +2786,135 @@ int __fastcall save_layout_read(SaveLayoutStream* stream, void*, void* output, i
     return static_cast<int>(count);
 }
 
+// Enter the final Object::walk_data block with its saved registers and SEH restore slot.
+__declspec(naked) void __fastcall invoke_saved_path(void*, void*, std::uintptr_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x10
+        mov eax, fs:[0]
+        mov [ebp-0xc], eax
+        push esi
+        push edi
+        mov esi, edx
+        mov edi, ecx
+        jmp dword ptr [ebp+8]
+    }
+}
+
+__declspec(naked) void __fastcall invoke_unit_movement(void*, void*, std::uintptr_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push esi
+        push edi
+        mov esi, ecx
+        mov edi, edx
+        jmp dword ptr [ebp+8]
+    }
+}
+
+// The building saves EDI only between the two reader continuations.
+__declspec(naked) void __fastcall invoke_failed_building_reader(void*, void*, std::uintptr_t*) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push ecx
+        push ebx
+        push esi
+        mov esi, ecx
+        mov ebx, edx
+        mov eax, [ebp+8]
+        cmp dword ptr [eax+4], 0
+        je early_return
+        push edi
+    early_return:
+        jmp dword ptr [eax]
+    }
+}
+
+// SEC_IMAGE does not reliably rebase the view. Use the verified EE file's HIGHLOW entries
+// for the order constructors, deleting destructors, factory, jump table and virtual calls.
+void relocate_order_fixture(std::uint8_t* image, const std::vector<std::uint8_t>& disk) {
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(disk.data() +
+        reinterpret_cast<const IMAGE_DOS_HEADER*>(disk.data())->e_lfanew);
+    const auto directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    const auto* sections = IMAGE_FIRST_SECTION(nt);
+    const auto raw = [&](DWORD rva, DWORD size) {
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            const auto& section = sections[i];
+            const auto offset = rva - section.VirtualAddress;
+            if (offset >= section.SizeOfRawData || size > section.SizeOfRawData - offset) continue;
+            const auto start = section.PointerToRawData + offset;
+            require(start <= disk.size() && size <= disk.size() - start, "Order fixture exceeds original file");
+            return disk.data() + start;
+        }
+        throw std::runtime_error("Missing order fixture section");
+    };
+    const auto* cursor = raw(directory.VirtualAddress, directory.Size);
+    const auto* const end = cursor + directory.Size;
+    while (cursor < end) {
+        const auto* block = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(cursor);
+        require(static_cast<std::size_t>(end - cursor) >= sizeof(*block) &&
+                block->SizeOfBlock >= sizeof(*block) && block->SizeOfBlock <= static_cast<DWORD>(end - cursor),
+                "Invalid relocation block in order fixture");
+        const auto* entry = reinterpret_cast<const WORD*>(block + 1);
+        cursor += block->SizeOfBlock;
+        for (; reinterpret_cast<const std::uint8_t*>(entry) < cursor; ++entry) {
+            if ((*entry >> 12) != IMAGE_REL_BASED_HIGHLOW) continue;
+            const auto rva = block->VirtualAddress + (*entry & 0xfff);
+            const bool table = rva >= 0x7474f0 && rva < 0x74a140;
+            if (!table && !(rva >= 0x7ed70 && rva < 0x88c00) &&
+                !(rva >= 0x330550 && rva < 0x330ac0) && rva != 0x1bef2) continue;
+            std::uint32_t operand{};
+            std::memcpy(&operand, raw(rva, 4), 4);
+            if (table && (operand < 0x47ed70 || operand >= 0x488c00)) continue;
+            relocate_fixture_operand(image, rva, operand);
+        }
+    }
+}
+
+struct NativeFieldOutput {
+    virtual void transfer(const std::uint8_t* begin, const std::uint8_t* end) {
+        bytes.insert(bytes.end(), begin, end);
+    }
+    int loading{};
+    std::vector<std::uint8_t> bytes;
+};
+
+std::vector<std::uint8_t> save_order_list(std::uintptr_t base, void* list) {
+    NativeFieldOutput output;
+    using Save = void(__thiscall*)(void*, NativeFieldOutput*);
+    reinterpret_cast<Save>(base + 0x330270)(list, &output);
+    return std::move(output.bytes);
+}
+
+std::vector<std::uint8_t> original_order_pair(std::uintptr_t base, int type) {
+    using Factory = std::byte*(__fastcall*)(int);
+    const auto create = reinterpret_cast<Factory>(base + 0x330550);
+    alignas(4) std::array<std::byte, 0x18> list{};
+    alignas(4) std::array<std::byte, 16> first{}, second{};
+    auto* const think = create(27);
+    auto* const other = create(type);
+    require(think && other, "Native factory refused a supported order");
+    think[4] = other[4] = std::byte{0x71};
+    write(first.data(), 0, second.data());
+    write(first.data(), 4, second.data());
+    write(first.data(), 8, think);
+    first[12] = std::byte{9};
+    write(second.data(), 0, first.data());
+    write(second.data(), 4, first.data());
+    write(second.data(), 8, other);
+    second[12] = std::byte{7};
+    write(list.data(), 16, 2);
+    write(list.data(), 20, second.data());
+    auto bytes = save_order_list(base, list.data());
+    using Destroy = void*(__thiscall*)(void*, unsigned);
+    for (auto* order : {think, other}) (**reinterpret_cast<Destroy**>(order))(order, 1);
+    require(bytes.size() > 15 && bytes[4] == 27 && bytes[10] == type, "Native order identifiers must round-trip");
+    return bytes;
+}
+
 void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image, std::byte* objects, std::byte* game,
                                   std::string_view group, rf::object_capacity::Layout saved) {
     using namespace rf::object_capacity;
@@ -2819,7 +2948,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
     object_list_fail_attempt = 0;
     require(manager.rewrite_byte_group(group, "object_capacity_operands", operand_plan(saved, {})),
         "Start the native load fixture with the stock instruction layout");
-    const auto plans = LoadTransition::plans();
+    const auto plans = LoadTransition::plans(base);
     manager.install_additional("saved layout hooks", plans);
     FreshInitialization layout_owner;
     require(layout_owner.attach(base, manager, group, requested), "Share the lifetime of the fresh and saved layout owner");
@@ -3023,6 +3152,522 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         std::memcpy(list, saved_descriptor.data(), saved_descriptor.size());
         require(object_list_allocations == 6, "A failed native allocation releases the host reservations");
     }
+    for (const bool consume_spare : {false, true}) {
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        void* transferred{};
+        {
+            LoadTransition payload;
+            const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+            require(payload.begin(layout_owner, loader.data(), second, {}, &wire), "Reserve an expanded object payload");
+            invoke_at(0x1a2967, walker);
+            walker.edi = 9;
+            walker.esi = reinterpret_cast<std::uintptr_t>(list);
+            invoke_at(0x254284, walker);
+            require(walker.eip == base + 0x254284 && wire.position == 4, "Accept the object-list envelope before payload");
+            walker.ecx = reinterpret_cast<std::uintptr_t>(game);
+            const auto attempts = object_list_attempts;
+            invoke_at(0x5d8ba, walker);
+            require(walker.eip == base + 0x5d8ba && object_list_attempts == attempts + 1,
+                "Reserve a spare before entering the native object payload");
+            safetyhook::Context path{};
+            path.esi = walker.ebx;
+            path.edi = walker.ecx + 4;
+            invoke_at(0x2478bf, path);
+            require(!path.eax, "An unrelated object must not receive the spare");
+            path.edi = walker.ecx;
+            path.eax = 0x1234;
+            invoke_at(0x2478bf, path);
+            require(path.eax == 0x1234, "A successful native allocation keeps its own storage");
+            if (consume_spare) {
+                path.eax = 0;
+                invoke_at(0x2478bf, path);
+                transferred = reinterpret_cast<void*>(path.eax);
+                require(transferred, "Supply the spare before the native path can skip the serialized array");
+                object_list_fail_attempt = object_list_attempts + 1;
+                invoke_at(0x5d8ba, walker);
+                object_list_fail_attempt = 0;
+                require(walker.eip == base + 0x5d8c8, "Failure to replenish the spare exits before another payload");
+                invoke_at(0x25428d, walker);
+                require(walker.eip == base + 0x2543ac, "A failed payload leaves the native object walker");
+                invoke_at(0x1a2c83, walker);
+                require(walker.eip == base + 0x1a356a && !payload.completed(), "Skip rebuilding after the payload refusal");
+            }
+        }
+        require(object_list_allocations == 6 + (consume_spare ? 1 : 0), "Release only unused spare storage");
+        if (transferred) release_object_list(transferred);
+    }
+    relocate_fixture_operand(image, 0x730c88, 0x43d950);
+    relocate_fixture_operand(image, 0x73c530, 0x43d950);
+    enum class PathCase { complete, empty, invalid, allocation, short_count, short_header, short_data };
+    for (const auto scenario : {PathCase::complete, PathCase::empty, PathCase::invalid, PathCase::allocation,
+                                PathCase::short_count, PathCase::short_header, PathCase::short_data}) {
+        write(loader.data(), 0, base + (scenario == PathCase::empty ? 0x73c530 : 0x730c88));
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+
+        LoadTransition path_payload;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(path_payload.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the wider saved layout");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        require(walker.eip == base + 0x254284, "Bind the list before reading the path");
+        alignas(4) std::array<std::byte, 0x48> object{};
+        alignas(4) std::array<std::byte, 0x1c> array{};
+        write(object.data(), 0x44, array.data());
+        walker.ecx = reinterpret_cast<std::uintptr_t>(object.data());
+        invoke_at(0x5d8ba, walker);
+        require(walker.eip == base + 0x5d8ba, "Bind the current object before reading its path array");
+
+        wire.position = 26;
+        wire.bytes.resize(50, 0x5a);
+        const bool empty = scenario == PathCase::empty;
+        write(wire.bytes.data(), 26, empty ? 0 : 3);
+        write(wire.bytes.data(), 30, scenario == PathCase::invalid ? 2 : 4);
+        write(wire.bytes.data(), 34, std::int16_t{-1});
+        wire.bytes[36] = 0x12;
+        if (scenario == PathCase::short_count) wire.bytes.resize(29);
+        if (scenario == PathCase::short_header) wire.bytes.resize(36);
+        if (scenario == PathCase::short_data) wire.bytes.resize(48);
+
+        const auto reader_checks = std::array{
+            std::pair{0x20cf50u, 0x20d028u}, std::pair{0x1d7eb0u, 0x1d7f26u},
+            std::pair{0x242520u, 0x242586u}, std::pair{0x22f2a8u, 0x22f35bu}, std::pair{0x22f322u, 0x22f35au},
+        };
+        safetyhook::Context reader{};
+        reader.esi = walker.ecx;
+        reader.edi = reader.ebx = walker.ebx;
+        invoke_at(0x20cf50, reader);
+        require(reader.eip == base + 0x20cf50, "A healthy load keeps reading the rest of the unit");
+
+        const auto before = object_list_allocations;
+        if (scenario == PathCase::allocation) object_list_fail_attempt = object_list_attempts + 1;
+        invoke_saved_path(object.data(), loader.data(), base + 0x247910);
+        object_list_fail_attempt = 0;
+        auto* const data = *reinterpret_cast<void**>(array.data() + 0x10);
+        if (scenario == PathCase::complete || empty) {
+            invoke_at(0x20cf50, reader);
+            require(reader.eip == base + 0x20cf50 && wire.position == (empty ? 30 : 49),
+                    "Consume exactly the saved path and leave the next field for the native reader");
+            if (empty) {
+                require(!data && object_list_allocations == before, "An empty path has only a length");
+            } else {
+                require(data && !std::memcmp(data, wire.bytes.data() + 37, 12) &&
+                        *reinterpret_cast<int*>(array.data() + 4) == 3 &&
+                        *reinterpret_cast<int*>(array.data() + 8) == 4 &&
+                        *reinterpret_cast<std::int16_t*>(array.data() + 0xc) == -1 &&
+                        array[0x14] == std::byte{0x12}, "Restore path data and the native descriptor fields");
+                release_object_list(data);
+            }
+            continue;
+        }
+        require(!data && !*reinterpret_cast<int*>(array.data() + 8) && object_list_allocations == before,
+                "A refused path leaves the descriptor empty and releases any partial data");
+
+        for (const auto& [continuation, exit] : reader_checks) {
+            reader.esi = walker.ecx + 4;
+            invoke_at(continuation, reader);
+            require(reader.eip == base + continuation, "Leave unrelated object readers alone");
+            reader.esi = walker.ecx;
+            invoke_at(continuation, reader);
+            require(reader.eip == base + exit, "Use each native reader epilogue before reading any more fields");
+        }
+        std::uintptr_t early[]{base + 0x22f2a8, 0};
+        invoke_failed_building_reader(object.data(), loader.data(), early);
+        invoke_at(0x5d8c3, walker);
+        require(walker.eip == base + 0x5d8c8, "Skip the next object after the failed path");
+        invoke_at(0x25428d, walker);
+        require(walker.eip == base + 0x2543ac, "Return the path failure from the full object walker");
+        invoke_at(0x1a2c83, walker);
+        require(walker.eip == base + 0x1a356a && !path_payload.completed(), "Skip rebuilding after the path failure");
+    }
+    require(object_list_allocations == 6, "Release reservations after every path array case");
+    relocate_fixture_operand(image, 0x23095f, 0xecd9d4);
+    relocate_fixture_operand(image, 0x230966, 0xecd9c4);
+    for (const auto operand : {0x72707, 0x7277b}) relocate_fixture_operand(image, operand, 0xc8d9c0);
+    for (const auto operand : {0x72710, 0x72784}) relocate_fixture_operand(image, operand, 0xc8d9c8);
+    relocate_fixture_operand(image, 0x23099d, 0xac54f0);
+    relocate_fixture_operand(image, 0x15e0b4, 0xac5424);
+    enum class QueueCase { valid, invalid, missing, short_count, short_item };
+    const auto check_queue = [&](int size, QueueCase scenario, void* expected_block = nullptr) {
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        LoadTransition queue_load;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(queue_load.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the queue fixture");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        alignas(4) std::array<std::byte, 0xdc> building{};
+        walker.ecx = reinterpret_cast<std::uintptr_t>(building.data());
+        invoke_at(0x5d8ba, walker);
+        wire.position = 26;
+        wire.bytes.resize(31 + size * 18);
+        write(wire.bytes.data(), 26, size);
+        for (int i = 0; i < size * 18; ++i) wire.bytes[30 + i] = static_cast<std::uint8_t>(i + 1);
+        if (scenario == QueueCase::short_count) wire.bytes.resize(29);
+        if (scenario == QueueCase::short_item) wire.bytes.resize(29 + size * 18);
+        const auto before = object_list_allocations;
+        if (scenario == QueueCase::missing) object_list_fail_attempt = object_list_attempts + 1;
+        std::uintptr_t frame[]{0, base + 0x22f322};
+        safetyhook::Context queue{};
+        queue.ebx = walker.ebx;
+        queue.esi = walker.ecx + 0x88;
+        queue.ebp = reinterpret_cast<std::uintptr_t>(frame);
+        invoke_at(0x230610, queue);
+        object_list_fail_attempt = 0;
+        require(queue.eip == base + 0x23065e, "Exit through the native queue return");
+        auto* slots = *reinterpret_cast<std::uint8_t**>(building.data() + 0x8c);
+        const auto count = *reinterpret_cast<int*>(building.data() + 0x88);
+        if (scenario == QueueCase::valid) {
+            if (expected_block) require(slots == expected_block, "Use the supplied pool block");
+            require(count == size && wire.position == 30 + size * 18 && (slots != nullptr) == (size > 0),
+                    "Consume exactly the queue size and its stored entries");
+            for (int i = 0; i < size; ++i) {
+                const auto* entry = slots + i * 20;
+                require(!std::memcmp(entry, wire.bytes.data() + 30 + i * 18, 18) && !entry[18] && !entry[19],
+                        "Preserve every queue item and native padding");
+            }
+            if (slots) release_object_list(slots);
+        } else {
+            require(!count && !slots && object_list_allocations == before, "Reject incomplete queue storage");
+            std::uintptr_t late[]{base + 0x22f322, 1};
+            invoke_failed_building_reader(building.data(), loader.data(), late);
+            invoke_at(0x5d8c3, walker);
+            require(walker.eip == base + 0x5d8c8, "Stop before another object after a queue refusal");
+        }
+    };
+    for (const int size : {0, 2, 10, 20}) check_queue(size, QueueCase::valid);
+    check_queue(3, QueueCase::invalid);
+    check_queue(2, QueueCase::missing);
+    check_queue(2, QueueCase::short_count);
+    check_queue(10, QueueCase::short_item);
+    // One recycled node already fills the stack. A second node is about to leave the queue pool.
+    auto* const recycler = image + 0x88d9c0;
+    auto* const pool = image + 0xacd9c4;
+    std::array<std::uint8_t, 16> old_recycler{};
+    std::array<std::uint8_t, 0x1c> old_pool{};
+    std::memcpy(old_recycler.data(), recycler, old_recycler.size());
+    std::memcpy(old_pool.data(), pool, old_pool.size());
+    auto** const prior = static_cast<void**>(allocate_object_list(sizeof(void*)));
+    auto* const block = allocate_object_list(40);
+    require(prior && block, "Prepare a populated building queue pool");
+    std::memset(block, 0xa5, 40);
+    std::array<void*, 4> previous_node{}, node{};
+    prior[0] = previous_node.data();
+    node = {node.data(), node.data(), block, nullptr};
+    write(recycler, 0, prior);
+    write(recycler, 4, 1);
+    write(recycler, 8, 1);
+    write(pool, 0xc, 1);
+    write(pool, 0x10, node.data());
+    check_queue(2, QueueCase::missing);
+    require(*reinterpret_cast<void***>(recycler) == prior && prior[0] == previous_node.data() &&
+            *reinterpret_cast<int*>(pool + 0xc) == 1 && *reinterpret_cast<void**>(pool + 0x10) == node.data(),
+            "A failed recycler expansion must retain the queue and the old stack");
+    check_queue(2, QueueCase::valid, block);
+    auto** const grown = *reinterpret_cast<void***>(recycler);
+    require(grown && *reinterpret_cast<int*>(recycler + 4) == 2 && *reinterpret_cast<int*>(recycler + 8) == 2 &&
+            grown[0] == previous_node.data() && grown[1] == node.data() &&
+            !*reinterpret_cast<int*>(pool + 0xc) && !*reinterpret_cast<void**>(pool + 0x10),
+            "Reuse must retire exactly one node and preserve earlier recycled nodes");
+    std::memcpy(recycler, old_recycler.data(), old_recycler.size());
+    std::memcpy(pool, old_pool.data(), old_pool.size());
+    release_object_list(grown);
+    require(object_list_allocations == 6, "Release reservations after the building queue cases");
+    const auto check_movement = [&](int capacity, int length, int available, bool fail_heap, bool accept) {
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        write(loader.data(), 0xc, 2);
+        LoadTransition movement;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(movement.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the movement fixture");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        alignas(4) std::array<std::byte, 0x158> unit{};
+        unit[0xb7] = std::byte{0x41};
+        walker.ecx = reinterpret_cast<std::uintptr_t>(unit.data());
+        invoke_at(0x5d8ba, walker);
+        wire.position = 26;
+        wire.bytes.resize(26 + 120 + 33, 0x71);
+        write(wire.bytes.data(), 26 + 111, capacity);
+        write(wire.bytes.data(), 26 + 115, length);
+        wire.bytes[26 + 119] = 0xff;
+        wire.bytes.resize(26 + available);
+        const auto before = object_list_allocations;
+        if (fail_heap) object_list_fail_attempt = object_list_attempts + 1;
+        invoke_unit_movement(unit.data(), loader.data(), base + 0x20cfbc);
+        object_list_fail_attempt = 0;
+        auto* const points = *reinterpret_cast<std::uint8_t**>(unit.data() + 0xb8);
+        require(unit[0xb7] == std::byte{0x41}, "Keep the byte between fixed fields and movement stack intact");
+        if (accept) {
+            require(wire.position == 26 + 120 + length * 16 &&
+                    !std::memcmp(unit.data() + 0x48, wire.bytes.data() + 26, 111) &&
+                    !std::memcmp(unit.data() + 0xbc, wire.bytes.data() + 137, 9) &&
+                    (points != nullptr) == (capacity > 0), "Restore the unit and stop before its orders");
+            if (points) {
+                require(!std::memcmp(points, wire.bytes.data() + 146, length * 16) &&
+                        std::all_of(points + length * 16, points + capacity * 16, [](auto byte) { return !byte; }),
+                        "Copy live path points and clear the unused capacity");
+                release_object_list(points);
+            }
+        } else {
+            require(!points && unit[0x48] == std::byte{} && object_list_allocations == before,
+                    "A failed movement read must leave the unit unmodified and release any buffer");
+            invoke_at(0x5d8c3, walker);
+            require(walker.eip == base + 0x5d8c8, "An incomplete movement block must stop the object loop");
+        }
+    };
+    check_movement(0, 0, 121, false, true);
+    check_movement(2, 0, 121, false, true);
+    check_movement(3, 2, 153, false, true);
+    check_movement(1, 2, 153, false, false);
+    check_movement(2, -1, 120, false, false);
+    check_movement(2, 2, 119, false, false);
+    check_movement(2, 2, 151, false, false);
+    check_movement(2, 2, 153, true, false);
+    require(object_list_allocations == 6, "Release reservations after the movement cases");
+    auto* const order_pool = image + 0x88da90;
+    std::array<std::byte, 12> saved_pool{};
+    std::memcpy(saved_pool.data(), order_pool, 12);
+    const auto check_orders = [&](int type, int available, int fail, bool reuse, bool accept,
+                                  const std::vector<std::uint8_t>* original = nullptr) {
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        write(loader.data(), 0xc, 4);
+        LoadTransition orders;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(orders.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the order fixture");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        alignas(4) std::array<std::byte, 0x158> unit{};
+        walker.ecx = reinterpret_cast<std::uintptr_t>(unit.data());
+        invoke_at(0x5d8ba, walker);
+        wire.position = 26;
+        wire.bytes.resize(126, 0x71);
+        auto* const payload = wire.bytes.data() + 26;
+        write(payload, 0, type <= 0 ? type : 2);
+        write(payload, 4, 27);
+        payload[8] = 9;
+        write(payload, 10, type);
+        payload[14] = 7;
+        const bool patrol = type == 17 || type == 22;
+        if (patrol) {
+            for (auto offset : {20, 35}) {
+                write(payload, offset, 1);
+                write(payload, offset + 4, 2);
+                write(payload, offset + 7 + 4, offset);
+            }
+            payload[50] = 0x35;
+        }
+        if (original) {
+            wire.bytes.resize(26);
+            wire.bytes.insert(wire.bytes.end(), original->begin(), original->end());
+        }
+        wire.bytes.resize(26 + available);
+        alignas(4) std::array<std::byte, 16> recycled{};
+        auto* entry = recycled.data();
+        write(order_pool, 0, &entry);
+        write(order_pool, 4, 1);
+        write(order_pool, 8, int(reuse));
+        const auto before = object_list_allocations;
+        if (fail) object_list_fail_attempt = object_list_attempts + fail;
+        invoke_unit_movement(unit.data(), loader.data(), base + 0x20cfdf);
+        object_list_fail_attempt = 0;
+        auto* const head = *reinterpret_cast<std::byte**>(unit.data() + 0xdc);
+        const auto count = *reinterpret_cast<int*>(unit.data() + 0xd8);
+        require(*reinterpret_cast<int*>(order_pool + 8) == int(reuse && !(accept && type)),
+                "Commit recycled nodes only after the last order succeeds");
+        if (accept && type) {
+            auto* const first = head ? *reinterpret_cast<std::byte**>(head) : nullptr;
+            require(count == 2 && first && (!reuse || first == entry) &&
+                    *reinterpret_cast<std::byte**>(first) == head &&
+                    *reinterpret_cast<std::byte**>(head + 4) == first &&
+                    *reinterpret_cast<std::byte**>(first + 4) == head &&
+                    head[12] == std::byte{7} && first[12] == std::byte{9} &&
+                    *reinterpret_cast<std::byte**>(unit.data() + 0xd4) == head &&
+                    wire.position == 26 + available - 1, "Restore the order ring and stop before the next field");
+            if (original) require(save_order_list(base, unit.data() + 0xc8) == *original,
+                                  "Native writer must reproduce the complete original order pair");
+            for (auto* item : {head, first}) {
+                auto* const order = *reinterpret_cast<std::byte**>(item + 8);
+                if (patrol && item == head && !original) {
+                    auto* const root = order - (type == 17 ? 0x60 : 0x5c);
+                    require(order[4] == std::byte{0x35} && **reinterpret_cast<int**>(root + 0x14) == 20 &&
+                            **reinterpret_cast<int**>(root + 0x30) == 35, "Restore both patrol axes and final flags");
+                } else require(order[4] == std::byte{0x71}, "Read native fixed order fields");
+                using Destroy = void*(__thiscall*)(void*, unsigned);
+                (**reinterpret_cast<Destroy**>(order))(order, 1);
+                if (item != entry) release_object_list(item - 4);
+            }
+        } else {
+            require(!count && !head && !*reinterpret_cast<void**>(unit.data() + 0xd4),
+                    "Never publish a partial order list");
+            if (!accept) {
+                invoke_at(0x5d8c3, walker);
+                require(walker.eip == base + 0x5d8c8, "An incomplete order must stop the object loop");
+            } else require(wire.position == 30, "Only the count is present for an empty list");
+        }
+        require(object_list_allocations == before, "Release every order and newly allocated node");
+    };
+    check_orders(0, 5, 0, false, true);
+    check_orders(-1, 4, 0, false, false);
+    check_orders(5, 15, 0, true, false);
+    check_orders(25, 14, 0, true, false);
+    check_orders(25, 51, 0, false, false);
+    check_orders(25, 53, 0, true, true);
+    for (int fail = 1; fail <= 4; ++fail) check_orders(25, 53, fail, false, false);
+    check_orders(17, 76, 0, true, true);
+    check_orders(22, 72, 0, false, true);
+    check_orders(17, 49, 0, true, false);
+    check_orders(22, 72, 8, false, false);
+    for (int type = 1; type <= 27; ++type) {
+        if (type == 5) continue;
+        const auto before = object_list_allocations;
+        const auto original = original_order_pair(base, type);
+        require(object_list_allocations == before, "Release both orders made by the stock writer fixture");
+        const auto size = static_cast<int>(original.size());
+        check_orders(type, size + 1, 0, true, true, &original);
+        for (int cut = 10; cut < size; ++cut)
+            check_orders(type, cut, 0, false, false, &original);
+        check_orders(type, size, 4, false, false, &original); // Second order's factory allocation.
+        if (type != 17 && type != 22) {
+            // Fixed walkers may transfer the same field more than once. Use a consistent nonzero pattern.
+            auto populated = original;
+            std::fill(populated.begin() + 15, populated.end(), std::uint8_t{0x71});
+            check_orders(type, size + 1, 0, false, true, &populated);
+        }
+    }
+    std::memcpy(order_pool, saved_pool.data(), 12);
+
+    relocate_fixture_operand(image, 0x6d0b1, 0xb4178c);
+    relocate_fixture_operand(image, 0x6d0d6, 0xb22a28);
+    relocate_fixture_operand(image, 0x1dbc87, 0xb417a0);
+    relocate_fixture_operand(image, 0x1dbc9c, 0xb41798);
+    relocate_fixture_operand(image, 0x741798, 0x5e0210);
+    relocate_fixture_operand(image, 0x1e04e1, 0xb41798);
+    relocate_fixture_operand(image, 0x1e04f8, 0xb22a28);
+    relocate_fixture_operand(image, 0x1e0503, 0xac5500);
+    const auto save_figures = [&](void* unit) {
+        NativeFieldOutput output;
+        invoke_unit_movement(unit, &output, base + 0x20cff1);
+        return std::move(output.bytes);
+    };
+    alignas(4) std::array<std::byte, 0x158> source_unit{};
+    alignas(4) std::array<std::byte, 0xf0> left{}, right{};
+    write(left.data(), 0, image + 0x741798);
+    write(right.data(), 0, image + 0x741798);
+    std::memset(left.data() + 8, 0x34, 0x9b);
+    std::memset(right.data() + 8, 0x79, 0x9b);
+    std::array<std::byte*, 5> figures{left.data(), nullptr, right.data()};
+    const auto empty_figures = save_figures(source_unit.data());
+    write(source_unit.data(), 0xe8, 3);
+    write(source_unit.data(), 0xec, 5);
+    write(source_unit.data(), 0xf0, std::int16_t{-1});
+    write(source_unit.data(), 0xf4, figures.data());
+    source_unit[0xf8] = std::byte{0x42};
+    const auto sparse = save_figures(source_unit.data());
+    require(sparse.size() == 330 && sparse[10] == 2 && sparse[11] == 1 && !sparse[12] && sparse[13] == 1,
+            "Stock writer emits presence bytes, repeated capacity and two figure records");
+    write(source_unit.data(), 0xec, 3);
+    const auto full = save_figures(source_unit.data());
+    const auto check_figures = [&](std::vector<std::uint8_t> bytes, int fail, bool accept) {
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        write(loader.data(), 0xc, 8);
+        LoadTransition graphics;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(graphics.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the figure fixture");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        alignas(4) std::array<std::byte, 0x158> unit{};
+        walker.ecx = reinterpret_cast<std::uintptr_t>(unit.data());
+        invoke_at(0x5d8ba, walker);
+        wire.position = 26;
+        wire.bytes.insert(wire.bytes.end(), bytes.begin(), bytes.end());
+        if (accept) wire.bytes.push_back(0x81);
+        const auto before = object_list_allocations;
+        if (fail) object_list_fail_attempt = object_list_attempts + fail;
+        object_list_poison = true;
+        invoke_unit_movement(unit.data(), loader.data(), base + 0x20cff1);
+        object_list_poison = false;
+        object_list_fail_attempt = 0;
+        auto** const slots = *reinterpret_cast<std::byte***>(unit.data() + 0xf4);
+        if (accept) {
+            require(static_cast<std::size_t>(wire.position) + 1 == wire.bytes.size() &&
+                    save_figures(unit.data()) == bytes, "Preserve the following field and all serialized figures");
+            if (bytes.size() > 4) {
+                require(slots && slots[0] && !slots[1] && slots[2] &&
+                        (bytes[4] == 3 || (!slots[3] && !slots[4])), "Keep holes and clear unused figure slots");
+                for (auto index : {0, 2}) {
+                    auto* const guy = slots[index];
+                    require(*reinterpret_cast<int*>(guy - 4) == 1 &&
+                            *reinterpret_cast<void**>(guy + 4) == image + 0x7417a0 &&
+                            !*reinterpret_cast<void**>(guy + 0xdc), "Retain the native vector header and constructor state");
+                    reinterpret_cast<void(__thiscall*)(void*)>(base + 0x1e04c0)(guy);
+                    release_object_list(guy - 4);
+                }
+                release_object_list(slots);
+            } else require(!slots, "Zero figures require no pointer table");
+        } else {
+            invoke_at(0x5d8c3, walker);
+            require(walker.eip == base + 0x5d8c8 &&
+                    std::all_of(unit.begin() + 0xe8, unit.begin() + 0xf9, [](auto b) { return b == std::byte{}; }),
+                    "A failed figure read must stop the object loop without publishing a partial table");
+        }
+        require(object_list_allocations == before, "Release figure storage including incomplete records");
+    };
+    check_figures(empty_figures, 0, true);
+    check_figures(sparse, 0, true);
+    check_figures(full, 0, true);
+    for (int fail = 1; fail <= 3; ++fail) check_figures(sparse, fail, false);
+    for (int cut : {3, 10, 13, 19, 174, 329})
+        check_figures({sparse.begin(), sparse.begin() + cut}, 0, false);
+    for (int offset : {0, 4, 12, 14, 18}) {
+        auto malformed = sparse;
+        malformed[offset] = offset == 0 ? 6 : 2;
+        check_figures(malformed, 0, false);
+    }
+
     require(manager.remove("object allocation stream"), "Restore native stream probes");
     require(manager.remove("saved layout hooks"), "Restore the loader hooks and return guards");
     for (unsigned owner = 0; owner < 10; ++owner) release_object_list(read_table(unit_lists, owner * 0x1c + 0x10));
@@ -3033,6 +3678,11 @@ void verify_object_list_storage(rf::HookManager& manager, std::uint8_t* image) {
     using namespace rf::object_capacity;
     constexpr Layout saved{15000, 3000}, expanded{15000, 5000};
     const auto base = reinterpret_cast<std::uintptr_t>(image);
+    relocate_fixture_operand(image, 0x230955, 0xecd9d0);
+    for (const auto operand : {0x726e7, 0x7275b}) relocate_fixture_operand(image, operand, 0xc8d9c8);
+    for (const auto operand : {0x726ed, 0x72761}) relocate_fixture_operand(image, operand, 0xc8d9c4);
+    for (const auto operand : {0x20cf51, 0x1d7eb1, 0x242521, 0x22f2a9})
+        relocate_fixture_operand(image, operand, 0xc06378);
     std::array<std::byte, 0x200> objects{};
     std::array<std::byte, 0x830> game{};
     constexpr std::array globals{0x80618c,0x806190,0x806198,0x8061ec};
@@ -3061,6 +3711,7 @@ void verify_object_list_storage(rf::HookManager& manager, std::uint8_t* image) {
             rf::HookKind::bytes, nullptr, nullptr, "object_list_fixture", "fixture", {raw, raw + sizeof(replacement)}};
     };
     const std::array heap{
+        import(0x6c5424, reinterpret_cast<std::uintptr_t>(std::memset)),
         import(0x6c54f0, reinterpret_cast<std::uintptr_t>(allocate_object_list)),
         import(0x6c5500, reinterpret_cast<std::uintptr_t>(release_object_list))
     };
@@ -3215,9 +3866,51 @@ SaveLayoutStream make_save_layout_prefix(int version, rf::object_capacity::Layou
 
 std::uintptr_t saved_world_fixture_image;
 void (*saved_world_fixture_check)(safetyhook::Context&);
+void (*saved_world_fixture_finish)(safetyhook::Context&);
 void (*saved_world_fixture_exit)(safetyhook::Context&);
+void (*saved_world_fixture_cells)(safetyhook::Context&);
 bool saved_world_fixture_entered_native_world;
 bool saved_world_fixture_rejected_cleanly;
+bool saved_world_fixture_changed_axes;
+int saved_world_fixture_allocation_result;
+unsigned saved_world_fixture_init_calls;
+unsigned saved_world_fixture_finished_reads;
+unsigned saved_world_fixture_closes;
+
+void __fastcall fixture_saved_world_marker(void* loader, void*, const void*) {
+    auto* stream = *reinterpret_cast<SaveLayoutStream**>(static_cast<std::byte*>(loader) + 0x14);
+    ++stream->position;
+}
+
+void __fastcall fixture_saved_world_axes(void* loader, void*, void* first, void* last) {
+    auto* stream = *reinterpret_cast<SaveLayoutStream**>(static_cast<std::byte*>(loader) + 0x14);
+    const auto length = static_cast<std::byte*>(last) - static_cast<std::byte*>(first);
+    require(length == 8, "The native World walker must read both axes before the guarded allocation");
+    std::memcpy(first, stream->bytes.data() + stream->position, length);
+    stream->position += length;
+    if (saved_world_fixture_changed_axes) write(first, 0, unsigned{65536 + 70});
+}
+
+int __fastcall fixture_saved_world_init(void* world, void*, unsigned width, unsigned height) {
+    ++saved_world_fixture_init_calls;
+    require(width == *static_cast<unsigned*>(world) && height == static_cast<unsigned*>(world)[1],
+            "The native call must pass both admitted axes");
+    if (saved_world_fixture_allocation_result == 1) {
+        safetyhook::Context allocation{};
+        allocation.esi = reinterpret_cast<std::uintptr_t>(world);
+        saved_world_fixture_cells(allocation);
+        require(allocation.eip == saved_world_fixture_image + 0x2b7a96,
+                "The saved World allocator must arm the reservation checks");
+    }
+    return saved_world_fixture_allocation_result;
+}
+
+void __fastcall fixture_saved_world_close(void*, void*) { ++saved_world_fixture_closes; }
+
+void fixture_saved_world_continuation(safetyhook::Context& context) {
+    ++saved_world_fixture_finished_reads;
+    context.eip = saved_world_fixture_image + 0x2b6064;
+}
 
 int __fastcall fixture_saved_world_load(void* loader, void*, SaveLayoutStream* stream) {
     auto* const game = *reinterpret_cast<std::byte**>(saved_world_fixture_image + 0x8061ec);
@@ -3231,8 +3924,16 @@ int __fastcall fixture_saved_world_load(void* loader, void*, SaveLayoutStream* s
     saved_world_fixture_check(walker);
     if (walker.eip == saved_world_fixture_image + 0x1a2dae) {
         saved_world_fixture_entered_native_world = stream->position == 4;
-        stream->position += 9;
-        return 0;
+        const std::array vtable{reinterpret_cast<std::uintptr_t>(fixture_saved_world_axes),
+                                reinterpret_cast<std::uintptr_t>(fixture_saved_world_marker)};
+        auto& current_vtable = *static_cast<std::uintptr_t*>(loader);
+        const auto native_vtable = std::exchange(current_vtable, reinterpret_cast<std::uintptr_t>(vtable.data()));
+        using Walk = void(__stdcall*)(void*, int);
+        reinterpret_cast<Walk>(saved_world_fixture_image + 0x2b5cf0)(loader, -1);
+        current_vtable = native_vtable;
+        walker.eip = saved_world_fixture_image + 0x1a2dbb;
+        saved_world_fixture_finish(walker);
+        if (walker.eip == saved_world_fixture_image + 0x1a2dbb) return 0;
     }
     std::array<std::uintptr_t, 5> saved_registers{0x345, 0x234, 0x123, 0, 0};
     safetyhook::Context returning{};
@@ -3250,26 +3951,48 @@ int __fastcall fixture_saved_world_load(void* loader, void*, SaveLayoutStream* s
 
 void verify_saved_world_load(rf::HookManager& manager, std::uint8_t* image) {
     const auto base = reinterpret_cast<std::uintptr_t>(image);
-    const auto plans = rf::SimulationStateDispatch::world_load_plans();
+    const auto plans = rf::SimulationStateDispatch::world_load_plans(base);
+    const auto callback = [&](unsigned rva) {
+        const auto plan = std::ranges::find(plans, rva, &rf::HookRequest::rva);
+        require(plan != plans.end() && plan->destination, "Find the saved World fixture callback");
+        return reinterpret_cast<void(*)(safetyhook::Context&)>(plan->destination);
+    };
+    relocate_fixture_operand(image, 0x2b5cf6, 0xa8d003);
+    relocate_fixture_operand(image, 0x2b5d0c, 0xc06378);
+    relocate_fixture_operand(image, 0x2b5d1d, 0xc06188);
     saved_world_fixture_image = base;
-    saved_world_fixture_check = reinterpret_cast<void(*)(safetyhook::Context&)>(plans.front().destination);
-    saved_world_fixture_exit = reinterpret_cast<void(*)(safetyhook::Context&)>(plans[2].destination);
+    saved_world_fixture_check = callback(0x1a2dae);
+    saved_world_fixture_finish = callback(0x1a2dbb);
+    saved_world_fixture_exit = callback(0x1a6e9b);
+    const auto allocations = rf::map_size_profiles::WorldAllocationScope::plans();
+    saved_world_fixture_cells = reinterpret_cast<void(*)(safetyhook::Context&)>(allocations.front().destination);
     manager.install_additional("saved world validation", plans);
     std::array probes{
         layout_probe(image, 0x63a5a0, 5, reinterpret_cast<std::uintptr_t>(save_layout_tell)),
         layout_probe(image, 0x63a560, 5, reinterpret_cast<std::uintptr_t>(save_layout_seek)),
         layout_probe(image, 0x63a650, 5, reinterpret_cast<std::uintptr_t>(save_layout_read)),
         layout_probe(image, 0x1a6e30, 5, reinterpret_cast<std::uintptr_t>(fixture_saved_world_load)),
+        layout_probe(image, 0x2b76f0, 5, reinterpret_cast<std::uintptr_t>(fixture_saved_world_init)),
+        layout_probe(image, 0x2b7b50, 5, reinterpret_cast<std::uintptr_t>(fixture_saved_world_close)),
+        rf::HookRequest{"observe first saved World list", 0x2b5d65, {0x51,0x56,0x8d,0x8f,0x80,0,0,0},
+            rf::HookKind::mid_hook, reinterpret_cast<void*>(fixture_saved_world_continuation), nullptr,
+            "world_layout_fixture", "fixture"},
     };
     manager.install_additional("saved world validation fixture", probes);
 
     alignas(4) std::array<std::byte, 0x824> game{};
     alignas(4) std::array<std::byte, 0x18> loader{};
+    alignas(4) std::array<unsigned, 2> world{};
+    alignas(4) std::array<std::byte, 0x14> strings{};
     const auto saved_game = *reinterpret_cast<void**>(image + 0x8061ec);
+    const auto saved_world = *reinterpret_cast<void**>(image + 0x806188);
+    const auto saved_strings = *reinterpret_cast<void**>(image + 0x806378);
     const auto saved_table = *reinterpret_cast<void**>(image + 0x8ab3ac);
     const auto saved_center = *reinterpret_cast<void**>(image + 0x8ae5fc);
     const auto saved_refresh = *reinterpret_cast<int*>(image + 0x806254);
     write(image, 0x8061ec, game.data());
+    write(image, 0x806188, world.data());
+    write(image, 0x806378, strings.data());
     write(image, 0x8ab3ac, base);
     write(image, 0x8ae5fc, base + 49152u * 4);
     write(loader.data(), 0, base + 0x730c88);
@@ -3280,7 +4003,7 @@ void verify_saved_world_load(rf::HookManager& manager, std::uint8_t* image) {
     const std::array claimed{RONModBaseMapSizeProfileV1{14, 6, 150, 0}};
     require(profiles.attach(base, claimed), "Publish the admitted saved map profile in the fixture");
     const rf::SimulationStateDispatch state;
-    const auto check = [&](unsigned width, unsigned height, bool allow, bool fail_rewind = false, bool truncated = false) {
+    const auto check = [&](unsigned width, unsigned height, bool admit, bool fail_rewind = false, bool truncated = false) {
         SaveLayoutStream stream;
         stream.compressed = &stream;
         stream.bytes.resize(truncated ? 12 : 13);
@@ -3290,16 +4013,33 @@ void verify_saved_world_load(rf::HookManager& manager, std::uint8_t* image) {
         stream.refuse_restore = fail_rewind;
         saved_world_fixture_entered_native_world = false;
         saved_world_fixture_rejected_cleanly = false;
+        saved_world_fixture_init_calls = 0;
+        saved_world_fixture_finished_reads = 0;
+        saved_world_fixture_closes = 0;
         const auto result = state.load(loader.data(), &stream, base);
-        const bool passed = allow ? result == 0 && saved_world_fixture_entered_native_world && stream.position == 13 :
-            result == 6 && !saved_world_fixture_entered_native_world && saved_world_fixture_rejected_cleanly;
+        const bool allow = admit && !saved_world_fixture_allocation_result && !saved_world_fixture_changed_axes;
+        const bool passed = saved_world_fixture_entered_native_world == admit &&
+            (allow ? result == 0 && stream.position == 13 : result == 6 && saved_world_fixture_rejected_cleanly);
         if (!passed)
             std::cerr << "Saved world fixture " << width << "x" << height << ", allow=" << allow << ", status=" << result
                       << ", entered=" << saved_world_fixture_entered_native_world
                       << ", cleanup=" << saved_world_fixture_rejected_cleanly << ", cursor=" << stream.position << '\n';
-        require(passed, "Saved world preflight took the wrong native path or lost the loader cleanup contract");
+        require(passed, "Saved world validation took the wrong native path or lost the loader cleanup contract");
+        require(saved_world_fixture_init_calls == (admit && !saved_world_fixture_changed_axes ? 1u : 0u) &&
+                saved_world_fixture_finished_reads == (allow ? 1u : 0u) &&
+                saved_world_fixture_closes == (admit && saved_world_fixture_allocation_result == 1 ? 1u : 0u),
+                "A failed saved World must skip terrain reads and close any guarded partial reservation");
     };
     check(70, 90, true);
+    check(150, 150, true);
+    saved_world_fixture_allocation_result = 1;
+    check(150, 150, true);
+    saved_world_fixture_allocation_result = 2;
+    check(150, 150, true);
+    saved_world_fixture_allocation_result = 0;
+    saved_world_fixture_changed_axes = true;
+    check(70, 90, true);
+    saved_world_fixture_changed_axes = false;
     check(150, 150, true);
     check(150, 149, false);
     check(151, 151, false);
@@ -3315,6 +4055,8 @@ void verify_saved_world_load(rf::HookManager& manager, std::uint8_t* image) {
     check(150, 150, false);
 
     write(image, 0x8061ec, saved_game);
+    write(image, 0x806188, saved_world);
+    write(image, 0x806378, saved_strings);
     write(image, 0x8ab3ac, saved_table);
     write(image, 0x8ae5fc, saved_center);
     write(image, 0x806254, saved_refresh);
@@ -4108,6 +4850,27 @@ __declspec(naked) void finish_fixture_map_style_copy() {
     }
 }
 
+std::uintptr_t fixture_population_summary_copy;
+
+__declspec(naked) const wchar_t* copy_fixture_population_summary(const void*) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 24h
+        push ebx
+        push edi
+        lea ecx, [ebp - 24h]
+        xor eax, eax
+        mov [ecx], eax
+        mov [ecx + 4], eax
+        mov [ecx + 8], eax
+        mov [ecx + 0ch], eax
+        mov [ecx + 10h], eax
+        push dword ptr [ebp + 8]
+        jmp dword ptr [fixture_population_summary_copy]
+    }
+}
+
 void verify_category_labels(rf::HookManager& manager, std::uint8_t* image) {
     constexpr auto table_rva = 0xa7fc08u;
     const auto base = reinterpret_cast<std::uintptr_t>(image);
@@ -4121,13 +4884,23 @@ void verify_category_labels(rf::HookManager& manager, std::uint8_t* image) {
     const rf::HookRequest tail{"native combo copy fixture return", static_cast<std::uint32_t>(continuation),
         {image + continuation, image + continuation + jump.size()}, rf::HookKind::bytes, nullptr, nullptr,
         {}, {}, std::move(jump)};
-    manager.install_additional("map style fixture return", std::span(&tail, 1));
+    const auto population_summary = rf::XmlPathDispatch::population_summary_label_plan();
+    fixture_population_summary_copy = base + population_summary.rva;
+    const std::array tails{tail, layout_probe(image, population_summary.rva +
+        static_cast<unsigned>(population_summary.expected.size()), 5,
+        reinterpret_cast<std::uintptr_t>(finish_fixture_map_style_copy))};
+    manager.install_additional("category label fixture returns", tails);
     auto* const native_table = image + table_rva;
     auto& native_entries = *reinterpret_cast<void**>(native_table + 0x10);
     auto* const previous_entries = native_entries;
     auto* const population_table = image + 0xa80020u;
     auto& population_entries = *reinterpret_cast<void**>(population_table + 0x10);
     auto* const previous_population_entries = population_entries;
+    const auto previous_population_count = *reinterpret_cast<unsigned*>(population_table + 4);
+    const auto previous_game = *reinterpret_cast<void**>(image + 0x8061ec);
+    std::array<std::byte, 0x32> game{};
+    write(population_table, 4, 6u);
+    write(image, 0x8061ec, game.data());
 
     using Construct = void* (__thiscall *)(void*, const wchar_t*);
     const auto construct = reinterpret_cast<Construct>(base + 0x61edd0);
@@ -4191,6 +4964,9 @@ void verify_category_labels(rf::HookManager& manager, std::uint8_t* image) {
                     RONMODBASE_HOOK_GROUP_OK && reservations == 1 && labels.fingerprint("population").empty(),
                 "Category claims preserve the first row owner and roll back the entire conflicting batch");
         labels.attach(base);
+        manager.install_additional("population summary label fixture", std::span(&population_summary, 1));
+        require(std::wstring_view(copy_fixture_population_summary(&population[0])) == L"50",
+                "The summary must preserve a population caption with nonmatching live data");
         require(std::wstring_view(copy_fixture_map_style(6, population_table, 0, &population[0])) == L"50" &&
                 std::wstring_view(copy_fixture_map_style(6, population_table, 2, &population[2])) == L"Earlier caption",
                 "Only a population row with matching live rule data uses the local caption");
@@ -4208,14 +4984,31 @@ void verify_category_labels(rf::HookManager& manager, std::uint8_t* image) {
                 std::wstring_view(copy_fixture_map_style(23, native_table, 16, &rows[17])) == L"Old World" &&
                 std::wstring_view(reinterpret_cast<const wchar_t*>(rows[16].name[0])) == L"#ICON100New World",
                 "Only the matching native menu row changes, without editing the table or other callers");
+        require(std::wstring_view(copy_fixture_population_summary(&population[0])) == L"Unlimited",
+                "Native population summaries also use the accepted local caption");
+        write(game.data(), 0x31, std::uint8_t{2});
+        require(std::wstring_view(copy_fixture_population_summary(&population[2])) == L"Earlier caption" &&
+                std::wstring_view(copy_fixture_population_summary(&population[0])) == L"50",
+                "The summary must match the selected population index and the exact native String argument");
+        write(population_table, 4, 5u);
+        require(std::wstring_view(copy_fixture_population_summary(&population[2])) == L"100",
+                "The summary needs the full native population table");
+        write(population_table, 4, 6u);
+        require(manager.remove("population summary label fixture") &&
+                std::wstring_view(copy_fixture_population_summary(&population[2])) == L"100" &&
+                std::wstring_view(copy_fixture_map_style(6, population_table, 2, &population[2])) == L"Earlier caption",
+                "Removing the summary hook must preserve the separate combo-box service");
         require(manager.recheck() == 0 && manager.remove("map style labels fixture") &&
                 std::wstring_view(copy_fixture_map_style(23, native_table, 16, &rows[16])) == L"#ICON100New World",
                 "Removing the label hook restores the stock menu copy");
     }
     native_entries = previous_entries;
     population_entries = previous_population_entries;
-    require(manager.remove("map style fixture return"), "Restore the native menu copy continuation");
+    write(population_table, 4, previous_population_count);
+    write(image, 0x8061ec, previous_game);
+    require(manager.remove("category label fixture returns"), "Restore the native caption copy continuations");
     fixture_map_style_copy = 0;
+    fixture_population_summary_copy = 0;
 }
 
 void verify_object_capacity_operands(rf::HookManager& manager, std::uint8_t* image) {
@@ -4265,6 +5058,174 @@ void verify_object_capacity_operands(rf::HookManager& manager, std::uint8_t* ima
     check({});
 }
 
+__declspec(naked) void invoke_carrier_queue(void*, int, int, std::uintptr_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x10
+        push ebx
+        push edi
+        mov ebx, [ebp+8]
+        mov edi, [ebp+0xc]
+        mov eax, [ebp+0x10]
+        mov [ebp-0x10], eax
+        jmp dword ptr [ebp+0x14]
+    }
+}
+
+__declspec(naked) void finish_carrier_queue() {
+    __asm {
+        pop edi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+__declspec(naked) void __stdcall invoke_building_queue(const std::uintptr_t*) {
+    __asm {
+        // Model the queue caller's locals and the already established Build::finished frame.
+        push ebp
+        mov ebp, esp
+        sub esp, 0x30
+        mov eax, fs:[0]
+        mov [ebp-0xc], eax
+        mov dword ptr [ebp-0x20], 0
+        push ebx
+        push esi
+        push edi
+        mov edx, [ebp+8]
+        mov ebx, [edx]
+        mov esi, 1
+        mov edi, [edx+4]
+        push edi
+        push dword ptr [edx+8]
+        push ebp
+        mov ebp, esp
+        push ebx
+        push esi
+        push edi
+        jmp dword ptr [edx+0xc]
+    }
+}
+
+__declspec(naked) void count_building_training() {
+    __asm {
+        inc dword ptr [ecx+0x9c]
+        xor eax, eax
+        ret 4
+    }
+}
+
+__declspec(naked) void count_building_unqueue() {
+    __asm {
+        cmp dword ptr [esp+4], 1
+        jne unexpected_arguments
+        cmp dword ptr [esp+8], 0
+        jne unexpected_arguments
+        inc dword ptr [ecx+0x98]
+        ret 8
+    unexpected_arguments:
+        mov dword ptr [ecx+0x98], -1
+        ret 8
+    }
+}
+
+void verify_training_slot_queues(rf::HookManager& manager, std::uint8_t* image, std::byte* objects, int end) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto plans = rf::unit_slot_room::carrier_queue_plans();
+    manager.install_additional("carrier room fixture", plans);
+    const auto finish = reinterpret_cast<std::uintptr_t>(finish_carrier_queue);
+    const std::array returns{layout_probe(image, 0x2112e1, 8, finish),
+                             layout_probe(image, 0x2114c6, 7, finish)};
+    manager.install_additional("carrier room fixture returns", returns);
+
+    alignas(4) std::array<std::byte, 0xa2> carrier{};
+    alignas(4) std::array<std::byte, 0x30c> definition{};
+    alignas(4) std::array<std::byte, 0x14> types{};
+    const std::array entries{definition.data()};
+    write(types.data(), 4, static_cast<int>(entries.size()));
+    write(types.data(), 0x10, entries.data());
+    const auto prior_types = *reinterpret_cast<void**>(image + 0x8061fc);
+    const auto prior_mark = *reinterpret_cast<int*>(objects + 0x15c);
+    write(image, 0x8061fc, types.data());
+    const auto check = [&](int mark, int members, int type) {
+        write(objects, 0x15c, mark);
+        write(definition.data(), 0x308, members);
+        write(carrier.data(), 0xa0, std::int16_t{2});
+        write(carrier.data(), 0x64, 120);
+        invoke_carrier_queue(carrier.data(), type, 20, base + 0x2112d3);
+        return std::pair{*reinterpret_cast<const std::int16_t*>(carrier.data() + 0xa0),
+            *reinterpret_cast<const int*>(carrier.data() + 0x64)};
+    };
+    constexpr std::pair keep{std::int16_t{2}, 100}, consume{std::int16_t{1}, 0};
+    require(check(end, 1, 0) == keep && check(end - 1, 2, 0) == keep,
+            "The native slot retry must retain the queued aircraft and roll back exactly one training tick");
+    require(check(end - 1, 1, 0) == consume && check(end - 2, 2, 0) == consume && check(end, 1, -1) == consume,
+            "Admitted slots and unverified types must keep the original completion path");
+
+    const auto building = rf::unit_slot_room::building_queue_plans();
+    manager.install_additional("building room fixture", building);
+    const auto train = layout_probe(image, 0x22f9b0, 5, reinterpret_cast<std::uintptr_t>(count_building_training));
+    manager.install_additional("building training probe", std::span{&train, 1});
+
+    alignas(4) std::array<std::byte, 0xa0> building_data{};
+    std::array<std::uintptr_t, 0x1c8 / sizeof(void*) + 1> building_vtable{};
+    building_vtable.back() = reinterpret_cast<std::uintptr_t>(count_building_unqueue);
+    write(building_data.data(), 0, building_vtable.data());
+    write(building_data.data(), 8, std::uint8_t{1});
+    const auto building_result = [&](std::uintptr_t caller, int mark, int members, int type = 0) {
+        write(objects, 0x15c, mark);
+        write(definition.data(), 0x308, members);
+        write(building_data.data(), 0x98, 0);
+        write(building_data.data(), 0x9c, 0);
+        const std::array args{reinterpret_cast<std::uintptr_t>(building_data.data()), static_cast<std::uintptr_t>(type),
+                              base + caller, base + 0x228660};
+        invoke_building_queue(args.data());
+        return std::pair{*reinterpret_cast<const int*>(building_data.data() + 0x9c),
+                         *reinterpret_cast<const int*>(building_data.data() + 0x98)};
+    };
+    constexpr std::pair waiting{0, 0}, trained{1, 1};
+    for (const auto caller : {0x21ec1d, 0x21ed8f}) {
+        require(building_result(caller, end, 1) == waiting &&
+                building_result(caller, end - 1, 2) == waiting,
+                "The installed hook must return through the native queue without training or removing the order");
+        const std::array retry{reinterpret_cast<std::uintptr_t>(building_data.data()), std::uintptr_t{0},
+                               base + caller, base + 0x228660};
+        write(objects, 0x15c, end - 2);
+        invoke_building_queue(retry.data());
+        require(*reinterpret_cast<const int*>(building_data.data() + 0x9c) == 1 &&
+                *reinterpret_cast<const int*>(building_data.data() + 0x98) == 1,
+                "The same building must train and remove the waiting order when enough room becomes available");
+        require(building_result(caller, end - 1, 1) == trained &&
+                building_result(caller, end, 1, -1) == trained,
+                "The queue must reach native training and removal for admitted or unverified inputs");
+    }
+
+    const auto keep_building = reinterpret_cast<void(*)(safetyhook::Context&)>(building.front().destination);
+    const auto building_path = [&](std::uintptr_t caller, int mark, int members, int type = 0) {
+        write(objects, 0x15c, mark);
+        write(definition.data(), 0x308, members);
+        std::array<std::uintptr_t, 3> frame{0, base + caller, static_cast<std::uintptr_t>(type)};
+        safetyhook::Context ctx{};
+        ctx.ebx = reinterpret_cast<std::uintptr_t>(carrier.data());
+        ctx.ebp = reinterpret_cast<std::uintptr_t>(frame.data());
+        ctx.eip = base + 0x228665;
+        keep_building(ctx);
+        return ctx.eip - base;
+    };
+    require(building_path(0x21ec1e, end, 1) == 0x228665,
+            "An unverified caller must leave the building training call reachable");
+    require(manager.remove("building training probe") && manager.remove("building room fixture"),
+            "Restore the building training probe, hook and guards");
+
+    write(objects, 0x15c, prior_mark);
+    write(image, 0x8061fc, prior_types);
+    require(manager.remove("carrier room fixture returns") && manager.remove("carrier room fixture"),
+            "Restore both native carrier training paths");
+}
+
 void verify_unit_slot_room(rf::HookManager& manager, std::uint8_t* image) {
     constexpr int end = 2000;
     const auto base = reinterpret_cast<std::uintptr_t>(image);
@@ -4295,7 +5256,8 @@ void verify_unit_slot_room(rf::HookManager& manager, std::uint8_t* image) {
     manager.install_additional("unit slot room fixture", plans);
     require(!manager.overlapping(0x25e119, 6).empty(), "Reserve the shared native squad hook");
     const auto preflight = reinterpret_cast<void(*)(safetyhook::Context&)>(plans[0].destination);
-    std::array<std::uintptr_t, 3> frame{0, base + 0x22fa03, 0};
+    std::array<std::uintptr_t, 34> frame{};
+    frame[1] = base + 0x22fa03;
     constexpr auto negative_index = std::numeric_limits<std::uint32_t>::max();
     const auto run = [&](std::uint32_t count, std::uint32_t forced = std::numeric_limits<std::uint32_t>::max()) {
         safetyhook::Context ctx{};
@@ -4322,6 +5284,32 @@ void verify_unit_slot_room(rf::HookManager& manager, std::uint8_t* image) {
     write(image, 0x80aeb4, end);
     frame[1] = base + 0x59ccf3;
     require(!run(2), "Preserve the unchecked editor caller");
+
+    frame[1] = base + 0x192dc7;
+    require(run(2), "A direct native cheat spawn can refuse a whole squad without indexing the result");
+    relocate_fixture_operand(image, 0x61316, 0xc0618c);
+    auto* const forwarded = frame.data() + 0x28 / sizeof(std::uintptr_t);
+    auto* const setup = forwarded + 0x54 / sizeof(std::uintptr_t);
+    frame[0] = reinterpret_cast<std::uintptr_t>(forwarded);
+    frame[1] = base + 0x61331;
+    forwarded[1] = base + 0x211407;
+    require(run(2), "A forwarded aircraft-creation caller handles the negative unit index");
+    forwarded[1] = base + 0x5e26f3;
+    require(run(2), "BHS aircraft creation follows its native skip path when the squad cannot fit");
+    forwarded[1] = base + 0x59ccf3;
+    require(!run(2), "The shared thunk alone must not admit another caller");
+    forwarded[0] = reinterpret_cast<std::uintptr_t>(setup);
+    forwarded[1] = base + 0x1abf05;
+    setup[1] = base + 0x1ab2fc;
+    require(run(2), "The start placement path preserves the native negative branch across both forwarders");
+    setup[1] = base + 0x3970f7;
+    require(run(2) && !run(2, 4), "Conquest placement handles refusal without changing the forced-slot exception");
+    setup[1] = base + 0x59ccf3;
+    require(!run(2), "Reject an unverified caller beyond the setup forwarder");
+    frame[0] = 0;
+    require(!run(2), "Do not follow an unexpected forwarder frame");
+    verify_training_slot_queues(manager, image, objects.data(), end);
+    frame[1] = base + 0x22fa03;
     verify_unit_slot_notifications(manager, image, objects.data(), preflight);
     require(manager.remove("unit slot room fixture") &&
         std::memcmp(image + 0x25e119, plans[0].expected.data(), plans[0].expected.size()) == 0,
@@ -4998,6 +5986,22 @@ void verify_map_size_profile_claims(const std::filesystem::path& exe) {
             xml.fingerprint("follower").empty() && xml.fingerprint("bundle") == original_inventory &&
             xml.exact_source(source.native()),
             "Use the same pinned XML with a new profile and leave route ownership and fingerprints intact");
+
+    constexpr Profile identical_source_elsewhere{13, 2, 200, 0};
+    constexpr auto reuse_content = rf::XmlPathDispatch::ExistingRoute::same_content;
+    path.source_path = other_source.c_str();
+    path.expected_sha256 = bad_digest.c_str();
+    require(with_xml(identical_source_elsewhere, plan, reuse_content) == RONMODBASE_HOOK_GROUP_CONFLICT &&
+            claims.profiles().size() == 4 && std::string_view(bundle_conflict.paths.owner) == "bundle",
+            "A content-aware profile must still reject an earlier route with a different digest");
+    path.expected_sha256 = digest.c_str();
+    require(xml.claim("content-follower", std::span(&path, 1), nullptr, [&] {
+                return claims.claim("content-follower", std::span(&identical_source_elsewhere, 1), nullptr, plan);
+            }, false, reuse_content) == RONMODBASE_HOOK_GROUP_OK &&
+            claims.profiles().size() == 5 && !claims.fingerprint("content-follower").empty() &&
+            xml.fingerprint("content-follower").empty() && xml.fingerprint("bundle") == original_inventory &&
+            xml.resolve(path.logical_path, L"stock") == source.wstring() && !xml.exact_source(other_source.native()),
+            "A size may reuse the earlier identical XML without opening the alternate path or taking its ownership");
 }
 
 void verify_map_size_profiles(rf::HookManager& manager, std::uint8_t* image) {
@@ -5815,6 +6819,145 @@ __declspec(naked) void invoke_spot_land(std::uintptr_t, void*, int, int, int, in
     }
 }
 
+std::uintptr_t fixture_loaded_overlay_image;
+unsigned fixture_loaded_overlay_refreshes;
+std::vector<std::pair<unsigned, int>> fixture_loaded_overlay_draws;
+
+__declspec(naked) void invoke_loaded_overlay(std::uintptr_t, std::uintptr_t, void*) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push dword ptr [ebp + 4]
+        mov eax, [ebp + 0xc]
+        mov [ebp + 4], eax
+        mov ecx, [ebp + 0x10]
+        jmp dword ptr [ebp + 8]
+    }
+}
+
+__declspec(naked) void finish_loaded_overlay() {
+    __asm {
+        pop ecx
+        mov [ebp + 4], ecx
+        mov esp, ebp
+        pop ebp
+        ret
+    }
+}
+
+void fixture_loaded_overlay_refresh() { ++fixture_loaded_overlay_refreshes; }
+
+void __fastcall fixture_loaded_overlay_build(void* terrain, void*) {
+    const auto* game = *reinterpret_cast<const std::byte* const*>(fixture_loaded_overlay_image + 0x8061ec);
+    require(!*reinterpret_cast<const int*>(game + 0x558), "The saved coast render pass must run with simulation paused");
+    reinterpret_cast<void(__cdecl*)()>(fixture_loaded_overlay_image + 0x462cdc)();
+    auto& count = *reinterpret_cast<unsigned*>(static_cast<std::byte*>(terrain) + 0x66f4);
+    const auto* queue = *reinterpret_cast<const unsigned* const*>(static_cast<std::byte*>(terrain) + 0x6700);
+    for (unsigned index = 0; index < count; ++index) {
+        const auto cell = queue[index];
+        test_terrain_overlay(1, 0, static_cast<int>(cell % 4), static_cast<int>(cell / 4));
+        fixture_loaded_overlay_draws.emplace_back(cell, terrain_overlay_result[1]);
+    }
+    count = 0;
+}
+
+int __fastcall fixture_load_coast_overlays(void*, void*, SaveLayoutStream*) {
+    const auto base = fixture_loaded_overlay_image;
+    auto* const terrain = *reinterpret_cast<void**>(base + 0x806218);
+    auto* const game = *reinterpret_cast<std::byte**>(base + 0x8061ec);
+    auto* const queue = *reinterpret_cast<unsigned**>(static_cast<std::byte*>(terrain) + 0x6700);
+    queue[0] = 0;
+    queue[1] = 11;
+    write(terrain, 0x66f4, 2u);
+    write(game, 0x558, 0);
+    invoke_loaded_overlay(base + 0x45223f, base + 0x1a3057, terrain);
+    write(game, 0x558, 1);
+    return 0;
+}
+
+void verify_loaded_coast_overlays(rf::HookManager& manager, std::uint8_t* image,
+                                  const rf::SimulationStateDispatch& state, std::span<const std::uint8_t> checkpoint) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    fixture_loaded_overlay_image = base;
+    terrain_overlay_entry = base + 0x462fa2;
+    relocate_fixture_operand(image, 0x462fa4, 0xe885f0);
+    relocate_fixture_operand(image, 0x462fd8, 0xe885f4);
+    const auto plans = rf::SimulationStateDispatch::ground_overlay_plans();
+    manager.install_additional("saved coast overlays", plans);
+    rf::terrain_blends::NeighborBlend blend;
+    blend.tilesets.emplace(L"World");
+    blend.attach(base);
+    manager.install_additional("saved coast texture selection", blend.plans(base));
+    constexpr unsigned select_result = 0x462fd6;
+    const std::array probes{
+        layout_probe(image, 0x452244, 7, reinterpret_cast<std::uintptr_t>(finish_loaded_overlay)),
+        layout_probe(image, 0x462ce1, 6, reinterpret_cast<std::uintptr_t>(finish_ground_stage)),
+        layout_probe(image, 0x438ce0, 5, reinterpret_cast<std::uintptr_t>(fixture_loaded_overlay_refresh)),
+        layout_probe(image, 0x462c60, 5, reinterpret_cast<std::uintptr_t>(fixture_loaded_overlay_build)),
+        layout_probe(image, 0x1a6e30, 5, reinterpret_cast<std::uintptr_t>(fixture_load_coast_overlays)),
+        layout_probe(image, 0x63a5a0, 5, reinterpret_cast<std::uintptr_t>(save_layout_tell)),
+        layout_probe(image, 0x63a560, 5, reinterpret_cast<std::uintptr_t>(save_layout_seek)),
+        layout_probe(image, 0x63a650, 5, reinterpret_cast<std::uintptr_t>(save_layout_read)),
+        rf::HookRequest{"observe loaded coast texture", select_result,
+            {image + select_result, image + select_result + 7}, rf::HookKind::mid_hook,
+            reinterpret_cast<void*>(inspect_terrain_overlay)},
+    };
+    manager.install_additional("saved coast fixture probes", probes);
+
+    alignas(4) std::array<std::byte, 0x6704> terrain{};
+    alignas(4) std::array<std::byte, 0x55c> game{};
+    std::array<unsigned, 12> queue{};
+    const auto prior_terrain = *reinterpret_cast<void**>(image + 0x806218);
+    const auto prior_game = *reinterpret_cast<void**>(image + 0x8061ec);
+    const auto prior_const_world = *reinterpret_cast<void**>(image + 0x8061d0);
+    auto* const world = *reinterpret_cast<std::byte**>(image + 0x806188);
+    auto* const tiles = *reinterpret_cast<std::byte**>(world + 0x134);
+    std::fill_n(tiles, 12 * 28, std::byte{0xff});
+    write(tiles, 2, std::uint8_t{1});
+    write(tiles, 11 * 28 + 2, std::uint8_t{1});
+    write(tiles, 7 * 28 + 2, std::uint8_t{0});
+    write(tiles, 7 * 28 + 3, std::uint8_t{5});
+    write(image, 0x806218, terrain.data());
+    write(image, 0x8061ec, game.data());
+    write(image, 0x8061d0, world);
+    write(terrain.data(), 0x66f8, static_cast<unsigned>(queue.size()));
+    write(terrain.data(), 0x6700, queue.data());
+
+    const std::array footer{'R','O','N','M','O','D','S','\x01'};
+    const std::vector<std::pair<unsigned, int>> initial{{0, 12}, {11, 5}};
+    auto expected = initial;
+    const auto texture = rf::world_generation::planned_ground(reinterpret_cast<std::uintptr_t>(world), 0);
+    require(texture >= 0 && texture != 12, "The fixture coast needs a different persisted biome");
+    expected.emplace_back(0, texture);
+    for (const int mode : {0, 1, 2}) {
+        SaveLayoutStream stream;
+        stream.compressed = &stream;
+        stream.bytes.resize(4);
+        if (mode) {
+            stream.bytes.insert(stream.bytes.end(), footer.begin(), footer.end());
+            const auto offset = stream.bytes.size();
+            stream.bytes.resize(offset + 4);
+            write(stream.bytes.data(), offset, static_cast<unsigned>(checkpoint.size()));
+            stream.bytes.insert(stream.bytes.end(), checkpoint.begin(), checkpoint.end());
+            if (mode == 2) stream.bytes.back() ^= 1;
+        }
+        const auto next_native_offset = static_cast<int>(stream.bytes.size());
+        stream.bytes.insert(stream.bytes.end(), {0x42, 0x43, 0x44});
+        fixture_loaded_overlay_draws.clear();
+        fixture_loaded_overlay_refreshes = 0;
+        const auto status = state.load(terrain.data(), &stream, base);
+        require(status == (mode == 2 ? 1 : 0) && fixture_loaded_overlay_refreshes == 1 &&
+            fixture_loaded_overlay_draws == (mode == 1 ? expected : initial) &&
+            *reinterpret_cast<const int*>(game.data() + 0x558) == 1 && stream.position == next_native_offset,
+            "Only an accepted biome rebuilds the affected coast before returning, without extra pumping or stream reads");
+    }
+    write(image, 0x806218, prior_terrain);
+    write(image, 0x8061ec, prior_game);
+    write(image, 0x8061d0, prior_const_world);
+    require(manager.remove("saved coast fixture probes") && manager.remove("saved coast texture selection") &&
+            manager.remove("saved coast overlays"), "Restore the saved coast fixture sites");
+}
+
 void verify_world_generator(rf::HookManager& manager, std::uint8_t* image) {
     namespace generation = rf::world_generation;
     const auto base = reinterpret_cast<std::uintptr_t>(image);
@@ -5983,6 +7126,22 @@ void verify_world_generator(rf::HookManager& manager, std::uint8_t* image) {
     require(!saved_ground.empty() && ground_digest && !rf::SimulationStateDispatch{}.decode(saved_ground),
             "Generated ground is a synchronized save record and requires the shared rule to load");
 
+    auto lifetimes = std::make_unique<rf::object_lifetimes::State>();
+    rf::SimulationStateDispatch combined_state;
+    combined_state.enable_ground_checkpoint(base);
+    combined_state.enable_object_lifetimes(*lifetimes, rf::SimulationStateDispatch::LifetimeCheckpoints::optional);
+    lifetimes->begin_new_world();
+    require(lifetimes->record(0, 1, 21), "Save an object lifetime alongside the biome grid");
+    const auto combined_checkpoint = combined_state.encode();
+    lifetimes->begin_new_world();
+    require(lifetimes->record(0, 1, 22), "Keep a distinct live object lifetime before testing rejection");
+    const auto live_revision = lifetimes->revision();
+    auto invalid_checkpoint = combined_checkpoint;
+    invalid_checkpoint.back() ^= 1;
+    require(!combined_state.decode(invalid_checkpoint) && lifetimes->revision() == live_revision &&
+            lifetimes->generation(0, 1, 22) && ground_state.checksum() == ground_digest,
+            "A bad biome block must be rejected before replacing any live object lifetimes or biome data");
+
     spot_land_calls = 0;
     spot_land_continuations = 0;
     invoke_spot_land(base + 0x44b9a6, layout_map, 1, 1, 1, 0);
@@ -6016,8 +7175,9 @@ void verify_world_generator(rf::HookManager& manager, std::uint8_t* image) {
     require(!ground_state.decode(bad_ground) && !ground_state.checksum(),
             "A corrupted biome subtype must not restore a partial checkpoint");
     write(tileset.data(), 0, L"Other");
-    require(!ground_state.decode(saved_ground) && !ground_state.checksum(),
-            "A checkpoint for a different tileset must be refused");
+    require(!ground_state.decode(saved_ground) && !ground_state.checksum() &&
+            !combined_state.decode(combined_checkpoint) && lifetimes->revision() == live_revision,
+            "A checkpoint for a different live tileset must be refused before applying its object lifetime block");
     write(tileset.data(), 0, L"World");
     std::array<std::uint8_t, 4 * 3 * 28> loaded_tiles{};
     write(world.data(), 0x134, loaded_tiles.data());
@@ -6025,6 +7185,9 @@ void verify_world_generator(rf::HookManager& manager, std::uint8_t* image) {
             invoke_coast_ground(base + 0x44d9cc, tileset.data(), 1, 1) == 7 &&
             invoke_river_ground(0, 0, 12, 1, 1, 0, 0, 12) == 0x107,
             "The same checkpoint must rebind to the loaded tile allocation and restore both gameplay lookups");
+    require(combined_state.decode(combined_checkpoint) && lifetimes->generation(0, 1, 21) &&
+            !lifetimes->generation(0, 1, 22), "A compatible world restores both staged records");
+    verify_loaded_coast_overlays(manager, image, ground_state, saved_ground);
     require(ground_state.decode({}) && !ground_state.checksum() &&
             invoke_coast_ground(base + 0x44d9cc, tileset.data(), 1, 1) == 12,
             "Legacy saves without a biome checkpoint retain the stock path");
@@ -9733,6 +10896,7 @@ int wmain(int argc, wchar_t** argv) {
         verify_texture_paths(manager, image.get(), argv[1]);
         verify_category_labels(manager, image.get());
         verify_object_capacity_operands(manager, image.get());
+        relocate_order_fixture(image.get(), disk);
         verify_object_list_storage(manager, image.get());
         verify_scenario_export_layout(manager, image.get());
         verify_save_layout_probe(manager, image.get());

@@ -53,7 +53,7 @@ class XmlPathDispatch {
 public:
     ~XmlPathDispatch();
     bool subscribe(std::string_view owner, RONModBaseResolveXmlPathV1Fn resolve);
-    enum class ExistingRoute { conflict, same_pinned_source };
+    enum class ExistingRoute { conflict, same_pinned_source, same_content };
     std::uint32_t claim(std::string_view owner, std::span<const RONModBaseXmlPathClaimV1> paths,
                         RONModBaseXmlPathConflictV1* conflict, const std::function<std::uint32_t()>& reserve_hook,
                         bool allow_textures = false, ExistingRoute reuse = ExistingRoute::conflict);
@@ -63,6 +63,7 @@ public:
     std::uint32_t claim_category_labels(std::string_view owner, std::span<const RONModBaseCategoryLabelV1> labels,
         RONModBaseCategoryLabelConflictV1* conflict, const std::function<std::uint32_t()>& reserve_hook);
     static HookRequest category_label_plan();
+    static HookRequest population_summary_label_plan();
     std::string fingerprint(std::string_view owner) const;
     bool exact_source(std::wstring_view path) const noexcept;
     void attach(std::uintptr_t image = 0);
@@ -75,7 +76,10 @@ public:
     static HookRequest overlay_plan();
 
 private:
+    void replace_category_argument(safetyhook::Context& context, std::uint32_t id, std::uint32_t index,
+        std::uintptr_t rows) const noexcept;
     static void replace_category_label(safetyhook::Context& context) noexcept;
+    static void replace_population_summary_label(safetyhook::Context& context) noexcept;
     static void* __fastcall redirect_texture(void* tileset, void*, void* result, const void* base_dir, const void* name);
 };
 }

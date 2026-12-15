@@ -6,6 +6,7 @@
 #include "game/ee2024/object_capacity.hpp"
 #include "game/ee2024/selection_call.hpp"
 #include "game/ee2024/simulation_work.hpp"
+#include "game/ee2024/terrain_blends.hpp"
 #include "game/ee2024/world_generation.hpp"
 #include "hooks/preserve_thread_state.hpp"
 
@@ -15,6 +16,8 @@
 #include <cstring>
 #include <limits>
 #include <iterator>
+#include <intrin.h>
+#include <new>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -125,17 +128,49 @@ bool read_object_list_envelope(const Stream& input, std::uint32_t slot_limit) no
     return read_exact(descriptor) && read_u32(descriptor.data()) == capacity;
 }
 
-// The guard is reached inside the complete native game walker, before either
-// World axis has been written. The scope binds the exact loader and stream.
+struct LoadedCoastOverlays {
+    std::uintptr_t terrain{};
+    std::uintptr_t world{};
+    std::uintptr_t tiles{};
+    std::uintptr_t tileset{};
+    unsigned width{};
+    unsigned height{};
+    unsigned initial_count{};
+    bool collecting{};
+    std::vector<std::uint32_t> cells;
+};
+
+// The native load scope binds the exact loader, stream and world under reconstruction.
 struct SavedWorldLoad {
     std::uintptr_t base;
     void* loader;
     void* stream;
     const std::byte* game;
+    void* world{};
+    unsigned width{};
+    unsigned height{};
+    bool initializing{};
     bool refused{};
+    bool ground_checkpoint{};
+    LoadedCoastOverlays overlays{};
 };
 thread_local SavedWorldLoad* saved_world_load{};
+thread_local std::uintptr_t rebuilding_loaded_overlays{};
+constexpr unsigned terrain_global = 0x806218;
+constexpr unsigned world_const_global = 0x8061d0;
+constexpr unsigned tileset_global = 0xa885f0;
+constexpr unsigned saved_terrain_return = 0x1a3057;
+constexpr unsigned initial_overlay_call = 0x45223f;
+constexpr unsigned native_overlay_builder = 0x462c60;
+constexpr unsigned overlay_refresh_call = 0x462cdc;
+constexpr unsigned overlay_queue_size = 0x66f4;
+constexpr unsigned overlay_queue_capacity = 0x66f8;
+constexpr unsigned overlay_queue_data = 0x6700;
 constexpr unsigned saved_world_call = 0x1a2dae;
+constexpr unsigned saved_world_return = 0x1a2dbb;
+constexpr unsigned saved_world_init_call = 0x2b5d57;
+constexpr unsigned world_walker_return = 0x2b6064;
+constexpr unsigned world_global = 0x806188;
 constexpr unsigned walker_cleanup = 0x1a356a;
 constexpr unsigned native_load_vtable = 0x730c88;
 constexpr unsigned conquest_load_vtable = 0x73c530;
@@ -145,6 +180,90 @@ T load_field(const void* ptr, unsigned offset) noexcept {
     T value;
     std::memcpy(&value, static_cast<const std::byte*>(ptr) + offset, sizeof value);
     return value;
+}
+
+void build_overlays(std::uintptr_t base, std::uintptr_t terrain) {
+    using Build = void(__thiscall*)(void*);
+    reinterpret_cast<Build>(base + native_overlay_builder)(reinterpret_cast<void*>(terrain));
+}
+
+void capture_loaded_overlays(safetyhook::Context& context) {
+    auto* load = saved_world_load;
+    if (!load || !load->ground_checkpoint || !load->game || load->overlays.terrain ||
+        load_field<std::uintptr_t>(reinterpret_cast<void*>(context.ebp), 4) != load->base + saved_terrain_return)
+        return;
+
+    const auto* image = reinterpret_cast<void*>(load->base);
+    const auto terrain = context.ecx;
+    const auto world = load_field<std::uintptr_t>(image, world_global);
+    if (!terrain || terrain != load_field<std::uintptr_t>(image, terrain_global) || !world ||
+        world != load_field<std::uintptr_t>(image, world_const_global) ||
+        load->game != simulation_work::live_game(load->base) || load_field<int>(load->game, 0x558)) return;
+    const auto* terrain_data = reinterpret_cast<void*>(terrain);
+    const auto* world_data = reinterpret_cast<void*>(world);
+    const auto count = load_field<unsigned>(terrain_data, overlay_queue_size);
+    const auto tiles = load_field<std::uintptr_t>(world_data, 0x134);
+    const auto tileset = load_field<std::uintptr_t>(image, tileset_global);
+    const auto width = load_field<unsigned>(world_data, 0);
+    const auto height = load_field<unsigned>(world_data, 4);
+    const auto area = load_field<unsigned>(world_data, 8);
+    if (!count || count > load_field<unsigned>(terrain_data, overlay_queue_capacity) || count > area ||
+        !tiles || !terrain_blends::NeighborBlend::active_for(load->base, tileset) ||
+        !width || !height || static_cast<std::uint64_t>(width) * height != area) return;
+
+    auto& overlays = load->overlays;
+    overlays.terrain = terrain;
+    overlays.world = world;
+    overlays.tiles = tiles;
+    overlays.tileset = tileset;
+    overlays.width = width;
+    overlays.height = height;
+    overlays.initial_count = count;
+    const RecoveryScope capture{overlays.collecting, true};
+    build_overlays(load->base, terrain);
+    context.eip = load->base + initial_overlay_call + 5;
+}
+
+void quiet_loaded_overlay_refresh(safetyhook::Context& context) noexcept {
+    if (rebuilding_loaded_overlays) context.eip = rebuilding_loaded_overlays + overlay_refresh_call + 5;
+}
+
+void restore_loaded_overlays(SavedWorldLoad& load) {
+    auto& overlays = load.overlays;
+    if (overlays.cells.empty() || !world_generation::ground_checksum(load.base)) return;
+    const auto* image = reinterpret_cast<void*>(load.base);
+    if (overlays.terrain != load_field<std::uintptr_t>(image, terrain_global) ||
+        overlays.world != load_field<std::uintptr_t>(image, world_global) ||
+        overlays.world != load_field<std::uintptr_t>(image, world_const_global) ||
+        overlays.tileset != load_field<std::uintptr_t>(image, tileset_global) ||
+        load.game != simulation_work::live_game(load.base)) return;
+    const auto* world = reinterpret_cast<void*>(overlays.world);
+    if (overlays.tiles != load_field<std::uintptr_t>(world, 0x134) ||
+        overlays.width != load_field<unsigned>(world, 0) || overlays.height != load_field<unsigned>(world, 4)) return;
+
+    const auto ordinary = load_field<int>(reinterpret_cast<void*>(overlays.tileset), 0x62c);
+    std::erase_if(overlays.cells, [&](std::uint32_t cell) {
+        const auto texture = world_generation::planned_ground(overlays.world, static_cast<int>(cell));
+        return texture < 0 || texture == ordinary ||
+            load_field<std::uint8_t>(reinterpret_cast<void*>(overlays.tiles + 28 * cell), 2) != 1;
+    });
+    if (overlays.cells.empty()) return;
+
+    auto* terrain = reinterpret_cast<std::byte*>(overlays.terrain);
+    auto& count = *reinterpret_cast<unsigned*>(terrain + overlay_queue_size);
+    auto* queue = load_field<std::uint32_t*>(terrain, overlay_queue_data);
+    if (count || !queue || overlays.cells.size() > load_field<unsigned>(terrain, overlay_queue_capacity)) {
+        runtime_event("Saved coast overlays: the native transition queue is unavailable");
+        return;
+    }
+
+    // Only the unchanged coast nodes observed in the initial pass enter the existing render queue.
+    std::ranges::copy(overlays.cells, queue);
+    count = static_cast<unsigned>(overlays.cells.size());
+    auto& playing = *reinterpret_cast<int*>(const_cast<std::byte*>(load.game) + 0x558);
+    const RecoveryScope pause{playing, 0};
+    const RecoveryScope quiet{rebuilding_loaded_overlays, load.base};
+    build_overlays(load.base, overlays.terrain);
 }
 
 constexpr unsigned gzip_footer = 0x10923f;
@@ -196,9 +315,16 @@ void check_saved_world(safetyhook::Context& context) noexcept {
             std::array<std::uint8_t, 9> header{};
             const auto count = input.read(header);
             const bool rewound = input.tell() == start || input.seek(start);
-            if (rewound && count == static_cast<int>(header.size()) && header[0] == 0x29 &&
-                map_size_profiles::Dispatch::permits_saved_map(load->base, load->game,
-                    read_u32(header.data() + 1), read_u32(header.data() + 5))) return;
+            const auto width = read_u32(header.data() + 1);
+            const auto height = read_u32(header.data() + 5);
+            auto* world = load_field<void*>(reinterpret_cast<void*>(load->base), world_global);
+            if (rewound && count == static_cast<int>(header.size()) && header[0] == 0x29 && world &&
+                map_size_profiles::Dispatch::permits_saved_map(load->base, load->game, width, height)) {
+                load->world = world;
+                load->width = width;
+                load->height = height;
+                return;
+            }
         }
     }
 
@@ -206,6 +332,53 @@ void check_saved_world(safetyhook::Context& context) noexcept {
     runtime_event("Saved world declined before terrain reconstruction: invalid dimensions, stream or size profile");
     // No outgoing World walker arguments have been pushed at this site.
     context.eip = load->base + walker_cleanup;
+}
+
+SavedWorldLoad* complete_world_reader(const safetyhook::Context& context) noexcept {
+    auto* load = saved_world_load;
+    return load && load->world && context.esi == reinterpret_cast<std::uintptr_t>(load->loader) &&
+        context.ebx == static_cast<std::uint32_t>(-1) ? load : nullptr;
+}
+
+void begin_saved_world_init(safetyhook::Context& context) noexcept {
+    auto* load = complete_world_reader(context);
+    if (!load) return;
+    if (context.edi != reinterpret_cast<std::uintptr_t>(load->world) ||
+        load_field<unsigned>(load->world, 0) != load->width || load_field<unsigned>(load->world, 4) != load->height) {
+        load->refused = true;
+        const PreserveThreadState preserve;
+        runtime_event("Saved world declined: native World differs from the checked input");
+        context.eip = load->base + world_walker_return;
+        return;
+    }
+    // The following instructions prepare the two axes and call World::init without any intervening call.
+    load->initializing = true;
+}
+
+__declspec(noinline) int __fastcall allocate_saved_world(void* world, void*, int width, int height) {
+    const auto base = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - saved_world_init_call - 5;
+    auto* load = saved_world_load;
+    const bool guarded = load && load->base == base && std::exchange(load->initializing, false);
+    const auto result = map_size_profiles::WorldAllocationScope::initialize(base, world, width, height, guarded);
+    if (guarded && result) {
+        load->refused = true;
+        const PreserveThreadState preserve;
+        runtime_event("Saved world declined: World::init returned failure");
+    }
+    return result;
+}
+
+void finish_saved_world_init(safetyhook::Context& context) noexcept {
+    if (auto* load = complete_world_reader(context); load && load->refused) {
+        // World::init has already removed both stack arguments. Skip the remaining reads.
+        context.eip = load->base + world_walker_return;
+    }
+}
+
+void finish_saved_world_walk(safetyhook::Context& context) noexcept {
+    const auto* load = saved_world_load;
+    if (load && load->refused && context.ebx == reinterpret_cast<std::uintptr_t>(load->loader))
+        context.eip = load->base + walker_cleanup;
 }
 
 int __fastcall save_recovery_donor(void* save, void*, const void* filename, int overwrite) {
@@ -351,6 +524,31 @@ std::vector<HookRequest> SimulationStateDispatch::plans(std::uintptr_t base) {
     };
 }
 
+std::array<HookRequest, 2> SimulationStateDispatch::ground_overlay_plans() {
+    constexpr auto feature = "saved_ground_overlays";
+    return {{
+        {"saved world initial coast overlays", initial_overlay_call, {0xe8,0x1c,0x0a,0x01,0},
+         HookKind::mid_hook, reinterpret_cast<void*>(capture_loaded_overlays), nullptr, feature, "ronmodbase"},
+        {"saved world deferred coast refresh", overlay_refresh_call, {0xe8,0xff,0x5f,0xfd,0xff},
+         HookKind::mid_hook, reinterpret_cast<void*>(quiet_loaded_overlay_refresh), nullptr, feature, "ronmodbase"},
+    }};
+}
+
+void SimulationStateDispatch::observe_loading_coast(std::uintptr_t base, std::uintptr_t world, int x, int y) noexcept {
+    auto* load = saved_world_load;
+    if (!load || load->base != base) return;
+    auto& overlays = load->overlays;
+    if (!overlays.collecting || world != overlays.world || static_cast<unsigned>(x) >= overlays.width ||
+        static_cast<unsigned>(y) >= overlays.height) return;
+    try {
+        if (overlays.cells.size() < overlays.initial_count)
+            overlays.cells.push_back(static_cast<unsigned>(y) * overlays.width + static_cast<unsigned>(x));
+    } catch (const std::bad_alloc&) {
+        overlays.collecting = false;
+        overlays.cells.clear();
+    }
+}
+
 std::array<HookRequest, 3> SimulationStateDispatch::save_stream_integrity_plans() {
     constexpr auto feature = "object_capacity_save_integrity";
     return {{
@@ -363,12 +561,27 @@ std::array<HookRequest, 3> SimulationStateDispatch::save_stream_integrity_plans(
     }};
 }
 
-std::vector<HookRequest> SimulationStateDispatch::world_load_plans(bool include_shared_result) {
+std::vector<HookRequest> SimulationStateDispatch::world_load_plans(std::uintptr_t base, bool include_shared_result) {
+    constexpr auto feature = "saved_world_dimensions";
     std::vector<HookRequest> plans{
         {"check saved world dimensions", saved_world_call, {0x6a,0xff,0x53,0xe8,0x3a,0x2f,0x11,0},
-         HookKind::mid_hook, reinterpret_cast<void*>(check_saved_world), nullptr, "saved_world_dimensions", "ronmodbase"},
+         HookKind::mid_hook, reinterpret_cast<void*>(check_saved_world), nullptr, feature, "ronmodbase"},
         {"saved world native load pause", 0x1a295d, {0xc7,0x80,0x58,0x05,0,0,0,0,0,0},
-         HookKind::guard, nullptr, nullptr, "saved_world_dimensions", "ronmodbase", {}, true},
+         HookKind::guard, nullptr, nullptr, feature, "ronmodbase", {}, true},
+        {"saved world allocation entry", 0x2b5d4c, {0x0f,0xb7,0x47,0x04,0x8b,0xcf},
+         HookKind::mid_hook, reinterpret_cast<void*>(begin_saved_world_init), nullptr, feature, "ronmodbase"},
+        {"saved world allocation arguments", 0x2b5d52, {0x50,0x0f,0xb7,0x07,0x50},
+         HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
+        {"saved world allocation call", saved_world_init_call, {0xe8,0x94,0x19,0,0},
+         HookKind::bytes, nullptr, nullptr, feature, "ronmodbase",
+         selection_call::bytes(base + saved_world_init_call, reinterpret_cast<std::uintptr_t>(allocate_saved_world))},
+        {"saved world allocation result", 0x2b5d5c, {0x85,0xdb,0x78,0x05,0x83,0xfb,0x02},
+         HookKind::mid_hook, reinterpret_cast<void*>(finish_saved_world_init), nullptr, feature, "ronmodbase"},
+        {"saved world inner walker return", world_walker_return,
+         {0x8b,0x4d,0xf4,0x5f,0x5e,0x64,0x89,0x0d,0,0,0,0,0x5b,0x8b,0xe5,0x5d,0xc2,0x08,0},
+         HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
+        {"saved world outer walker result", saved_world_return, {0xe8,0x40,0xe5,0x3a,0},
+         HookKind::mid_hook, reinterpret_cast<void*>(finish_saved_world_walk), nullptr, feature, "ronmodbase"},
     };
     if (include_shared_result) {
         auto result = object_capacity::LoadTransition::shared_result_plans();
@@ -466,7 +679,8 @@ bool SimulationStateDispatch::decode(std::span<const std::uint8_t> payload, Load
     if (payload.size() > plugin_limit + (object_lifetimes_ ? lifetime_record_limit : 0) +
             (ground_image_ ? ground_record_limit : 0)) return false;
     std::vector<std::span<const std::uint8_t>> values(subscribers_.size());
-    std::span<const std::uint8_t> lifetime_snapshot, ground_snapshot;
+    std::span<const std::uint8_t> lifetime_snapshot;
+    std::optional<world_generation::GroundCheckpoint> ground_snapshot;
     std::size_t plugin_bytes = 0;
     std::string_view previous;
     while (!payload.empty()) {
@@ -484,7 +698,8 @@ bool SimulationStateDispatch::decode(std::span<const std::uint8_t> payload, Load
         if (id == ground_id) {
             if (!ground_image_ || version != ground_version || length > world_generation::ground_snapshot_limit)
                 return false;
-            ground_snapshot = payload.first(length);
+            ground_snapshot = world_generation::GroundCheckpoint::parse(payload.first(length));
+            if (!ground_snapshot) return false;
             payload = payload.subspan(length);
             continue;
         }
@@ -511,6 +726,7 @@ bool SimulationStateDispatch::decode(std::span<const std::uint8_t> payload, Load
         payload = payload.subspan(length);
     }
 
+    if (ground_snapshot && !ground_snapshot->matches_world(ground_image_)) return false;
     if (kind == LoadKind::recovery) {
         for (std::size_t i = 0; i < subscribers_.size(); ++i) {
             if (values[i].empty() && subscribers_[i].requirement == CheckpointRequirement::required_for_recovery)
@@ -526,8 +742,8 @@ bool SimulationStateDispatch::decode(std::span<const std::uint8_t> payload, Load
         }
     }
     if (ground_image_) {
-        if (ground_snapshot.empty()) world_generation::clear_ground();
-        else if (!world_generation::restore_ground(ground_image_, ground_snapshot)) return false;
+        if (!ground_snapshot) world_generation::clear_ground();
+        else if (!std::move(*ground_snapshot).restore(ground_image_)) return false;
     }
     for (std::size_t i = 0; i < subscribers_.size(); ++i)
         subscribers_[i].state.restore(values[i].data(), static_cast<std::uint32_t>(values[i].size()));
@@ -618,6 +834,12 @@ object_capacity::SaveLayoutProbe SimulationStateDispatch::probe_object_layout(vo
     return result;
 }
 
+bool SimulationStateDispatch::read_saved_bytes(void* stream, std::uintptr_t base,
+                                                std::span<std::uint8_t> bytes) noexcept {
+    if (!stream || !base || bytes.empty() || bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return false;
+    return Stream{base, stream}.read(bytes) == static_cast<int>(bytes.size());
+}
+
 bool SimulationStateDispatch::verify_saved_object_list(void* stream, std::uintptr_t base,
                                                        std::uint32_t slot_limit) noexcept {
     if (!stream || !base) return false;
@@ -695,6 +917,7 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
     if (ground_image_) world_generation::clear_ground();
     using NativeLoad = int(__thiscall*)(void*, void*);
     SavedWorldLoad world{base, native_load, stream, simulation_work::live_game(base)};
+    world.ground_checkpoint = ground_image_ == base;
     const auto status = [&] {
         const RecoveryScope active_load{saved_world_load, &world};
         return reinterpret_cast<NativeLoad>(base + 0x1a6e30)(native_load, stream);
@@ -731,8 +954,10 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
                     if (length && length <= plugin_limit + (object_lifetimes_ ? lifetime_record_limit : 0) +
                             (ground_image_ ? ground_record_limit : 0)) {
                         std::vector<std::uint8_t> payload(length);
-                        if (input.read(payload) == static_cast<int>(length) && decode(payload, kind) &&
-                            capacity.commit_reconstruction()) return 0;
+                        if (input.read(payload) == static_cast<int>(length) && decode(payload, kind)) {
+                            restore_loaded_overlays(world);
+                            if (capacity.commit_reconstruction()) return 0;
+                        }
                     }
                 }
             }

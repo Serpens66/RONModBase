@@ -7,6 +7,7 @@
 #define RONMODBASE_SUBSCRIBE_XML_PATH_V1_EXPORT "RoNModBaseSubscribeXmlPathV1"
 #define RONMODBASE_CLAIM_XML_PATHS_V1_EXPORT "RoNModBaseClaimXmlPathsV1"
 #define RONMODBASE_CLAIM_MAP_ASSETS_V1_EXPORT "RoNModBaseClaimMapAssetsV1"
+#define RONMODBASE_CLAIM_MAP_ASSETS_V2_EXPORT "RoNModBaseClaimMapAssetsV2"
 #define RONMODBASE_CLAIM_MAP_STYLE_LABEL_V1_EXPORT "RoNModBaseClaimMapStyleLabelV1"
 #define RONMODBASE_CLAIM_CATEGORY_LABELS_V1_EXPORT "RoNModBaseClaimCategoryLabelsV1"
 
@@ -69,6 +70,16 @@ typedef uint32_t (__stdcall *RONModBaseClaimXmlPathsV1Fn)(const RONModBaseXmlPat
 typedef uint32_t (__stdcall *RONModBaseClaimMapAssetsV1Fn)(const RONModBaseXmlPathClaimV1* paths,
     uint32_t count, RONModBaseXmlPathConflictV1* conflict);
 
+/* Like V1, with explicit consent to reuse an earlier pinned path with the
+   exact same contents, even from a different source directory. Use this only
+   when the asset's interpretation is independent of its source directory.
+   If expected_sha256 is supplied it must match the pinned digest. Otherwise
+   the host verifies the candidate file against that digest. The earlier owner
+   keeps its path and multiplayer contribution. Any unfulfilled claim still
+   refuses the new group as a whole. */
+typedef uint32_t (__stdcall *RONModBaseClaimMapAssetsV2Fn)(const RONModBaseXmlPathClaimV1* paths,
+    uint32_t count, RONModBaseXmlPathConflictV1* conflict);
+
 typedef struct RONModBaseMapStyleLabelConflictV1 {
     char owner[64]; /* Earlier claimant for the same map style ID, if any. */
     RONModBaseHookConflictV1 hook_conflict;
@@ -113,8 +124,10 @@ typedef struct RONModBaseCategoryLabelConflictV1 {
    or both. Valid rows are 0..22 for map styles and 0..5 for population.
    The host copies strings of up to 96 UTF-16 code units. A collision refuses
    the whole claim. The first claimant keeps each table and row in priority order.
-   Only the local displayed caption changes. Configuration keys, row values,
-   selection indices, and multiplayer fingerprints retain their native behavior. */
+   Only the local displayed caption changes. When the population summary site is
+   available, the loading screen and Objectives reuse the accepted caption.
+   Configuration keys, row values, selection indices, and multiplayer
+   fingerprints retain their native behavior. */
 typedef uint32_t (__stdcall *RONModBaseClaimCategoryLabelsV1Fn)(const RONModBaseCategoryLabelV1* labels,
     uint32_t count, RONModBaseCategoryLabelConflictV1* conflict);
 

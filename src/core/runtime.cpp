@@ -375,6 +375,17 @@ extern "C" std::uint32_t WINAPI RoNModBaseClaimMapAssetsV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseClaimMapAssetsV2(
+    const RONModBaseXmlPathClaimV1* paths, std::uint32_t count, RONModBaseXmlPathConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!paths || !count || count > 64) return RONMODBASE_HOOK_GROUP_REFUSED;
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.claim_xml_paths(pending_fixes->image, {paths, count}, conflict, true, true); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseClaimMapSizeProfilesV1(const RONModBaseMapSizeProfileV1* profiles,
     std::uint32_t count, RONModBaseMapSizeProfilesConflictV1* conflict) noexcept {
     if (conflict) *conflict = {};
@@ -389,9 +400,9 @@ extern "C" std::uint32_t WINAPI RoNModBaseClaimMapSizeProfilesV1(const RONModBas
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
-extern "C" std::uint32_t WINAPI RoNModBaseClaimMapSizeProfilesWithXmlV1(
-    const RONModBaseMapSizeProfileV1* profiles, std::uint32_t profile_count,
-    const RONModBaseXmlPathClaimV1* paths, std::uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict) noexcept {
+static std::uint32_t claim_map_size_profiles_with_xml(
+    const RONModBaseMapSizeProfileV1* profiles, std::uint32_t profile_count, const RONModBaseXmlPathClaimV1* paths,
+    std::uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict, bool share_identical_content) noexcept {
     if (conflict) *conflict = {};
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     if (!profiles || !profile_count ||
@@ -400,10 +411,22 @@ extern "C" std::uint32_t WINAPI RoNModBaseClaimMapSizeProfilesWithXmlV1(
     try {
         return pending_fixes->plugins.claim_map_size_profiles(pending_fixes->image, local_replay_session,
             {profiles, profile_count}, conflict ? &conflict->profiles : nullptr, {paths, path_count},
-            conflict ? &conflict->paths : nullptr);
+            conflict ? &conflict->paths : nullptr, share_identical_content);
     } catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseClaimMapSizeProfilesWithXmlV1(
+    const RONModBaseMapSizeProfileV1* profiles, std::uint32_t profile_count, const RONModBaseXmlPathClaimV1* paths,
+    std::uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict) noexcept {
+    return claim_map_size_profiles_with_xml(profiles, profile_count, paths, path_count, conflict, false);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseClaimMapSizeProfilesWithXmlV2(
+    const RONModBaseMapSizeProfileV1* profiles, std::uint32_t profile_count, const RONModBaseXmlPathClaimV1* paths,
+    std::uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict) noexcept {
+    return claim_map_size_profiles_with_xml(profiles, profile_count, paths, path_count, conflict, true);
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseSetMapSizeProfileLabelV1(std::uint32_t style, std::uint32_t slot,

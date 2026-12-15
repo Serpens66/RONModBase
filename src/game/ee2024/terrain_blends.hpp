@@ -16,6 +16,7 @@ public:
     ~NeighborBlend();
     void attach(std::uintptr_t base) noexcept;
     static std::array<HookRequest, 5> plans(std::uintptr_t base);
+    static bool active_for(std::uintptr_t base, std::uintptr_t tileset) noexcept;
     bool matches(std::uintptr_t tileset) const noexcept;
 
     // Populated only during plugin preparation.

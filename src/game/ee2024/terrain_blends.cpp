@@ -1,4 +1,5 @@
 #include "game/ee2024/terrain_blends.hpp"
+#include "hooks/simulation_state.hpp"
 #include "game/ee2024/world_generation.hpp"
 
 #include <algorithm>
@@ -79,7 +80,10 @@ void select_overlay(safetyhook::Context& context) noexcept {
     int overlay = nearest_overlay(world, x, y, coastal, subtype, fertile_count);
     if (overlay < 0 && coastal) {
         overlay = world_generation::planned_ground(world, x, y);
-        if (overlay < 0 || overlay >= fertile_count) overlay = read<int>(context.ecx, 0x62c);
+        if (overlay < 0 || overlay >= fertile_count) {
+            SimulationStateDispatch::observe_loading_coast(blend->image, world, x, y);
+            overlay = read<int>(context.ecx, 0x62c);
+        }
     }
     if (overlay < 0 || overlay >= fertile_count) return;
 
@@ -121,6 +125,11 @@ int subtype_count(std::uintptr_t tileset, std::uint32_t category) noexcept {
 
 bool NeighborBlend::matches(std::uintptr_t tileset) const noexcept {
     return tilesets.contains(tileset_name(tileset));
+}
+
+bool NeighborBlend::active_for(std::uintptr_t base, std::uintptr_t tileset) noexcept {
+    const auto* blend = installed.load(std::memory_order_acquire);
+    return blend && blend->image == base && blend->matches(tileset);
 }
 
 std::array<HookRequest, 5> NeighborBlend::plans(std::uintptr_t base) {

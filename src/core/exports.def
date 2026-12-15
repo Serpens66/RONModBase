@@ -34,10 +34,12 @@ EXPORTS
     RoNModBaseSubscribeXmlPathV1=_RoNModBaseSubscribeXmlPathV1@4
     RoNModBaseClaimXmlPathsV1=_RoNModBaseClaimXmlPathsV1@12
     RoNModBaseClaimMapAssetsV1=_RoNModBaseClaimMapAssetsV1@12
+    RoNModBaseClaimMapAssetsV2=_RoNModBaseClaimMapAssetsV2@12
     RoNModBaseClaimMapStyleLabelV1=_RoNModBaseClaimMapStyleLabelV1@16
     RoNModBaseClaimCategoryLabelsV1=_RoNModBaseClaimCategoryLabelsV1@12
     RoNModBaseClaimMapSizeProfilesV1=_RoNModBaseClaimMapSizeProfilesV1@12
     RoNModBaseClaimMapSizeProfilesWithXmlV1=_RoNModBaseClaimMapSizeProfilesWithXmlV1@20
+    RoNModBaseClaimMapSizeProfilesWithXmlV2=_RoNModBaseClaimMapSizeProfilesWithXmlV2@20
     RoNModBaseSetMapSizeProfileLabelV1=_RoNModBaseSetMapSizeProfileLabelV1@16
     RoNModBaseRegisterTooltipValueV1=_RoNModBaseRegisterTooltipValueV1@8
     RoNModBaseRegisterReplayCommandV1=_RoNModBaseRegisterReplayCommandV1@8

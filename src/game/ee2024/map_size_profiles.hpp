@@ -94,8 +94,7 @@ private:
     friend class Dispatch;
 };
 
-// The native world allocator is shared with save and scenario paths that ignore
-// failure. Bind these checks only to the fresh caller that handles it.
+// Arm allocation checks only for callers that handle the native failure.
 class WorldAllocationScope {
 public:
     WorldAllocationScope(std::uintptr_t base, void* world) noexcept;
@@ -104,6 +103,7 @@ public:
     WorldAllocationScope& operator=(const WorldAllocationScope&) = delete;
     bool failed() const noexcept { return failed_; }
     static std::array<HookRequest, 11> plans();
+    static int initialize(std::uintptr_t base, void* world, int width, int height, bool guarded);
 
 private:
     static bool current_world(const safetyhook::Context& context) noexcept;

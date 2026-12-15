@@ -432,6 +432,25 @@ std::array<HookRequest, 11> WorldAllocationScope::plans() {
     }};
 }
 
+int WorldAllocationScope::initialize(std::uintptr_t base, void* world, int width, int height, bool guarded) {
+    using Native = int (__thiscall *)(void*, std::uint16_t, std::uint16_t);
+    int result;
+    bool allocation_failed;
+    {
+        WorldAllocationScope allocation(guarded ? base : 0, world);
+        result = reinterpret_cast<Native>(base + native_world_init)(
+            world, static_cast<std::uint16_t>(width), static_cast<std::uint16_t>(height));
+        allocation_failed = allocation.failed();
+    }
+    if (allocation_failed) {
+        using Close = void (__thiscall *)(void*);
+        reinterpret_cast<Close>(base + native_world_close)(world);
+        runtime_event("Map size profile: native world allocation failed");
+        return 1;
+    }
+    return result;
+}
+
 __declspec(noinline) int __fastcall Dispatch::validate_world(void* world, void*, int width, int height) {
     const auto base = reinterpret_cast<std::uintptr_t>(_ReturnAddress()) - world_call - 5;
     const auto side = fresh_start ? fresh_start->start_.side : 0;
@@ -448,21 +467,7 @@ __declspec(noinline) int __fastcall Dispatch::validate_world(void* world, void*,
         if (network != fresh_start->network_digest_.has_value() ||
             (network && approved_network_session(game) != fresh_start->network_digest_)) return 1;
     }
-    using Native = int (__thiscall *)(void*, std::uint16_t, std::uint16_t);
-    int result;
-    bool allocation_failed;
-    {
-        WorldAllocationScope allocation(side ? base : 0, world);
-        result = reinterpret_cast<Native>(base + native_world_init)(
-            world, static_cast<std::uint16_t>(width), static_cast<std::uint16_t>(height));
-        allocation_failed = allocation.failed();
-    }
-    if (allocation_failed) {
-        using Close = void (__thiscall *)(void*);
-        reinterpret_cast<Close>(base + native_world_close)(world);
-        runtime_event("Map size profile: native world allocation failed");
-        return 1;
-    }
+    const auto result = WorldAllocationScope::initialize(base, world, width, height, side != 0);
     if (side && !result) fresh_start->world_ = world;
     return result;
 }

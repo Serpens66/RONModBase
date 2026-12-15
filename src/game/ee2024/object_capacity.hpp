@@ -6,6 +6,7 @@
 #include <atomic>
 #include <mutex>
 #include <optional>
+#include <utility>
 
 namespace rf::object_capacity {
 
@@ -165,10 +166,14 @@ public:
     bool publish() noexcept;
 
 private:
+    friend class LoadTransition;
     void cancel() noexcept;
+    bool reserve_object_path() noexcept;
+    void* take_object_path() noexcept { return std::exchange(path_reserve_, nullptr); }
     std::uintptr_t base_{};
     ListStorage::Allocate allocate_{};
     ListStorage::Release release_{};
+    void* path_reserve_{};
     Layout saved_{};
     Layout target_{};
     std::array<void**, 10> object_buffers_{};
@@ -183,7 +188,7 @@ public:
     LoadTransition& operator=(const LoadTransition&) = delete;
     ~LoadTransition();
 
-    static std::vector<HookRequest> plans(bool include_shared_result = true);
+    static std::vector<HookRequest> plans(std::uintptr_t base, bool include_shared_result = true);
     static std::array<HookRequest, 3> shared_result_plans();
     static void reject_native_load(safetyhook::Context& context, std::uintptr_t base, const void* game) noexcept;
     bool begin(FreshInitialization& owner, void* loader, SaveLayoutProbe probe,
@@ -197,6 +202,16 @@ public:
     void check_table_allocation(safetyhook::Context& context) noexcept;
     void return_failed_object_allocation(safetyhook::Context& context) noexcept;
     void check_object_allocation(safetyhook::Context& context) noexcept;
+    void prepare_object_payload(safetyhook::Context& context) noexcept;
+    void provide_object_path(safetyhook::Context& context) noexcept;
+    void read_unit_movement(safetyhook::Context& context) noexcept;
+    void read_unit_orders(safetyhook::Context& context) noexcept;
+    void load_unit_figures(safetyhook::Context& context) noexcept;
+    void read_building_queue(safetyhook::Context& context) noexcept;
+    void check_queue_allocation(safetyhook::Context& context) noexcept;
+    void read_object_path_array(safetyhook::Context& context) noexcept;
+    void unwind_object_path(safetyhook::Context& context, std::uintptr_t walker, unsigned exit) noexcept;
+    void finish_object_payload(safetyhook::Context& context) noexcept;
     void publish_objects(safetyhook::Context& context) noexcept;
     void return_failure(safetyhook::Context& context) noexcept;
 
@@ -204,6 +219,14 @@ private:
     enum class Phase { native, checked, saved, published, failed };
     bool writing_objects(const safetyhook::Context& context) const noexcept;
     bool inside_object_list(const safetyhook::Context& context) const noexcept;
+    bool bound_input() const noexcept;
+    bool reserve_queue_node_slot(int size) noexcept;
+    bool read_movement_contents(std::byte* unit) noexcept;
+    bool read_order_contents(std::byte* list) noexcept;
+    bool read_patrol(std::byte* order, int type) noexcept;
+    bool read_unit_figures(std::byte* array) noexcept;
+    bool read_queue_contents(std::byte* queue) noexcept;
+    bool read_path_contents(std::byte* array) noexcept;
     bool native_playing_is_clear() const noexcept;
     bool apply(std::span<const HookRequest> requests) noexcept;
     void abort_walker(safetyhook::Context& context) noexcept;
@@ -214,6 +237,8 @@ private:
     void* stream_{};
     std::byte* game_{};
     std::byte* loading_list_{};
+    std::uintptr_t loading_object_{};
+    std::byte* initializing_queue_{};
     Layout saved_{};
     Layout target_{};
     Phase phase_{Phase::native};

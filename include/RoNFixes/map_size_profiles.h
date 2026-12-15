@@ -6,6 +6,7 @@
 
 #define RONMODBASE_CLAIM_MAP_SIZE_PROFILES_V1_EXPORT "RoNModBaseClaimMapSizeProfilesV1"
 #define RONMODBASE_CLAIM_MAP_SIZE_PROFILES_WITH_XML_V1_EXPORT "RoNModBaseClaimMapSizeProfilesWithXmlV1"
+#define RONMODBASE_CLAIM_MAP_SIZE_PROFILES_WITH_XML_V2_EXPORT "RoNModBaseClaimMapSizeProfilesWithXmlV2"
 #define RONMODBASE_SET_MAP_SIZE_PROFILE_LABEL_V1_EXPORT "RoNModBaseSetMapSizeProfileLabelV1"
 
 /* Concrete EE 2024 styles that the native random selector can return in any
@@ -69,6 +70,15 @@ typedef struct RONModBaseMapSizeXmlConflictV1 {
    reused. Its owner and the required XML contribution stay with the earlier
    provider. No route is opened again or reassigned. Counts must both be positive. */
 typedef uint32_t (__stdcall *RONModBaseClaimMapSizeProfilesWithXmlV1Fn)(
+    const RONModBaseMapSizeProfileV1* profiles, uint32_t profile_count,
+    const RONModBaseXmlPathClaimV1* paths, uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict);
+
+/* Like V1, with explicit consent to reuse an earlier pinned XML route from a
+   different source directory when the bytes match. Uses the same digest and
+   ownership rules as RoNModBaseClaimMapAssetsV2 for XML inputs. The earlier
+   provider retains the route and its required contribution. The caller must
+   ensure the XML's meaning is independent of its own source path. */
+typedef uint32_t (__stdcall *RONModBaseClaimMapSizeProfilesWithXmlV2Fn)(
     const RONModBaseMapSizeProfileV1* profiles, uint32_t profile_count,
     const RONModBaseXmlPathClaimV1* paths, uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict);
 

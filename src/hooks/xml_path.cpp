@@ -27,11 +27,13 @@ struct CategoryTable {
     std::uint32_t count;
 };
 
+constexpr CategoryTable population_table{RONMODBASE_CATEGORY_LABEL_POPULATION, 0xa80020u, 6u};
 constexpr std::array category_tables{
     CategoryTable{RONMODBASE_CATEGORY_LABEL_MAP_STYLES, 0xa7fc08u, 23u},
-    CategoryTable{RONMODBASE_CATEGORY_LABEL_POPULATION, 0xa80020u, 6u},
+    population_table,
 };
 constexpr auto category_stride = 0x58u;
+constexpr auto game_rva = 0x8061ecu;
 
 using ConstructNativeString = void* (__thiscall *)(void*, const wchar_t*);
 
@@ -325,13 +327,8 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
         if (key.empty() || !seen.insert(key).second) return RONMODBASE_HOOK_GROUP_REFUSED;
         const auto source_length = wcsnlen(item.source_path, max_path_length + 1);
         const path source(std::wstring_view(item.source_path, source_length));
-        if (const auto found = claims_.find(key); found != claims_.end()) {
-            const auto& active = found->second;
-            if (reuse == ExistingRoute::same_pinned_source && item.expected_sha256 &&
-                active.digest == item.expected_sha256 && source_length && source_length <= max_path_length &&
-                source.is_absolute() && source.lexically_normal().native() == active.source)
-                continue;
-
+        const auto found = claims_.find(key);
+        const auto report_overlap = [&] {
             if (conflict) {
                 *conflict = {};
                 conflict->candidate_index = static_cast<std::uint32_t>(index);
@@ -340,11 +337,21 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
             try { runtime_event(std::format("XML claim: {} overlaps {} at {}", owner, found->second.owner, utf8(key))); }
             catch (...) {}
             return RONMODBASE_HOOK_GROUP_CONFLICT;
+        };
+        const bool valid_source = source_length && source_length <= max_path_length && (!texture || source_length < MAX_PATH) &&
+            source.is_absolute() && _wcsicmp(source.extension().c_str(), texture ? L".tga" : L".xml") == 0;
+        if (found != claims_.end()) {
+            const auto& active = found->second;
+            if (reuse == ExistingRoute::same_pinned_source && item.expected_sha256 &&
+                active.digest == item.expected_sha256 && valid_source && source.lexically_normal().native() == active.source)
+                continue;
+            if (reuse != ExistingRoute::same_content || !valid_source) return report_overlap();
+            if (item.expected_sha256) {
+                if (active.digest == item.expected_sha256) continue;
+                return report_overlap();
+            }
         }
-        if (!source_length || source_length > max_path_length || (texture && source_length >= MAX_PATH))
-            return RONMODBASE_HOOK_GROUP_REFUSED;
-        if (!source.is_absolute() || _wcsicmp(source.extension().c_str(), texture ? L".tga" : L".xml") != 0)
-            return RONMODBASE_HOOK_GROUP_REFUSED;
+        if (!valid_source) return RONMODBASE_HOOK_GROUP_REFUSED;
         const auto accepted = source.lexically_normal();
         Handle lock(CreateFileW(accepted.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                 FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
@@ -353,8 +360,12 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
             GetFileType(lock.get()) != FILE_TYPE_DISK ||
             (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
             (!info.nFileSizeLow && !info.nFileSizeHigh))
-            return RONMODBASE_HOOK_GROUP_REFUSED;
+            return found == claims_.end() ? RONMODBASE_HOOK_GROUP_REFUSED : report_overlap();
         auto digest = file_handle_sha256(lock.get());
+        if (found != claims_.end()) {
+            if (found->second.digest == digest) continue;
+            return report_overlap();
+        }
         if (item.expected_sha256 && digest != item.expected_sha256) return RONMODBASE_HOOK_GROUP_REFUSED;
         pending.emplace(key, Claim{std::string(owner), accepted.wstring(), std::move(digest), std::move(lock)});
     }
@@ -424,17 +435,35 @@ void XmlPathDispatch::replace_category_label(safetyhook::Context& context) noexc
     const auto table = std::ranges::find(category_tables, context.ebx - current->image_, &CategoryTable::rva);
     if (table == category_tables.end() || context.edi >= table->count ||
         *reinterpret_cast<const std::uint32_t*>(context.ebp + 8) != table->count) return;
-    const auto label = current->category_labels_.find({table->id, context.edi});
-    if (label == current->category_labels_.end()) return;
-    const auto categories = *reinterpret_cast<const std::uintptr_t*>(context.ebx + 0x10);
+    current->replace_category_argument(context, table->id, context.edi,
+        *reinterpret_cast<const std::uintptr_t*>(context.ebx + 0x10));
+}
+
+void XmlPathDispatch::replace_population_summary_label(safetyhook::Context& context) noexcept {
+    const auto* current = dispatcher.load(std::memory_order_acquire);
+    if (!current || context.ecx != context.ebp - 0x24) return;
+    const auto game = *reinterpret_cast<const std::byte* const*>(current->image_ + game_rva);
+    if (!game) return;
+    const auto address = current->image_ + population_table.rva;
+    const auto index = std::to_integer<std::uint8_t>(game[0x31]);
+    if (index >= population_table.count || *reinterpret_cast<const std::uint32_t*>(address + 4) != population_table.count)
+        return;
+    current->replace_category_argument(context, population_table.id, index,
+        *reinterpret_cast<const std::uintptr_t*>(address + 0x10));
+}
+
+void XmlPathDispatch::replace_category_argument(safetyhook::Context& context, std::uint32_t id, std::uint32_t index,
+                                               std::uintptr_t rows) const noexcept {
+    const auto label = category_labels_.find({id, index});
+    if (label == category_labels_.end() || !rows) return;
+    const auto row = rows + index * category_stride;
     auto& argument = *reinterpret_cast<const void**>(context.esp);
-    const auto row = categories + context.edi * category_stride;
-    if (!categories || argument != reinterpret_cast<const void*>(row)) return;
+    if (argument != reinterpret_cast<const void*>(row)) return;
     const auto& replacement = label->second;
     if (replacement.data && *reinterpret_cast<const std::int32_t*>(row + 0x3c) != *replacement.data) return;
     if (!replacement.key.empty()) {
         const PreserveThreadState preserve;
-        if (native_text(current->image_, reinterpret_cast<const void*>(row + 0x14)) != replacement.key) return;
+        if (native_text(image_, reinterpret_cast<const void*>(row + 0x14)) != replacement.key) return;
     }
     argument = replacement.native.data();
 }
@@ -444,6 +473,12 @@ HookRequest XmlPathDispatch::category_label_plan() {
     return {"map_style_menu_label", 0x3ff14e, {0xe8, 0x5d, 0xfd, 0x21, 0x00},
             HookKind::mid_hook, reinterpret_cast<void*>(replace_category_label), nullptr,
             "map_style_labels", "ronmodbase"};
+}
+
+HookRequest XmlPathDispatch::population_summary_label_plan() {
+    return {"population rule summary label", 0x193b90, {0xe8,0x1b,0xb3,0x48,0},
+            HookKind::mid_hook, reinterpret_cast<void*>(replace_population_summary_label), nullptr,
+            "population_summary_label", "ronmodbase"};
 }
 
 std::string XmlPathDispatch::fingerprint(std::string_view owner) const {

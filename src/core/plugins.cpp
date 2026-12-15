@@ -335,6 +335,7 @@ struct NativePlugins::State {
     map_size_profiles::Dispatch map_size_dispatch;
     void* map_size_image{};
     bool map_size_labels{};
+    bool population_summary_label{};
     bool xml_path_queued{};
     bool xml_exact_queued{};
     bool tileset_textures_queued{};
@@ -377,6 +378,8 @@ struct NativePlugins::State {
     bool simulation_recovery_queued{};
     std::uint32_t world_coordinate_floor{};
     bool unit_slot_room{};
+    bool unit_slot_carrier_queue{};
+    bool unit_slot_building_queue{};
     void* unit_slot_notifications_image{};
     bool stock_scenario_export{};
     std::uint32_t territory_budget{};
@@ -818,7 +821,11 @@ struct NativePlugins::State {
                 plugin.configuration.append("engine:simulation_state/" + saved.name + "=" +
                     std::to_string(saved.version) + "," + std::to_string(saved.length) + "\n");
             }
-            if (plugin.unit_slot_room) plugin.configuration.append("engine:unit_slot_room=1\n");
+            if (plugin.unit_slot_room) {
+                plugin.configuration.append("engine:unit_slot_room=2\n");
+                if (unit_slot_carrier_queue) plugin.configuration.append("engine:unit_slot_carrier_queue=1\n");
+                if (unit_slot_building_queue) plugin.configuration.append("engine:unit_slot_building_queue=1\n");
+            }
             plugin.configuration += map_size_claims.fingerprint(plugin.id);
             if (plugin.world_coordinate_capacity)
                 plugin.configuration.append("engine:world_coordinate_floor=" +
@@ -1144,7 +1151,8 @@ bool NativePlugins::has_map_size_profiles() const noexcept {
 
 std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playback::CurrentSession session,
     std::span<const map_size_profiles::Profile> profiles, RONModBaseMapSizeProfilesConflictV1* conflict,
-    std::span<const RONModBaseXmlPathClaimV1> paths, RONModBaseXmlPathConflictV1* path_conflict) {
+    std::span<const RONModBaseXmlPathClaimV1> paths, RONModBaseXmlPathConflictV1* path_conflict,
+    bool share_identical_content) {
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end() || !state_->config || !state_->config->enabled("mod_observation") ||
         !find_export("mod_content", mods::bind_replay_artifact_export) ||
@@ -1168,7 +1176,7 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
                 auto lifetime = state_->lifetime_plans(base);
                 auto shape = map_size_profiles::Dispatch::plans(base);
                 auto allocations = map_size_profiles::WorldAllocationScope::plans();
-                auto saved_world = SimulationStateDispatch::world_load_plans();
+                auto saved_world = SimulationStateDispatch::world_load_plans(base);
                 auto scenario = scenario_import::plans(base);
                 auto replay = state_->replay_plans(base, session, true);
                 std::ranges::move(lifetime, std::back_inserter(plans));
@@ -1197,9 +1205,10 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
         });
     };
     const auto first = state_->map_size_claims.empty();
+    const auto reuse = share_identical_content ? XmlPathDispatch::ExistingRoute::same_content
+                                               : XmlPathDispatch::ExistingRoute::same_pinned_source;
     const auto result = paths.empty() ? register_profiles()
-        : state_->xml_paths.claim(owner, paths, path_conflict, register_profiles, false,
-                                  XmlPathDispatch::ExistingRoute::same_pinned_source);
+        : state_->xml_paths.claim(owner, paths, path_conflict, register_profiles, false, reuse);
     if (first && result == RONMODBASE_HOOK_GROUP_OK) {
         try {
             auto presentation = map_size_profiles::Dispatch::menu_plans();
@@ -1272,6 +1281,22 @@ std::uint32_t NativePlugins::request_unit_slot_room(void* image, RONModBaseHookC
         const auto result = try_queue_shared_group(image, plans, conflict);
         if (result != RONMODBASE_HOOK_GROUP_OK) return result;
         state_->unit_slot_room = true;
+        try {
+            auto carrier = unit_slot_room::carrier_queue_plans();
+            state_->unit_slot_carrier_queue =
+                try_queue_shared_group(image, carrier) == RONMODBASE_HOOK_GROUP_OK;
+            if (!state_->unit_slot_carrier_queue) runtime_event("Carrier training: slot retry hook already owned");
+        } catch (const std::exception& error) {
+            runtime_event(error.what());
+        }
+        try {
+            auto building = unit_slot_room::building_queue_plans();
+            state_->unit_slot_building_queue =
+                try_queue_shared_group(image, building) == RONMODBASE_HOOK_GROUP_OK;
+            if (!state_->unit_slot_building_queue) runtime_event("Building training: slot retry hook unavailable");
+        } catch (const std::exception& error) {
+            runtime_event(error.what());
+        }
     }
     (*current)->unit_slot_room = true;
     return RONMODBASE_HOOK_GROUP_OK;
@@ -3146,6 +3171,13 @@ std::uint32_t NativePlugins::request_generated_ground(void* image, std::uint32_t
                 state_->simulation_state_queued = true;
             }
             state_->simulation_state.enable_ground_checkpoint(base);
+            try {
+                auto overlay_plans = SimulationStateDispatch::ground_overlay_plans();
+                if (try_queue_shared_group(image, overlay_plans) != RONMODBASE_HOOK_GROUP_OK)
+                    runtime_event("Saved coast overlays: a prior hook owner prevents rebuilding");
+            } catch (const std::exception& error) {
+                runtime_event(error.what());
+            }
         } else {
             const auto result = rule == RONMODBASE_GENERATED_GROUND_COAST ? queue(world_ground::coast_plans(base))
                 : rule == RONMODBASE_GENERATED_GROUND_CLEAR_ORPHANED_FOREST_BLOCKS ? queue(world_generation::orphaned_forest_plans())
@@ -3433,12 +3465,12 @@ std::uint32_t NativePlugins::subscribe_xml_path(void* image, RONModBaseResolveXm
 }
 
 std::uint32_t NativePlugins::claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
-                                           RONModBaseXmlPathConflictV1* conflict, bool textures) {
+                                           RONModBaseXmlPathConflictV1* conflict, bool textures, bool share_identical_content) {
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     return state_->xml_paths.claim((*current)->id, paths, conflict, [this, image, textures] {
         return try_queue_xml_path(image, true, textures);
-    }, textures);
+    }, textures, share_identical_content ? XmlPathDispatch::ExistingRoute::same_content : XmlPathDispatch::ExistingRoute::conflict);
 }
 
 std::uint32_t NativePlugins::claim_map_style_label(void* image, std::uint32_t id, const wchar_t* key,
@@ -3455,10 +3487,20 @@ std::uint32_t NativePlugins::claim_category_labels(void* image, std::span<const 
     RONModBaseCategoryLabelConflictV1* conflict) {
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
-    return state_->xml_paths.claim_category_labels((*current)->id, labels, conflict, [this, image, conflict] {
+    const auto result = state_->xml_paths.claim_category_labels((*current)->id, labels, conflict, [this, image, conflict] {
         auto plan = XmlPathDispatch::category_label_plan();
         return try_queue_shared_group(image, std::span(&plan, 1), conflict ? &conflict->hook_conflict : nullptr);
     });
+    if (result == RONMODBASE_HOOK_GROUP_OK && !state_->population_summary_label &&
+        std::ranges::any_of(labels, [](const auto& label) { return label.table == RONMODBASE_CATEGORY_LABEL_POPULATION; })) {
+        try {
+            auto summary = XmlPathDispatch::population_summary_label_plan();
+            state_->population_summary_label = try_queue_shared_group(image, std::span(&summary, 1)) == RONMODBASE_HOOK_GROUP_OK;
+        } catch (const std::exception& error) {
+            runtime_event(error.what());
+        }
+    }
+    return result;
 }
 
 std::uint32_t NativePlugins::subscribe_assimilation_upgrade(void* image,
