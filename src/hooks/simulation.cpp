@@ -2,6 +2,7 @@
 #include "game/ee2024/aircraft_orders.hpp"
 #include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/gather_edge_refresh.hpp"
+#include "game/ee2024/order_cursor_guard.hpp"
 #include "core/platform.hpp"
 #include "game/ee2024/local_game_message.hpp"
 #include "game/ee2024/local_colored_pings.hpp"
@@ -1731,6 +1732,83 @@ std::uint32_t SimulationDispatch::raise_ai_air_weight(std::int32_t owner, std::i
     return RONMODBASE_SIMULATION_UNITS_OK;
 }
 
+std::uint32_t SimulationDispatch::read_player_army_snapshot(std::int32_t owner, std::int32_t domain,
+    std::uint32_t role_mask, RONModBaseSimulationArmyV1* armies, std::uint32_t army_capacity,
+    std::uint32_t* army_count, RONModBaseSimulationArmyMemberV1* members, std::uint32_t member_capacity,
+    std::uint32_t* member_count) noexcept {
+    if (army_count) *army_count = 0;
+    if (member_count) *member_count = 0;
+    if (!army_count || !member_count || owner < 0 || owner >= 8 || domain < -1)
+        return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    const auto base = frame->base;
+    const auto* objects = *reinterpret_cast<const std::byte* const*>(base + 0x80618c);
+    if (!pointer_entry(objects) || field<int>(objects, 0x1f4) != 1)
+        return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    const auto* descriptor = reinterpret_cast<const void*>(base + army_lists_rva + owner * owner_list_stride);
+    const auto length = field<int>(descriptor, 4), capacity = field<int>(descriptor, 8);
+    const auto* table = field<const void* const*>(descriptor, 16);
+    if (length < 0 || length > native_army_slots || capacity < length ||
+        (length && !pointer_entry(table))) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    try {
+        std::vector<RONModBaseSimulationArmyV1> army_rows;
+        std::vector<RONModBaseSimulationArmyMemberV1> member_rows;
+        army_rows.reserve(native_army_slots);
+        // The native visitor is noexcept. Reserve its maximum output before entering it,
+        // so allocation failure is caught here and cannot unwind through that visitor.
+        member_rows.reserve(std::clamp(field<int>(objects, 0x15c + owner * sizeof(int)), 0, object_slots));
+        for (int slot = 0; slot < length; ++slot) {
+            const auto* army = table[slot];
+            if (!army || !field<std::int16_t>(army, 0)) continue;
+            if (field<std::int16_t>(army, 2) != slot || field<std::int16_t>(army, 0x94) != owner)
+                return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+            army_rows.push_back({owner, slot, field<std::uint32_t>(army, 4), field<int>(army, 0x24)});
+        }
+        bool valid = true;
+        const auto* group_array = reinterpret_cast<const void*>(base + group_rva);
+        const auto* groups = field<const std::byte*>(group_array, 16);
+        visit_owner_units(*frame, objects, owner, false, false,
+            [&](const void* unit, int, int slot, std::uint16_t uid, int x, int y, bool outside) {
+                if (field<std::int16_t>(unit, 0x82) >= 0) return;
+                const auto* type = field<const void*>(unit, 0x18);
+                if (!pointer_entry(type) || (domain >= 0 && field<int>(type, 0x218) != domain) ||
+                    (field<std::uint32_t>(type, 0x2c8) & role_mask) != role_mask) return;
+                int group = field<std::int16_t>(unit, 0x80), army = -1;
+                if (group < 0 || group >= native_group_slots) group = -1;
+                else if (!pointer_entry(groups) || field<int>(group_array, 4) != native_group_slots ||
+                         field<int>(group_array, 8) < native_group_slots) valid = false;
+                else {
+                    const auto* entry = groups + group * 0x9d4;
+                    if (field<std::uintptr_t>(entry, 0) != base + group_vtable ||
+                        field<int>(entry, 4) != group || field<std::uint8_t>(entry, 0x4a) != owner) valid = false;
+                    else if (field<std::uint8_t>(entry, 0x49)) group = -1;
+                    else {
+                        const auto count = field<int>(entry, 0x0c);
+                        bool listed{};
+                        if (count < 1 || count > native_group_members) valid = false;
+                        else {
+                            for (int i = 0; i < count; ++i)
+                                listed |= field<std::int16_t>(entry, 0x8cc + i * sizeof(std::int16_t)) == slot;
+                            if (!listed) valid = false;
+                        }
+                        army = field<int>(entry, 8);
+                        if (army < 0 || army >= native_army_slots) army = -1;
+                    }
+                }
+                member_rows.push_back({{owner, slot, uid, field<int>(type, 4), x, y, outside}, group, army});
+            });
+        if (!valid) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+        *army_count = static_cast<std::uint32_t>(army_rows.size());
+        *member_count = static_cast<std::uint32_t>(member_rows.size());
+        if ((armies && army_capacity < *army_count) || (members && member_capacity < *member_count))
+            return RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL;
+        if (armies) std::copy(army_rows.begin(), army_rows.end(), armies);
+        if (members) std::copy(member_rows.begin(), member_rows.end(), members);
+        return RONMODBASE_SIMULATION_UNITS_OK;
+    } catch (...) { return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE; }
+}
+
 std::uint32_t SimulationDispatch::produce_ai_city_building(const RONModBaseGarrisonObjectV1* center,
     std::int32_t city_slot, std::int32_t building_type) noexcept {
     constexpr int first_build_type = 0x19e, last_build_type = 0x21e;
@@ -1785,10 +1863,133 @@ std::uint32_t SimulationDispatch::produce_ai_city_building(const RONModBaseGarri
         ? RONMODBASE_AI_CITY_BUILDING_CREATED : RONMODBASE_AI_CITY_BUILDING_NATIVE_REFUSAL;
 }
 
+std::uint32_t SimulationDispatch::read_player_economy_snapshot(std::int32_t owner,
+    RONModBasePlayerEconomyV1* economy, RONModBaseCityEconomyV1* cities,
+    std::uint32_t capacity, std::uint32_t* count) noexcept {
+    if (economy) *economy = {};
+    if (count) *count = 0;
+    if (!economy || !count || owner < 0 || owner >= 8)
+        return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    const auto* leader = reinterpret_cast<const void*>(frame->base + 0xa3a390 + owner * 0x6eec);
+    if (!(field<std::uint32_t>(leader, 0) & 1)) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    const auto* descriptor = reinterpret_cast<const void*>(frame->base + 0x809960 + owner * owner_list_stride);
+    const auto length = field<int>(descriptor, 4), allocated = field<int>(descriptor, 8);
+    const auto mark = field<int>(leader, 0x408);
+    const auto* table = field<const void* const*>(descriptor, 16);
+    const auto* encrypted = field<const void*>(leader, 0x6eb8);
+    if (length < 0 || allocated < length || mark < 0 || (length && !pointer_entry(table)) ||
+        (encrypted && !pointer_entry(encrypted))) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
+    RONModBasePlayerEconomyV1 header{};
+    header.owner = owner;
+    header.city_slot_limit = std::min(mark, length);
+    if (encrypted) {
+        header.has_stored_rates = 1;
+        for (int resource = 0; resource < 6; ++resource) {
+            header.income_fixed16[resource] = field<std::int32_t>(encrypted, 0x94 + resource * 4) ^ 0x90236;
+            header.resource_cap_fixed16[resource] = field<std::int32_t>(encrypted, 0x30 + resource * 4) ^ 0x1281;
+        }
+    }
+    const auto visit = [&](auto accept) {
+        // city_mark includes inactive holes. Never compact the slot identities.
+        for (int slot = 0; slot < header.city_slot_limit; ++slot) {
+            const auto* city = table[slot];
+            if (pointer_entry(city) && (field<std::uint16_t>(city, 4) & 1) &&
+                field<std::int8_t>(city, 0x5e) == owner && field<std::int16_t>(city, 6) == slot)
+                accept(city, slot);
+        }
+    };
+    visit([&](auto...) { ++*count; });
+    *economy = header;
+    if (!cities) return RONMODBASE_SIMULATION_UNITS_OK;
+    if (capacity < *count) return RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL;
+    std::uint32_t index{};
+    visit([&](const void* city, int slot) {
+        auto& row = cities[index++];
+        row = {};
+        row.city_slot = slot;
+        row.flags = field<std::uint16_t>(city, 4);
+        row.idle_citizens = field<std::uint8_t>(city, 0x5a);
+        for (int resource = 0; resource < 6; ++resource)
+            row.cached_resources[resource] = field<std::uint8_t>(city, 0x6c + resource);
+    });
+    return RONMODBASE_SIMULATION_UNITS_OK;
+}
+
+namespace {
+std::uint32_t read_building_workforce_impl(const RONModBaseGarrisonObjectV1* building,
+    RONModBaseBuildingWorkforceV1* workforce, bool mapped_only) noexcept {
+    if (workforce) *workforce = {};
+    if (!workforce || !regular_garrison_id(building)) return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    const auto* frame = active_frame;
+    if (!live_world_frame(frame)) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    GarrisonView view{};
+    const auto status = garrison_view(building->owner, building->object_slot, building->object_uid, view);
+    if (status != RONMODBASE_READ_GARRISON_OK) return status;
+    if (field<std::uintptr_t>(view.container, 0) != frame->base + 0x742174 ||
+        (mapped_only && !is_mapped_building(*frame, view.container))) return RONMODBASE_READ_GARRISON_NOT_BUILDING;
+    constexpr std::uint8_t count_entry[]{0x55,0x8b,0xec,0x83,0xec,8,0x53,0x56,0x57};
+    constexpr std::uint8_t worker_entry[]{0x55,0x8b,0xec,0x51,0x53,0x8b,0x5d,8,0x56,0x8b,0xf1};
+    constexpr std::uint8_t action_entry[]{0x56,0x8b,0xf1,0x83,0xbe,0xdc,0,0,0,0};
+    if (!production_entry(frame->base, 0x230450, count_entry) ||
+        !production_entry(frame->base, 0x208880, worker_entry) ||
+        !production_entry(frame->base, 0x208450, action_entry))
+        return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    if (!walk_garrison(view, building->owner, building->object_slot, [](const auto&) {}))
+        return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+    const auto unit_view = unit_list(view.units + building->owner * owner_list_stride);
+    const auto workers = ee2024::collect_gather_workers(building->owner,
+        field<std::int16_t>(view.container, 0x70), unit_view.length, [&](int slot) -> const void* {
+            const auto* object = garrison_object_record(view, building->owner, slot);
+            const auto* unit = garrison_unit_record(view, building->owner, slot);
+            if (!active_object(object, building->owner, slot) || !object_identity(unit, building->owner, slot) ||
+                field<std::uint16_t>(unit, 0x30) != field<std::uint16_t>(object, 0x30) ||
+                !pointer_entry(field<const void*>(unit, 0x18))) return nullptr;
+            return unit;
+        });
+    if (!workers) return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
+    using Count = int(__thiscall*)(const void*, int, int);
+    const auto count = ee2024::query_preserving_order_cursors(*workers, [&] {
+        return reinterpret_cast<Count>(frame->base + 0x230450)(view.container, 0, 0);
+    });
+    if (!count) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    workforce->capacity = std::max<int>(field<std::int8_t>(view.container, 0x80), 0);
+    workforce->workers = *count;
+    return RONMODBASE_READ_GARRISON_OK;
+}
+
+} // namespace
+
+std::uint32_t SimulationDispatch::read_building_workforce(const RONModBaseGarrisonObjectV1* building,
+    RONModBaseBuildingWorkforceV1* workforce) noexcept {
+    return read_building_workforce_impl(building, workforce, true);
+}
+
+std::uint32_t SimulationDispatch::read_building_workforce_v2(const RONModBaseGarrisonObjectV1* building,
+    RONModBaseBuildingWorkforceV2* workforce) noexcept {
+    if (!workforce) return RONMODBASE_READ_GARRISON_INVALID_ARGUMENT;
+    *workforce = {};
+    RONModBaseBuildingWorkforceV1 counters{};
+    const auto status = read_building_workforce_impl(building, &counters, false);
+    if (status != RONMODBASE_READ_GARRISON_OK) return status;
+    GarrisonView view{};
+    const auto current = garrison_view(building->owner, building->object_slot, building->object_uid, view);
+    if (current != RONMODBASE_READ_GARRISON_OK) return current;
+    *workforce = {counters, field<std::int16_t>(view.container, 0x72)};
+    return RONMODBASE_READ_GARRISON_OK;
+}
+
 std::uint32_t SimulationDispatch::read_simulation_buildings(std::int32_t owner, std::int32_t type_index,
     RONModBaseSimulationBuildingV1* buildings, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return read_simulation_buildings_v2(owner, type_index, 0, buildings, capacity, count);
+}
+
+std::uint32_t SimulationDispatch::read_simulation_buildings_v2(std::int32_t owner, std::int32_t type_index,
+    std::uint32_t flags, RONModBaseSimulationBuildingV1* buildings, std::uint32_t capacity, std::uint32_t* count) noexcept {
     if (count) *count = 0;
-    if (!count || owner < 0 || owner >= 8 || type_index < -1) return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
+    if (!count || owner < 0 || owner >= 8 || type_index < -1 ||
+        (flags & ~RONMODBASE_SIMULATION_BUILDINGS_INCLUDE_OFF_MAP)) return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
     const auto* frame = active_frame;
     if (!live_world_frame(frame)) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
     const auto base = frame->base;
@@ -1803,7 +2004,8 @@ std::uint32_t SimulationDispatch::read_simulation_buildings(std::int32_t owner, 
     const auto visit = [&](auto accept) {
         for (int slot = first; slot < limit; ++slot) {
             const auto* object = list.table[slot];
-            if (!active_object(object, owner, slot) || !is_mapped_building(*frame, object)) continue;
+            if (!active_object(object, owner, slot) || field<std::uintptr_t>(object, 0) != base + 0x742174 ||
+                (!(flags & RONMODBASE_SIMULATION_BUILDINGS_INCLUDE_OFF_MAP) && !is_mapped_building(*frame, object))) continue;
             const auto* type = field<const void*>(object, 0x18);
             if (!pointer_entry(type)) continue;
             const auto index = field<int>(type, 4);

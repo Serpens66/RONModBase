@@ -84,7 +84,12 @@ EXPORTS
     RoNModBaseQueueAiUnitTrainingV1=_RoNModBaseQueueAiUnitTrainingV1@8
     RoNModBaseDetachAiLandArmySquadV1=_RoNModBaseDetachAiLandArmySquadV1@8
     RoNModBaseRaiseAiAirWeightV1=_RoNModBaseRaiseAiAirWeightV1@8
+    RoNModBaseReadPlayerEconomySnapshotV1=_RoNModBaseReadPlayerEconomySnapshotV1@20
+    RoNModBaseReadBuildingWorkforceV2=_RoNModBaseReadBuildingWorkforceV2@8
+    RoNModBaseReadBuildingWorkforceV1=_RoNModBaseReadBuildingWorkforceV1@8
+    RoNModBaseReadPlayerArmySnapshotV1=_RoNModBaseReadPlayerArmySnapshotV1@36
     RoNModBaseReadFilteredSimulationUnitsV1=_RoNModBaseReadFilteredSimulationUnitsV1@24
+    RoNModBaseReadSimulationBuildingsV2=_RoNModBaseReadSimulationBuildingsV2@24
     RoNModBaseReadSimulationBuildingsV1=_RoNModBaseReadSimulationBuildingsV1@20
     RoNModBaseReadCityBuildingsV1=_RoNModBaseReadCityBuildingsV1@24
     RoNModBaseProduceAiCityBuildingV1=_RoNModBaseProduceAiCityBuildingV1@12

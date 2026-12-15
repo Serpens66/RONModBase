@@ -213,6 +213,31 @@ typedef uint32_t (__stdcall *RONModBaseReadFilteredSimulationUnitsV1Fn)(
     int32_t owner, int32_t domain, uint32_t role_mask,
     RONModBaseSimulationUnitV1* units, uint32_t capacity, uint32_t* count);
 
+#define RONMODBASE_READ_PLAYER_ARMY_SNAPSHOT_V1_EXPORT "RoNModBaseReadPlayerArmySnapshotV1"
+
+typedef struct RONModBaseSimulationArmyV1 {
+    int32_t owner, army_slot;
+    uint32_t status;
+    int32_t domain;
+} RONModBaseSimulationArmyV1;
+
+typedef struct RONModBaseSimulationArmyMemberV1 {
+    RONModBaseSimulationUnitV1 unit;
+    int32_t group_slot; /* -1 when not in a live group. */
+    int32_t army_slot;  /* -1 when the group has no army. */
+} RONModBaseSimulationArmyMemberV1;
+
+/* During a live simulation frame. Active armies include every movement domain.
+   Members are active owner units outside containers, filtered by domain (-1 for all)
+   and required role bits. Coordinates retain native units, 768 per world cell.
+   Query both counts with NULL buffers. An insufficient non-NULL buffer leaves both
+   arrays untouched and returns BUFFER_TOO_SMALL. Uses SimulationUnitsResult.
+   A member's army index may refer to an inactive army. Do not infer activity from membership. */
+typedef uint32_t (__stdcall *RONModBaseReadPlayerArmySnapshotV1Fn)(
+    int32_t owner, int32_t domain, uint32_t role_mask,
+    RONModBaseSimulationArmyV1* armies, uint32_t army_capacity, uint32_t* army_count,
+    RONModBaseSimulationArmyMemberV1* members, uint32_t member_capacity, uint32_t* member_count);
+
 typedef struct RONModBaseGarrisonOccupantV1 {
     int32_t owner;
     int32_t object_slot;
@@ -448,6 +473,58 @@ enum RONModBaseProduceAiCityBuildingResult {
 typedef uint32_t (__stdcall *RONModBaseProduceAiCityBuildingV1Fn)(
     const RONModBaseGarrisonObjectV1* center, int32_t city_slot, int32_t building_type);
 
+#define RONMODBASE_READ_PLAYER_ECONOMY_SNAPSHOT_V1_EXPORT "RoNModBaseReadPlayerEconomySnapshotV1"
+typedef struct RONModBasePlayerEconomyV1 {
+    int32_t owner;
+    int32_t city_slot_limit; /* Exclusive native high-water bound, including holes. */
+    uint32_t has_stored_rates;
+    int32_t income_fixed16[6];
+    int32_t resource_cap_fixed16[6];
+} RONModBasePlayerEconomyV1;
+
+typedef struct RONModBaseCityEconomyV1 {
+    int32_t city_slot;
+    uint32_t flags;
+    uint32_t idle_citizens;
+    uint32_t cached_resources[6];
+} RONModBaseCityEconomyV1;
+
+/* During a live simulation callback, copy one active regular player's stored
+   economy and active owned cities, retaining native sparse city slots.
+   Resource order is food, timber, wealth, knowledge, metal, oil. Signed rates
+   are raw fixed-sixteenths, before difficulty/start-resource cap modifiers.
+   Missing encrypted data sets has_stored_rates=0 and zeroes both arrays.
+   Uses simulation-units result codes. Header and count are required, cleared
+   on failure. NULL cities queries count. A short buffer reports header/count
+   and leaves the city buffer untouched. Read-only and allocation-free. */
+typedef uint32_t (__stdcall *RONModBaseReadPlayerEconomySnapshotV1Fn)(
+    int32_t owner, RONModBasePlayerEconomyV1* economy,
+    RONModBaseCityEconomyV1* cities, uint32_t capacity, uint32_t* count);
+
+#define RONMODBASE_READ_BUILDING_WORKFORCE_V1_EXPORT "RoNModBaseReadBuildingWorkforceV1"
+typedef struct RONModBaseBuildingWorkforceV1 {
+    int32_t capacity; /* Native signed gather_max, clamped to zero. */
+    int32_t workers; /* Native num_gatherers(0,0), including eligible contained workers. */
+} RONModBaseBuildingWorkforceV1;
+/* During a live simulation callback. Read an exact building identity without changing
+   worker order cursors. Uses ReadGarrisonResult. Invalid chains are refused before
+   native counting. Output is cleared on failure. */
+typedef uint32_t (__stdcall *RONModBaseReadBuildingWorkforceV1Fn)(
+    const RONModBaseGarrisonObjectV1* building, RONModBaseBuildingWorkforceV1* workforce);
+
+#define RONMODBASE_READ_BUILDING_WORKFORCE_V2_EXPORT "RoNModBaseReadBuildingWorkforceV2"
+typedef struct RONModBaseBuildingWorkforceV2 {
+    RONModBaseBuildingWorkforceV1 workforce;
+    int32_t city_slot; /* Native signed association, possibly -1 or inactive. */
+} RONModBaseBuildingWorkforceV2;
+
+/* Copies V1 counters plus the building's native city slot. Also accepts
+   active buildings outside the world bounds. The native counter uses no
+   building coordinates. The association is not a guarantee of an active city. Clears all output
+   on failure. V1 and its output layout remain unchanged. */
+typedef uint32_t (__stdcall *RONModBaseReadBuildingWorkforceV2Fn)(
+    const RONModBaseGarrisonObjectV1* building, RONModBaseBuildingWorkforceV2* workforce);
+
 typedef RONModBaseCityBuildingV1 RONModBaseSimulationBuildingV1;
 
 /* During a live simulation frame, read one regular owner's active mapped
@@ -456,6 +533,17 @@ typedef RONModBaseCityBuildingV1 RONModBaseSimulationBuildingV1;
    and count/buffer convention. The native building hit-point getter supplies hits. */
 typedef uint32_t (__stdcall *RONModBaseReadSimulationBuildingsV1Fn)(
     int32_t owner, int32_t type_index, RONModBaseSimulationBuildingV1* buildings, uint32_t capacity, uint32_t* count);
+
+#define RONMODBASE_READ_SIMULATION_BUILDINGS_V2_EXPORT "RoNModBaseReadSimulationBuildingsV2"
+enum RONModBaseSimulationBuildingsFlags {
+    RONMODBASE_SIMULATION_BUILDINGS_INCLUDE_OFF_MAP = 1
+};
+/* V1 row layout, count/buffer and frame contract. Flags=0 retains V1's
+   mapped-only selection. INCLUDE_OFF_MAP also admits active buildings whose
+   coordinates lie outside the current world. Unknown flags are invalid. */
+typedef uint32_t (__stdcall *RONModBaseReadSimulationBuildingsV2Fn)(
+    int32_t owner, int32_t type_index, uint32_t flags,
+    RONModBaseSimulationBuildingV1* buildings, uint32_t capacity, uint32_t* count);
 
 typedef struct RONModBaseSimulationCityCenterV1 {
     RONModBaseGarrisonObjectV1 identity;

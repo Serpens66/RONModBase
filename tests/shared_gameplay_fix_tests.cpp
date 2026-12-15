@@ -51,6 +51,7 @@
 #include "hooks/simulation.hpp"
 #include "hooks/xml_path.hpp"
 #include "game/ee2024/unit_slot_room.hpp"
+#include "game/ee2024/order_cursor_guard.hpp"
 #include "game/ee2024/object_capacity.hpp"
 #include "game/ee2024/audio_backend.hpp"
 #include "game/ee2024/territory_border.hpp"
@@ -1065,6 +1066,7 @@ void verify_ai_army_detach(rf::HookManager& manager, std::uint8_t* image) {
         write(entry, 0x18, type.data());
         write(entry, 0x30, static_cast<std::uint16_t>(100 + slot));
         write(entry, 0x80, static_cast<std::int16_t>(group));
+        write(entry, 0x82, std::int16_t{-1});
         write(entry, 0x8e, static_cast<std::int16_t>(previous));
         write(entry, 0x90, static_cast<std::int16_t>(next));
         write(entry, 0xdc, std::uint32_t{0x1234});
@@ -1132,6 +1134,62 @@ void verify_ai_army_detach(rf::HookManager& manager, std::uint8_t* image) {
     manager.install_additional("army detach fixture leaf probes", probes);
     detached_army_normalizations = 0;
     struct Attempt { RONModBaseGarrisonObjectV1 captain; std::uint32_t result; };
+    {
+        std::uint32_t army_count{}, member_count{};
+        require(rf::SimulationDispatch::read_player_army_snapshot(0, -1, 0, nullptr, 0, &army_count,
+                    nullptr, 0, &member_count) == RONMODBASE_SIMULATION_UNITS_UNAVAILABLE,
+                "Army snapshots require an admitted live callback");
+        const auto inspect = [](void* data, std::int32_t) noexcept {
+            std::uint32_t armies{}, members{};
+            using Dispatch = rf::SimulationDispatch;
+            require(Dispatch::read_player_army_snapshot(0, -1, 0, nullptr, 0, &armies, nullptr, 0, &members) ==
+                        RONMODBASE_SIMULATION_UNITS_OK && armies == 1 && members == 4,
+                    "Query active armies and their uncontained unit snapshot");
+            std::array<RONModBaseSimulationArmyV1, 16> rows{};
+            std::array<RONModBaseSimulationArmyMemberV1, 4> units{};
+            rows[0].owner = 77;
+            units[0].army_slot = 77;
+            require(Dispatch::read_player_army_snapshot(0, -1, 0, rows.data(), 16, &armies, units.data(), 3, &members) ==
+                        RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL && rows[0].owner == 77 &&
+                        units[0].army_slot == 77 && members == 4,
+                    "Insufficient membership storage must preserve both output arrays");
+            require(Dispatch::read_player_army_snapshot(0, -1, 0, rows.data(), 16, &armies, units.data(), 4, &members) ==
+                        RONMODBASE_SIMULATION_UNITS_OK && rows[0].owner == 0 && rows[0].army_slot == 0 &&
+                        units[0].group_slot == 0 && units[3].group_slot == 1 &&
+                        units[0].army_slot == 0 && units[0].unit.object_uid == 100,
+                    "Return verified owner, group, army and unit identities");
+            require(Dispatch::read_player_army_snapshot(0, 0, 0, nullptr, 0, &armies, nullptr, 0, &members) ==
+                        RONMODBASE_SIMULATION_UNITS_OK && armies == 1 && !members,
+                    "Filtering aircraft from membership must not filter the army states");
+            require(Dispatch::read_player_army_snapshot(8, -1, 0, nullptr, 0, &armies, nullptr, 0, &members) ==
+                        RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT && !armies && !members,
+                    "Reject neutral owners outside the regular army tables");
+            auto* const group = static_cast<std::byte*>(data);
+            group[0x4a] = std::byte{1};
+            rows[0].owner = 77;
+            units[0].army_slot = 77;
+            const auto corrupt = Dispatch::read_player_army_snapshot(0, -1, 0,
+                rows.data(), 16, &armies, units.data(), 4, &members);
+            group[0x4a] = std::byte{};
+            require(corrupt == RONMODBASE_SIMULATION_UNITS_UNAVAILABLE && !armies && !members &&
+                    rows[0].owner == 77 && units[0].army_slot == 77,
+                    "Reject a foreign group owner without publishing partial arrays");
+            write(group, 0x8cc, std::int16_t{7});
+            const auto stale = Dispatch::read_player_army_snapshot(0, -1, 0,
+                rows.data(), 16, &armies, units.data(), 4, &members);
+            write(group, 0x8cc, std::int16_t{0});
+            require(stale == RONMODBASE_SIMULATION_UNITS_UNAVAILABLE && !armies && !members &&
+                    rows[0].owner == 77 && units[0].army_slot == 77,
+                    "Reject a stale unit-to-group link when the group no longer lists that unit");
+            return true;
+        };
+        require(rf::SimulationDispatch::apply_command(host, rf::SimulationDispatch::command_world(host), inspect, groups.data()),
+                "Read the native army fixture under the shared simulation callback");
+        write(image, 0xa3a390, 5u);
+        require(rf::SimulationDispatch::apply_command(host, rf::SimulationDispatch::command_world(host), inspect, groups.data()),
+                "Human owners use the same read-only army snapshot");
+        write(image, 0xa3a390, 1u);
+    }
     const auto attempt = [&](int slot, unsigned uid) {
         Attempt state{{0, slot, uid}, RONMODBASE_ARMY_SQUAD_INVALID_ARGUMENT};
         const auto execute = [](void* data, std::int32_t) noexcept {
@@ -2446,9 +2504,110 @@ __declspec(naked) void complete_ai_produce() {
     }
 }
 
+std::byte* workforce_building{};
+std::byte* workforce_unit{};
+unsigned workforce_calls{};
+int __fastcall workforce_type_predicate(const void*, void*, int, int) { return 0; }
+int __fastcall workforce_worker_query(void* unit, void*, int slot, int owner, int mode) {
+    require(unit == workforce_unit && slot == 2000 && owner == 0 && mode == 0,
+            "The native building counter must query the verified worker and target");
+    ++workforce_calls;
+    std::memset(static_cast<std::byte*>(unit) + 0xcc, 0x7f, 12);
+    return 1;
+}
+__declspec(naked) void complete_workforce_query() {
+    __asm {
+        mov ecx, esi
+        pop esi
+        pop ebx
+        mov esp, ebp
+        pop ebp
+        jmp workforce_worker_query
+    }
+}
 std::byte* fixture_ai_build_mark{};
 
+static_assert(sizeof(RONModBasePlayerEconomyV1) == 60 && sizeof(RONModBaseCityEconomyV1) == 36);
+static_assert(sizeof(RONModBaseBuildingWorkforceV1) == 8 && sizeof(RONModBaseBuildingWorkforceV2) == 12);
+void verify_economy_snapshot_from_frame() {
+    using Dispatch = rf::SimulationDispatch;
+    auto* const leader = const_cast<std::byte*>(static_cast<const std::byte*>(fixture_ai_build_leader));
+    auto* const image = reinterpret_cast<std::uint8_t*>(leader) - 0xa3a390;
+    const auto* const table = *reinterpret_cast<const void* const* const*>(image + 0x809970);
+    auto* const city = const_cast<std::byte*>(static_cast<const std::byte*>(table[1]));
+    std::array<std::byte, 0x80> saved_city{};
+    std::memcpy(saved_city.data(), city, saved_city.size());
+    const auto old_encrypted = *reinterpret_cast<const void* const*>(leader + 0x6eb8);
+    const auto old_mark = *reinterpret_cast<const int*>(leader + 0x408);
+    std::array<std::byte, 0xf8> encrypted{};
+    constexpr std::array<std::int32_t, 6> income{31, -31, 160, -160, INT32_MIN, INT32_MAX};
+    constexpr std::array<std::int32_t, 6> caps{1600, 3200, -16, 0, 4800, 6400};
+    for (unsigned i = 0; i < 6; ++i) {
+        write(encrypted.data(), 0x94 + i * 4, income[i] ^ 0x90236);
+        write(encrypted.data(), 0x30 + i * 4, caps[i] ^ 0x1281);
+        write(city, 0x6c + i, static_cast<std::uint8_t>(250 + i));
+    }
+    write(city, 4, std::uint16_t{0x11});
+    write(city, 0x5a, std::uint8_t{255});
+    write(leader, 0x6eb8, encrypted.data());
+    const auto before = encrypted;
+    RONModBasePlayerEconomyV1 header{};
+    std::uint32_t count{};
+    require(Dispatch::read_player_economy_snapshot(0, &header, nullptr, 0, &count) ==
+            RONMODBASE_SIMULATION_UNITS_OK && count == 1 && header.city_slot_limit == 2 &&
+            header.has_stored_rates && std::ranges::equal(header.income_fixed16, income) &&
+            std::ranges::equal(header.resource_cap_fixed16, caps),
+        "Economy query preserves signed raw rates and the exclusive city slot bound");
+    std::array<RONModBaseCityEconomyV1, 2> rows{};
+    std::memset(rows.data(), 0xa5, sizeof rows);
+    const auto untouched = rows;
+    require(Dispatch::read_player_economy_snapshot(0, &header, rows.data(), 0, &count) ==
+            RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL && count == 1 && header.has_stored_rates &&
+            std::memcmp(rows.data(), untouched.data(), sizeof rows) == 0,
+        "An insufficient city buffer reports the current header without partial rows");
+    require(Dispatch::read_player_economy_snapshot(0, &header, rows.data(), 2, &count) ==
+            RONMODBASE_SIMULATION_UNITS_OK && count == 1 && rows[0].city_slot == 1 &&
+            rows[0].idle_citizens == 255 && rows[0].cached_resources[0] == 250 &&
+            rows[0].cached_resources[5] == 255 && rows[0].flags == 0x11 &&
+            std::memcmp(&rows[1], &untouched[1], sizeof rows[1]) == 0 && encrypted == before,
+        "Sparse city slots, unsigned cached bytes and caller buffer tail remain intact");
+    write(leader, 0x408, 3);
+    require(Dispatch::read_player_economy_snapshot(0, &header, nullptr, 0, &count) ==
+            RONMODBASE_SIMULATION_UNITS_OK && header.city_slot_limit == 2 && count == 1,
+        "Clamp the high-water mark to the validated descriptor length");
+    write(leader, 0x408, old_mark);
+    write(leader, 0x6eb8, static_cast<void*>(nullptr));
+    require(Dispatch::read_player_economy_snapshot(0, &header, nullptr, 0, &count) ==
+            RONMODBASE_SIMULATION_UNITS_OK && !header.has_stored_rates &&
+            std::ranges::all_of(header.income_fixed16, [](auto value) { return !value; }) &&
+            std::ranges::all_of(header.resource_cap_fixed16, [](auto value) { return !value; }),
+        "Distinguish a missing stored economy block from an available zero balance");
+    for (const int change : {0, 1, 2}) {
+        if (change == 0) write(city, 4, std::uint16_t{0x10});
+        if (change == 1) { write(city, 4, std::uint16_t{0x11}); write(city, 0x5e, std::int8_t{1}); }
+        if (change == 2) { write(city, 0x5e, std::int8_t{0}); write(city, 6, std::int16_t{0}); }
+        require(Dispatch::read_player_economy_snapshot(0, &header, nullptr, 0, &count) ==
+                RONMODBASE_SIMULATION_UNITS_OK && !count,
+            "Do not publish inactive, foreign or mismatched city records");
+    }
+    write(image, 0x809964, -1);
+    require(Dispatch::read_player_economy_snapshot(0, &header, rows.data(), 2, &count) ==
+            RONMODBASE_SIMULATION_UNITS_UNAVAILABLE && !count && !header.city_slot_limit,
+        "Reject an invalid city descriptor and clear the header");
+    write(image, 0x809964, 2);
+    require(Dispatch::read_player_economy_snapshot(8, &header, nullptr, 0, &count) ==
+            RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT && !count &&
+            Dispatch::read_player_economy_snapshot(0, nullptr, nullptr, 0, &count) ==
+            RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT &&
+            Dispatch::read_player_economy_snapshot(0, &header, nullptr, 0, nullptr) ==
+            RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT,
+        "Economy output pointers and regular owner are mandatory");
+    std::memcpy(city, saved_city.data(), saved_city.size());
+    write(leader, 0x6eb8, old_encrypted);
+}
+
 void __stdcall check_ai_city_construction(const RONModBaseSimulationFrameV1*) {
+    verify_economy_snapshot_from_frame();
     const auto request = rf::SimulationDispatch::produce_ai_city_building;
     const RONModBaseGarrisonObjectV1 center{0, 2000, 200};
     auto stale = center;
@@ -2460,6 +2619,89 @@ void __stdcall check_ai_city_construction(const RONModBaseSimulationFrameV1*) {
     require(request(&center, 1, 447) == RONMODBASE_AI_CITY_BUILDING_NO_ROOM && !fixture_ai_build_calls,
         "A full building list must not enter the native routine that can pay before allocation");
     write(fixture_ai_build_mark, 0, 2001);
+    {
+        const auto saved_building = [&] {
+            std::array<std::byte, 0xdc> value;
+            std::memcpy(value.data(), workforce_building, value.size());
+            return value;
+        }();
+        std::array<std::byte, 0xe4> saved_unit;
+        std::memcpy(saved_unit.data(), workforce_unit, saved_unit.size());
+        std::array<std::uintptr_t, 25> type_vtable{};
+        type_vtable[0x60 / 4] = reinterpret_cast<std::uintptr_t>(workforce_type_predicate);
+        std::array<std::uintptr_t, 2> type{reinterpret_cast<std::uintptr_t>(type_vtable.data()), 447};
+        write(workforce_building, 0x18, type.data());
+        write(workforce_building, 0x28, std::int16_t{-1});
+        write(workforce_building, 0x70, std::int16_t{0});
+        write(workforce_building, 0x80, std::int8_t{5});
+        write(workforce_unit, 0x92, std::int16_t{-1});
+        std::array<std::byte, 12> cursor{};
+        std::memcpy(cursor.data(), workforce_unit + 0xcc, cursor.size());
+        RONModBaseBuildingWorkforceV1 result{};
+        require(rf::SimulationDispatch::read_building_workforce(&center, &result) == RONMODBASE_READ_GARRISON_OK &&
+                result.capacity == 5 && result.workers == 1 && workforce_calls == 1 &&
+                !std::memcmp(cursor.data(), workforce_unit + 0xcc, cursor.size()),
+                "Native worker counting must retain the complete original order cursor");
+        write(workforce_building, 0x80, std::int8_t{-1});
+        require(rf::SimulationDispatch::read_building_workforce(&center, &result) == RONMODBASE_READ_GARRISON_OK &&
+                !result.capacity && result.workers == 1 && workforce_calls == 2,
+                "Preserve the z38 signed-capacity clamp and native worker result");
+        write(workforce_building, 0x70, std::int16_t{-1});
+        require(rf::SimulationDispatch::read_building_workforce(&center, &result) == RONMODBASE_READ_GARRISON_OK &&
+                !result.workers && workforce_calls == 2, "An empty native gathering chain returns zero workers");
+        write(workforce_building, 0x70, std::int16_t{0});
+        write(workforce_unit, 0x92, std::int16_t{0});
+        require(rf::SimulationDispatch::read_building_workforce(&center, &result) == RONMODBASE_READ_GARRISON_INVALID_CHAIN &&
+                !result.capacity && !result.workers && workforce_calls == 2,
+                "Reject a gathering cycle before invoking the native counter");
+        write(workforce_unit, 0x92, std::int16_t{-1});
+        write(workforce_building, 0x28, std::int16_t{2000});
+        require(rf::SimulationDispatch::read_building_workforce(&center, &result) == RONMODBASE_READ_GARRISON_INVALID_CHAIN &&
+                !result.capacity && !result.workers && workforce_calls == 2,
+                "Reject an invalid contained-unit chain before native counting");
+        require(rf::SimulationDispatch::read_building_workforce(&stale, &result) == RONMODBASE_READ_GARRISON_CONTAINER_MISSING &&
+                !result.capacity && !result.workers, "Reject stale building identities without workforce output");
+        write(workforce_building, 0x28, std::int16_t{-1});
+        RONModBaseBuildingWorkforceV2 associated{};
+        require(rf::SimulationDispatch::read_building_workforce_v2(&center, &associated) == RONMODBASE_READ_GARRISON_OK &&
+                associated.city_slot == 1 && associated.workforce.workers == 1 && !associated.workforce.capacity,
+            "The additive workforce query preserves V1 counters and reports the native city association");
+        write(workforce_building, 0x72, std::int16_t{-1});
+        require(rf::SimulationDispatch::read_building_workforce_v2(&center, &associated) == RONMODBASE_READ_GARRISON_OK &&
+                associated.city_slot == -1, "Preserve the absence of a building city association");
+        require(rf::SimulationDispatch::read_building_workforce_v2(&stale, &associated) == RONMODBASE_READ_GARRISON_CONTAINER_MISSING &&
+                !associated.city_slot && !associated.workforce.workers && !associated.workforce.capacity,
+            "The additive workforce query clears all output on stale identity");
+        write(workforce_building, 0x10, static_cast<std::uint32_t>(-768) ^ 0x63637);
+        write(workforce_building, 0x54, 123);
+        write(workforce_building, 0x82, std::uint8_t{0});
+        std::uint32_t building_count{};
+        require(rf::SimulationDispatch::read_simulation_buildings(0, 447, nullptr, 0, &building_count) ==
+                RONMODBASE_SIMULATION_UNITS_OK && !building_count &&
+                rf::SimulationDispatch::read_building_workforce(&center, &result) ==
+                RONMODBASE_READ_GARRISON_NOT_BUILDING && !result.workers,
+            "The original building and workforce readers keep their mapped-only contracts");
+        require(rf::SimulationDispatch::read_building_workforce_v2(&center, &associated) ==
+                RONMODBASE_READ_GARRISON_OK && associated.workforce.workers == 1 && associated.city_slot == -1,
+            "The extended workforce reader counts exact active buildings outside the world");
+        RONModBaseSimulationBuildingV1 building_row{};
+        const auto snapshot = rf::SimulationDispatch::read_simulation_buildings_v2;
+        require(snapshot(0, 447, RONMODBASE_SIMULATION_BUILDINGS_INCLUDE_OFF_MAP, nullptr, 0, &building_count) ==
+                RONMODBASE_SIMULATION_UNITS_OK && building_count == 1 &&
+                snapshot(0, 447, RONMODBASE_SIMULATION_BUILDINGS_INCLUDE_OFF_MAP, &building_row, 0, &building_count) ==
+                RONMODBASE_SIMULATION_UNITS_BUFFER_TOO_SMALL && !building_row.active,
+            "The additive enumeration reports off-map buildings without partial buffer writes");
+        require(snapshot(0, 447, RONMODBASE_SIMULATION_BUILDINGS_INCLUDE_OFF_MAP, &building_row, 1, &building_count) ==
+                RONMODBASE_SIMULATION_UNITS_OK && building_count == 1 && building_row.identity.object_slot == 2000 &&
+                building_row.world_x == -768 && building_row.hits == 123 && building_row.type_index == 447,
+            "Copy an off-map building using the original coordinate decoder and native hit-point getter");
+        require(snapshot(0, 447, 2, nullptr, 0, &building_count) ==
+                RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT && !building_count &&
+                snapshot(0, 447, 0, nullptr, 0, &building_count) == RONMODBASE_SIMULATION_UNITS_OK && !building_count,
+            "Unknown flags fail and zero flags retain the old selection");
+        std::memcpy(workforce_building, saved_building.data(), saved_building.size());
+        std::memcpy(workforce_unit, saved_unit.data(), saved_unit.size());
+    }
     fixture_ai_build_availability = 2;
     require(request(&center, 1, 447) == RONMODBASE_AI_CITY_BUILDING_TYPE_UNAVAILABLE && !fixture_ai_build_calls,
         "A locked type must not reach the native build routine");
@@ -2814,8 +3056,28 @@ __declspec(naked) void __fastcall invoke_unit_movement(void*, void*, std::uintpt
     }
 }
 
+__declspec(naked) void __fastcall invoke_unit_registration(void*, void*, std::uintptr_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        push ebx
+        push esi
+        push edi
+        mov edi, ecx
+        mov ebx, edx
+        jmp dword ptr [ebp+8]
+    }
+}
+
+std::uintptr_t registration_image{};
+void* __fastcall registration_unit_cast(void* unit, void*) { return static_cast<std::byte*>(unit) + 0x48; }
+
+void finish_registration_fixture(safetyhook::Context& context) {
+    context.eip = registration_image + 0x2622a1; // SubObject epilogue after the native table write.
+}
+
 // The building saves EDI only between the two reader continuations.
-__declspec(naked) void __fastcall invoke_failed_building_reader(void*, void*, std::uintptr_t*) {
+__declspec(naked) void __fastcall invoke_building_reader(void*, void*, std::uintptr_t*) {
     __asm {
         push ebp
         mov ebp, esp
@@ -2828,6 +3090,7 @@ __declspec(naked) void __fastcall invoke_failed_building_reader(void*, void*, st
         cmp dword ptr [eax+4], 0
         je early_return
         push edi
+        lea edi, [esi+70h]
     early_return:
         jmp dword ptr [eax]
     }
@@ -3202,6 +3465,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         require(object_list_allocations == 6 + (consume_spare ? 1 : 0), "Release only unused spare storage");
         if (transferred) release_object_list(transferred);
     }
+    relocate_fixture_operand(image, 0x748d9c, 0x41bff0);
     relocate_fixture_operand(image, 0x730c88, 0x43d950);
     relocate_fixture_operand(image, 0x73c530, 0x43d950);
     enum class PathCase { complete, empty, invalid, allocation, short_count, short_header, short_data };
@@ -3285,7 +3549,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
             require(reader.eip == base + exit, "Use each native reader epilogue before reading any more fields");
         }
         std::uintptr_t early[]{base + 0x22f2a8, 0};
-        invoke_failed_building_reader(object.data(), loader.data(), early);
+        invoke_building_reader(object.data(), loader.data(), early);
         invoke_at(0x5d8c3, walker);
         require(walker.eip == base + 0x5d8c8, "Skip the next object after the failed path");
         invoke_at(0x25428d, walker);
@@ -3350,7 +3614,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         } else {
             require(!count && !slots && object_list_allocations == before, "Reject incomplete queue storage");
             std::uintptr_t late[]{base + 0x22f322, 1};
-            invoke_failed_building_reader(building.data(), loader.data(), late);
+            invoke_building_reader(building.data(), loader.data(), late);
             invoke_at(0x5d8c3, walker);
             require(walker.eip == base + 0x5d8c8, "Stop before another object after a queue refusal");
         }
@@ -3519,6 +3783,20 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
                     head[12] == std::byte{7} && first[12] == std::byte{9} &&
                     *reinterpret_cast<std::byte**>(unit.data() + 0xd4) == head &&
                     wire.position == 26 + available - 1, "Restore the order ring and stop before the next field");
+            if (type == 25 && !original) {
+                const auto prior_unit = unit;
+                const std::array<const void*, 1> records{unit.data()};
+                const auto inspected = rf::ee2024::query_preserving_order_cursors(records, [&] {
+                    using GetAction = const void*(__thiscall*)(void*);
+                    const auto* action = reinterpret_cast<GetAction>(base + 0x208450)(unit.data());
+                    require(action == *reinterpret_cast<const void* const*>(first + 8) &&
+                            *reinterpret_cast<const void* const*>(unit.data() + 0xd4) == first,
+                            "The real native action lookup must move its current cursor to the tail");
+                    return action ? 1 : -1;
+                });
+                require(inspected == 1 && unit == prior_unit,
+                        "Restore the complete unit after an actual native get_action query");
+            }
             if (original) require(save_order_list(base, unit.data() + 0xc8) == *original,
                                   "Native writer must reproduce the complete original order pair");
             for (auto* item : {head, first}) {
@@ -3668,10 +3946,316 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         check_figures(malformed, 0, false);
     }
 
+    relocate_fixture_operand(image, 0x7426ac, 0x470e90);
+    relocate_fixture_operand(image, 0x70ead, 0xac54f0);
+    relocate_fixture_operand(image, 0x70ec4, 0xb42168);
+    relocate_fixture_operand(image, 0x70a0c, 0xb42168);
+    std::uintptr_t gather_frame[]{base + 0x22f322, 1};
+    const auto save_gather = [&](void* building) {
+        NativeFieldOutput output;
+        invoke_building_reader(building, &output, gather_frame);
+        return std::move(output.bytes);
+    };
+    alignas(4) std::array<std::byte, 0xdc> source_building{};
+    write(source_building.data(), 0xb8, image + 0x7426a8);
+    write(source_building.data(), 0xb4, std::uint16_t{0x4321});
+    write(source_building.data(), 0x6c, 345);
+    const auto no_points = save_gather(source_building.data());
+    std::array<int, 4> coords{12, 34, 56, 78};
+    write(source_building.data(), 0x9c, 2);
+    write(source_building.data(), 0xa0, 5);
+    write(source_building.data(), 0xa4, std::int16_t{-1});
+    write(source_building.data(), 0xa8, coords.data());
+    source_building[0xac] = std::byte{0x42};
+    const auto mining_only = save_gather(source_building.data());
+    alignas(4) std::array<std::array<std::byte, 16>, 3> nodes{}, points{};
+    for (int i = 0; i < 3; ++i) {
+        write(points[i].data(), 0, image + 0x742168);
+        write(points[i].data(), 4, 100 + i);
+        write(points[i].data(), 8, 200 + i);
+        points[i][12] = static_cast<std::byte>(i);
+        write(nodes[i].data(), 0, nodes[(i + 2) % 3].data());
+        write(nodes[i].data(), 4, nodes[(i + 1) % 3].data());
+        write(nodes[i].data(), 8, points[i].data());
+        nodes[i][12] = static_cast<std::byte>(10 + i);
+    }
+    write(source_building.data(), 0xc8, 3);
+    write(source_building.data(), 0xcc, nodes[2].data());
+    const auto populated_gather = save_gather(source_building.data());
+    require(no_points.size() == 14 && mining_only.size() == 37 && populated_gather.size() == 79 &&
+            populated_gather[37] == 10 && populated_gather[51] == 11 && populated_gather[65] == 12,
+            "Native point writer must preserve point order and metrics");
+    auto* const gather_pool = image + 0x88d900;
+    std::array<std::byte, 12> prior_gather_pool{};
+    std::memcpy(prior_gather_pool.data(), gather_pool, 12);
+    const auto check_gather = [&](const std::vector<std::uint8_t>& bytes, int fail, bool accept) {
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        LoadTransition gather;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(gather.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the gather fixture");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        alignas(4) std::array<std::byte, 0xdc> building{};
+        walker.ecx = reinterpret_cast<std::uintptr_t>(building.data());
+        invoke_at(0x5d8ba, walker);
+        wire.position = 26;
+        wire.bytes.insert(wire.bytes.end(), bytes.begin(), bytes.end());
+        if (accept) wire.bytes.push_back(0x81);
+        const auto before = object_list_allocations;
+        write(building.data(), 0xb8, image + 0x7426a8);
+        write(building.data(), 0xa0, 5);
+        write(building.data(), 0xa4, std::int16_t{-1});
+        auto* const prior_coords = allocate_object_list(40);
+        write(building.data(), 0xa8, prior_coords);
+        const auto original = building;
+        alignas(4) std::array<std::byte, 16> recycled{};
+        auto* entry = recycled.data();
+        write(gather_pool, 0, &entry);
+        write(gather_pool, 4, 1);
+        write(gather_pool, 8, 1);
+        if (fail) object_list_fail_attempt = object_list_attempts + fail;
+        invoke_building_reader(building.data(), loader.data(), gather_frame);
+        object_list_fail_attempt = 0;
+        const bool populated = accept && bytes.size() == populated_gather.size();
+        require(*reinterpret_cast<int*>(gather_pool + 8) == int(!populated),
+                "Only a complete point list may consume the recycled node");
+        if (accept) {
+            require(static_cast<std::size_t>(wire.position) + 1 == wire.bytes.size() &&
+                    save_gather(building.data()) == bytes, "Reproduce the native building tail exactly");
+            auto* const data = *reinterpret_cast<void**>(building.data() + 0xa8);
+            if (data) release_object_list(data);
+            if (populated) {
+                auto* item = *reinterpret_cast<std::byte**>(building.data() + 0xcc);
+                for (int i = 2; i >= 0; --i) {
+                    require(item && item[12] == static_cast<std::byte>(10 + i) && (i == 0) == (item == entry),
+                            "Restore three points with the newest at the head");
+                    auto* const next = *reinterpret_cast<std::byte**>(item);
+                    release_object_list(*reinterpret_cast<void**>(item + 8));
+                    if (item != entry) release_object_list(item - 4);
+                    item = next;
+                }
+            }
+        } else {
+            invoke_at(0x5d8c3, walker);
+            require(walker.eip == base + 0x5d8c8 && building == original,
+                    "Retain the original building and stop the object loop after a failed gather transfer");
+            release_object_list(prior_coords);
+        }
+        require(object_list_allocations == before, "Release all temporary point and mining storage");
+    };
+    check_gather(no_points, 0, true);
+    check_gather(mining_only, 0, true);
+    check_gather(populated_gather, 0, true);
+    for (int fail = 1; fail <= 6; ++fail) check_gather(populated_gather, fail, false);
+    for (std::size_t cut = 0; cut < populated_gather.size(); ++cut)
+        check_gather({populated_gather.begin(), populated_gather.begin() + cut}, 0, false);
+    for (int offset : {6, 29, 33}) {
+        auto malformed = populated_gather;
+        write(malformed.data(), offset, offset == 29 ? -1 : 1);
+        check_gather(malformed, 0, false);
+    }
+    std::memcpy(gather_pool, prior_gather_pool.data(), 12);
+    relocate_fixture_operand(image, 0x21a978, 0xc0aeb8);
+    relocate_fixture_operand(image, 0x21a97f, 0xc0aeb0);
+    relocate_fixture_operand(image, 0x262250, 0xc0aec0);
+    const rf::HookRequest registration_end{"finish registration fixture", 0x262266,
+        {0x8b,0x06,0xc7,0x45,8,0,0,0,0}, rf::HookKind::mid_hook,
+        reinterpret_cast<void*>(finish_registration_fixture), nullptr, "registration_fixture", "fixture"};
+    manager.install_additional("registration fixture", std::span{&registration_end, 1});
+    for (const int requested_slot : {-2, -1, 15000, 14999, 0}) {
+        const int slot = requested_slot == -2 ? 0 : requested_slot;
+        const unsigned owner = requested_slot == -2 ? 10 : 8;
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        LoadTransition registration;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(registration.begin(layout_owner, loader.data(), second, {}, &wire), "Accept early unit registration");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        alignas(4) std::array<std::byte, 0x158> unit{};
+        unit[9] = static_cast<std::byte>(owner);
+        write(unit.data(), 10, static_cast<std::int16_t>(slot));
+        walker.ecx = reinterpret_cast<std::uintptr_t>(unit.data());
+        invoke_at(0x5d8ba, walker);
+        auto* const view = unit_lists + 8 * 0x1c;
+        std::array<std::byte, 0x1c> saved_view{};
+        std::memcpy(saved_view.data(), view, saved_view.size());
+        auto** const registration_prior = static_cast<void**>(allocate_object_list(8));
+        registration_prior[0] = game;
+        write(view, 4, 1);
+        write(view, 8, 2);
+        write(view, 16, registration_prior);
+        const auto attempts = object_list_attempts;
+        safetyhook::Context early{};
+        early.edi = reinterpret_cast<std::uintptr_t>(unit.data());
+        early.ebx = reinterpret_cast<std::uintptr_t>(loader.data());
+        invoke_at(0x26222d, early);
+        auto** const table = read_table(view, 16);
+        require(object_list_attempts == attempts && table[0] == game,
+                "Early publication preserves pointers without another allocation");
+        if (owner >= 10 || slot < 0 || slot >= target.units) {
+            require(early.eip == base + 0x2622a1 && table == registration_prior, "Reject a signed slot outside the saved layout");
+            safetyhook::Context outer{};
+            outer.edi = early.edi;
+            outer.esi = early.ebx;
+            invoke_at(0x247856, outer);
+            require(outer.eip == base + 0x24791e, "Unwind Object before its next serialized field");
+            invoke_at(0x5d8c3, walker);
+            require(walker.eip == base + 0x5d8c8, "Propagate registration failure to the object list");
+        } else {
+            require(early.eip == base + 0x26222d && (slot == 0 ? table == registration_prior : table != registration_prior),
+                    "Keep sufficient storage and publish reserved storage when required");
+            std::array<std::uintptr_t, 43> unit_vtable{};
+            unit_vtable[0xa8 / 4] = reinterpret_cast<std::uintptr_t>(registration_unit_cast);
+            write(unit.data(), 0, unit_vtable.data());
+            registration_image = base;
+            invoke_unit_registration(unit.data(), loader.data(), base + 0x26222d);
+            require(object_list_attempts == attempts && *reinterpret_cast<int*>(view + 4) == slot + 1 &&
+                    table[slot] == unit.data() + 0x48,
+                    "Native registration must store the adjusted unit pointer without allocation");
+        }
+        release_object_list(table);
+        std::memcpy(view, saved_view.data(), saved_view.size());
+    }
+    {
+        const auto before = object_list_allocations;
+        SaveLayoutStream wire;
+        wire.bytes.resize(26);
+        write(wire.bytes.data(), 4, 1u);
+        write(wire.bytes.data(), 8, 1u);
+        wire.bytes[15] = 1;
+        write(wire.bytes.data(), 20, 1u);
+        write(loader.data(), 0x14, &wire);
+        write(loader.data(), 0, base + 0x730c88);
+        LoadTransition combined;
+        const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
+        require(combined.begin(layout_owner, loader.data(), second, {}, &wire) &&
+                combined.start_reconstruction(), "Begin the combined early and final publication case");
+        invoke_at(0x1a2967, walker);
+        walker.edi = 9;
+        walker.esi = reinterpret_cast<std::uintptr_t>(list);
+        invoke_at(0x254284, walker);
+        alignas(4) std::array<std::byte, 0x158> unit{};
+        unit[9] = std::byte{};
+        write(unit.data(), 10, std::int16_t{14999});
+        std::array<std::uintptr_t, 43> unit_vtable{};
+        unit_vtable[0xa8 / 4] = reinterpret_cast<std::uintptr_t>(registration_unit_cast);
+        write(unit.data(), 0, unit_vtable.data());
+        walker.ecx = reinterpret_cast<std::uintptr_t>(unit.data());
+        invoke_at(0x5d8ba, walker);
+        auto** const prior_table = read_table(unit_lists, 16);
+        const auto prior_length = *reinterpret_cast<int*>(unit_lists + 4);
+        const auto prior_capacity = *reinterpret_cast<int*>(unit_lists + 8);
+        const auto prior_first = prior_table[0];
+        write(unit_lists, 4, 1);
+        write(unit_lists, 8, 2);
+        registration_image = base;
+        const auto attempts = object_list_attempts;
+        object_list_fail_attempt = attempts + 1;
+        invoke_unit_registration(unit.data(), loader.data(), base + 0x26222d);
+        auto** const early_table = read_table(unit_lists, 16);
+        require(early_table != prior_table && early_table[0] == prior_first &&
+                early_table[14999] == unit.data() + 0x48, "Register into the early replacement table");
+        invoke_at(0x25428d, walker);
+        invoke_at(0x1a2c83, walker);
+        require(combined.completed() && combined.commit_reconstruction() && object_list_attempts == attempts &&
+                read_table(unit_lists, 16) == early_table && early_table[0] == prior_first &&
+                early_table[14999] == unit.data() + 0x48 &&
+                *reinterpret_cast<int*>(unit_lists + 4) == 15000 &&
+                *reinterpret_cast<int*>(unit_lists + 8) == target.units,
+                "Final publication retains the early table and native registration without allocating");
+        object_list_fail_attempt = 0;
+        // The fixture unit is local. Leave the persistent native view with its previous live entries.
+        early_table[14999] = nullptr;
+        write(unit_lists, 4, prior_length);
+        write(unit_lists, 8, prior_capacity);
+        require(object_list_allocations == before,
+                "Final publication releases every unused reservation and retires the prior unit table once");
+    }
+    require(manager.remove("registration fixture"), "Restore the native registration continuation");
     require(manager.remove("object allocation stream"), "Restore native stream probes");
     require(manager.remove("saved layout hooks"), "Restore the loader hooks and return guards");
     for (unsigned owner = 0; owner < 10; ++owner) release_object_list(read_table(unit_lists, owner * 0x1c + 0x10));
     std::memcpy(unit_lists, saved_unit_lists.data(), saved_unit_lists.size());
+}
+
+void verify_gather_worker_chain() {
+    alignas(4) std::array<std::byte, 0xe4> first{}, second{};
+    first[9] = second[9] = std::byte{3};
+    write(first.data(), 0xa, std::int16_t{0});
+    write(second.data(), 0xa, std::int16_t{1});
+    write(first.data(), 0x92, std::int16_t{1});
+    write(second.data(), 0x92, std::int16_t{-1});
+    const std::array<const void*, 2> units{first.data(), second.data()};
+    unsigned calls{};
+    const auto lookup = [&](int slot) { ++calls; return units[slot]; };
+    auto found = rf::ee2024::collect_gather_workers(3, 0, 2, lookup);
+    require(found && std::ranges::equal(*found, units), "Preserve the complete native gathering chain order");
+    calls = 0;
+    write(second.data(), 0x92, std::int16_t{0});
+    require(!rf::ee2024::collect_gather_workers(3, 0, 2, lookup) && calls == 2,
+            "Reject a gathering cycle before revisiting either unit");
+    write(second.data(), 0x92, std::int16_t{2});
+    require(!rf::ee2024::collect_gather_workers(3, 0, 2, lookup),
+            "Reject a next index beyond the verified owner table");
+    write(second.data(), 0x92, std::int16_t{-1});
+    second[9] = std::byte{4};
+    require(!rf::ee2024::collect_gather_workers(3, 0, 2, lookup), "Reject a foreign owner on the gathering chain");
+    second[9] = std::byte{3};
+    write(second.data(), 0xa, std::int16_t{0});
+    require(!rf::ee2024::collect_gather_workers(3, 0, 2, lookup), "Reject an inconsistent unit slot");
+    write(second.data(), 0xa, std::int16_t{1});
+    require(!rf::ee2024::collect_gather_workers(3, 0, 2, [&](int slot) {
+        return slot ? nullptr : units[0];
+    }), "Reject a missing record from the verified lookup");
+    calls = 0;
+    found = rf::ee2024::collect_gather_workers(3, -1, 2, lookup);
+    require(found && found->empty() && !calls, "An empty chain must not query a unit");
+    require(!rf::ee2024::collect_gather_workers(8, 0, 2, lookup) &&
+            !rf::ee2024::collect_gather_workers(0, 0, 32769, lookup),
+            "Reject unsupported owners or an impossible per-owner unit capacity");
+}
+
+void verify_order_cursor_preservation() {
+    alignas(4) std::array<std::byte, 0xe4> first{}, second{};
+    std::fill(first.begin(), first.end(), std::byte{0x35});
+    std::fill(second.begin(), second.end(), std::byte{0x71});
+    const auto prior_first = first, prior_second = second;
+    const std::array<const void*, 2> units{first.data(), second.data()};
+    const auto changed = [&] {
+        std::fill(first.begin() + 0xcc, first.begin() + 0xd8, std::byte{0});
+        std::fill(second.begin() + 0xcc, second.begin() + 0xd8, std::byte{0xff});
+    };
+    const auto result = rf::ee2024::query_preserving_order_cursors(units, [&] { changed(); return 2; });
+    require(result == 2 && first == prior_first && second == prior_second,
+            "A successful query restores all three cursor fields on every supplied unit");
+    const auto negative = rf::ee2024::query_preserving_order_cursors(units, [&] { changed(); return -1; });
+    require(!negative && first == prior_first && second == prior_second,
+            "An unavailable native result must still restore every cursor");
+    const auto thrown = rf::ee2024::query_preserving_order_cursors(units, [&]() -> int {
+        changed(); throw std::runtime_error("query refused");
+    });
+    require(!thrown && first == prior_first && second == prior_second,
+            "A thrown query must restore the cursor before reporting unavailable");
+    bool invoked{};
+    const std::array<const void*, 2> missing{first.data(), nullptr};
+    require(!rf::ee2024::query_preserving_order_cursors(missing, [&] { invoked = true; return 0; }) && !invoked,
+            "A missing record must be rejected before the native query");
 }
 
 void verify_object_list_storage(rf::HookManager& manager, std::uint8_t* image) {
@@ -3681,7 +4265,7 @@ void verify_object_list_storage(rf::HookManager& manager, std::uint8_t* image) {
     relocate_fixture_operand(image, 0x230955, 0xecd9d0);
     for (const auto operand : {0x726e7, 0x7275b}) relocate_fixture_operand(image, operand, 0xc8d9c8);
     for (const auto operand : {0x726ed, 0x72761}) relocate_fixture_operand(image, operand, 0xc8d9c4);
-    for (const auto operand : {0x20cf51, 0x1d7eb1, 0x242521, 0x22f2a9})
+    for (const auto operand : {0x20cf51, 0x1d7eb1, 0x242521, 0x22f2a9, 0x247857})
         relocate_fixture_operand(image, operand, 0xc06378);
     std::array<std::byte, 0x200> objects{};
     std::array<std::byte, 0x830> game{};
@@ -3947,6 +4531,129 @@ int __fastcall fixture_saved_world_load(void* loader, void*, SaveLayoutStream* s
         returning.eip == saved_world_fixture_image + 0x1a6f96 && returning.eax == 6 &&
         returning.ebx == 0x123 && returning.esi == 0x234 && returning.edi == 0x345 && !playing && !loading;
     return static_cast<int>(returning.eax);
+}
+
+std::uint8_t* timer_fixture_image{};
+std::byte* timer_fixture_record{};
+unsigned timer_fixture_calls{}, timer_fixture_flushes{};
+bool timer_fixture_callback_valid{};
+void __cdecl timer_fixture_callback(int id) {
+    ++timer_fixture_calls;
+    timer_fixture_callback_valid = timer_fixture_callback_valid && id == 42 &&
+        *reinterpret_cast<const int*>(timer_fixture_image + 0xa335bc) == 0x3f &&
+        *reinterpret_cast<void* const*>(timer_fixture_record + 0xc) == reinterpret_cast<void*>(timer_fixture_callback);
+}
+void __fastcall timer_fixture_flush(void*, void*) {
+    ++timer_fixture_flushes;
+    using Deliver = void (__thiscall *)(void*, std::uintptr_t);
+    reinterpret_cast<Deliver>(timer_fixture_image + 0x149bf0)(nullptr,
+        reinterpret_cast<std::uintptr_t>(timer_fixture_record));
+}
+void verify_timer_stop_quiescence(std::uint8_t* image) {
+    using Stop = void (__thiscall *)(void*);
+    const auto stop = reinterpret_cast<Stop>(image + 0x1382e0);
+    const auto close = reinterpret_cast<Stop>(image + 0x138360);
+    for (const auto offset : {0x138305, 0x138334}) relocate_fixture_operand(image, offset, 0xe335a0);
+    for (const auto offset : {0x13832d, 0x138346}) relocate_fixture_operand(image, offset, 0xe335bc);
+    relocate_fixture_operand(image, 0x149c1c, 0xe335ac);
+    const auto old_graphics = *reinterpret_cast<void* const*>(image + 0xa335a0);
+    const auto old_modal = *reinterpret_cast<void* const*>(image + 0xa335ac);
+    const auto old_tasks = *reinterpret_cast<const int*>(image + 0xa335bc);
+    std::array<void*, 0x204 / sizeof(void*)> methods{};
+    methods[0x200 / sizeof(void*)] = reinterpret_cast<void*>(timer_fixture_flush);
+    const void* graphics = methods.data();
+    std::array<std::byte, 0x30> timer{}, other{};
+    timer_fixture_image = image; timer_fixture_record = timer.data();
+    timer_fixture_calls = timer_fixture_flushes = 0; timer_fixture_callback_valid = true;
+    write(image, 0xa335a0, &graphics);
+    write(image, 0xa335ac, static_cast<void*>(nullptr));
+    write(image, 0xa335bc, 0);
+    write(timer.data(), 0xc, reinterpret_cast<void*>(timer_fixture_callback));
+    write(timer.data(), 0x18, 42);
+    write(timer.data(), 0x20, 1);
+    write(timer.data(), 0x2c, true);
+    stop(timer.data());
+    require(timer_fixture_flushes == 1 && timer_fixture_calls == 1 && timer_fixture_callback_valid &&
+            !std::to_integer<unsigned>(timer[0x2c]) && !*reinterpret_cast<const int*>(image + 0xa335bc),
+        "Stopping a periodic timer dispatches a queued callback before returning and clears task flags afterward");
+    stop(timer.data());
+    require(timer_fixture_flushes == 2 && timer_fixture_calls == 2 && timer_fixture_callback_valid,
+        "An already stopped periodic timer still flushes and the native timer handler does not test running");
+    write(timer.data(), 0x2c, true);
+    close(timer.data());
+    require(timer_fixture_flushes == 3 && timer_fixture_calls == 3 && timer_fixture_callback_valid &&
+            !*reinterpret_cast<void* const*>(timer.data() + 0xc) &&
+            !*reinterpret_cast<const int*>(timer.data() + 4) &&
+            *reinterpret_cast<const int*>(timer.data() + 0x24) == 5,
+        "Closing a timer clears its callback only after the synchronous native flush");
+    write(timer.data(), 0xc, reinterpret_cast<void*>(timer_fixture_callback));
+    write(timer.data(), 4, 1);
+    write(timer.data(), 0x2c, true);
+    stop(timer.data());
+    require(timer_fixture_flushes == 3 && timer_fixture_calls == 3 && !std::to_integer<unsigned>(timer[0x2c]),
+        "The one-shot flag excludes the periodic flush branch");
+    write(timer.data(), 4, 0);
+    write(timer.data(), 0x2c, true);
+    write(image, 0xa335ac, other.data());
+    stop(timer.data());
+    require(timer_fixture_flushes == 4 && timer_fixture_calls == 3,
+        "An explicit different modal timer filters delivery but does not suppress the flush");
+    write(image, 0xa335a0, old_graphics);
+    write(image, 0xa335ac, old_modal);
+    write(image, 0xa335bc, old_tasks);
+    timer_fixture_image = nullptr; timer_fixture_record = nullptr;
+}
+
+std::byte* saved_group_target{};
+const std::byte* saved_group_source{};
+std::array<std::pair<std::size_t, std::size_t>, 7> saved_group_ranges{};
+unsigned saved_group_calls{};
+bool saved_group_read_valid{};
+void __fastcall read_saved_group_fields(void*, void*, void* first, void* last) {
+    const auto start = reinterpret_cast<std::uintptr_t>(first);
+    const auto finish = reinterpret_cast<std::uintptr_t>(last);
+    const auto base = reinterpret_cast<std::uintptr_t>(saved_group_target);
+    if (start < base || finish < start || finish - base > 0x9d4 || saved_group_calls >= saved_group_ranges.size()) {
+        saved_group_read_valid = false;
+        return;
+    }
+    const auto offset = start - base, size = finish - start;
+    saved_group_ranges[saved_group_calls++] = {offset, size};
+    std::memcpy(first, saved_group_source + offset, size);
+}
+
+void verify_group_load_before_objects(std::uint8_t* image) {
+    using Walk = void (__thiscall *)(void*, void*);
+    const auto walk = reinterpret_cast<Walk>(image + 0x308400);
+    const std::array methods{reinterpret_cast<void*>(read_saved_group_fields)};
+    struct Reader { const void* methods; int input; } reader{methods.data(), 1};
+    for (const int members : {0, 1, 128}) {
+        std::array<std::byte, 0x9d4> source{}, target{}, expected{};
+        source.fill(std::byte{0x5a});
+        target.fill(std::byte{0xcc});
+        expected = target;
+        write(source.data(), 0xc, members);
+        write(source.data(), 0x4a, std::uint8_t{0});
+        for (int member = 0; member < members; ++member)
+            write(source.data(), 0x8cc + member * 2,
+                static_cast<std::int16_t>(member == 0 ? 14999 : 32767 - member));
+        saved_group_source = source.data(); saved_group_target = target.data();
+        saved_group_calls = 0; saved_group_read_valid = true;
+        walk(target.data(), &reader);
+        const std::array<std::pair<std::size_t, std::size_t>, 7> expected_ranges{{
+            {4, 0x48}, {0x8cc, members * 2u}, {0x4c, members * 4u}, {0x24c, members * 4u},
+            {0x44c, members * 4u}, {0x64c, members * 4u}, {0x84c, static_cast<std::size_t>(members)}}};
+        const unsigned calls = members ? 7 : 1;
+        require(saved_group_read_valid && saved_group_calls == calls &&
+                std::equal(expected_ranges.begin(), expected_ranges.begin() + calls, saved_group_ranges.begin()),
+            "Native group load transfers only its fixed header and six bounded member arrays");
+        for (unsigned index = 0; index < calls; ++index) {
+            const auto [offset, size] = expected_ranges[index];
+            std::memcpy(expected.data() + offset, source.data() + offset, size);
+        }
+        require(target == expected, "Preserve stored high unit IDs without resolving the old object/unit tables");
+    }
+    saved_group_source = nullptr; saved_group_target = nullptr;
 }
 
 void verify_saved_world_load(rf::HookManager& manager, std::uint8_t* image) {
@@ -5326,7 +6033,7 @@ void verify_ai_city_construction(rf::HookManager& manager, std::uint8_t* image) 
     std::array<std::byte, 0x1c> cell{};
     std::array<std::byte, 0x200> objects{};
     std::array<std::byte, 0xdc> center{};
-    std::array<std::byte, 0x60> city{};
+    std::array<std::byte, 0x80> city{};
     std::array<std::byte, 8> type{};
     std::array<std::byte, 0x30c> bomber{}, upgraded_bomber{};
     std::array<std::array<std::byte, 0xe4>, 3> army{};
@@ -5342,6 +6049,9 @@ void verify_ai_city_construction(rf::HookManager& manager, std::uint8_t* image) 
     auto* const leader = image + 0xa3a390;
     fixture_ai_build_leader = leader;
     fixture_ai_build_type = type.data();
+    workforce_building = center.data();
+    workforce_unit = army[0].data();
+    workforce_calls = 0;
     fixture_ai_build_mark = objects.data() + 0x184;
     write(world.data(), 0, 1);
     write(world.data(), 4, 1);
@@ -5421,11 +6131,17 @@ void verify_ai_city_construction(rf::HookManager& manager, std::uint8_t* image) 
     write(image, 0x8ab300, 2000);
     write(image, 0x8ab304, 3000);
 
+    relocate_fixture_operand(image, 0x742174 + 0x11c, 0x62e740);
+    relocate_fixture_operand(image, 0x742174 + 0x4c, 0x472350);
+    relocate_fixture_operand(image, 0x742174 + 0xb8, 0x653790);
+    relocate_fixture_operand(image, 0x23052d, 0xc0aec0);
+    relocate_fixture_operand(image, 0x230551, 0xc0aec0);
     relocate_fixture_operand(image, 0x267574, 0xc061e8);
     relocate_fixture_operand(image, 0x220f46, 0xa892b6);
     relocate_fixture_operand(image, 0x741fd4 + 0x84, 0x667570);
     relocate_fixture_operand(image, 0x742b94 + 0x84, 0x667570);
     const std::array probes{
+        layout_probe(image, 0x20888b, 7, reinterpret_cast<std::uintptr_t>(complete_workforce_query)),
         layout_probe(image, 0x2e33a9, 8, reinterpret_cast<std::uintptr_t>(complete_ai_available)),
         layout_probe(image, 0x267578, 6, reinterpret_cast<std::uintptr_t>(complete_ai_can_pay)),
         layout_probe(image, 0x2e140c, 7, reinterpret_cast<std::uintptr_t>(complete_ai_produce)),
@@ -10897,10 +11613,14 @@ int wmain(int argc, wchar_t** argv) {
         verify_category_labels(manager, image.get());
         verify_object_capacity_operands(manager, image.get());
         relocate_order_fixture(image.get(), disk);
+        verify_gather_worker_chain();
+        verify_order_cursor_preservation();
         verify_object_list_storage(manager, image.get());
         verify_scenario_export_layout(manager, image.get());
         verify_save_layout_probe(manager, image.get());
         verify_compressed_save_integrity(manager, image.get());
+        verify_timer_stop_quiescence(image.get());
+        verify_group_load_before_objects(image.get());
         verify_saved_world_load(manager, image.get());
         verify_scenario_import_axes(manager, image.get());
         std::cout << "PASS: shared gameplay and terrain rendering plans, relocated guards, and rollback\n";

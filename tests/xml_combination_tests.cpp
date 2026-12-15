@@ -493,6 +493,18 @@ int wmain(int argc, wchar_t** argv) try {
         verify_tooltip_migration(argv[2], argv[3]);
         return 0;
     }
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--rules-fragment") {
+        const auto patch = load_rule_patch(argv[3], L"source fragment");
+        const auto result = merge_rules(argv[2], std::span{&patch, 1});
+        check(result.rows.size() == patch.changes.size(), "Fragment lost a rule field");
+        for (const auto& change : patch.changes) {
+            const auto row = std::ranges::find(result.rows, change.field, &RuleRow::field);
+            check(row != result.rows.end() && row->result == change.value && !row->conflict,
+                  "Fragment did not resolve to its requested rule value");
+        }
+        std::cout << "PASS: " << result.rows.size() << " rule fields resolved against the supplied base\n";
+        return 0;
+    }
     if (argc == 3) {
         verify_game_data(argv[1], argv[2]);
         return 0;

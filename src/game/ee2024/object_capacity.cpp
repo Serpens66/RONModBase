@@ -116,6 +116,13 @@ void before_saved_object_payload(safetyhook::Context& context) noexcept {
     if (load_transition) load_transition->prepare_object_payload(context);
 }
 
+void before_saved_unit_registration(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->prepare_unit_registration(context);
+}
+void after_saved_subobject(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->finish_subobject(context);
+}
+
 void after_saved_object_path_allocation(safetyhook::Context& context) noexcept {
     if (load_transition) load_transition->provide_object_path(context);
 }
@@ -134,6 +141,10 @@ void before_saved_unit_figures(safetyhook::Context& context) noexcept {
 
 void before_saved_building_queue(safetyhook::Context& context) noexcept {
     if (load_transition) load_transition->read_building_queue(context);
+}
+
+void after_saved_building_queue(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->finish_building_queue(context);
 }
 
 void after_queue_allocation(safetyhook::Context& context) noexcept {
@@ -702,6 +713,36 @@ bool LoadStorage::reserve_object_path() noexcept {
     return path_reserve_ != nullptr;
 }
 
+bool LoadStorage::prepare_unit_view(unsigned owner, int slot) noexcept {
+    if (!base_ || owner >= unit_buffers_.size() || slot < 0 || slot >= saved_.units ||
+        image_read<ListStorage::Allocate>(base_, malloc_import) != allocate_ ||
+        image_read<ListStorage::Release>(base_, free_import) != release_) return false;
+    auto* const list = reinterpret_cast<std::byte*>(base_ + unit_lists_rva + owner * native_list_stride);
+    auto** const table = read<void**>(list, 16);
+    const auto length = read<int>(list, 4);
+    const auto capacity = read<int>(list, 8);
+    if (read<std::uintptr_t>(list) != base_ + unit_list_vtable || length < 0 || length > capacity ||
+        length > target_.units || capacity > maximum_capacity || capacity < 0 ||
+        (capacity > 0) != (table != nullptr)) return false;
+    const auto* objects = image_read<const std::byte*>(base_, objects_global);
+    if (!objects) return false;
+    if (table) {
+        for (unsigned i = 0; i < unit_buffers_.size(); ++i) {
+            if ((i != owner && image_read<void*>(base_, unit_lists_rva + i * native_list_stride + 16) == table) ||
+                read<void*>(objects, 4 + i * native_list_stride + 16) == table) return false;
+        }
+    }
+    if (capacity > slot) return true;
+    auto** const replacement = unit_buffers_[owner];
+    if (!replacement) return false;
+    if (length) std::copy_n(table, length, replacement);
+    std::fill(replacement + length, replacement + target_.units, nullptr);
+    write(list, 16, std::exchange(unit_buffers_[owner], nullptr));
+    write(list, 8, target_.units);
+    if (table) release_(table);
+    return true;
+}
+
 bool LoadStorage::publish() noexcept {
     if (!base_ || image_read<ListStorage::Allocate>(base_, malloc_import) != allocate_ ||
         image_read<ListStorage::Release>(base_, free_import) != release_) return false;
@@ -810,6 +851,13 @@ std::vector<HookRequest> LoadTransition::plans(std::uintptr_t base, bool include
         requests.push_back({name, exit, std::move(exit_bytes), HookKind::guard,
             nullptr, nullptr, load_feature, "ronmodbase"});
     };
+    requests.push_back({"object capacity early unit registration", 0x26222d,
+        {0x0f,0xbf,0x47,0x0a,0x50,0x0f,0xb6,0x47,9}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_unit_registration), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity subobject exit", 0x2622a1,
+        {0x5f,0x5e,0x5b,0x5d,0xc2,4,0}, HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    register_reader("object capacity subobject result", 0x247856, 0x24791e, after_saved_subobject,
+        {0x8b,0x4d,0xf4,0x5f,0x5e,0x64,0x89,0x0d,0,0,0,0,0x8b,0xe5,0x5d,0xc2,4,0});
     register_reader("object capacity unit path result", 0x20cf50, 0x20d028, after_saved_path_reader<0x20d028>,
         {0x5f,0x5e,0x5d,0xc2,0x04,0});
     requests.push_back({"object capacity unit movement", 0x20cfbc,
@@ -854,7 +902,14 @@ std::vector<HookRequest> LoadTransition::plans(std::uintptr_t base, bool include
         reinterpret_cast<void*>(after_saved_path_reader<0x22f35b, true>), nullptr, load_feature, "ronmodbase"});
     requests.push_back({"object capacity building queue result", 0x22f322,
         {0x8b,0x13,0x8d,0x86,0xb6,0,0,0}, HookKind::mid_hook,
-        reinterpret_cast<void*>(after_saved_path_reader<0x22f35a, true>), nullptr, load_feature, "ronmodbase"});
+        reinterpret_cast<void*>(after_saved_building_queue), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity building gather transfer", 0x22f32a,
+        {0x50,0x8d,0x86,0xb4,0,0,0,0x8b,0xcb,0x50,0xff,0x12,0x51,0x53,0x8d,0x8e,0x98,0,0,0,
+         0xe8,0xed,0x28,0xe4,0xff,0x53,0x8d,0x8e,0xb8,0,0,0,0xe8,0x51,0x15,0xe4,0xff,
+         0x8b,0x13,0x8d,0x46,0x6c,0x57,0x50,0x8b,0xcb,0xff,0x12},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase", {}, true});
+    requests.push_back({"object capacity gather factory", 0x70e90, {0x55,0x8b,0xec,0x6a,0xff},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
     requests.push_back({"object capacity building exits", 0x22f35a,
         {0x5f,0x5e,0x5b,0x8b,0xe5,0x5d,0xc2,0x04,0}, HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
     requests.push_back({"object capacity saved queue input", 0x230610,
@@ -1084,6 +1139,22 @@ void LoadTransition::prepare_object_payload(safetyhook::Context& context) noexce
     loading_object_ = context.ecx;
 }
 
+void LoadTransition::prepare_unit_registration(safetyhook::Context& context) noexcept {
+    if (phase_ != Phase::saved || !loading_list_ || !loading_object_ ||
+        context.edi != loading_object_ || !writing_objects(context)) return;
+    const PreserveThreadState preserve;
+    const auto* const object = reinterpret_cast<const void*>(loading_object_);
+    if (!bound_input() || !storage_.prepare_unit_view(read<std::uint8_t>(object, 9), read<std::int16_t>(object, 10))) {
+        phase_ = Phase::failed;
+        context.eip = owner_->base_ + 0x2622a1;
+    }
+}
+
+void LoadTransition::finish_subobject(safetyhook::Context& context) noexcept {
+    if (phase_ == Phase::failed && loading_list_ && loading_object_ && context.edi == loading_object_ &&
+        context.esi == reinterpret_cast<std::uintptr_t>(loader_)) context.eip = owner_->base_ + 0x24791e;
+}
+
 void LoadTransition::provide_object_path(safetyhook::Context& context) noexcept {
     if (!context.eax && loading_object_ && phase_ == Phase::saved && context.edi == loading_object_ &&
         context.esi == reinterpret_cast<std::uintptr_t>(loader_)) {
@@ -1092,8 +1163,9 @@ void LoadTransition::provide_object_path(safetyhook::Context& context) noexcept 
     }
 }
 
-bool LoadTransition::read_path_contents(std::byte* array) noexcept {
-    // Object paths and patrol coordinates both use an empty descriptor and four-byte elements.
+bool LoadTransition::read_coordinate_array(std::byte* array, int stride) noexcept {
+    // The same header precedes four-byte path entries and eight-byte mining coordinates.
+    if (stride != 4 && stride != 8) return false;
     if (read<void*>(array, 0x10) || read<int>(array, 4) || read<int>(array, 8)) return false;
     const auto exact = [&](std::span<std::uint8_t> bytes) {
         return SimulationStateDispatch::read_saved_bytes(stream_, owner_->base_, bytes);
@@ -1105,11 +1177,11 @@ bool LoadTransition::read_path_contents(std::byte* array) noexcept {
     std::array<std::uint8_t, 7> header{};
     if (length < 0 || !exact(header)) return false;
     const auto capacity = read<int>(header.data());
-    if (capacity < length || capacity > std::numeric_limits<int>::max() / static_cast<int>(sizeof(int))) return false;
+    if (capacity < length || capacity > std::numeric_limits<int>::max() / stride) return false;
 
-    auto* const data = static_cast<std::uint8_t*>(storage_.allocate_(capacity * sizeof(int)));
+    auto* const data = static_cast<std::uint8_t*>(storage_.allocate_(capacity * stride));
     if (!data) return false;
-    if (!exact({data, length * sizeof(int)})) {
+    if (!exact({data, static_cast<std::size_t>(length * stride)})) {
         storage_.release_(data);
         return false;
     }
@@ -1129,7 +1201,7 @@ void LoadTransition::read_object_path_array(safetyhook::Context& context) noexce
     if (read<std::uintptr_t>(frame, 4) != owner_->base_ + native_path_array_caller) return;
 
     const PreserveThreadState preserve;
-    if (!bound_input() || !read_path_contents(array)) {
+    if (!bound_input() || !read_coordinate_array(array, 4)) {
         phase_ = Phase::failed;
     }
     context.eip = owner_->base_ + native_path_array_return;
@@ -1214,20 +1286,24 @@ bool LoadTransition::read_patrol(std::byte* order, int type) noexcept {
         if (initial) storage_.release_(initial);
         write(array, 0x10, static_cast<void*>(nullptr));
         write(array, 8, 0);
-        if (!read_path_contents(array)) return false;
+        if (!read_coordinate_array(array, 4)) return false;
     }
     return exact(order + 4, 1) && exact(root + 0x44, type == 17 ? 24 : 20);
 }
 
-bool LoadTransition::read_order_contents(std::byte* list) noexcept {
+bool LoadTransition::read_saved_ring(std::byte* list, RingKind kind, std::span<std::uint8_t> trailing) noexcept {
+    const bool gather = kind == RingKind::gather;
     if (read<void*>(list, 12) || read<int>(list, 16) || read<void*>(list, 20)) return false;
     const auto base = owner_->base_;
     std::array<std::uint8_t, 4> count{};
     if (!SimulationStateDispatch::read_saved_bytes(stream_, base, count)) return false;
     const int length = read<int>(count.data());
     if (length < 0) return false;
-    auto* const pool = reinterpret_cast<std::byte*>(base + 0x88da90);
-    if (!length) return true;
+    const auto finish = [&]() noexcept {
+        return trailing.empty() || SimulationStateDispatch::read_saved_bytes(stream_, base, trailing);
+    };
+    if (!length) return finish();
+    auto* const pool = reinterpret_cast<std::byte*>(base + (gather ? 0x88d900 : 0x88da90));
     const auto available = read<int>(pool, 8);
     auto** const entries = read<std::byte**>(pool);
     if (available < 0 || available > read<int>(pool, 4) || (available && !entries)) return false;
@@ -1239,9 +1315,12 @@ bool LoadTransition::read_order_contents(std::byte* list) noexcept {
         while (built) {
             auto* const node = head;
             head = read<std::byte*>(node);
-            auto* const order = read<void*>(node, 8);
-            using Destroy = void*(__thiscall*)(void*, unsigned);
-            read<Destroy>(read<void*>(order))(order, 1);
+            auto* const value = read<void*>(node, 8);
+            if (gather) storage_.release_(value);
+            else {
+                using Destroy = void*(__thiscall*)(void*, unsigned);
+                read<Destroy>(read<void*>(value))(value, 1);
+            }
             if (--built >= available) storage_.release_(node - 4);
             else std::memset(node, 0, 16);
         }
@@ -1251,7 +1330,7 @@ bool LoadTransition::read_order_contents(std::byte* list) noexcept {
         std::array<std::uint8_t, 5> header{};
         if (!SimulationStateDispatch::read_saved_bytes(stream_, base, header)) return rollback();
         const auto type = read<int>(header.data());
-        if (type < 1 || type > 27 || type == 5) return rollback();
+        if (gather ? type != 0 : (type < 1 || type > 27 || type == 5)) return rollback();
 
         // Native pop writes through a failed allocation. Reserve its one-element vector ourselves.
         const bool recycled = i < available;
@@ -1259,9 +1338,11 @@ bool LoadTransition::read_order_contents(std::byte* list) noexcept {
         if (!recycled && !block) return rollback();
         auto* const node = recycled ? entries[available - i - 1] : block + 4;
         if (!node) return rollback();
-        using Factory = std::byte*(__fastcall*)(int);
-        auto* const order = reinterpret_cast<Factory>(base + 0x330550)(type);
-        if (!order) {
+        using OrderFactory = std::byte*(__fastcall*)(int);
+        using PointFactory = std::byte*(__thiscall*)(void*, int);
+        auto* const value = gather ? reinterpret_cast<PointFactory>(base + 0x70e90)(list, type)
+                                   : reinterpret_cast<OrderFactory>(base + 0x330550)(type);
+        if (!value) {
             if (block) storage_.release_(block);
             return rollback();
         }
@@ -1269,7 +1350,7 @@ bool LoadTransition::read_order_contents(std::byte* list) noexcept {
         auto* const tail = head ? read<std::byte*>(head, 4) : node;
         write(node, 0, head ? head : node);
         write(node, 4, tail);
-        write(node, 8, order);
+        write(node, 8, value);
         write(node, 12, header[4]);
         if (head) {
             write(tail, 0, node);
@@ -1277,17 +1358,22 @@ bool LoadTransition::read_order_contents(std::byte* list) noexcept {
         }
         head = node;
         ++built;
-        if (type == 17 || type == 22) {
-            if (!read_patrol(order, type)) return rollback();
+        if (gather) {
+            if (read<std::uintptr_t>(value) != base + 0x742168 ||
+                !SimulationStateDispatch::read_saved_bytes(stream_, base,
+                    {reinterpret_cast<std::uint8_t*>(value + 4), 9})) return rollback();
+        } else if (type == 17 || type == 22) {
+            if (!read_patrol(value, type)) return rollback();
         } else {
             OrderInput input;
             input.stream = stream_;
             input.base = base;
             using Walk = void(__thiscall*)(void*, OrderInput*);
-            read<Walk>(read<void*>(order), 8)(order, &input);
+            read<Walk>(read<void*>(value), 8)(value, &input);
             if (!input.ok) return rollback();
         }
     }
+    if (!finish()) return rollback();
     write(pool, 8, std::max(available - length, 0));
     write(list, 20, head);
     write(list, 16, length);
@@ -1300,7 +1386,7 @@ void LoadTransition::read_unit_orders(safetyhook::Context& context) noexcept {
     if (phase_ != Phase::saved || !loading_list_ || !loading_object_ || context.esi != loading_object_ ||
         context.edi != reinterpret_cast<std::uintptr_t>(loader_) || read<int>(loader_, 4) != 1) return;
     const PreserveThreadState preserve;
-    if (bound_input() && read_order_contents(reinterpret_cast<std::byte*>(loading_object_) + 0xc8)) {
+    if (bound_input() && read_saved_ring(reinterpret_cast<std::byte*>(loading_object_) + 0xc8, RingKind::orders)) {
         context.eip = owner_->base_ + 0x20cfeb;
     } else {
         phase_ = Phase::failed;
@@ -1449,6 +1535,49 @@ void LoadTransition::read_building_queue(safetyhook::Context& context) noexcept 
     const PreserveThreadState preserve;
     if (!bound_input() || !read_queue_contents(reinterpret_cast<std::byte*>(context.esi))) phase_ = Phase::failed;
     context.eip = owner_->base_ + 0x23065e;
+}
+
+bool LoadTransition::read_gather_contents(std::byte* building) noexcept {
+    auto* const mining = building + 0x98;
+    auto* const list = building + 0xb8;
+    const auto base = owner_->base_;
+    if (read<int>(mining, 4) || read<std::uintptr_t>(list) != base + 0x7426a8 ||
+        image_read<std::uintptr_t>(base, 0x7426ac) != base + 0x70e90) return false;
+
+    std::array<std::uint8_t, 2> terrain{};
+    std::array<std::uint8_t, 4> original_type{};
+    std::array<std::byte, 0x18> staged{};
+    // Empty arrays keep their constructor's growth step. Preserve the building's existing
+    // five-slot reservation until the complete list and trailing type have been read.
+    write(staged.data(), 12, read<std::int16_t>(mining, 12));
+    if (!SimulationStateDispatch::read_saved_bytes(stream_, base, terrain) ||
+        !read_coordinate_array(staged.data(), 8)) return false;
+    auto* const data = read<void*>(staged.data(), 16);
+    if (!read_saved_ring(list, RingKind::gather, original_type)) {
+        if (data) storage_.release_(data);
+        return false;
+    }
+    auto* const prior = read<void*>(mining, 16);
+    std::memcpy(mining + 4, staged.data() + 4, 10);
+    write(mining, 16, data);
+    write(mining, 20, staged[20]);
+    std::memcpy(building + 0xb4, terrain.data(), terrain.size());
+    std::memcpy(building + 0x6c, original_type.data(), original_type.size());
+    if (prior) storage_.release_(prior);
+    return true;
+}
+
+void LoadTransition::finish_building_queue(safetyhook::Context& context) noexcept {
+    if (phase_ == Phase::failed) {
+        unwind_object_path(context, context.ebx, 0x22f35a);
+        return;
+    }
+    if (phase_ != Phase::saved || !loading_list_ || !loading_object_ ||
+        context.esi != loading_object_ || !writing_objects(context)) return;
+    const PreserveThreadState preserve;
+    if (!bound_input() || !read_gather_contents(reinterpret_cast<std::byte*>(loading_object_)))
+        phase_ = Phase::failed;
+    context.eip = owner_->base_ + 0x22f35a;
 }
 
 void LoadTransition::unwind_object_path(safetyhook::Context& context, std::uintptr_t walker, unsigned exit) noexcept {

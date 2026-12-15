@@ -99,6 +99,18 @@ public:
         RONModBaseAiUnitTrainingV2* training) noexcept;
     static std::uint32_t read_player_unit_budget(std::int32_t owner, RONModBasePlayerUnitBudgetV1* budget) noexcept;
     static std::uint32_t queue_ai_unit_training(const RONModBaseGarrisonObjectV1* trainer, std::int32_t type_index) noexcept;
+    static std::uint32_t read_simulation_buildings_v2(std::int32_t owner, std::int32_t type_index,
+        std::uint32_t flags, RONModBaseSimulationBuildingV1* buildings, std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t read_building_workforce_v2(const RONModBaseGarrisonObjectV1* building,
+        RONModBaseBuildingWorkforceV2* workforce) noexcept;
+    static std::uint32_t read_player_economy_snapshot(std::int32_t owner, RONModBasePlayerEconomyV1* economy,
+        RONModBaseCityEconomyV1* cities, std::uint32_t capacity, std::uint32_t* count) noexcept;
+    static std::uint32_t read_building_workforce(const RONModBaseGarrisonObjectV1* building,
+        RONModBaseBuildingWorkforceV1* workforce) noexcept;
+    static std::uint32_t read_player_army_snapshot(std::int32_t owner, std::int32_t domain,
+        std::uint32_t role_mask, RONModBaseSimulationArmyV1* armies, std::uint32_t army_capacity,
+        std::uint32_t* army_count, RONModBaseSimulationArmyMemberV1* members, std::uint32_t member_capacity,
+        std::uint32_t* member_count) noexcept;
     static std::uint32_t detach_ai_land_army_squad(const RONModBaseGarrisonObjectV1* captain,
         std::uint32_t flags) noexcept;
     static std::uint32_t raise_ai_air_weight(std::int32_t owner, std::int32_t minimum) noexcept;

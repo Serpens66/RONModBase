@@ -151,8 +151,8 @@ private:
     void cancel() noexcept;
 };
 
-// Keep our extra tables detached until the native walker has read its object lists.
-// The caller coordinates the instruction layout and runs publish before Units reconstruction.
+// Reserve before loading. Unit views can be published during SubObject registration.
+// The caller publishes the remaining tables before final Units reconstruction.
 class LoadStorage {
 public:
     LoadStorage() = default;
@@ -168,6 +168,7 @@ public:
 private:
     friend class LoadTransition;
     void cancel() noexcept;
+    bool prepare_unit_view(unsigned owner, int slot) noexcept;
     bool reserve_object_path() noexcept;
     void* take_object_path() noexcept { return std::exchange(path_reserve_, nullptr); }
     std::uintptr_t base_{};
@@ -203,11 +204,14 @@ public:
     void return_failed_object_allocation(safetyhook::Context& context) noexcept;
     void check_object_allocation(safetyhook::Context& context) noexcept;
     void prepare_object_payload(safetyhook::Context& context) noexcept;
+    void prepare_unit_registration(safetyhook::Context& context) noexcept;
+    void finish_subobject(safetyhook::Context& context) noexcept;
     void provide_object_path(safetyhook::Context& context) noexcept;
     void read_unit_movement(safetyhook::Context& context) noexcept;
     void read_unit_orders(safetyhook::Context& context) noexcept;
     void load_unit_figures(safetyhook::Context& context) noexcept;
     void read_building_queue(safetyhook::Context& context) noexcept;
+    void finish_building_queue(safetyhook::Context& context) noexcept;
     void check_queue_allocation(safetyhook::Context& context) noexcept;
     void read_object_path_array(safetyhook::Context& context) noexcept;
     void unwind_object_path(safetyhook::Context& context, std::uintptr_t walker, unsigned exit) noexcept;
@@ -222,11 +226,13 @@ private:
     bool bound_input() const noexcept;
     bool reserve_queue_node_slot(int size) noexcept;
     bool read_movement_contents(std::byte* unit) noexcept;
-    bool read_order_contents(std::byte* list) noexcept;
+    enum class RingKind { orders, gather };
+    bool read_saved_ring(std::byte* list, RingKind kind, std::span<std::uint8_t> trailing = {}) noexcept;
+    bool read_gather_contents(std::byte* building) noexcept;
     bool read_patrol(std::byte* order, int type) noexcept;
     bool read_unit_figures(std::byte* array) noexcept;
     bool read_queue_contents(std::byte* queue) noexcept;
-    bool read_path_contents(std::byte* array) noexcept;
+    bool read_coordinate_array(std::byte* array, int stride) noexcept;
     bool native_playing_is_clear() const noexcept;
     bool apply(std::span<const HookRequest> requests) noexcept;
     void abort_walker(safetyhook::Context& context) noexcept;

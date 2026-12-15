@@ -792,6 +792,36 @@ extern "C" std::uint32_t WINAPI RoNModBaseReadResidentUnitsV1(std::int32_t owner
     return rf::SimulationDispatch::read_resident_units(owner, domain, units, capacity, count);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseReadSimulationBuildingsV2(
+    std::int32_t owner, std::int32_t type_index, std::uint32_t flags,
+    RONModBaseSimulationBuildingV1* buildings, std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_simulation_buildings_v2(owner, type_index, flags, buildings, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadPlayerEconomySnapshotV1(
+    std::int32_t owner, RONModBasePlayerEconomyV1* economy, RONModBaseCityEconomyV1* cities,
+    std::uint32_t capacity, std::uint32_t* count) noexcept {
+    return rf::SimulationDispatch::read_player_economy_snapshot(owner, economy, cities, capacity, count);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadBuildingWorkforceV2(
+    const RONModBaseGarrisonObjectV1* building, RONModBaseBuildingWorkforceV2* workforce) noexcept {
+    return rf::SimulationDispatch::read_building_workforce_v2(building, workforce);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadBuildingWorkforceV1(
+    const RONModBaseGarrisonObjectV1* building, RONModBaseBuildingWorkforceV1* workforce) noexcept {
+    return rf::SimulationDispatch::read_building_workforce(building, workforce);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadPlayerArmySnapshotV1(
+    std::int32_t owner, std::int32_t domain, std::uint32_t role_mask,
+    RONModBaseSimulationArmyV1* armies, std::uint32_t army_capacity, std::uint32_t* army_count,
+    RONModBaseSimulationArmyMemberV1* members, std::uint32_t member_capacity, std::uint32_t* member_count) noexcept {
+    return rf::SimulationDispatch::read_player_army_snapshot(owner, domain, role_mask,
+        armies, army_capacity, army_count, members, member_capacity, member_count);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadFilteredSimulationUnitsV1(std::int32_t owner,
     std::int32_t domain, std::uint32_t role_mask, RONModBaseSimulationUnitV1* units,
     std::uint32_t capacity, std::uint32_t* count) noexcept {
