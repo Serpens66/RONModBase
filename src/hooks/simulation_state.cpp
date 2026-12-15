@@ -1,5 +1,6 @@
 #include "hooks/simulation_state.hpp"
 #include "game/ee2024/replay_playback.hpp"
+#include "game/ee2024/map_size_profiles.hpp"
 #include "core/platform.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/object_capacity.hpp"
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <cstring>
 #include <limits>
+#include <iterator>
 #include <numeric>
 #include <stdexcept>
 #include <utility>
@@ -80,6 +82,131 @@ struct Stream {
         return reinterpret_cast<Native>(base + 0x63a610)(file, bytes.data(), count) == count;
     }
 };
+
+bool read_object_list_envelope(const Stream& input, std::uint32_t slot_limit) noexcept {
+    const auto read_exact = [&input](std::span<std::uint8_t> bytes) {
+        return input.read(bytes) == static_cast<int>(bytes.size());
+    };
+    std::array<std::uint8_t, 4> count{};
+    if (!read_exact(count)) return false;
+    const auto length = read_u32(count.data());
+    if (!length) return true;
+    if (length > slot_limit) return false;
+
+    std::array<std::uint8_t, 7> header{};
+    if (!read_exact(header)) return false;
+    const auto capacity = read_u32(header.data());
+    if (capacity < length || capacity > slot_limit) return false;
+
+    std::array<std::uint8_t, 4096> scratch;
+    std::size_t populated{};
+    for (std::size_t remaining = length; remaining;) {
+        const auto batch = std::span(scratch).first(std::min(remaining, scratch.size()));
+        if (!read_exact(batch)) return false;
+        for (const auto present : batch) {
+            if (present > 1) return false;
+            populated += present;
+        }
+        remaining -= batch.size();
+    }
+
+    constexpr std::size_t type_size = 4;
+    for (auto remaining = populated * type_size; remaining;) {
+        const auto batch = std::span(scratch).first(std::min(remaining, scratch.size()));
+        if (!read_exact(batch)) return false;
+        for (std::size_t position = 0; position < batch.size(); position += type_size) {
+            if (read_u32(batch.data() + position) > 3) return false;
+        }
+        remaining -= batch.size();
+    }
+
+    // The native walker reads the allocation size back into the descriptor before walking payloads.
+    std::array<std::uint8_t, 6> descriptor{};
+    return read_exact(descriptor) && read_u32(descriptor.data()) == capacity;
+}
+
+// The guard is reached inside the complete native game walker, before either
+// World axis has been written. The scope binds the exact loader and stream.
+struct SavedWorldLoad {
+    std::uintptr_t base;
+    void* loader;
+    void* stream;
+    const std::byte* game;
+    bool refused{};
+};
+thread_local SavedWorldLoad* saved_world_load{};
+constexpr unsigned saved_world_call = 0x1a2dae;
+constexpr unsigned walker_cleanup = 0x1a356a;
+constexpr unsigned native_load_vtable = 0x730c88;
+constexpr unsigned conquest_load_vtable = 0x73c530;
+
+template<class T>
+T load_field(const void* ptr, unsigned offset) noexcept {
+    T value;
+    std::memcpy(&value, static_cast<const std::byte*>(ptr) + offset, sizeof value);
+    return value;
+}
+
+constexpr unsigned gzip_footer = 0x10923f;
+constexpr unsigned gzip_finish_read = 0x10928d;
+constexpr unsigned gzip_total_output = 0x14;
+constexpr unsigned gzip_status = 0x38;
+constexpr unsigned gzip_transparent = 0x58;
+constexpr int gzip_stream_end = 1;
+constexpr int gzip_data_error = -3;
+
+struct CheckedGzip {
+    std::uintptr_t base;
+    std::byte* input;
+    std::uint32_t previous_total{};
+    bool member_verified{};
+    bool failed{};
+};
+thread_local CheckedGzip* checked_gzip{};
+
+void check_gzip_size(safetyhook::Context& context) noexcept {
+    auto* check = checked_gzip;
+    if (!check || context.esi != reinterpret_cast<std::uintptr_t>(check->input)) return;
+    const auto total = load_field<std::uint32_t>(check->input, gzip_total_output);
+    // The native reader validated the CRC before getLong returned the member ISIZE.
+    if (load_field<int>(check->input, gzip_status) != gzip_stream_end ||
+        context.eax != total - check->previous_total) {
+        const auto error = gzip_data_error;
+        std::memcpy(check->input + gzip_status, &error, sizeof(error));
+        check->failed = true;
+        context.eip = check->base + gzip_finish_read;
+        return;
+    }
+    check->previous_total = total;
+    check->member_verified = true;
+}
+
+void check_saved_world(safetyhook::Context& context) noexcept {
+    auto* load = saved_world_load;
+    if (!load || context.ebx != reinterpret_cast<std::uintptr_t>(load->loader)) return;
+    const PreserveThreadState preserve;
+    const auto vtable = load_field<std::uintptr_t>(load->loader, 0) - load->base;
+
+    const bool native_stream = (vtable == native_load_vtable || vtable == conquest_load_vtable) &&
+        load_field<int>(load->loader, 4) == 1 && load_field<void*>(load->loader, 0x14) == load->stream;
+    if (native_stream && load->game && !load_field<int>(load->game, 0x558)) {
+        const Stream input{load->base, load->stream};
+        const auto start = input.tell();
+        if (start >= 0) {
+            std::array<std::uint8_t, 9> header{};
+            const auto count = input.read(header);
+            const bool rewound = input.tell() == start || input.seek(start);
+            if (rewound && count == static_cast<int>(header.size()) && header[0] == 0x29 &&
+                map_size_profiles::Dispatch::permits_saved_map(load->base, load->game,
+                    read_u32(header.data() + 1), read_u32(header.data() + 5))) return;
+        }
+    }
+
+    load->refused = true;
+    runtime_event("Saved world declined before terrain reconstruction: invalid dimensions, stream or size profile");
+    // No outgoing World walker arguments have been pushed at this site.
+    context.eip = load->base + walker_cleanup;
+}
 
 int __fastcall save_recovery_donor(void* save, void*, const void* filename, int overwrite) {
     const auto base = dispatcher.load(std::memory_order_acquire)->image();
@@ -222,6 +349,39 @@ std::vector<HookRequest> SimulationStateDispatch::plans(std::uintptr_t base) {
         {"checksum_simulation_state", 0x5409ed, {0x89, 0x45, 0xc9, 0x03, 0xc6}, HookKind::mid_hook,
          reinterpret_cast<void*>(checksum_hook), nullptr, "simulation_state", "ronmodbase"},
     };
+}
+
+std::array<HookRequest, 3> SimulationStateDispatch::save_stream_integrity_plans() {
+    constexpr auto feature = "object_capacity_save_integrity";
+    return {{
+        {"compressed save member size source", 0x109238, {0xe8,0x63,0x04,0,0,0x8b,0xce},
+         HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
+        {"compressed save member size check", gzip_footer, {0xe8,0x5c,0xfb,0xff,0xff},
+         HookKind::mid_hook, reinterpret_cast<void*>(check_gzip_size), nullptr, feature, "ronmodbase"},
+        {"compressed save read result", gzip_finish_read, {0x8b,0x5d,0x08,0x8b,0x46,0x0c,0x8b,0xd7},
+         HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
+    }};
+}
+
+std::vector<HookRequest> SimulationStateDispatch::world_load_plans(bool include_shared_result) {
+    std::vector<HookRequest> plans{
+        {"check saved world dimensions", saved_world_call, {0x6a,0xff,0x53,0xe8,0x3a,0x2f,0x11,0},
+         HookKind::mid_hook, reinterpret_cast<void*>(check_saved_world), nullptr, "saved_world_dimensions", "ronmodbase"},
+        {"saved world native load pause", 0x1a295d, {0xc7,0x80,0x58,0x05,0,0,0,0,0,0},
+         HookKind::guard, nullptr, nullptr, "saved_world_dimensions", "ronmodbase", {}, true},
+    };
+    if (include_shared_result) {
+        auto result = object_capacity::LoadTransition::shared_result_plans();
+        std::ranges::move(result, std::back_inserter(plans));
+    }
+    return plans;
+}
+
+bool SimulationStateDispatch::reject_saved_world(safetyhook::Context& context) noexcept {
+    const auto* load = saved_world_load;
+    if (!load || !load->refused || context.esi != reinterpret_cast<std::uintptr_t>(load->loader)) return false;
+    object_capacity::LoadTransition::reject_native_load(context, load->base, load->game);
+    return true;
 }
 
 std::array<HookRequest, 5> SimulationStateDispatch::recovery_plans(std::uintptr_t base) {
@@ -458,6 +618,45 @@ object_capacity::SaveLayoutProbe SimulationStateDispatch::probe_object_layout(vo
     return result;
 }
 
+bool SimulationStateDispatch::verify_saved_object_list(void* stream, std::uintptr_t base,
+                                                       std::uint32_t slot_limit) noexcept {
+    if (!stream || !base) return false;
+    const PreserveThreadState preserve;
+    const Stream input{base, stream};
+    const auto start = input.tell();
+    if (start < 0) return false;
+    const auto valid = read_object_list_envelope(input, slot_limit);
+    return input.seek(start) && valid;
+}
+
+bool SimulationStateDispatch::verify_capacity_save_stream(void* stream, std::uintptr_t base) noexcept {
+    if (!stream || !base) return false;
+    const PreserveThreadState preserve;
+    const auto gzip = load_field<std::byte*>(stream, 0);
+    // The native CloudFile prefers the regular file handle when both fields are present.
+    if (load_field<const void*>(stream, 4)) return true;
+    if (!gzip) return false;
+    if (load_field<int>(gzip, gzip_transparent)) return true;
+
+    const Stream input{base, stream};
+    const auto start = input.tell();
+    if (start < 0 || !input.seek(0)) return false;
+    CheckedGzip check{base, gzip};
+    {
+        const RecoveryScope active_check{checked_gzip, &check};
+        std::array<std::uint8_t, 32768> scratch;
+        int count{};
+        do {
+            count = input.read(scratch);
+            if (count < 0 || count > static_cast<int>(scratch.size()) || check.failed ||
+                load_field<int>(gzip, gzip_transparent) || input.tell() < 0) return false;
+        } while (count != 0);
+    }
+    if (!check.member_verified || load_field<int>(gzip, gzip_status) != gzip_stream_end ||
+        check.previous_total != load_field<std::uint32_t>(gzip, gzip_total_output)) return false;
+    return input.seek(start);
+}
+
 int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_t base, LoadKind kind) const noexcept {
     const simulation_work::Suspension load_excluded;
     object_capacity::LoadTransition capacity;
@@ -475,19 +674,32 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
         } else if (replay_playback::is_playback_stream(base, stream)) {
             recorded = replay_playback::object_layout_for_load(base, stream).value_or(probe.layout);
         }
-        if (!capacity.begin(*owner, native_load, probe, recorded)) {
+        if (!capacity.begin(*owner, native_load, probe, recorded, stream)) {
             runtime_event("Object capacity load declined before replacing the current world");
+            if (kind == LoadKind::recovery) reset();
+            return 6;
+        }
+        if (probe.layout != object_capacity::Layout{} && !verify_capacity_save_stream(stream, base)) {
+            runtime_event("Object capacity load declined: compressed save did not pass stream validation");
             if (kind == LoadKind::recovery) reset();
             return 6;
         }
     }
     // Native reconstruction can enter network callbacks. The previous world's tokens
     // must be unusable from the start of the operation, including on native error.
+    if (!capacity.start_reconstruction()) {
+        if (kind == LoadKind::recovery) reset();
+        return 6;
+    }
     if (object_lifetimes_) object_lifetimes_->invalidate();
     if (ground_image_) world_generation::clear_ground();
     using NativeLoad = int(__thiscall*)(void*, void*);
-    const auto status = reinterpret_cast<NativeLoad>(base + 0x1a6e30)(native_load, stream);
-    if (status || !capacity.completed()) {
+    SavedWorldLoad world{base, native_load, stream, simulation_work::live_game(base)};
+    const auto status = [&] {
+        const RecoveryScope active_load{saved_world_load, &world};
+        return reinterpret_cast<NativeLoad>(base + 0x1a6e30)(native_load, stream);
+    }();
+    if (status || world.refused || !capacity.completed()) {
         if (kind == LoadKind::recovery) reset();
         return status ? status : 6;
     }
@@ -510,7 +722,7 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
                     }));
                 if (!requires_checkpoint && !recognized_marker && input.seek(start)) {
                     reset();
-                    return 0;
+                    return capacity.commit_reconstruction() ? 0 : 6;
                 }
             } else {
                 std::array<std::uint8_t, 4> size{};
@@ -519,7 +731,8 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
                     if (length && length <= plugin_limit + (object_lifetimes_ ? lifetime_record_limit : 0) +
                             (ground_image_ ? ground_record_limit : 0)) {
                         std::vector<std::uint8_t> payload(length);
-                        if (input.read(payload) == static_cast<int>(length) && decode(payload, kind)) return 0;
+                        if (input.read(payload) == static_cast<int>(length) && decode(payload, kind) &&
+                            capacity.commit_reconstruction()) return 0;
                     }
                 }
             }

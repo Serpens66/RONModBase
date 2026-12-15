@@ -64,6 +64,7 @@
 #include "game/ee2024/mountain_placement.hpp"
 #include "game/ee2024/mountain_point_indices.hpp"
 #include "game/ee2024/terrain_picking.hpp"
+#include "game/ee2024/scenario_import.hpp"
 #include "game/ee2024/terrain_blends.hpp"
 #include "game/ee2024/world_generation.hpp"
 #include "game/ee2024/tree_visuals.hpp"
@@ -330,6 +331,7 @@ struct NativePlugins::State {
     void* replay_reader_image{};
     bool replay_recorder_queued{};
     map_size_profiles::Claims map_size_claims;
+    bool map_size_random_guarded{};
     map_size_profiles::Dispatch map_size_dispatch;
     void* map_size_image{};
     bool map_size_labels{};
@@ -369,6 +371,8 @@ struct NativePlugins::State {
     std::uint32_t selection_overflow{};
     std::string_view selection_overflow_owner;
     bool named_selection_spells_queued{};
+    bool named_selection_area_spell_queued{};
+    bool selection_group_spells_queued{};
     bool simulation_work_queued{};
     bool simulation_recovery_queued{};
     std::uint32_t world_coordinate_floor{};
@@ -1155,15 +1159,28 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
     const auto& owner = (*current)->id;
     const auto register_profiles = [&] {
         return state_->map_size_claims.claim(owner, profiles, conflict, [&](bool first) {
+            const bool guard_random = !state_->map_size_random_guarded && std::ranges::any_of(profiles, [](const auto& profile) {
+                return RONModBaseMapSizeRandomCandidatesV1(profile.style) != 0;
+            });
             auto plans = paths.empty() ? std::vector<HookRequest>{} : state_->xml_path_plans(true, false);
             if (first) {
                 const auto base = reinterpret_cast<std::uintptr_t>(image);
                 auto lifetime = state_->lifetime_plans(base);
                 auto shape = map_size_profiles::Dispatch::plans(base);
+                auto allocations = map_size_profiles::WorldAllocationScope::plans();
+                auto saved_world = SimulationStateDispatch::world_load_plans();
+                auto scenario = scenario_import::plans(base);
                 auto replay = state_->replay_plans(base, session, true);
                 std::ranges::move(lifetime, std::back_inserter(plans));
                 std::ranges::move(shape, std::back_inserter(plans));
+                std::ranges::move(allocations, std::back_inserter(plans));
+                std::ranges::move(saved_world, std::back_inserter(plans));
+                std::ranges::move(scenario, std::back_inserter(plans));
                 std::ranges::move(replay, std::back_inserter(plans));
+            }
+            if (guard_random) {
+                auto guards = map_size_profiles::Dispatch::random_selector_plans(reinterpret_cast<std::uintptr_t>(image));
+                std::ranges::move(guards, std::back_inserter(plans));
             }
             if (!plans.empty()) {
                 const auto status = try_queue_shared_group(image, plans, conflict ? &conflict->hook_conflict : nullptr);
@@ -1174,13 +1191,15 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
                 state_->mark_replay_queued(true, image);
                 state_->map_size_image = image;
             }
+            if (guard_random) state_->map_size_random_guarded = true;
             if (!paths.empty()) state_->mark_xml_path_queued(true, false);
             return std::uint32_t{RONMODBASE_HOOK_GROUP_OK};
         });
     };
     const auto first = state_->map_size_claims.empty();
     const auto result = paths.empty() ? register_profiles()
-        : state_->xml_paths.claim(owner, paths, path_conflict, register_profiles);
+        : state_->xml_paths.claim(owner, paths, path_conflict, register_profiles, false,
+                                  XmlPathDispatch::ExistingRoute::same_pinned_source);
     if (first && result == RONMODBASE_HOOK_GROUP_OK) {
         try {
             auto presentation = map_size_profiles::Dispatch::menu_plans();
@@ -1190,6 +1209,13 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
         }
     }
     return result;
+}
+
+std::uint32_t NativePlugins::set_map_size_profile_label(unsigned style, unsigned slot, std::wstring_view label,
+                                                        RONModBaseMapSizeProfilesConflictV1* conflict) {
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end() || !state_->map_size_labels) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    return state_->map_size_claims.set_label((*current)->id, style, slot, label, conflict);
 }
 
 std::uint32_t NativePlugins::register_tooltip_value(const RONModBaseTooltipValueRegistrationV1* registration,
@@ -2826,6 +2852,53 @@ std::uint32_t NativePlugins::request_named_selection_spells(void* image, replay_
     return result;
 }
 
+std::uint32_t NativePlugins::request_named_selection_area_spell(void* image, replay_playback::CurrentSession session,
+    RONModBaseReplayCommandConflictV1* conflict) {
+    if (conflict) *conflict = {};
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end() || !state_->named_selection_spells_queued)
+        return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    if (state_->named_selection_area_spell_queued) {
+        (*current)->object_lifetimes = true;
+        return RONMODBASE_REPLAY_COMMAND_OK;
+    }
+
+    auto guards = selection_named_spells::area_plans(reinterpret_cast<std::uintptr_t>(image));
+    std::vector<HookRequest> plans(std::make_move_iterator(guards.begin()), std::make_move_iterator(guards.end()));
+    const auto& command = selection_named_spells::area_registration();
+    const host_commands::Registration entry{static_cast<std::uint8_t>(command.kind),
+        static_cast<std::uint8_t>(command.version), nullptr, nullptr, {}, false, command, true};
+    const auto result = register_command(image, session, entry, conflict, std::move(plans));
+    if (result == RONMODBASE_REPLAY_COMMAND_OK) {
+        (*current)->object_lifetimes = true;
+        state_->named_selection_area_spell_queued = true;
+    }
+    return result;
+}
+
+std::uint32_t NativePlugins::request_selection_group_spells(void* image, replay_playback::CurrentSession session,
+    RONModBaseReplayCommandConflictV1* conflict) {
+    if (conflict) *conflict = {};
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end() || !state_->named_selection_spells_queued)
+        return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    if (state_->selection_group_spells_queued) {
+        (*current)->object_lifetimes = true;
+        return RONMODBASE_REPLAY_COMMAND_OK;
+    }
+
+    const auto& command = selection_named_spells::group_registration();
+    const host_commands::Registration entry{static_cast<std::uint8_t>(command.kind),
+        static_cast<std::uint8_t>(command.version), nullptr, nullptr, {}, false, command, true};
+    const auto result = register_command(image, session, entry, conflict,
+        selection_named_spells::group_plans(reinterpret_cast<std::uintptr_t>(image)));
+    if (result == RONMODBASE_REPLAY_COMMAND_OK) {
+        (*current)->object_lifetimes = true;
+        state_->selection_group_spells_queued = true;
+    }
+    return result;
+}
+
 std::uint32_t NativePlugins::request_minimap_box_selection(void* image, RONModBaseHookConflictV1* conflict) {
     if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     if (state_->minimap_box_selection) return RONMODBASE_HOOK_GROUP_OK;
@@ -3373,7 +3446,17 @@ std::uint32_t NativePlugins::claim_map_style_label(void* image, std::uint32_t id
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     return state_->xml_paths.claim_map_label((*current)->id, id, key, label, conflict, [this, image, conflict] {
-        auto plan = XmlPathDispatch::map_label_plan();
+        auto plan = XmlPathDispatch::category_label_plan();
+        return try_queue_shared_group(image, std::span(&plan, 1), conflict ? &conflict->hook_conflict : nullptr);
+    });
+}
+
+std::uint32_t NativePlugins::claim_category_labels(void* image, std::span<const RONModBaseCategoryLabelV1> labels,
+    RONModBaseCategoryLabelConflictV1* conflict) {
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    return state_->xml_paths.claim_category_labels((*current)->id, labels, conflict, [this, image, conflict] {
+        auto plan = XmlPathDispatch::category_label_plan();
         return try_queue_shared_group(image, std::span(&plan, 1), conflict ? &conflict->hook_conflict : nullptr);
     });
 }
@@ -4017,7 +4100,8 @@ void NativePlugins::start(Log& log, bool map_recording_ready) {
         unit_slot_room::attach_notifications(reinterpret_cast<std::uintptr_t>(state_->unit_slot_notifications_image));
     if (state_->world_coordinate_floor) world_coordinates::attach(state_->world_coordinate_floor);
     if (state_->map_size_image && !state_->map_size_dispatch.attach(reinterpret_cast<std::uintptr_t>(state_->map_size_image),
-            state_->map_size_claims.profiles(), map_recording_ready, state_->map_size_labels))
+            state_->map_size_claims.profiles(), map_recording_ready, state_->map_size_labels,
+            state_->map_size_claims.menu_labels()))
         throw std::logic_error("Invalid map size registry");
     if (state_->terrain_transition_limit) state_->terrain_transition.attach(*state_->terrain_transition_limit);
     if (state_->world_generator_image)

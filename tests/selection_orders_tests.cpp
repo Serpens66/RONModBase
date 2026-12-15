@@ -1069,7 +1069,7 @@ void test_explicit_host_command_outbox(Fixture& fixture) {
 }
 
 std::uint32_t __stdcall validate_queued_command(void*, const std::uint8_t* bytes, std::uint32_t length) {
-    return length == 1 && bytes[0] == 42;
+    return length == 1 && bytes[0] >= 42 && bytes[0] <= 44;
 }
 
 std::uint32_t __stdcall execute_queued_command(void*, std::uint32_t, std::int32_t, std::int32_t,
@@ -1157,6 +1157,60 @@ void test_registered_command_sender(Fixture& fixture) {
     require(command_calls == commands + 1 && queue(42) == RONMODBASE_SIMULATION_SEND_UNAVAILABLE,
             "An unconfirmed multiplayer session cannot enqueue or drain");
     write(Fixture::address(fixture.game) + 0x820, std::uint8_t{0});
+    host::enable_live_plugin_commands(false);
+    host::enable_live_plugin_commands(true);
+    fixture.next_frame();
+    turn();
+
+    constexpr unsigned batch_length = 140;
+    std::array<std::uint8_t, batch_length> fragments{};
+    std::array<host::CommandBody, batch_length> bodies{};
+    for (unsigned index = 0; index < batch_length; ++index) {
+        fragments[index] = static_cast<std::uint8_t>(42 + index % 2);
+        bodies[index] = std::span(&fragments[index], 1);
+    }
+    const auto normal_byte = fragments.back();
+    const auto before_batch = command_calls;
+    fragments.back() = 41;
+    require(host::queue_batch_from_plugin(token, bodies) == RONMODBASE_SIMULATION_SEND_INVALID,
+            "An invalid final body rejects the whole submission");
+    fixture.next_frame();
+    turn();
+    require(command_calls == before_batch, "Failed validation must not publish the prefix of a batch");
+    fragments.back() = normal_byte;
+
+    require(host::queue_batch_from_plugin(token, bodies) == RONMODBASE_SIMULATION_SEND_QUEUED &&
+            queue(44) == RONMODBASE_SIMULATION_SEND_QUEUED,
+            "A full logical command takes one FIFO entry ahead of the following command");
+    fragments.fill(41); // A queued batch owns its encoded bytes.
+    std::array<std::uint8_t, 1> next_body{};
+    for (unsigned index = 0; index <= batch_length; ++index) {
+        next_body[0] = static_cast<std::uint8_t>(index == batch_length ? 44 : 42 + index % 2);
+        require(host::encode(kind, version, next_body, record) == record.size(), "Encode the next native record");
+        expected_command = record;
+        fixture.next_frame();
+        turn();
+        require(command_calls == before_batch + static_cast<int>(index + 1),
+                "Each eligible frame sends exactly one record, in submission order");
+    }
+
+    fragments[0] = 42;
+    fragments[1] = 43;
+    fragments[2] = 42;
+    const auto before_rejection = command_calls;
+    require(host::queue_batch_from_plugin(token, std::span(bodies).first(3)) == RONMODBASE_SIMULATION_SEND_QUEUED &&
+            queue(44) == RONMODBASE_SIMULATION_SEND_QUEUED, "Stage a batch ahead of an independent request");
+    for (const auto byte : {42, 43, 44}) {
+        next_body[0] = static_cast<std::uint8_t>(byte);
+        require(host::encode(kind, version, next_body, record) == record.size(), "Encode the rejection case");
+        expected_command = record;
+        fixture.next_frame();
+        reject_command = byte == 43;
+        turn();
+    }
+    reject_command = false;
+    require(command_calls == before_rejection + 3, "A rejected append discards the batch tail and keeps later requests");
+
     host::enable_live_plugin_commands(false);
     objects.invalidate();
     expected_command = halt;

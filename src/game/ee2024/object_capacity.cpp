@@ -2,6 +2,7 @@
 #include "game/ee2024/replay_playback.hpp"
 #include "core/platform.hpp"
 #include "hooks/preserve_thread_state.hpp"
+#include "hooks/simulation_state.hpp"
 
 #include <algorithm>
 #include <array>
@@ -62,6 +63,14 @@ constexpr unsigned pause_loaded_game = 0x1a295d;
 constexpr unsigned loaded_game_data = 0x1a2967;
 constexpr unsigned game_playing = 0x558;
 constexpr unsigned game_loading = 0x55c;
+constexpr unsigned saved_object_list = 0x254284;
+constexpr unsigned saved_object_list_return = 0x25428d;
+constexpr unsigned objects_walker_return = 0x2543ac;
+constexpr unsigned native_table_allocation = 0x5d7b5;
+constexpr unsigned native_object_result = 0x5d853;
+constexpr unsigned native_list_walker_return = 0x5d8c8;
+constexpr unsigned native_factory_error_branch = 0x245219;
+constexpr unsigned native_factory_return = 0x2452c0;
 constexpr unsigned loaded_object_data = 0x1a2c83;
 constexpr unsigned walker_cleanup = 0x1a356a;
 constexpr unsigned after_walker = 0x1a6e9b;
@@ -72,10 +81,31 @@ constexpr char load_feature[] = "object_capacity_load";
 void before_saved_objects(safetyhook::Context& context) noexcept {
     if (load_transition) load_transition->enter_objects(context);
 }
+void before_saved_object_list(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->check_object_list(context);
+}
+
+void after_saved_object_list(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->finish_object_list(context);
+}
+
+void after_saved_table_allocation(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->check_table_allocation(context);
+}
+
+void saved_object_factory_error(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->return_failed_object_allocation(context);
+}
+
+void after_saved_object_allocation(safetyhook::Context& context) noexcept {
+    if (load_transition) load_transition->check_object_allocation(context);
+}
+
 void before_units_rebuild(safetyhook::Context& context) noexcept {
     if (load_transition) load_transition->publish_objects(context);
 }
 void after_save_walker(safetyhook::Context& context) noexcept {
+    if (SimulationStateDispatch::reject_saved_world(context)) return;
     if (load_transition) load_transition->return_failure(context);
 }
 std::uintptr_t scenario_export_image{};
@@ -115,7 +145,7 @@ bool stock_scenario_layout(std::uintptr_t base) noexcept {
     return true;
 }
 
-int __fastcall export_scenario(void* writer, void*, const void* path, const void* context, void* chunks) {
+int export_stock_scenario(void* writer, const void* path, const void* context, void* chunks) {
     {
         const PreserveThreadState preserve;
         if (!stock_scenario_layout(scenario_export_image)) {
@@ -125,6 +155,12 @@ int __fastcall export_scenario(void* writer, void*, const void* path, const void
     }
     using Export = int (__thiscall *)(void*, const void*, const void*, void*);
     return reinterpret_cast<Export>(original_scenario_export)(writer, path, context, chunks);
+}
+
+int __fastcall export_scenario(void* writer, void*, const void* path, const void* context, void* chunks) {
+    if (auto* capacity = FreshInitialization::for_image(scenario_export_image))
+        return capacity->export_scenario_with_stock_layout(writer, path, context, chunks);
+    return export_stock_scenario(writer, path, context, chunks);
 }
 
 int __fastcall initialize_objects(void* objects, void*) noexcept {
@@ -303,7 +339,7 @@ FreshInitialization::~FreshInitialization() {
     if (fresh_initialization == this) fresh_initialization = nullptr;
 }
 
-std::vector<HookRequest> FreshInitialization::plans(std::uintptr_t base) {
+std::vector<HookRequest> FreshInitialization::plans(std::uintptr_t base, bool include_shared_load_result) {
     auto plan = operand_plan({}, {});
     plan.push_back(redirect_init(base, with_splash, {0xe8,0x17,0x0a,0x0d,0}));
     plan.push_back(redirect_init(base, without_splash, {0xe8,0x20,0x08,0x0d,0}));
@@ -313,8 +349,10 @@ std::vector<HookRequest> FreshInitialization::plans(std::uintptr_t base) {
         HookKind::guard, nullptr, nullptr, initialization_feature, "ronmodbase", {}, true});
     plan.push_back({"object capacity native init entry", native_objects_init, {0x55,0x8b,0xec,0x6a,0xff},
         HookKind::guard, nullptr, nullptr, initialization_feature, "ronmodbase", {}, true});
-    auto load = LoadTransition::plans();
+    auto load = LoadTransition::plans(include_shared_load_result);
     std::ranges::move(load, std::back_inserter(plan));
+    auto integrity = SimulationStateDispatch::save_stream_integrity_plans();
+    std::ranges::move(integrity, std::back_inserter(plan));
     return plan;
 }
 
@@ -329,6 +367,7 @@ bool FreshInitialization::attach(std::uintptr_t base, HookManager& manager, std:
     manager_ = &manager;
     module_ = module;
     configured_ = configured;
+    published_game_ = image_read<const void*>(base, game_global);
     fresh_initialization = this;
     return true;
 }
@@ -354,13 +393,29 @@ bool FreshInitialization::prepare_layout(Layout target) {
 
 std::optional<Layout> FreshInitialization::active_layout() const noexcept {
     const std::unique_lock mutation{mutation_gate_, std::try_to_lock};
-    if (!mutation.owns_lock()) return std::nullopt;
+    if (!mutation.owns_lock() || !published_game_ || published_game_ != image_read<const void*>(base_, game_global))
+        return std::nullopt;
     return active_;
 }
 
+std::optional<Layout> FreshInitialization::live_layout(const void* game) const noexcept {
+    const std::unique_lock access{mutation_gate_, std::try_to_lock};
+    if (!access.owns_lock() || !game || published_game_ != game) return std::nullopt;
+    return read_live_layout(base_, game);
+}
+
 bool FreshInitialization::matches_active_layout(const void* game) const noexcept {
-    const std::unique_lock mutation{mutation_gate_, std::try_to_lock};
-    return mutation.owns_lock() && read_live_layout(base_, game) == active_;
+    const std::unique_lock access{mutation_gate_, std::try_to_lock};
+    return access.owns_lock() && game && published_game_ == game && read_live_layout(base_, game) == active_;
+}
+
+int FreshInitialization::export_scenario_with_stock_layout(void* writer, const void* path, const void* context,
+                                                            void* chunks) {
+    const std::unique_lock access{mutation_gate_, std::try_to_lock};
+    // The scenario writer reads the same layout after the initial guard and can dispatch native callbacks.
+    if (!access.owns_lock() || !published_game_ || published_game_ != image_read<const void*>(base_, game_global) ||
+        active_ != Layout{}) return scenario_export_error;
+    return export_stock_scenario(writer, path, context, chunks);
 }
 
 int FreshInitialization::initialize(void* objects) noexcept {
@@ -370,6 +425,7 @@ int FreshInitialization::initialize(void* objects) noexcept {
     const auto* game = image_read<const std::byte*>(base_, game_global);
     const auto scoped = game && game == scoped_game;
     if (!scoped && active_ != Layout{}) return 1;
+    published_game_ = nullptr;
 
     if (scoped) {
         const PreserveThreadState preserve;
@@ -389,7 +445,15 @@ int FreshInitialization::initialize(void* objects) noexcept {
     }
 
     using Init = int (__thiscall *)(void*);
-    return reinterpret_cast<Init>(base_ + native_objects_init)(objects);
+    const auto result = reinterpret_cast<Init>(base_ + native_objects_init)(objects);
+    if (!scoped && result == 0 && read_live_layout(base_, game) == active_) published_game_ = game;
+    return result;
+}
+
+void FreshInitialization::finish_fresh_initialization(const void* game, bool succeeded) noexcept {
+    const std::unique_lock mutation{mutation_gate_, std::try_to_lock};
+    if (!mutation.owns_lock() || game != image_read<const void*>(base_, game_global)) return;
+    published_game_ = succeeded && read_live_layout(base_, game) == active_ ? game : nullptr;
 }
 
 ListStorage::~ListStorage() { cancel(); }
@@ -633,26 +697,61 @@ LoadTransition::~LoadTransition() {
     if (load_transition == this) load_transition = nullptr;
 }
 
-std::array<HookRequest, 6> LoadTransition::plans() {
-    return {{
+std::vector<HookRequest> LoadTransition::plans(bool include_shared_result) {
+    std::vector<HookRequest> requests{
         {"object capacity before saved objects", loaded_game_data, {0xe8,0x94,0xe9,0x3a,0}, HookKind::mid_hook,
             reinterpret_cast<void*>(before_saved_objects), nullptr, load_feature, "ronmodbase"},
         {"object capacity before unit view", loaded_object_data, {0x83,0x7b,0x04,0,0x0f,0x84,0xf1,0,0,0}, HookKind::mid_hook,
             reinterpret_cast<void*>(before_units_rebuild), nullptr, load_feature, "ronmodbase"},
-        {"object capacity load result", after_walker, {0x8b,0x06,0x8b,0xce,0xff,0x50,0x18}, HookKind::mid_hook,
-            reinterpret_cast<void*>(after_save_walker), nullptr, load_feature, "ronmodbase"},
-        {"object capacity walker cleanup", walker_cleanup, {0xc7,0x45,0xfc,0xff,0xff,0xff,0xff,
+    };
+    if (include_shared_result) {
+        auto result = shared_result_plans();
+        std::ranges::move(result, std::back_inserter(requests));
+    }
+    requests.push_back({"object capacity native load pause", pause_loaded_game, {0xc7,0x80,0x58,0x05,0,0,0,0,0,0},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase", {}, true});
+    requests.push_back({"object capacity saved list envelope", saved_object_list,
+        {0x51,0x53,0x8b,0xce,0xe8,0xc3,0x92,0xe0,0xff}, HookKind::mid_hook,
+        reinterpret_cast<void*>(before_saved_object_list), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity saved list unwind", objects_walker_return,
+        {0x5f,0x5e,0x5b,0x8b,0xe5,0x5d,0xc2,0x04,0x00}, HookKind::guard,
+        nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity saved list result", saved_object_list_return,
+        {0x83,0xc6,0x1c,0x83,0xef,0x01}, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_saved_object_list), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native table allocation result", native_table_allocation,
+        {0x8a,0x45,0xf3,0x8b,0x4d,0xec}, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_saved_table_allocation), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native object factory failure", native_factory_error_branch,
+        {0x85,0xff,0x0f,0x85,0x9f,0x00,0x00,0x00}, HookKind::mid_hook,
+        reinterpret_cast<void*>(saved_object_factory_error), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native object allocation result", native_object_result,
+        {0x8b,0x4e,0x10,0x89,0x04,0xb9}, HookKind::mid_hook,
+        reinterpret_cast<void*>(after_saved_object_allocation), nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native factory unwind", native_factory_return,
+        {0x8b,0x4d,0xf4,0x8b,0xc7,0x5f,0x64,0x89,0x0d,0,0,0,0,0x8b,0xe5,0x5d,0xc2,0x04,0x00},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    requests.push_back({"object capacity native list unwind", native_list_walker_return,
+        {0x8b,0x4d,0xf4,0x5f,0x5e,0x64,0x89,0x0d,0,0,0,0,0x5b,0x8b,0xe5,0x5d,0xc2,0x08,0x00},
+        HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase"});
+    return requests;
+}
+
+std::array<HookRequest, 3> LoadTransition::shared_result_plans() {
+    constexpr char feature[] = "native_load_result";
+    return {{
+        {"native save walker result", after_walker, {0x8b,0x06,0x8b,0xce,0xff,0x50,0x18}, HookKind::mid_hook,
+            reinterpret_cast<void*>(after_save_walker), nullptr, feature, "ronmodbase"},
+        {"native save walker cleanup", walker_cleanup, {0xc7,0x45,0xfc,0xff,0xff,0xff,0xff,
             0x8d,0x8d,0x34,0xff,0xff,0xff,0xe8,0xc4,0x99,0x47,0}, HookKind::guard,
-            nullptr, nullptr, load_feature, "ronmodbase", {}, true},
-        {"object capacity loader return", native_load_return, {0x8b,0xe5,0x5d,0xc2,0x04,0}, HookKind::guard,
-            nullptr, nullptr, load_feature, "ronmodbase", {}, true},
-        {"object capacity native load pause", pause_loaded_game, {0xc7,0x80,0x58,0x05,0,0,0,0,0,0},
-            HookKind::guard, nullptr, nullptr, load_feature, "ronmodbase", {}, true},
+            nullptr, nullptr, feature, "ronmodbase", {}, true},
+        {"native save loader return", native_load_return, {0x8b,0xe5,0x5d,0xc2,0x04,0}, HookKind::guard,
+            nullptr, nullptr, feature, "ronmodbase", {}, true},
     }};
 }
 
 bool LoadTransition::begin(FreshInitialization& owner, void* loader, SaveLayoutProbe probe,
-                           std::optional<Layout> recorded_layout) noexcept {
+                           std::optional<Layout> recorded_layout, void* stream) noexcept {
     if (mutation_.owns_lock() || load_transition || !loader || probe.status != SaveLayoutStatus::ready ||
         !probe.layout.valid() || probe.declared_total != static_cast<unsigned>(probe.layout.total())) return false;
     std::unique_lock mutation{owner.mutation_gate_, std::try_to_lock};
@@ -666,6 +765,7 @@ bool LoadTransition::begin(FreshInitialization& owner, void* loader, SaveLayoutP
         return false;
     if (saved_ == Layout{} && owner.active_ == saved_) {
         mutation_ = std::move(mutation);
+        owner_ = &owner;
         return true;
     }
 
@@ -684,8 +784,17 @@ bool LoadTransition::begin(FreshInitialization& owner, void* loader, SaveLayoutP
     mutation_ = std::move(mutation);
     owner_ = &owner;
     loader_ = loader;
+    stream_ = stream;
     phase_ = Phase::checked;
     load_transition = this;
+    return true;
+}
+
+bool LoadTransition::start_reconstruction() noexcept {
+    if (!owner_) return true;
+    if (reconstruction_started_ || game_ != image_read<std::byte*>(owner_->base_, game_global)) return false;
+    owner_->published_game_ = nullptr;
+    reconstruction_started_ = true;
     return true;
 }
 
@@ -693,13 +802,21 @@ bool LoadTransition::completed() const noexcept {
     return phase_ == Phase::native || phase_ == Phase::published;
 }
 
+bool LoadTransition::commit_reconstruction() noexcept {
+    if (!owner_) return true;
+    if (!reconstruction_started_ || !completed() || game_ != image_read<std::byte*>(owner_->base_, game_global))
+        return false;
+    owner_->published_game_ = game_;
+    return true;
+}
+
 bool LoadTransition::writing_objects(const safetyhook::Context& context) const noexcept {
     return context.ebx == reinterpret_cast<std::uintptr_t>(loader_) && read<int>(loader_, 4) == 1;
 }
 
-bool LoadTransition::world_loop_is_stopped() const noexcept {
-    // The authenticated input walker clears playing after restoring the serialized Game block.
-    // The same block overwrites Game::loading with the value from the recording.
+bool LoadTransition::native_playing_is_clear() const noexcept {
+    // The input walker clears playing after restoring the serialized Game block.
+    // Network and window callbacks can still run while this flag is clear.
     return image_read<std::byte*>(owner_->base_, game_global) == game_ && read<int>(game_, game_playing) == 0;
 }
 
@@ -720,7 +837,7 @@ void LoadTransition::enter_objects(safetyhook::Context& context) noexcept {
     const auto base = owner_->base_;
     const auto* starts = image_read<const int*>(base, starts_global);
     const auto* ends = image_read<const int*>(base, ends_global);
-    if (phase_ != Phase::checked || !world_loop_is_stopped() ||
+    if (phase_ != Phase::checked || !native_playing_is_clear() ||
         starts != reinterpret_cast<const int*>(base + starts_rva) ||
         ends != reinterpret_cast<const int*>(base + ends_rva) || starts[0] != 0 ||
         starts[1] != saved_.units || starts[2] != saved_.total() || ends[0] != saved_.units ||
@@ -731,10 +848,77 @@ void LoadTransition::enter_objects(safetyhook::Context& context) noexcept {
     phase_ = Phase::saved;
 }
 
+void LoadTransition::check_object_list(safetyhook::Context& context) noexcept {
+    if (!writing_objects(context) || saved_ == Layout{}) return;
+    const PreserveThreadState preserve;
+    const auto base = owner_->base_;
+    const auto objects = image_read<std::uintptr_t>(base, objects_global);
+    constexpr unsigned serialized_lists = 9;
+    const auto remaining = context.edi;
+    if (phase_ == Phase::saved && native_playing_is_clear() && remaining > 0 && remaining <= serialized_lists &&
+        objects && context.esi == objects + 4 + (serialized_lists - remaining) * native_list_stride &&
+        read<std::uintptr_t>(reinterpret_cast<const void*>(context.esi)) == base + list_vtable && stream_ &&
+        stream_ == read<void*>(loader_, 0x14) &&
+        SimulationStateDispatch::verify_saved_object_list(stream_, base, maximum_capacity)) {
+        loading_list_ = reinterpret_cast<std::byte*>(context.esi);
+        return;
+    }
+
+    // Leave Objects::walk_data through its normal epilogue before any argument has been pushed.
+    // The surrounding save walker then uses the shared load-failure path.
+    phase_ = Phase::failed;
+    context.eip = base + objects_walker_return;
+}
+
+bool LoadTransition::inside_object_list(const safetyhook::Context& context) const noexcept {
+    return loading_list_ && phase_ == Phase::saved && context.esi == reinterpret_cast<std::uintptr_t>(loading_list_) &&
+        writing_objects(context);
+}
+
+void LoadTransition::finish_object_list(safetyhook::Context& context) noexcept {
+    if (!loading_list_ || context.esi != reinterpret_cast<std::uintptr_t>(loading_list_) || !writing_objects(context))
+        return;
+    loading_list_ = nullptr;
+    if (phase_ == Phase::failed) context.eip = owner_->base_ + objects_walker_return;
+}
+
+void LoadTransition::check_table_allocation(safetyhook::Context& context) noexcept {
+    if (!inside_object_list(context) || read<void*>(loading_list_, 0x10)) return;
+    // The native allocator has already retired the old table and recorded the attempted capacity.
+    write(loading_list_, 4, 0);
+    write(loading_list_, 8, 0);
+    phase_ = Phase::failed;
+    context.eip = owner_->base_ + native_list_walker_return;
+}
+
+void LoadTransition::return_failed_object_allocation(safetyhook::Context& context) noexcept {
+    if (!loading_list_ || phase_ != Phase::saved || context.edi != 0 ||
+        read<std::uintptr_t>(reinterpret_cast<const void*>(context.ebp), 4) != owner_->base_ + native_object_result)
+        return;
+
+    // The factory has returned its allocation state to the normal SEH sentinel.
+    // Return the native null result without opening its reentrant error dialog.
+    context.eip = owner_->base_ + native_factory_return;
+}
+
+void LoadTransition::check_object_allocation(safetyhook::Context& context) noexcept {
+    if (context.eax || !inside_object_list(context)) return;
+    auto* const slots = read<void**>(loading_list_, 0x10);
+    const auto length = read<int>(loading_list_, 4);
+    const auto capacity = read<int>(loading_list_, 8);
+    if (!slots || length <= 0 || length > capacity || capacity > maximum_capacity ||
+        context.edi >= static_cast<unsigned>(length)) std::terminate();
+
+    // Remaining entries still contain occupancy markers. Native cleanup expects real pointers or null.
+    std::fill(slots + context.edi, slots + length, nullptr);
+    phase_ = Phase::failed;
+    context.eip = owner_->base_ + native_list_walker_return;
+}
+
 void LoadTransition::publish_objects(safetyhook::Context& context) noexcept {
     if (!writing_objects(context)) return;
     const PreserveThreadState preserve;
-    if (phase_ != Phase::saved || !world_loop_is_stopped()) {
+    if (phase_ != Phase::saved || !native_playing_is_clear()) {
         abort_walker(context);
         return;
     }
@@ -754,9 +938,12 @@ void LoadTransition::publish_objects(safetyhook::Context& context) noexcept {
 
 void LoadTransition::return_failure(safetyhook::Context& context) noexcept {
     if (phase_ != Phase::failed || context.esi != reinterpret_cast<std::uintptr_t>(loader_)) return;
+    reject_native_load(context, owner_->base_, game_);
+}
+
+void LoadTransition::reject_native_load(safetyhook::Context& context, std::uintptr_t base, const void* expected_game) noexcept {
     const PreserveThreadState preserve;
-    const auto base = owner_->base_;
-    if (auto* game = image_read<std::byte*>(base, game_global); game == game_) {
+    if (auto* game = image_read<std::byte*>(base, game_global); game && game == expected_game) {
         write(game, game_playing, 0);
         write(game, game_loading, 0);
     }

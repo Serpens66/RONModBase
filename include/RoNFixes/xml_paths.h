@@ -8,6 +8,7 @@
 #define RONMODBASE_CLAIM_XML_PATHS_V1_EXPORT "RoNModBaseClaimXmlPathsV1"
 #define RONMODBASE_CLAIM_MAP_ASSETS_V1_EXPORT "RoNModBaseClaimMapAssetsV1"
 #define RONMODBASE_CLAIM_MAP_STYLE_LABEL_V1_EXPORT "RoNModBaseClaimMapStyleLabelV1"
+#define RONMODBASE_CLAIM_CATEGORY_LABELS_V1_EXPORT "RoNModBaseClaimCategoryLabelsV1"
 
 typedef struct RONModBaseXmlPathEventV1 {
     uint32_t size;
@@ -82,5 +83,39 @@ typedef struct RONModBaseMapStyleLabelConflictV1 {
    A provider can request it after its associated map assets have been accepted. */
 typedef uint32_t (__stdcall *RONModBaseClaimMapStyleLabelV1Fn)(uint32_t map_style_id,
     const wchar_t* expected_key, const wchar_t* label, RONModBaseMapStyleLabelConflictV1* conflict);
+
+enum RONModBaseCategoryLabelTableV1 {
+    RONMODBASE_CATEGORY_LABEL_MAP_STYLES = 1,
+    RONMODBASE_CATEGORY_LABEL_POPULATION = 2,
+};
+
+enum RONModBaseCategoryLabelMatchV1 {
+    RONMODBASE_CATEGORY_LABEL_MATCH_DATA = 1,
+};
+
+typedef struct RONModBaseCategoryLabelV1 {
+    uint32_t table;
+    uint32_t row;
+    const wchar_t* expected_key;
+    const wchar_t* label;
+    uint32_t match;
+    int32_t expected_data;
+} RONModBaseCategoryLabelV1;
+
+typedef struct RONModBaseCategoryLabelConflictV1 {
+    uint32_t candidate_index;
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseCategoryLabelConflictV1;
+
+/* During prepare, claim up to 29 existing combo-box labels as one group.
+   Match the native row by expected_key, RONMODBASE_CATEGORY_LABEL_MATCH_DATA,
+   or both. Valid rows are 0..22 for map styles and 0..5 for population.
+   The host copies strings of up to 96 UTF-16 code units. A collision refuses
+   the whole claim. The first claimant keeps each table and row in priority order.
+   Only the local displayed caption changes. Configuration keys, row values,
+   selection indices, and multiplayer fingerprints retain their native behavior. */
+typedef uint32_t (__stdcall *RONModBaseClaimCategoryLabelsV1Fn)(const RONModBaseCategoryLabelV1* labels,
+    uint32_t count, RONModBaseCategoryLabelConflictV1* conflict);
 
 #endif

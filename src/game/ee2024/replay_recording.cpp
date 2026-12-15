@@ -262,8 +262,8 @@ bool collect(Source source, std::uintptr_t package) {
     pending->game = game;
     // The header can precede object initialization. The first accepted packet fixes the layout.
     std::optional<object_capacity::Layout> object_layout;
-    if (object_capacity::FreshInitialization::for_image(image)) {
-        const auto live = object_capacity::read_live_layout(image, reinterpret_cast<const void*>(game));
+    if (const auto* owner = object_capacity::FreshInitialization::for_image(image)) {
+        const auto live = owner->live_layout(reinterpret_cast<const void*>(game));
         if (!live) return false;
         if (*live != object_capacity::Layout{}) object_layout = live;
     }

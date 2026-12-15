@@ -90,6 +90,12 @@ Set `required_feature` if the plugin needs a feature that is already active when
 
 [Configure XML, BHS and native startup settings](Mod_Settings.md).
 
+### Local native plugin assets
+
+A local package under `patch-mods/` can include XML and TGA files in `plugin-assets/<plugin-id>/`. The ID must match a declared entry in `[plugins]`. During managed startup the launcher copies the reviewed files to `plugins/<plugin-id>/` next to the plugin DLL and retains their relative paths for the session. Paths and file digests are part of package approval. Keep the tree within 512 entries and relative paths within 180 characters. Use ASCII letters, digits, dot, space, underscore and hyphen in names. The launcher checks the tree for reparse points, case aliases and Windows device names.
+
+The staged asset directory is for native plugin use. For gameplay data, use the relevant RONModBase claim so the accepted data participate in the multiplayer fingerprint.
+
 ### Prepare a native rules file
 
 Build a complete rules file from explicit fragments and a chosen base. Supply the packages in merge order. For an overlapping attribute the later fragment wins, and the tool prints the winning package ID and final value. The output path is explicit and existing different content is protected.
@@ -134,6 +140,8 @@ Bei vollständig teilnehmenden Clients stimmt die Lobby vor dem Start über den 
 ## Native Plugins
 
 Lege zur lokalen Verteilung einen Ordner mit der stabilen Paket-ID ins ZIP. Der Ordner enthält `ronmodbase-mod.ini` und `plugins/`. Spieler entpacken das ZIP nach `patch-mods/` und aktivieren es im Starter. Verwende das [Workshop-Beispiel](Workshop.md#native-pakete-erstellen) als Vorlage und benenne das lokale Manifest entsprechend. Beide Quellen desselben Mods verwenden dieselbe Paket-ID. [RoNFixes](https://github.com/Serpens66/RoNFixes) zeigt die Paketierung in einem eigenständigen Projekt.
+
+Lokale Patch-Pakete können unter `plugin-assets/<plugin-id>/` XML- und TGA-Dateien für ein deklariertes Plugin mitliefern. Der Launcher prüft relative Pfade und Inhalte bei der Paketfreigabe. Beim Start stellt er die Dateien mitsamt Unterordnern unter `plugins/<plugin-id>/` neben der freigegebenen DLL bereit. Für den Mehrspielerabgleich meldet das Plugin spielrelevante Daten weiter über die zuständigen Host-Dienste. [Dateivertrag und englische Anleitung](#local-native-plugin-assets)
 
 Unter `[package]` stehen optional `name` für den Anzeigenamen und `requires` oder `conflicts` für kommagetrennte Paket-IDs. Diese Angaben gelten für die Paketauswahl. Für die Vorbereitungsreihenfolge der Plugins gelten die Voraussetzungen im SDK und die Priorität im Profil. In einem lokalen ZIP ermöglicht `github=OWNER/REPO` die Versionsprüfung anhand stabiler SemVer-Tags wie `v1.2.3`. Unter `homepage` kannst du die HTTPS-Adresse einer Seite auf Nexus Mods oder ModDB angeben. Workshop-Format 1 akzeptiert seine bisherigen Felder. Workshop-Manifeste mit optionalen Anzeige- und Kompatibilitätsangaben verwenden Format 2. Steam liefert Workshop-Updates. Abos mit Paketabhängigkeiten oder Konfliktangaben werden über den Mod-Manager gestartet.
 

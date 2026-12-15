@@ -60,6 +60,11 @@ void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reade
 void enable_live_plugin_commands(bool enabled) noexcept;
 void end_replay() noexcept;
 std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8_t* body, std::uint32_t length) noexcept;
+// One FIFO entry, sent in order over multiple eligible turns. All parts are
+// copied and validated on submission. A failed append drops its unsent tail.
+using CommandBody = std::span<const std::uint8_t>;
+inline constexpr std::size_t maximum_batch_records = 160;
+std::uint32_t queue_batch_from_plugin(std::uintptr_t token, std::span<const CommandBody> bodies) noexcept;
 bool sender_ready(Schema schema) noexcept;
 void drain_outbox() noexcept;
 using NativeOrderAgreement = std::array<char, multiplayer_fingerprint::simulation_digest_size>;

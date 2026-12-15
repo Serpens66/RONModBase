@@ -73,8 +73,11 @@ __declspec(noinline) int __fastcall initialize_world(void* game, void*, int load
     map_size_profiles::FreshStartScope map_size_scope{fresh && !editor && !scenario ? game : nullptr};
     const int result = reinterpret_cast<Init>(base + native_game_init)(game, loading, scenario, editor);
     map_size_scope.finish(base, result == 0);
-    if (fresh)
+    if (fresh) {
+        if (auto* capacity = object_capacity::FreshInitialization::for_image(base))
+            capacity->finish_fresh_initialization(game, result == 0);
         state.finish_world_initialization(result == 0);
+    }
     if (!result && !editor) initialized_game = game;
     return result;
 }

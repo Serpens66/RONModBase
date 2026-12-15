@@ -43,6 +43,9 @@ public:
     std::vector<HookRequest> plans(std::uintptr_t base);
     // Install with the shared save and load plan before using recovery-only requirements.
     static std::array<HookRequest, 5> recovery_plans(std::uintptr_t base);
+    static std::vector<HookRequest> world_load_plans(bool include_shared_result = true);
+    static std::array<HookRequest, 3> save_stream_integrity_plans();
+    static bool reject_saved_world(safetyhook::Context& context) noexcept;
     [[nodiscard]] std::vector<std::uint8_t> encode() const;
     bool decode(std::span<const std::uint8_t> payload, LoadKind kind = LoadKind::regular) const;
     std::uint32_t checksum() const noexcept;
@@ -50,6 +53,9 @@ public:
     int save(void* native_save, void* stream, std::uintptr_t base) const noexcept;
     // Inspect an open native save stream without loading a world. Restores its input cursor.
     static object_capacity::SaveLayoutProbe probe_object_layout(void* stream, std::uintptr_t base) noexcept;
+    // Verify native gzip before loading a wide layout. The caller must discard an input that fails validation.
+    static bool verify_capacity_save_stream(void* stream, std::uintptr_t base) noexcept;
+    static bool verify_saved_object_list(void* stream, std::uintptr_t base, std::uint32_t slot_limit) noexcept;
     int load(void* native_load, void* stream, std::uintptr_t base,
              LoadKind kind = LoadKind::regular) const noexcept;
 };

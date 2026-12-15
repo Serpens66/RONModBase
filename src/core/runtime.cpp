@@ -406,11 +406,34 @@ extern "C" std::uint32_t WINAPI RoNModBaseClaimMapSizeProfilesWithXmlV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseSetMapSizeProfileLabelV1(std::uint32_t style, std::uint32_t slot,
+    const wchar_t* label, RONModBaseMapSizeProfilesConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!label) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto length = wcsnlen(label, rf::map_size_profiles::map_size_label_limit + 1);
+    try { return pending_fixes->plugins.set_map_size_profile_label(style, slot, {label, length}, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseClaimMapStyleLabelV1(std::uint32_t id,
     const wchar_t* key, const wchar_t* label, RONModBaseMapStyleLabelConflictV1* conflict) noexcept {
     if (conflict) *conflict = {};
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.claim_map_style_label(pending_fixes->image, id, key, label, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseClaimCategoryLabelsV1(const RONModBaseCategoryLabelV1* labels,
+    std::uint32_t count, RONModBaseCategoryLabelConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!labels || !count || count > 29) return RONMODBASE_HOOK_GROUP_REFUSED;
+    try { return pending_fixes->plugins.claim_category_labels(pending_fixes->image, {labels, count}, conflict); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -1219,6 +1242,22 @@ extern "C" std::uint32_t WINAPI RoNModBaseRegisterNativeGroupOrderTurnV1(
 extern "C" std::uint32_t WINAPI RoNModBaseRequestNamedSelectionSpellsV1(RONModBaseReplayCommandConflictV1* conflict) noexcept {
     if (!pending_fixes) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
     try { return pending_fixes->plugins.request_named_selection_spells(pending_fixes->image, local_replay_session, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestNamedSelectionAreaSpellV1(RONModBaseReplayCommandConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_named_selection_area_spell(pending_fixes->image, local_replay_session, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestSelectionGroupSpellsV1(RONModBaseReplayCommandConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_selection_group_spells(pending_fixes->image, local_replay_session, conflict); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;

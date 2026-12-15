@@ -8,6 +8,8 @@
 #define RONMODBASE_READ_FORWARDED_ORDER_FEEDBACK_V1_EXPORT "RoNModBaseReadForwardedOrderFeedbackV1"
 #define RONMODBASE_REQUEST_SELECTION_OVERFLOW_V1_EXPORT "RoNModBaseRequestSelectionOverflowV1"
 #define RONMODBASE_REQUEST_NAMED_SELECTION_SPELLS_V1_EXPORT "RoNModBaseRequestNamedSelectionSpellsV1"
+#define RONMODBASE_REQUEST_NAMED_SELECTION_AREA_SPELL_V1_EXPORT "RoNModBaseRequestNamedSelectionAreaSpellV1"
+#define RONMODBASE_REQUEST_SELECTION_GROUP_SPELLS_V1_EXPORT "RoNModBaseRequestSelectionGroupSpellsV1"
 #define RONMODBASE_REGISTER_NATIVE_GROUP_ORDER_CAPTURE_V1_EXPORT "RoNModBaseRegisterNativeGroupOrderCaptureV1"
 #define RONMODBASE_REGISTER_NATIVE_GROUP_ORDER_TURN_V1_EXPORT "RoNModBaseRegisterNativeGroupOrderTurnV1"
 #define RONMODBASE_SELECTION_OVERFLOW_MAX_EXTRA 4096u
@@ -49,6 +51,12 @@ typedef uint32_t (__stdcall *RONModBaseReadForwardedOrderFeedbackV1Fn)(
    Requires live simulation-command support for sending. Requesting features
    must be multiplayer-required. Shared between consumers. */
 typedef uint32_t (__stdcall *RONModBaseRequestNamedSelectionSpellsV1Fn)(RONModBaseReplayCommandConflictV1* conflict);
+
+/* During prepare, after named selection spells are accepted, admit the native
+   Paradrop area spell (0x284) in single-caster mode when enabled by game data.
+   Uses its own required command schema and shares the existing caster hooks. */
+typedef uint32_t (__stdcall *RONModBaseRequestNamedSelectionAreaSpellV1Fn)(RONModBaseReplayCommandConflictV1* conflict);
+typedef uint32_t (__stdcall *RONModBaseRequestSelectionGroupSpellsV1Fn)(RONModBaseReplayCommandConflictV1* conflict);
 
 typedef struct RONModBaseNativeOrderIdentityV1 {
     uint32_t owner;

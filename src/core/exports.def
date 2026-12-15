@@ -35,8 +35,10 @@ EXPORTS
     RoNModBaseClaimXmlPathsV1=_RoNModBaseClaimXmlPathsV1@12
     RoNModBaseClaimMapAssetsV1=_RoNModBaseClaimMapAssetsV1@12
     RoNModBaseClaimMapStyleLabelV1=_RoNModBaseClaimMapStyleLabelV1@16
+    RoNModBaseClaimCategoryLabelsV1=_RoNModBaseClaimCategoryLabelsV1@12
     RoNModBaseClaimMapSizeProfilesV1=_RoNModBaseClaimMapSizeProfilesV1@12
     RoNModBaseClaimMapSizeProfilesWithXmlV1=_RoNModBaseClaimMapSizeProfilesWithXmlV1@20
+    RoNModBaseSetMapSizeProfileLabelV1=_RoNModBaseSetMapSizeProfileLabelV1@16
     RoNModBaseRegisterTooltipValueV1=_RoNModBaseRegisterTooltipValueV1@8
     RoNModBaseRegisterReplayCommandV1=_RoNModBaseRegisterReplayCommandV1@8
     RoNModBaseRegisterSimulationCommandV1=_RoNModBaseRegisterSimulationCommandV1@8
@@ -146,6 +148,8 @@ EXPORTS
     RoNModBaseRequestForwardedOrderFeedbackV1=_RoNModBaseRequestForwardedOrderFeedbackV1@4
     RoNModBaseRequestSelectionOverflowV1=_RoNModBaseRequestSelectionOverflowV1@8
     RoNModBaseRequestNamedSelectionSpellsV1=_RoNModBaseRequestNamedSelectionSpellsV1@4
+    RoNModBaseRequestNamedSelectionAreaSpellV1=_RoNModBaseRequestNamedSelectionAreaSpellV1@4
+    RoNModBaseRequestSelectionGroupSpellsV1=_RoNModBaseRequestSelectionGroupSpellsV1@4
     RoNModBaseRegisterNativeGroupOrderTurnV1=_RoNModBaseRegisterNativeGroupOrderTurnV1@8
     RoNModBaseRegisterNativeGroupOrderCaptureV1=_RoNModBaseRegisterNativeGroupOrderCaptureV1@8
     RoNModBaseRequestMinimapZoomV1=_RoNModBaseRequestMinimapZoomV1@8

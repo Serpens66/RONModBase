@@ -6,6 +6,18 @@
 
 #define RONMODBASE_CLAIM_MAP_SIZE_PROFILES_V1_EXPORT "RoNModBaseClaimMapSizeProfilesV1"
 #define RONMODBASE_CLAIM_MAP_SIZE_PROFILES_WITH_XML_V1_EXPORT "RoNModBaseClaimMapSizeProfilesWithXmlV1"
+#define RONMODBASE_SET_MAP_SIZE_PROFILE_LABEL_V1_EXPORT "RoNModBaseSetMapSizeProfileLabelV1"
+
+/* Concrete EE 2024 styles that the native random selector can return in any
+   supported team configuration. Bit n represents native map style n. */
+static inline uint32_t RONModBaseMapSizeRandomCandidatesV1(uint32_t style) {
+    switch (style) {
+        case 0: case 3: return UINT32_C(0x7cffc0);
+        case 1: case 4: return UINT32_C(0x006fc0);
+        case 2: case 5: return UINT32_C(0x7d9000);
+        default: return 0;
+    }
+}
 
 typedef struct RONModBaseMapSizeProfileV1 {
     uint32_t style;
@@ -25,6 +37,8 @@ typedef struct RONModBaseMapSizeProfilesConflictV1 {
    same range; every other style must use zero as its cap. The engine's
    original scaling and half-world rules still apply. The selected style,
    including a random choice, must support the requested effective size.
+   A random profile needs matching concrete profiles for every possible result
+   in the same slot. Claim those profiles beforehand or in the same batch.
 
    Claim the world-coordinate capacity first, with more than 48 times the
    largest effective axis per side. Above 140 also request terrain picking.
@@ -50,9 +64,20 @@ typedef struct RONModBaseMapSizeXmlConflictV1 {
    it depends on together. File contents are pinned and fingerprinted under
    the same rules as RoNModBaseClaimXmlPathsV1. A failure leaves every new
    profile and route unclaimed. The conflict identifies the earlier profile,
-   XML route or native hook owner when applicable. Counts must both be positive. */
+   XML route or native hook owner when applicable. A route already pinned to
+   the same normalized source path and explicitly requested SHA-256 can be
+   reused. Its owner and the required XML contribution stay with the earlier
+   provider. No route is opened again or reassigned. Counts must both be positive. */
 typedef uint32_t (__stdcall *RONModBaseClaimMapSizeProfilesWithXmlV1Fn)(
     const RONModBaseMapSizeProfileV1* profiles, uint32_t profile_count,
     const RONModBaseXmlPathClaimV1* paths, uint32_t path_count, RONModBaseMapSizeXmlConflictV1* conflict);
+
+/* During prepare, after claiming a size profile, its owner can copy a local
+   single-line label (1..48 wide characters) for that profile at full size.
+   The first label stays registered. The half-size case shows the calculated
+   dimensions. A refused or unavailable label leaves the size profile active.
+   The label does not affect the native category or simulation agreement. */
+typedef uint32_t (__stdcall *RONModBaseSetMapSizeProfileLabelV1Fn)(
+    uint32_t style, uint32_t slot, const wchar_t* label, RONModBaseMapSizeProfilesConflictV1* conflict);
 
 #endif

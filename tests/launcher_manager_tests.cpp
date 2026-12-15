@@ -228,6 +228,14 @@ void test_managed_pair(const fs::path& root, const fs::path& cbp_path, const fs:
     rf::Config cfg;
     cfg.fixes["new_worlds_integer_random_mapping"] = true;
     cfg.fixes["new_worlds_whole_world"] = true;
+    std::vector<std::string> mixed_map_sizes;
+    for (const auto* id : {"new_worlds_great_lakes_z38_medium", "new_worlds_great_lakes_z38_wide_maps",
+                           "new_worlds_whole_world_z38_sizes", "new_worlds_ordinary_z38_sizes",
+                           "new_worlds_random_z38_sizes"}) {
+        if (!worlds->fixes.contains(id)) continue;
+        mixed_map_sizes.emplace_back(id);
+        cfg.fixes[id] = true;
+    }
     Model model{root, {}, {}, root, cfg, log, true, false};
     model.profile = root / "release-pair.ini";
     model.rows = {{*cbp, "local", L"RONCBPExe", {}, {}, false, false, true},
@@ -246,23 +254,41 @@ void test_managed_pair(const fs::path& root, const fs::path& cbp_path, const fs:
         const auto plugin_count = plan->plugin_count;
         for (const auto& option : std::span(plan->options).first(plan->option_count))
             options.emplace(option.id, option.mode);
+        fs::path worlds_directory;
+        for (const auto& plugin : std::span(plan->plugins).first(plugin_count))
+            if (std::string_view(plugin.id) == "ron_new_worlds") worlds_directory = plugin.directory;
         UnmapViewOfFile(plan);
+        const auto assets = worlds_path / L"plugin-assets/ron_new_worlds";
+        if (fs::exists(assets)) {
+            expect(!worlds_directory.empty(), "The plan did not identify the staged New Worlds plugin");
+            for (const auto* path : {L"mapstyles/ronnewworlds-greatlakes-14.xml", L"mapstyles/ronnewworlds-default.xml",
+                                     L"Data/ronnewworlds-tilesets.xml"}) {
+                expect(rf::file_sha256(worlds_directory / L"ron_new_worlds" / path) == rf::file_sha256(assets / path),
+                       "The launcher plan must use the approved New Worlds XMLs next to the staged DLL");
+            }
+        }
         using enum rf::WorkshopOptionMode;
         expect(plugin_count == 2 && options.size() == cbp->fixes.size() + worlds->fixes.size() &&
             options.at("roncbpexe_random_mapping") == (cbp_selected ? package_enabled : launcher_disabled) &&
             options.at("new_worlds_integer_random_mapping") == (cbp_selected ? launcher_disabled : package_disabled) &&
             options.at("new_worlds_whole_world") == (cbp_selected ? launcher_disabled : package_disabled),
             "The launch plan must suppress the losing modes and retain inherited profile values");
+        for (const auto& id : mixed_map_sizes)
+            expect(options.at(id) == (cbp_selected ? launcher_disabled : package_disabled),
+                   "Only Mixed should retain the configured larger size profiles");
     };
 
     model.choose_mode("integer_random_mapping", "cbp_alpha11");
     assert_suspended(model, "new_worlds_integer_random_mapping");
     assert_suspended(model, "new_worlds_whole_world");
+    for (const auto& id : mixed_map_sizes) assert_suspended(model, id);
     verify_launch(true);
     model.choose_mode("integer_random_mapping", "mixed_multiply_high");
     assert_suspended(model, "roncbpexe_random_mapping");
     expect(model.rows[1].features.at("new_worlds_whole_world").effective,
            "Selecting Mixed must restore Whole World without editing its request");
+    for (const auto& id : mixed_map_sizes)
+        expect(model.rows[1].features.at(id).effective, "Selecting Mixed must restore the requested larger profiles");
     verify_launch(false);
 }
 

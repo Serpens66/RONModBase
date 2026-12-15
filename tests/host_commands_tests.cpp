@@ -1928,14 +1928,19 @@ int __fastcall native_captain(std::uintptr_t unit, void*) { return load<std::int
 
 int native_cast_actions;
 int native_cast_spell{0x28b}, native_cast_target{-1};
+int native_cast_x{}, native_cast_y{};
+std::array<std::int16_t, 2> native_cast_slots{1};
+int native_cast_count{1};
 
 void __fastcall inspect_native_cast(std::uintptr_t group, void*, int spell, int target, int owner, int x, int y) {
     require(load<std::uintptr_t>(group, 0) == base + 0x747c34 &&
             load<std::uintptr_t>(group, 0x9cc) == base + 0x747c4c && load<int>(group, 4) == -1 &&
-            load<int>(group, 0x0c) == 1 && load<std::int16_t>(group, 0x8cc) == 1,
-            "The native Group constructor and scratch layout must represent only the named follower");
+            load<int>(group, 0x0c) == native_cast_count &&
+            std::ranges::equal(std::span(native_cast_slots).first(native_cast_count),
+                std::span(reinterpret_cast<const std::int16_t*>(group + 0x8cc), native_cast_count)),
+            "The native Group constructor and scratch layout must represent exactly the intended caster slots");
     require(spell == native_cast_spell && target == native_cast_target &&
-            owner == (native_cast_target < 0 ? -1 : 0) && x == 0 && y == 0,
+            owner == (native_cast_target < 0 ? -1 : 0) && x == native_cast_x && y == native_cast_y,
             "The group action receives the intended native spell and target arguments");
     ++native_cast_actions;
 }
@@ -1949,7 +1954,7 @@ void verify_native_scenario_filter(std::uint8_t* image, std::size_t image_size) 
     constexpr unsigned ignore_orders = 0x8c02f8;
     constexpr unsigned ignore_table = 0xad6570;
     const std::pair<unsigned, unsigned> operands[]{
-        {0x313e8e, current_game}, {0x3140cf, 0x747c4c}, {0x3140d7, 0x747c34},
+        {0x2fe2c7, 0x8061b4}, {0x313e8e, current_game}, {0x3140cf, 0x747c4c}, {0x3140d7, 0x747c34},
         {0x314128, objects_slot}, {0x314149, 0x80aec0}, {0x314159, 0x6ceb0},
         {0x31417c, 0x80aec0}, {0x31419b, 0x80aec0}, {0x3141b6, objects_slot},
         {0x314223, objects_slot}, {0x31423d, 0x80aec0}, {0x3142e0, current_game},
@@ -2015,12 +2020,15 @@ void verify_native_scenario_filter(std::uint8_t* image, std::size_t image_size) 
             "Allowed follower must receive the authorized seat and retain its group link");
     namespace production = rf::selection_named_spells;
     production::plans(base);
-    constexpr int bribe = 0x275;
+    manager.validate(production::area_plans(base));
+    manager.validate(production::group_plans(base));
+    constexpr int bribe = 0x275, paradrop = 0x284;
     constexpr int rules_size = 0x2ac;
-    std::array<std::uint8_t, 0x1cc> bribe_rule{};
+    std::array<std::uint8_t, 0x1cc> bribe_rule{}, area_rule{};
     std::array<std::uintptr_t, rules_size> rules{};
     std::array<std::uint8_t, 0x1c> spell_list{}, types_list{};
     rules[bribe] = reinterpret_cast<std::uintptr_t>(bribe_rule.data());
+    rules[paradrop] = reinterpret_cast<std::uintptr_t>(area_rule.data());
     for (auto* table : {spell_list.data(), types_list.data()}) {
         store(table, 4, rules_size);
         store(table, 8, rules_size);
@@ -2062,8 +2070,91 @@ void verify_native_scenario_filter(std::uint8_t* image, std::size_t image_size) 
     require(!production::admits(base, bribe, true), "Do not replace a spell whose live single-caster policy changed");
     store(bribe_rule.data(), 0x1c8, 0x1000u | 2 | 8);
     require(!production::admits(base, bribe, true), "The AREA target path is separate");
+
+    store(area_rule.data(), 4, paradrop);
+    store(area_rule.data(), 0x1c8, 0x1000u | 8);
+    store(follower.data(), 0x10, 768 ^ 0x63637);
+    store(follower.data(), 0x14, 768 ^ 0x63637);
+    const auto& area_command = production::area_registration();
+    const spell::NamedCast area{named.caster, std::nullopt, paradrop, 1200, 2500};
+    require(spell::encode_body(area, named_body) && area_command.kind != command.kind &&
+            area_command.kind == spell::area_kind && area_command.version == spell::area_version &&
+            !command.validate(command.context, named_body.data(), named_body.size()) &&
+            area_command.validate(area_command.context, named_body.data(), named_body.size()),
+            "Only the new schema admits the native area spell");
+    native_cast_target = -1;
+    native_cast_spell = paradrop;
+    native_cast_x = area.x;
+    native_cast_y = area.y;
+    require(area_command.execute(area_command.context, stamp, seat, 7, named_body.data(), named_body.size()) &&
+            native_cast_actions == 3, "The area command reaches the native caster action with the selected point");
+    auto invalid_area = area;
+    invalid_area.x = 32 * 768;
+    require(spell::encode_body(invalid_area, named_body) &&
+            area_command.execute(area_command.context, stamp, seat, 7, named_body.data(), named_body.size()) &&
+            native_cast_actions == 3, "Off-map area coordinates must never reach the native action");
+    invalid_area = area;
+    invalid_area.target = target;
+    require(spell::encode_body(invalid_area, named_body) &&
+            !area_command.validate(area_command.context, named_body.data(), named_body.size()),
+            "The area schema refuses an object target");
+    invalid_area = area;
+    invalid_area.y = -1;
+    require(spell::encode_body(invalid_area, named_body) &&
+            !area_command.validate(area_command.context, named_body.data(), named_body.size()),
+            "The area schema refuses a negative coordinate");
+    store(follower.data(), 0x10, (32 * 768) ^ 0x63637);
+    require(spell::encode_body(area, named_body) &&
+            area_command.execute(area_command.context, stamp, seat, 7, named_body.data(), named_body.size()) &&
+            native_cast_actions == 3, "The area command must not inspect territory at an off-map caster origin");
+    store(follower.data(), 0x10, 768 ^ 0x63637);
+    store(area_rule.data(), 0x1c8, 8u);
+    require(spell::encode_body(area, named_body) &&
+            area_command.execute(area_command.context, stamp, seat, 7, named_body.data(), named_body.size()) &&
+            native_cast_actions == 3, "The receiver rechecks the live single-caster rule");
+
+    namespace group_spell = rf::selection_group_spell;
+    const auto current_target = receive::identify(base, 0, 0);
+    require(current_target && current_target->generation == 2, "Bind the current target after slot reuse");
+    store(bribe_rule.data(), 0x1c8, 0x1000u | 2);
+    const auto old_options = load<std::uintptr_t>(base, 0x8061b4);
+    std::array<std::uint8_t, 0x20> leader_options{};
+    write_mapped(image, 0x8061b4, leader_options.data());
+    std::array<spell::ObjectIdentity, 32> roster{*current_target, named.caster};
+    for (std::size_t i = 2; i < roster.size(); ++i)
+        roster[i] = {static_cast<std::uint16_t>(i), 0, 0xffff, 1};
+    const group_spell::Cast group_cast{1, 0, current_target, bribe, 0, 0};
+    std::array<std::uint8_t, group_spell::maximum_body_size> first_bytes{}, last_bytes{};
+    const auto first_size = group_spell::encode_fragment(group_cast, roster, 0, first_bytes);
+    const auto last_size = group_spell::encode_fragment(group_cast, roster, group_spell::casters_per_fragment, last_bytes);
+    const auto& group_command = production::group_registration();
+    require(group_command.validate(group_command.context, first_bytes.data(), first_size) &&
+            group_command.validate(group_command.context, last_bytes.data(), last_size),
+            "The group schema accepts the canonical two-fragment roster");
+    require(group_command.execute(group_command.context, stamp, seat, 7, first_bytes.data(), first_size) &&
+            native_cast_actions == 3, "An incomplete group spell must never dispatch a native cast");
+    store(leader_options.data(), 0x1c, 1u);
+    native_cast_spell = bribe;
+    native_cast_target = 0;
+    native_cast_x = native_cast_y = 0;
+    native_cast_slots = {0, 1};
+    native_cast_count = 2;
+    require(group_command.execute(group_command.context, stamp, seat, 8, last_bytes.data(), last_size) &&
+            native_cast_actions == 4 && captain[0xb6] == seat && follower[0xb6] == seat,
+            "At completion use the live grouped preference and authorize the two resident slots");
+    require(group_command.execute(group_command.context, stamp, seat, 9, last_bytes.data(), last_size) &&
+            native_cast_actions == 4, "A duplicate tail cannot fire the spell again");
+
+    store(leader_options.data(), 0x1c, 0u);
+    native_cast_slots = {1};
+    native_cast_count = 1;
+    auto score = +[](std::uintptr_t, const spell::ObjectIdentity& id, int) noexcept { return id.index + 1; };
+    receive::apply_group(base, {stamp, seat, 9}, {group_cast, roster}, score);
+    require(native_cast_actions == 5, "Single mode chooses one highest-mana resident across the entire roster");
+    write_mapped(image, 0x8061b4, old_options);
     native_cast_target = -1;
     native_cast_spell = 0x28b;
+    native_cast_x = native_cast_y = 0;
 
     write_mapped(image, 0x806188, old_world);
     write_mapped(image, 0xa85dcc, old_types_list);
@@ -3301,6 +3392,17 @@ void verify_recording_capture(std::uint8_t* image, std::size_t image_size) {
         const auto blocked_spool = std::filesystem::path(fixture_recording_name).parent_path();
         invoke_record_package(base + finalize, native_record, native_record);
         require(!std::filesystem::exists(blocked_spool), "An unverified expanded replay left its test spool directory");
+        start(false, true);
+        {
+            LoadTransition incomplete;
+            require(incomplete.begin(owner, game.data(), {SaveLayoutStatus::ready, {}, 3000}),
+                "Reserve the replay fixture load");
+            require(incomplete.start_reconstruction(), "Start reconstruction before recording can inspect the world");
+            write_packet(solo, stock);
+        }
+        require(!owner.live_layout(game.data()) && read_live_layout(base, game.data()) == changed && !take(),
+            "Raw limits from an uncommitted load cannot be promoted into a replay");
+        invoke_record_package(base + finalize, native_record, native_record);
         write_mapped(image, object_slot, old_object);
         write_mapped(image, starts_slot, old_starts);
         write_mapped(image, ends_slot, old_ends);

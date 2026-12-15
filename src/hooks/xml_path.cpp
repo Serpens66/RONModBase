@@ -13,6 +13,7 @@
 #include <chrono>
 #include <format>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 
 namespace rf {
@@ -20,8 +21,16 @@ namespace {
 namespace fs = std::filesystem;
 std::atomic<XmlPathDispatch*> dispatcher{};
 constexpr std::size_t max_path_length = 32766;
-constexpr auto map_style_count = 23u;
-constexpr auto map_style_table_rva = 0xa7fc08u;
+struct CategoryTable {
+    std::uint32_t id;
+    std::uintptr_t rva;
+    std::uint32_t count;
+};
+
+constexpr std::array category_tables{
+    CategoryTable{RONMODBASE_CATEGORY_LABEL_MAP_STYLES, 0xa7fc08u, 23u},
+    CategoryTable{RONMODBASE_CATEGORY_LABEL_POPULATION, 0xa80020u, 6u},
+};
 constexpr auto category_stride = 0x58u;
 
 using ConstructNativeString = void* (__thiscall *)(void*, const wchar_t*);
@@ -299,12 +308,13 @@ bool XmlPathDispatch::subscribe(std::string_view owner, RONModBaseResolveXmlPath
 
 std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RONModBaseXmlPathClaimV1> paths,
                                      RONModBaseXmlPathConflictV1* conflict,
-                                     const std::function<std::uint32_t()>& reserve_hook, bool allow_textures) {
+                                     const std::function<std::uint32_t()>& reserve_hook, bool allow_textures, ExistingRoute reuse) {
     using namespace std::filesystem;
     if (attached_ || owner.empty() || owner.size() >= sizeof(RONModBaseXmlPathConflictV1::owner) || paths.empty())
         return RONMODBASE_HOOK_GROUP_REFUSED;
 
     decltype(claims_) pending;
+    std::set<std::wstring> seen;
     for (std::size_t index = 0; index < paths.size(); ++index) {
         const auto& item = paths[index];
         if (!item.logical_path || !item.source_path) return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -312,8 +322,16 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
         auto key = logical_key(logical);
         const bool texture = key.empty() && allow_textures;
         if (texture) key = logical_key(logical, true);
-        if (key.empty() || pending.contains(key)) return RONMODBASE_HOOK_GROUP_REFUSED;
+        if (key.empty() || !seen.insert(key).second) return RONMODBASE_HOOK_GROUP_REFUSED;
+        const auto source_length = wcsnlen(item.source_path, max_path_length + 1);
+        const path source(std::wstring_view(item.source_path, source_length));
         if (const auto found = claims_.find(key); found != claims_.end()) {
+            const auto& active = found->second;
+            if (reuse == ExistingRoute::same_pinned_source && item.expected_sha256 &&
+                active.digest == item.expected_sha256 && source_length && source_length <= max_path_length &&
+                source.is_absolute() && source.lexically_normal().native() == active.source)
+                continue;
+
             if (conflict) {
                 *conflict = {};
                 conflict->candidate_index = static_cast<std::uint32_t>(index);
@@ -323,10 +341,8 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
             catch (...) {}
             return RONMODBASE_HOOK_GROUP_CONFLICT;
         }
-        const auto source_length = wcsnlen(item.source_path, max_path_length + 1);
         if (!source_length || source_length > max_path_length || (texture && source_length >= MAX_PATH))
             return RONMODBASE_HOOK_GROUP_REFUSED;
-        const path source(std::wstring_view(item.source_path, source_length));
         if (!source.is_absolute() || _wcsicmp(source.extension().c_str(), texture ? L".tga" : L".xml") != 0)
             return RONMODBASE_HOOK_GROUP_REFUSED;
         const auto accepted = source.lexically_normal();
@@ -351,48 +367,82 @@ std::uint32_t XmlPathDispatch::claim(std::string_view owner, std::span<const RON
 std::uint32_t XmlPathDispatch::claim_map_label(std::string_view owner, std::uint32_t id, const wchar_t* key,
                                                const wchar_t* label, RONModBaseMapStyleLabelConflictV1* conflict,
                                                const std::function<std::uint32_t()>& reserve_hook) {
+    if (conflict) *conflict = {};
+    const RONModBaseCategoryLabelV1 entry{RONMODBASE_CATEGORY_LABEL_MAP_STYLES, id, key, label};
+    RONModBaseCategoryLabelConflictV1 detail{};
+    const auto result = claim_category_labels(owner, std::span(&entry, 1), &detail, reserve_hook);
+    if (conflict) std::ranges::copy(detail.owner, conflict->owner);
+    return result;
+}
+
+std::uint32_t XmlPathDispatch::claim_category_labels(std::string_view owner,
+    std::span<const RONModBaseCategoryLabelV1> labels, RONModBaseCategoryLabelConflictV1* conflict,
+    const std::function<std::uint32_t()>& reserve_hook) {
     constexpr std::size_t max_length = 96;
-    if (attached_ || !key || !label || id >= map_style_count) return RONMODBASE_HOOK_GROUP_REFUSED;
-    const auto key_length = wcsnlen(key, max_length + 1);
-    const auto label_length = wcsnlen(label, max_length + 1);
-    if (!key_length || key_length > max_length || !label_length || label_length > max_length ||
-        std::ranges::any_of(std::wstring_view(label, label_length), [](wchar_t ch) { return ch < L' '; }))
-        return RONMODBASE_HOOK_GROUP_REFUSED;
-    if (const auto earlier = map_labels_.find(id); earlier != map_labels_.end()) {
-        if (conflict) earlier->second.owner.copy(conflict->owner, sizeof(conflict->owner) - 1);
-        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    if (attached_ || owner.empty() || owner.size() >= sizeof(RONModBaseCategoryLabelConflictV1::owner) ||
+        labels.empty() || labels.size() > 29) return RONMODBASE_HOOK_GROUP_REFUSED;
+
+    decltype(category_labels_) pending;
+    for (std::size_t index = 0; index < labels.size(); ++index) {
+        const auto& item = labels[index];
+        const auto table = std::ranges::find(category_tables, item.table, &CategoryTable::id);
+        const auto match_data = (item.match & RONMODBASE_CATEGORY_LABEL_MATCH_DATA) != 0;
+        if (table == category_tables.end() || item.row >= table->count || !item.label ||
+            (item.match & ~RONMODBASE_CATEGORY_LABEL_MATCH_DATA) || (!item.expected_key && !match_data))
+            return RONMODBASE_HOOK_GROUP_REFUSED;
+        const auto key_length = item.expected_key ? wcsnlen(item.expected_key, max_length + 1) : 0;
+        const auto label_length = wcsnlen(item.label, max_length + 1);
+        if ((item.expected_key && !key_length) || key_length > max_length || !label_length || label_length > max_length ||
+            std::ranges::any_of(std::wstring_view(item.label, label_length), [](wchar_t ch) { return ch < L' '; }))
+            return RONMODBASE_HOOK_GROUP_REFUSED;
+        const auto row = std::pair{item.table, item.row};
+        if (const auto earlier = category_labels_.find(row); earlier != category_labels_.end()) {
+            if (conflict) {
+                conflict->candidate_index = static_cast<std::uint32_t>(index);
+                earlier->second.owner.copy(conflict->owner, sizeof(conflict->owner) - 1);
+            }
+            return RONMODBASE_HOOK_GROUP_CONFLICT;
+        }
+
+        auto key = item.expected_key ? std::wstring(item.expected_key, key_length) : std::wstring{};
+        const auto data = match_data ? std::optional(item.expected_data) : std::nullopt;
+        if (!pending.try_emplace(row, CategoryLabel{std::string(owner), std::move(key),
+                std::wstring(item.label, label_length), data}).second)
+            return RONMODBASE_HOOK_GROUP_REFUSED;
     }
-    decltype(map_labels_) pending;
-    pending.emplace(id, MapLabel{std::string(owner), std::wstring(key, key_length),
-                                  std::wstring(label, label_length)});
-    if (map_labels_.empty()) {
+    if (category_labels_.empty()) {
         const auto result = reserve_hook();
         if (result != RONMODBASE_HOOK_GROUP_OK) return result;
     }
-    map_labels_.merge(pending);
+    category_labels_.merge(pending);
     return RONMODBASE_HOOK_GROUP_OK;
 }
 
-void XmlPathDispatch::replace_map_label(safetyhook::Context& context) noexcept {
+void XmlPathDispatch::replace_category_label(safetyhook::Context& context) noexcept {
     const auto* current = dispatcher.load(std::memory_order_acquire);
-    if (!current || context.ebx != current->image_ + map_style_table_rva ||
-        context.edi >= map_style_count || context.ecx != context.ebp - 0x20 ||
-        *reinterpret_cast<const std::uint32_t*>(context.ebp + 8) != map_style_count) return;
-    const auto label = current->map_labels_.find(context.edi);
-    if (label == current->map_labels_.end()) return;
+    if (!current || context.ecx != context.ebp - 0x20) return;
+    const auto table = std::ranges::find(category_tables, context.ebx - current->image_, &CategoryTable::rva);
+    if (table == category_tables.end() || context.edi >= table->count ||
+        *reinterpret_cast<const std::uint32_t*>(context.ebp + 8) != table->count) return;
+    const auto label = current->category_labels_.find({table->id, context.edi});
+    if (label == current->category_labels_.end()) return;
     const auto categories = *reinterpret_cast<const std::uintptr_t*>(context.ebx + 0x10);
     auto& argument = *reinterpret_cast<const void**>(context.esp);
     const auto row = categories + context.edi * category_stride;
     if (!categories || argument != reinterpret_cast<const void*>(row)) return;
-    const PreserveThreadState preserve;
-    if (native_text(current->image_, reinterpret_cast<const void*>(row + 0x14)) == label->second.key)
-        argument = label->second.native.data();
+    const auto& replacement = label->second;
+    if (replacement.data && *reinterpret_cast<const std::int32_t*>(row + 0x3c) != *replacement.data) return;
+    if (!replacement.key.empty()) {
+        const PreserveThreadState preserve;
+        if (native_text(current->image_, reinterpret_cast<const void*>(row + 0x14)) != replacement.key) return;
+    }
+    argument = replacement.native.data();
 }
 
-HookRequest XmlPathDispatch::map_label_plan() {
+HookRequest XmlPathDispatch::category_label_plan() {
     // Replace only the source argument to the relocated native String assignment.
     return {"map_style_menu_label", 0x3ff14e, {0xe8, 0x5d, 0xfd, 0x21, 0x00},
-            HookKind::mid_hook, reinterpret_cast<void*>(replace_map_label), nullptr,
+            HookKind::mid_hook, reinterpret_cast<void*>(replace_category_label), nullptr,
             "map_style_labels", "ronmodbase"};
 }
 
@@ -412,11 +462,11 @@ bool XmlPathDispatch::exact_source(std::wstring_view path) const noexcept {
 }
 
 void XmlPathDispatch::attach(std::uintptr_t image) {
-    if (subscribers_.empty() && claims_.empty() && map_labels_.empty()) return;
+    if (subscribers_.empty() && claims_.empty() && category_labels_.empty()) return;
     image_ = image ? image : reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     // The pinned host retains the immutable text for the native menu's borrowed String copies.
     const auto construct = reinterpret_cast<ConstructNativeString>(image_ + 0x61edd0);
-    for (auto& [id, label] : map_labels_) construct(label.native.data(), label.text.c_str());
+    for (auto& [id, label] : category_labels_) construct(label.native.data(), label.text.c_str());
     XmlPathDispatch* previous{};
     if (!dispatcher.compare_exchange_strong(previous, this, std::memory_order_release))
         throw std::logic_error("XML path dispatcher is already in use");

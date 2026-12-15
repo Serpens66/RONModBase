@@ -66,13 +66,16 @@ public:
     FreshInitialization(const FreshInitialization&) = delete;
     FreshInitialization& operator=(const FreshInitialization&) = delete;
 
-    static std::vector<HookRequest> plans(std::uintptr_t base);
+    static std::vector<HookRequest> plans(std::uintptr_t base, bool include_shared_load_result = true);
     static FreshInitialization* for_image(std::uintptr_t base) noexcept;
     bool attach(std::uintptr_t base, HookManager& manager, std::string_view module, Layout configured) noexcept;
     int initialize(void* objects) noexcept;
+    void finish_fresh_initialization(const void* game, bool succeeded) noexcept;
     // The last committed layout remains available after the native lists have closed.
     std::optional<Layout> active_layout() const noexcept;
+    std::optional<Layout> live_layout(const void* game) const noexcept;
     bool matches_active_layout(const void* game) const noexcept;
+    int export_scenario_with_stock_layout(void* writer, const void* path, const void* context, void* chunks);
 
 private:
     friend class LoadTransition;
@@ -91,6 +94,7 @@ private:
     std::string_view module_{};
     Layout configured_{};
     Layout active_{};
+    const void* published_game_{};
 };
 
 // Stage game-heap allocations before changing any descriptor. The caller must keep
@@ -179,28 +183,41 @@ public:
     LoadTransition& operator=(const LoadTransition&) = delete;
     ~LoadTransition();
 
-    static std::array<HookRequest, 6> plans();
+    static std::vector<HookRequest> plans(bool include_shared_result = true);
+    static std::array<HookRequest, 3> shared_result_plans();
+    static void reject_native_load(safetyhook::Context& context, std::uintptr_t base, const void* game) noexcept;
     bool begin(FreshInitialization& owner, void* loader, SaveLayoutProbe probe,
-               std::optional<Layout> recorded_layout = {}) noexcept;
+               std::optional<Layout> recorded_layout = {}, void* stream = nullptr) noexcept;
+    bool start_reconstruction() noexcept;
     bool completed() const noexcept;
+    bool commit_reconstruction() noexcept;
     void enter_objects(safetyhook::Context& context) noexcept;
+    void check_object_list(safetyhook::Context& context) noexcept;
+    void finish_object_list(safetyhook::Context& context) noexcept;
+    void check_table_allocation(safetyhook::Context& context) noexcept;
+    void return_failed_object_allocation(safetyhook::Context& context) noexcept;
+    void check_object_allocation(safetyhook::Context& context) noexcept;
     void publish_objects(safetyhook::Context& context) noexcept;
     void return_failure(safetyhook::Context& context) noexcept;
 
 private:
     enum class Phase { native, checked, saved, published, failed };
     bool writing_objects(const safetyhook::Context& context) const noexcept;
-    bool world_loop_is_stopped() const noexcept;
+    bool inside_object_list(const safetyhook::Context& context) const noexcept;
+    bool native_playing_is_clear() const noexcept;
     bool apply(std::span<const HookRequest> requests) noexcept;
     void abort_walker(safetyhook::Context& context) noexcept;
 
     std::unique_lock<FreshInitialization::MutationGate> mutation_;
     FreshInitialization* owner_{};
     void* loader_{};
+    void* stream_{};
     std::byte* game_{};
+    std::byte* loading_list_{};
     Layout saved_{};
     Layout target_{};
     Phase phase_{Phase::native};
+    bool reconstruction_started_{};
     LoadStorage storage_;
     std::vector<HookRequest> to_saved_;
     std::vector<HookRequest> to_target_;

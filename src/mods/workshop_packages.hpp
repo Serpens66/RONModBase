@@ -31,7 +31,7 @@ struct Package {
 class StagedPackage {
     std::vector<rf::Handle> directories_, files_;
     std::filesystem::path directory_;
-    std::vector<std::filesystem::path> created_files_;
+    std::vector<std::filesystem::path> created_files_, created_directories_;
     void cleanup() noexcept;
     friend StagedPackage stage(const Package&, const std::filesystem::path&);
 public:

@@ -57,13 +57,14 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/game/ee2024/replay_selection.cpp
   src/game/ee2024/replay_playback.cpp
   src/game/ee2024/selection_spell_command.cpp
+  src/game/ee2024/selection_group_spell.cpp
   src/game/ee2024/selection_spell_receive.cpp
   src/game/ee2024/selection_named_spells.cpp
   src/game/ee2024/object_lifetimes.cpp
   src/game/ee2024/mountain_placement.cpp src/game/ee2024/terrain_transition_budget.cpp
   src/game/ee2024/terrain_surface.cpp src/game/ee2024/terrain_picking.cpp src/game/ee2024/smoke_underlay.cpp
   src/game/ee2024/terrain_blends.cpp src/game/ee2024/world_layout.cpp src/game/ee2024/world_generation.cpp src/game/ee2024/world_ground.cpp
-  src/game/ee2024/world_coordinates.cpp src/game/ee2024/map_size_profiles.cpp src/game/ee2024/path_search_budget.cpp src/game/ee2024/unit_path_slices.cpp src/game/ee2024/army_mustering.cpp src/game/ee2024/caravan_search_budget.cpp src/game/ee2024/caravan_search_resume.cpp src/game/ee2024/boat_collision.cpp
+  src/game/ee2024/world_coordinates.cpp src/game/ee2024/map_size_profiles.cpp src/game/ee2024/scenario_import.cpp src/game/ee2024/path_search_budget.cpp src/game/ee2024/unit_path_slices.cpp src/game/ee2024/army_mustering.cpp src/game/ee2024/caravan_search_budget.cpp src/game/ee2024/caravan_search_resume.cpp src/game/ee2024/boat_collision.cpp
   src/game/ee2024/tree_data.cpp src/game/ee2024/tree_visuals.cpp
   src/game/ee2024/path_tree_cache.cpp
   src/game/ee2024/border_morph.cpp src/game/ee2024/border_morph_producers.cpp

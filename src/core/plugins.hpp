@@ -62,6 +62,8 @@ public:
     std::uint32_t claim_map_size_profiles(void* image, replay_playback::CurrentSession session,
         std::span<const map_size_profiles::Profile> profiles, RONModBaseMapSizeProfilesConflictV1* conflict,
         std::span<const RONModBaseXmlPathClaimV1> paths = {}, RONModBaseXmlPathConflictV1* path_conflict = nullptr);
+    std::uint32_t set_map_size_profile_label(unsigned style, unsigned slot, std::wstring_view label,
+                                              RONModBaseMapSizeProfilesConflictV1* conflict);
     void refresh_network_inventory(const FeatureSnapshot& snapshot);
     std::uint32_t register_tooltip_value(const RONModBaseTooltipValueRegistrationV1* registration,
                                          RONModBaseTooltipValueResultV1* result);
@@ -155,7 +157,11 @@ public:
         RONModBaseHookConflictV1* conflict);
     std::uint32_t register_native_group_order_turn(void* image, const RONModBaseNativeGroupOrderListenerV1* listener,
         RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_named_selection_area_spell(void* image, replay_playback::CurrentSession session,
+                                                       RONModBaseReplayCommandConflictV1* conflict);
     std::uint32_t request_named_selection_spells(void* image, replay_playback::CurrentSession session,
+        RONModBaseReplayCommandConflictV1* conflict);
+    std::uint32_t request_selection_group_spells(void* image, replay_playback::CurrentSession session,
         RONModBaseReplayCommandConflictV1* conflict);
     std::uint32_t request_minimap_box_selection(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_zoom_projection(void* image, RONModBaseHookConflictV1* conflict);
@@ -184,6 +190,8 @@ public:
     std::uint32_t subscribe_xml_path(void* image, RONModBaseResolveXmlPathV1Fn resolve);
     std::uint32_t claim_xml_paths(void* image, std::span<const RONModBaseXmlPathClaimV1> paths,
                                   RONModBaseXmlPathConflictV1* conflict, bool textures = false);
+    std::uint32_t claim_category_labels(void* image, std::span<const RONModBaseCategoryLabelV1> labels,
+        RONModBaseCategoryLabelConflictV1* conflict);
     std::uint32_t claim_map_style_label(void* image, std::uint32_t id, const wchar_t* key,
                                         const wchar_t* label, RONModBaseMapStyleLabelConflictV1* conflict);
     std::uint32_t subscribe_assimilation_upgrade(void* image, RONModBaseCheckAssimilationUpgradeV1Fn callback,

@@ -10,6 +10,8 @@ namespace rf::selection_spell_command {
 // Private identifiers in the host command registry and checked replay manifest.
 inline constexpr std::uint8_t kind = 1;
 inline constexpr std::uint8_t version = 1;
+inline constexpr std::uint8_t area_kind = 2;
+inline constexpr std::uint8_t area_version = 1;
 
 struct ObjectIdentity {
     std::uint16_t index;

@@ -17,6 +17,8 @@ namespace fs = std::filesystem;
 constexpr std::uint32_t supported_build = 14787288;
 constexpr std::size_t manifest_limit = 32 * 1024;
 constexpr std::size_t dll_limit = 64;
+constexpr std::size_t asset_entry_limit = 512;
+constexpr std::size_t asset_path_limit = 180;
 constexpr std::uint64_t package_limit = 512ULL * 1024 * 1024;
 
 [[noreturn]] void io_error(std::string_view action, const fs::path& path, DWORD error) {
@@ -332,12 +334,79 @@ struct Source {
         std::string hash;
         Handle file;
         fs::path path;
+        fs::path target;
         std::uint64_t size{};
     };
     Package package;
     std::vector<Handle> directories;
     std::vector<File> files;
 };
+
+std::string asset_component(const fs::path& part) {
+    std::string key;
+    for (wchar_t character : part.native()) {
+        if (character >= L'A' && character <= L'Z') character += L'a' - L'A';
+        if (!((character >= L'a' && character <= L'z') || (character >= L'0' && character <= L'9') ||
+              character == L'-' || character == L'_' || character == L' ' || character == L'.'))
+            throw std::runtime_error("Invalid native package asset name");
+        key.push_back(static_cast<char>(character));
+    }
+    const auto basename = trim(std::string_view(key).substr(0, key.find('.')));
+    if (key.empty() || key.front() == ' ' || key.front() == '.' || key.back() == ' ' || key.back() == '.' ||
+        basename == "con" || basename == "prn" || basename == "aux" || basename == "nul" ||
+        (basename.size() == 4 && (basename.starts_with("com") || basename.starts_with("lpt")) &&
+         basename[3] >= '0' && basename[3] <= '9'))
+        throw std::runtime_error("Invalid native package asset name");
+    return key;
+}
+
+void capture_assets(Source& source, const fs::path& assets, std::string& identity, std::uint64_t& total) {
+    auto root = open_regular(assets, true, true);
+    if (!root) return;
+    source.directories.push_back(std::move(root));
+    std::vector<fs::path> directories{fs::path{}};
+    std::map<std::string, fs::path, std::less<>> paths;
+    std::size_t entries{};
+    while (!directories.empty()) {
+        const auto relative = std::move(directories.back());
+        directories.pop_back();
+        std::set<std::string, std::less<>> names;
+        for (const auto& entry : fs::directory_iterator(assets / relative)) {
+            const auto part = entry.path().filename();
+            const auto key = asset_component(part);
+            const auto target = relative / part;
+            if (++entries > asset_entry_limit || target.native().size() > asset_path_limit ||
+                !names.insert(key).second)
+                throw std::runtime_error("Too many, long or duplicate native package asset paths");
+            const auto attributes = GetFileAttributesW(entry.path().c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES) io_error("Cannot inspect", entry.path(), GetLastError());
+            if (relative.empty() &&
+                (!source.package.plugins.contains(key) || part.native() != fs::path(key).native() ||
+                 !(attributes & FILE_ATTRIBUTE_DIRECTORY)))
+                throw std::runtime_error("Native assets must be in a directory named for a declared plugin");
+            if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
+                source.directories.push_back(open_regular(entry.path(), true));
+                directories.push_back(target);
+            } else {
+                if (!key.ends_with(".xml") && !key.ends_with(".tga"))
+                    throw std::runtime_error("Only XML and TGA files are supported as native package assets");
+                paths.emplace(target.generic_string(), target);
+            }
+        }
+    }
+
+    for (const auto& [key, target] : paths) {
+        const auto path = assets / target;
+        auto file = open_regular(path, false);
+        const auto size = size_of(file.get(), path);
+        if (!size || size > package_limit - total)
+            throw std::runtime_error("Invalid or oversized native package asset: " + key);
+        total += size;
+        auto hash = file_handle_sha256(file.get());
+        identity += "asset/" + key + ' ' + hash + '\n';
+        source.files.push_back({std::move(hash), std::move(file), path, target, size});
+    }
+}
 
 std::optional<Source> capture(const std::string& item_id, const fs::path& item_root, bool local = false) {
     if (!local) check_item(item_id);
@@ -379,7 +448,7 @@ std::optional<Source> capture(const std::string& item_id, const fs::path& item_r
         check_pe(file.get(), size, path);
         auto hash = file_handle_sha256(file.get());
         identity += dll + ".dll " + hash + '\n';
-        source.files.push_back({std::move(hash), std::move(file), path, size});
+        source.files.push_back({std::move(hash), std::move(file), path, path.filename(), size});
     }
     for (const auto& [id, path] : source.package.native_settings) {
         auto file = open_regular(path, false);
@@ -389,8 +458,9 @@ std::optional<Source> capture(const std::string& item_id, const fs::path& item_r
         total += size;
         auto hash = file_handle_sha256(file.get());
         identity += id + ".settings.xml " + hash + '\n';
-        source.files.push_back({std::move(hash), std::move(file), path, size});
+        source.files.push_back({std::move(hash), std::move(file), path, path.filename(), size});
     }
+    if (local) capture_assets(source, root / L"plugin-assets", identity, total);
     source.package.digest = text_digest(identity);
     return source;
 }
@@ -442,6 +512,7 @@ bool Package::compatible() const noexcept {
 StagedPackage::StagedPackage(StagedPackage&& other) noexcept
     : directories_(std::move(other.directories_)), files_(std::move(other.files_)),
       directory_(std::exchange(other.directory_, {})), created_files_(std::move(other.created_files_)),
+      created_directories_(std::move(other.created_directories_)),
       plugins(std::exchange(other.plugins, {})) {}
 
 void StagedPackage::cleanup() noexcept {
@@ -449,6 +520,8 @@ void StagedPackage::cleanup() noexcept {
     files_.clear();
     for (const auto& path : created_files_) DeleteFileW(path.c_str());
     directories_.clear();
+    for (auto path = created_directories_.rbegin(); path != created_directories_.rend(); ++path)
+        RemoveDirectoryW(path->c_str());
     if (!plugins.empty()) RemoveDirectoryW(plugins.c_str());
     RemoveDirectoryW(directory_.c_str());
 }
@@ -541,8 +614,17 @@ StagedPackage stage(const Package& package, const fs::path& state_root) {
     result.created_files_.reserve(source->files.size());
     result.files_.reserve(source->files.size());
     std::array<std::uint8_t, 64 * 1024> buffer{};
+    std::set<fs::path> asset_directories;
     for (const auto& file : source->files) {
-        const auto target = plugins / file.path.filename();
+        auto parent = plugins;
+        for (const auto& part : file.target.parent_path()) {
+            parent /= part;
+            if (!asset_directories.insert(parent).second) continue;
+            if (!CreateDirectoryW(parent.c_str(), nullptr)) io_error("Cannot create asset directory", parent, GetLastError());
+            result.created_directories_.push_back(parent);
+            result.directories_.push_back(open_regular(parent, true));
+        }
+        const auto target = plugins / file.target;
         {
             auto out = new_file(target);
             result.created_files_.push_back(target);

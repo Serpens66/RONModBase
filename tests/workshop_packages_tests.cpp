@@ -229,6 +229,58 @@ void validate_native_setting_content() {
     rejects([&] { workshop::inspect(item, root); }, "Package accepted an undeclared plugin's settings file");
 }
 
+void validate_local_plugin_assets() {
+    TestRoot temporary;
+    const auto root = temporary.path / L"example.test";
+    const auto state = temporary.path / L"state";
+    const auto assets = root / L"plugin-assets" / L"pilot";
+    const fs::path map = L"pilot/mapstyles/GREATLAKES.xml";
+    const fs::path texture = L"pilot/terrain art/tilesets/w_jungle.tga";
+    fs::create_directories(root / L"plugins");
+    sample_dll(root / L"plugins/pilot.dll", 'a');
+    write(root / workshop::local_manifest_name, manifest);
+    const auto without_assets = workshop::inspect_local(root).value();
+    fs::create_directories(assets / L"mapstyles");
+    expect(workshop::inspect_local(root)->digest == without_assets.digest, "An empty asset tree changed the approval");
+    fs::create_directories(assets / L"terrain art/tilesets");
+    const auto source_map = assets.parent_path() / map;
+    const auto source_texture = assets.parent_path() / texture;
+    write(source_map, "<MAP/>");
+    write(source_texture, "tga");
+    const auto package = workshop::inspect_local(root).value();
+    expect(package.digest != without_assets.digest, "Asset paths and bytes were missing from approval");
+    workshop::approve(package, state);
+
+    fs::path session;
+    {
+        const auto staged = workshop::stage(package, state);
+        session = staged.plugins.parent_path();
+        expect(rf::file_sha256(staged.plugins / map) == rf::file_sha256(source_map) &&
+               rf::file_sha256(staged.plugins / texture) == rf::file_sha256(source_texture),
+               "The staged plugin cannot find its exact nested asset files");
+        expect(!fs::exists(staged.plugins / L"GREATLAKES.xml"), "An asset escaped the plugin's sibling directory");
+        write(source_map, "<MAP revision=\"2\"/>");
+        const auto changed = workshop::inspect_local(root).value();
+        expect(!workshop::is_approved(changed, state) &&
+               rf::file_sha256(staged.plugins / map) != rf::file_sha256(source_map),
+               "Changing a map inherited approval or changed a staged copy");
+        rejects([&] { workshop::stage(package, state); }, "Staging accepted changed map bytes");
+    }
+    expect(!fs::exists(session), "The staged asset tree was retained after the session");
+
+    const auto renamed = source_map.parent_path() / L"other.xml";
+    const auto previous = workshop::inspect_local(root).value().digest;
+    fs::rename(source_map, renamed);
+    expect(workshop::inspect_local(root)->digest != previous, "Renaming an asset retained the previous identity");
+
+    const auto executable = assets / L"mapstyles/pilot.dll";
+    sample_dll(executable, 'b');
+    rejects([&] { workshop::inspect_local(root); }, "A DLL was accepted as an asset");
+    fs::remove(executable);
+    fs::create_directory(assets.parent_path() / L"unowned");
+    rejects([&] { workshop::inspect_local(root); }, "An undeclared plugin gained an asset directory");
+}
+
 void validate_local_package_and_metadata() {
     TestRoot temporary;
     const auto root = temporary.path / L"patch-mods" / L"example.test";
@@ -290,6 +342,7 @@ int main() {
         validate_feature_capabilities();
         validate_local_package_and_metadata();
         validate_native_setting_content();
+        validate_local_plugin_assets();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

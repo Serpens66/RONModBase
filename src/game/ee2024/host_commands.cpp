@@ -64,14 +64,22 @@ struct OutboxSession {
 };
 
 struct OutboxRecord {
-    Schema schema;
     std::size_t length{};
-    std::array<std::uint8_t, command_outbox::maximum_host_record> bytes;
+    std::array<std::uint8_t, command_outbox::maximum_host_record> bytes{};
+};
+
+struct OutboxEntry {
+    Schema schema{};
+    OutboxRecord first;
+    std::vector<OutboxRecord> remaining;
+    std::size_t next{};
+
+    const OutboxRecord& next_record() const noexcept { return next ? remaining[next - 1] : first; }
 };
 
 struct Outbox {
     std::optional<OutboxSession> session;
-    std::array<OutboxRecord, 16> records{};
+    std::array<OutboxEntry, 16> entries{};
     std::size_t head{};
     std::size_t count{};
     std::int32_t last_frame{-1};
@@ -79,6 +87,7 @@ struct Outbox {
     bool draining{};
 
     void reset(std::optional<OutboxSession> next = std::nullopt) noexcept {
+        for (std::size_t index = 0; index < count; ++index) entries[(head + index) % entries.size()] = {};
         session = next;
         head = count = 0;
         last_frame = -1;
@@ -342,23 +351,43 @@ void end_replay() noexcept {
 std::uint32_t __stdcall queue_from_plugin(std::uintptr_t token, const std::uint8_t* body, std::uint32_t length) noexcept {
     if (!live_plugin_commands || !outbox.entered_turn || outbox.draining)
         return RONMODBASE_SIMULATION_SEND_UNAVAILABLE;
-    if (token > 0xffff || (!body && length) || length > command_outbox::maximum_host_record - header_size)
+    if (!body && length) return RONMODBASE_SIMULATION_SEND_INVALID;
+    const CommandBody record{body, length};
+    return queue_batch_from_plugin(token, std::span(&record, 1));
+}
+
+std::uint32_t queue_batch_from_plugin(std::uintptr_t token, std::span<const CommandBody> bodies) noexcept {
+    if (!live_plugin_commands || !outbox.entered_turn || outbox.draining)
+        return RONMODBASE_SIMULATION_SEND_UNAVAILABLE;
+    if (token > 0xffff || bodies.empty() || bodies.size() > maximum_batch_records)
         return RONMODBASE_SIMULATION_SEND_INVALID;
     const Schema schema{static_cast<std::uint8_t>(token >> 8), static_cast<std::uint8_t>(token)};
     const auto found = std::ranges::find_if(registrations, [&](const auto& entry) {
         return entry.kind == schema.kind && entry.version == schema.version && entry.sender_claimed;
     });
-    if (found == registrations.end() || !found->validates({body, length})) return RONMODBASE_SIMULATION_SEND_INVALID;
+    if (found == registrations.end() || std::ranges::any_of(bodies, [&](CommandBody body) {
+            return body.size() > command_outbox::maximum_host_record - header_size || !found->validates(body);
+        })) return RONMODBASE_SIMULATION_SEND_INVALID;
 
     const auto session = outbox_session(schema);
     if (!session) return RONMODBASE_SIMULATION_SEND_UNAVAILABLE;
     if (outbox.session != session) outbox.reset(session);
-    if (outbox.count == outbox.records.size()) return RONMODBASE_SIMULATION_SEND_FULL;
+    if (outbox.count == outbox.entries.size()) return RONMODBASE_SIMULATION_SEND_FULL;
 
-    auto& record = outbox.records[(outbox.head + outbox.count) % outbox.records.size()];
-    record.schema = schema;
-    record.length = encode(schema.kind, schema.version, {body, length}, record.bytes);
-    if (!record.length) return RONMODBASE_SIMULATION_SEND_INVALID;
+    OutboxEntry entry;
+    entry.schema = schema;
+    try {
+        entry.remaining.resize(bodies.size() - 1);
+    } catch (const std::bad_alloc&) {
+        return RONMODBASE_SIMULATION_SEND_FULL;
+    }
+
+    for (std::size_t index = 0; index < bodies.size(); ++index) {
+        auto& record = index ? entry.remaining[index - 1] : entry.first;
+        record.length = encode(schema.kind, schema.version, bodies[index], record.bytes);
+        if (!record.length) return RONMODBASE_SIMULATION_SEND_INVALID;
+    }
+    outbox.entries[(outbox.head + outbox.count) % outbox.entries.size()] = std::move(entry);
     ++outbox.count;
     return RONMODBASE_SIMULATION_SEND_QUEUED;
 }
@@ -375,8 +404,9 @@ void drain_outbox() noexcept {
     outbox.entered_turn = true;
     if (!live_plugin_commands || !outbox.count) return;
 
-    const auto& record = outbox.records[outbox.head];
-    const auto session = outbox_session(record.schema);
+    const auto& entry = outbox.entries[outbox.head];
+    const auto schema = entry.schema;
+    const auto session = outbox_session(schema);
     if (!session || session != outbox.session) {
         outbox.reset();
         return;
@@ -384,8 +414,10 @@ void drain_outbox() noexcept {
     const auto frame = read<std::int32_t>(session->local.game + 0x550);
     if (frame == outbox.last_frame || !command_outbox::check_accept_issue(image_base)) return;
 
+    // The native append may close the session while it still borrows these bytes.
+    const auto record = entry.next_record();
     outbox.draining = true;
-    const auto open = [&] { return live_plugin_commands && session == outbox_session(record.schema); };
+    const auto open = [&] { return live_plugin_commands && outbox.session == session && session == outbox_session(schema); };
     const auto result = command_outbox::append_host_record(image_base,
         std::span(record.bytes).first(record.length), open);
     outbox.draining = false;
@@ -395,7 +427,13 @@ void drain_outbox() noexcept {
         return;
     }
     outbox.last_frame = frame;
-    outbox.head = (outbox.head + 1) % outbox.records.size();
+    auto& current = outbox.entries[outbox.head];
+    if (result == command_outbox::AppendResult::appended && current.next < current.remaining.size()) {
+        ++current.next;
+        return;
+    }
+    current = {};
+    outbox.head = (outbox.head + 1) % outbox.entries.size();
     --outbox.count;
 }
 

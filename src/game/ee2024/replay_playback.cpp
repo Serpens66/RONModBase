@@ -498,8 +498,11 @@ public:
         return game && game == bound_game_ ? map_start_ : std::nullopt;
     }
     bool matches_world_layout() const noexcept {
-        return !object_layout_ || (*reinterpret_cast<const std::uintptr_t*>(game_slot) == bound_game_ &&
-            object_capacity::read_live_layout(image, reinterpret_cast<const void*>(bound_game_)) == object_layout_);
+        const auto* owner = object_capacity::FreshInitialization::for_image(image);
+        if (!owner) return !object_layout_;
+        if (*reinterpret_cast<const std::uintptr_t*>(game_slot) != bound_game_) return false;
+        const auto live = owner->live_layout(reinterpret_cast<const void*>(bound_game_));
+        return live && (!object_layout_ || live == object_layout_);
     }
     bool matches_map_start() noexcept {
         if (!map_start_) return true;
@@ -999,7 +1002,7 @@ int __stdcall read_field(std::uintptr_t file, void* output, int size, std::uintp
 bool __stdcall prepare_record(std::uintptr_t file, std::uintptr_t package) noexcept {
     if (file != playing_file || !staged) return true;
     if (!staged->matches_world_layout()) {
-        runtime_event("REPLAY live object limits differ from the archive");
+        runtime_event("REPLAY live object limits unavailable or different from the archive");
         reject_package(package);
         return false;
     }
