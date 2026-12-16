@@ -232,6 +232,7 @@ struct NativePlugins::State {
         std::string configuration;
         std::map<std::string, std::pair<std::string, std::string>, std::less<>> network_settings;
         std::wstring settings_manifest;
+        std::string startup_values;
         std::set<std::string_view, std::less<>> required_features;
         bool networked{};
         std::uint32_t workshop_package{};
@@ -323,6 +324,7 @@ struct NativePlugins::State {
         ModuleRef retained;
         std::unique_ptr<HookManager> manager;
         std::vector<HookRequest> plans;
+        mutable std::string startup_conflicts;
     };
     std::wstring game, profile, builtins, log_path;
     std::uintptr_t restart_mapping{}, artifact_mapping{};
@@ -584,9 +586,12 @@ struct NativePlugins::State {
                                          RONModBaseHookConflictV1* conflict, std::uint32_t flags) {
         if (conflict) *conflict = {index, hook_record(*image.manager, image.base, range, flags)};
         try {
-            runtime_event(std::format("Hook group refused: {} / {} / {} overlaps {} / {} / {} in {} at RVA 0x{:X}",
+            const auto detail = std::format("Hook group refused: {} / {} / {} overlaps {} / {} / {} in {} at RVA 0x{:X}",
                 request.owner, request.feature_id, request.name, range.owner, range.feature_id, range.site,
-                image.manager->binary_name(), std::max(request.rva, range.start)));
+                image.manager->binary_name(), std::max(request.rva, range.start));
+            runtime_event(detail);
+            if (flags == RONMODBASE_HOOK_PLANNED && image.startup_conflicts.size() + detail.size() < 8192)
+                image.startup_conflicts += detail + "\r\n";
         } catch (...) {}
         return RONMODBASE_HOOK_GROUP_CONFLICT;
     }
@@ -1267,7 +1272,7 @@ std::uint32_t NativePlugins::request_object_capacity(void* image, replay_playbac
     bool providers_ready = image && session && state_->config && state_->config->enabled("mod_observation") &&
         find_export("mod_content", mods::bind_replay_artifact_export) &&
         find_export("mod_content", mods::bind_gameplay_input_export);
-    // A higher-priority consumer can precede mod_content. Its final readiness is
+    // A consumer can precede mod_content. Its final readiness is
     // checked before start; an already-prepared provider must be active now.
     if (observation != state_->plugins.end() && (*observation)->prepared && state_->preparing_features) {
         const auto status = state_->preparing_features->status("mod_observation");
@@ -4206,8 +4211,12 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             load(plugin.id, plugin.directory, false, plugin.package);
     }
 
-    std::ranges::stable_sort(state_->plugins, [&](const auto& left, const auto& right) {
-        return config.priority(left->id) > config.priority(right->id);
+    // The resolved dependency order is authoritative. Never use discovery order to break ties.
+    std::ranges::sort(state_->plugins, [&](const auto& left, const auto& right) {
+        if (left->packaged != right->packaged) return left->packaged;
+        const auto a = std::ranges::find(config.planned_order, left->id);
+        const auto b = std::ranges::find(config.planned_order, right->id);
+        return a == b ? left->id < right->id : a < b;
     });
 
     for (auto& entry : state_->plugins) {
@@ -4225,6 +4234,32 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             for (auto next = ids; *next; ++next) register_feature(*next);
         }
     }
+    // A DLL can additionally require another feature before its own prepare callback.
+    // Reordering a provider must also move every package depending on that provider.
+    auto dependencies = config.planned_dependencies;
+    for (const auto& entry : state_->plugins) {
+        const auto need = entry->descriptor->required_feature;
+        if (!need) continue;
+        const auto owner = state_->feature_owners.find(need);
+        if (owner != state_->feature_owners.end())
+            dependencies[entry->id].insert(owner->second->id);
+        else if (std::ranges::find(features, std::string_view(need)) != features.end())
+            dependencies[entry->id].emplace(fix_plugin(need));
+        else
+            throw std::runtime_error(entry->id + ": missing provider for " + need);
+    }
+    std::set<std::string_view> scheduled;
+    for (auto current = state_->plugins.begin(); current != state_->plugins.end(); ++current) {
+        const auto ready = std::find_if(current, state_->plugins.end(), [&](const auto& entry) {
+            const auto prerequisites = dependencies.find(entry->id);
+            return prerequisites == dependencies.end() ||
+                std::ranges::all_of(prerequisites->second, [&](const auto& id) { return scheduled.contains(id); });
+        });
+        if (ready == state_->plugins.end())
+            throw std::runtime_error((*current)->id + ": missing or cyclic plugin requirement");
+        std::rotate(current, ready, std::next(ready));
+        scheduled.insert((*current)->id);
+    }
     if (workshop) {
         std::set<std::string_view> options;
         for (const auto& option : std::span(workshop->options).first(workshop->option_count)) {
@@ -4235,6 +4270,8 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             if (owner == state_->feature_owners.end() || owner->second->workshop_package != option.package ||
                 owner->second->id == option.id)
                 throw std::runtime_error("Workshop package does not own option " + std::string(option.id));
+            // A resolved selection may suspend the saved preference. Do not reapply the raw value.
+            if (config.planned_labels.contains(option.id)) continue;
             // Explicit launcher choices take precedence over the local profile buffer.
             if (option.mode >= WorkshopOptionMode::launcher_disabled)
                 config.fixes.insert_or_assign(option.id, option.mode == WorkshopOptionMode::launcher_enabled);
@@ -4269,6 +4306,10 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             if (option.scope != mod_settings::Scope::startup)
                 throw std::runtime_error(plugin.id + ": only startup settings are supported by this SDK entry point");
             const auto& value = values.at(option.id);
+            if (const auto it = config.planned_settings.find(plugin.id + "/" + option.id);
+                it != config.planned_settings.end() && it->second != value)
+                throw std::runtime_error("Preset changed after confirmation: " + option.id);
+            if (option.required_feature.empty()) plugin.startup_values += "    " + option.id + " = " + value + "\r\n";
             const auto kind = option.kind == mod_settings::Kind::boolean ? RMB_SETTING_BOOLEAN :
                 option.kind == mod_settings::Kind::integer ? RMB_SETTING_INTEGER : RMB_SETTING_DECIMAL;
             settings.push_back({option.id.c_str(), static_cast<std::uint32_t>(kind),
@@ -4383,6 +4424,10 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
 void NativePlugins::start(Log& log, bool replay_recording_ready) {
     if (has_object_capacity_profile() && !replay_recording_ready)
         throw std::runtime_error("Object capacity requires configured replay recording and playback");
+    // Map dispatch refuses both fresh starts and replays without recording support.
+    // Fail before attaching the hooks, even when no simulation command was claimed.
+    if (has_map_size_profiles() && !replay_recording_ready && state_->config && !state_->config->planned_labels.empty())
+        throw std::runtime_error("Map size profiles require mod observation and available replay recording and playback");
     state_->preparing_features = nullptr;
     state_->xml_paths.attach();
     boat_collision::attach(state_->boat_collision_rules);
@@ -4509,6 +4554,64 @@ std::vector<mods::NativeGameplayPlugin> NativePlugins::gameplay_plugins() const 
         result.push_back({entry.id, entry.version, entry.path, entry.configuration});
     }
     return result;
+}
+
+void NativePlugins::observe_renderer(void (*observer)(bool) noexcept) noexcept {
+    state_->renderer_modules.observe(observer);
+}
+
+bool NativePlugins::requires_sync(std::string_view id, bool if_unowned) const noexcept {
+    const auto owner = state_->feature_owners.find(id);
+    if (owner != state_->feature_owners.end()) {
+        const auto& plugin = *owner->second;
+        return id == plugin.id ? plugin.descriptor->network_mode == RF_NETWORK_REQUIRED :
+            plugin.required_features.contains(id);
+    }
+    if (std::ranges::find(features, id) != features.end()) {
+        for (const auto& entry : state_->plugins) {
+            if (!entry->packaged || entry->id != fix_plugin(id)) continue;
+            return id == entry->id ? entry->descriptor->network_mode == RF_NETWORK_REQUIRED :
+                entry->required_features.contains(id);
+        }
+    }
+    return if_unowned;
+}
+
+void NativePlugins::append_profile_labels(Config& plan) const {
+    // INI plugins have no package row. Include their descriptor and their declared
+    // switches alongside the managed rows, even if some switches use their default.
+    for (const auto& entry : state_->plugins) {
+        if (entry->packaged || entry->workshop_package) continue;
+        plan.planned_labels.try_emplace(entry->id, entry->id);
+        plan.fixes.try_emplace(entry->id, true);
+        if (const auto ids = entry->descriptor->features)
+            for (auto next = ids; *next; ++next)
+                plan.planned_labels.try_emplace(*next, entry->id + " / " + *next);
+    }
+}
+
+std::string NativePlugins::activation_inventory(const FeatureSnapshot& actual, bool german) const {
+    std::string text;
+    for (const auto& target : state_->images) text += target.startup_conflicts;
+    for (const auto& entry : state_->plugins) {
+        text += entry->id + "  " + entry->descriptor->version;
+        if (entry->networked) {
+            // Hash only this plugin's effective configuration, not the live multiplayer agreement.
+            const auto& value = entry->configuration;
+            text += "   MP config SHA-256 " + sha256(std::span(
+                reinterpret_cast<const std::uint8_t*>(value.data()), value.size()));
+        }
+        text += "\r\n" + entry->startup_values;
+        for (const auto& [id, setting] : entry->network_settings) {
+            const auto& [feature, value] = setting;
+            if (feature.empty()) continue;
+            const auto state=actual.status(feature);
+            const bool active=state==RF_FEATURE_ACTIVE || state==RF_FEATURE_ACTIVE_VIA_BUNDLE;
+            text += "    "+id+" = "+value+(active ? (german ? " [aktiv]" : " [active]") :
+                (german ? " [inaktiv]" : " [inactive]"))+" / "+feature+"\r\n";
+        }
+    }
+    return text;
 }
 
 void NativePlugins::start_context_callbacks(Log& log) {

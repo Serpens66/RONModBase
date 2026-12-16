@@ -1,10 +1,12 @@
 #include "core/api.hpp"
 #include "core/config.hpp"
+#include "core/managed_plan.hpp"
 #include "core/platform.hpp"
 #include "core/xml_temp.hpp"
 #include "game/ee2024/build.hpp"
 #include "mods/artifact_sidecar.hpp"
 #include "manager_ui.hpp"
+#include "session_status.hpp"
 #include "laa_executable.hpp"
 #include <tlhelp32.h>
 #include <algorithm>
@@ -171,7 +173,7 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
                     const std::filesystem::path& config, const std::filesystem::path& log,
                     const rf::BuildIdentity& identity, const rf::BuildIdentity& dll_identity,
                     rf::Log& logger, std::wstring& command, bool restarted, bool observe_artifacts,
-                    HANDLE workshop_mapping) {
+                    HANDLE workshop_mapping, bool large_address_aware) {
     rf::Handle mapping;
     std::unique_ptr<rf::PendingRestart, decltype(&UnmapViewOfFile)> restart(nullptr, &UnmapViewOfFile);
     rf::Handle artifact_mapping;
@@ -230,16 +232,25 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
                 "Duplicate approved Workshop selection into the owned game");
         request.workshop_mapping = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(remote_workshop));
     }
+    rf::launcher::SessionStatus session(config, logger, large_address_aware);
+    if (mapping) session.connect(child.info.hProcess, child.info.dwProcessId, request);
+    std::error_code status_error;
+    const auto status_offset = std::filesystem::file_size(log, status_error);
     RemoteBuffer remote_request(child.info.hProcess,&request,sizeof(request));
     auto status=run_remote(child,reinterpret_cast<void*>(remote_base+offset),remote_request.pointer);
     logger.write("INITIALIZATION_STATUS="+std::to_string(status));
-    if(status!=static_cast<DWORD>(rf::Status::ok)) { std::cerr<<"RONModBase refused initialization (status "<<status<<"). See "<<rf::utf8(log.wstring())<<"\n"; return {status,{},true}; }
+    if(status!=static_cast<DWORD>(rf::Status::ok)) {
+        session.failed(rf::utf8(bootstrap_diagnostic(log, status_error ? 0 : status_offset, status)));
+        std::cerr<<"RONModBase refused initialization (status "<<status<<"). See "<<rf::utf8(log.wstring())<<"\n"; return {status,{},true};
+    }
+    session.start();
     require(DebugActiveProcessStop(child.info.dwProcessId)!=FALSE,"Detach bootstrap debugger"); child.detached=true;
     require(ResumeThread(child.info.hThread)!=static_cast<DWORD>(-1),"Resume application");
     logger.write("APPLICATION_RELEASED");
-    require(WaitForSingleObject(child.info.hProcess,INFINITE)==WAIT_OBJECT_0,"Wait application");
+    require(session.wait(child.info.hProcess),"Wait application");
     DWORD exit{}; require(GetExitCodeProcess(child.info.hProcess,&exit)!=FALSE,"Get application exit");
     child.finished=true;
+    session.finish(exit);
     if (const auto removed = rf::xml_temp::cleanup_completed(child.info.hProcess))
         logger.write("XML_TEMP_DIRECTORIES_REMOVED=" + std::to_string(removed));
     if (artifacts) rf::mods::drain_artifact_outbox(*artifacts);
@@ -342,7 +353,13 @@ int wmain(int argc,wchar_t** argv) {
                 for (const auto& argument : arguments) command += L" " + rf::quote_argument(argument);
             }
             bool observe_artifacts = false;
-            if (rf::is_ee2024(identity)) {
+            if (managed_profile && workshop.mapping()) {
+                // A user-confirmed dependency may change observation in either direction.
+                // Keep the launcher's artifact channel aligned with the host on every restart.
+                auto effective = *managed_profile;
+                rf::apply_managed_plan(effective, &workshop.plan());
+                observe_artifacts = effective.enabled("mod_observation");
+            } else if (rf::is_ee2024(identity)) {
                 try { observe_artifacts = rf::load_config(config).enabled("mod_observation"); }
                 catch (const std::exception&) {
                     // The bootstrap reports invalid profiles in its normal error path.
@@ -351,7 +368,7 @@ int wmain(int argc,wchar_t** argv) {
             if (observe_artifacts) rf::configure_runtime_log(log);
             std::error_code log_error;
             const auto offset = managed_profile ? std::filesystem::file_size(log, log_error) : 0;
-            auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping());
+            auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping(), large_address_aware);
             if (result.bootstrap_failed && managed_profile) {
                 managed_failure = bootstrap_diagnostic(log, log_error ? 0 : offset, result.exit);
                 workshop = {};

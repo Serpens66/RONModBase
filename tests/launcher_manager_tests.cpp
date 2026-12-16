@@ -9,6 +9,9 @@
 #include <bit>
 
 namespace rf::manager {
+bool accept_changes{};
+std::wstring confirmation;
+bool confirm_changes(HWND,const std::wstring& text,bool) { confirmation=text; return accept_changes; }
 Action show_manager(Model&) { throw std::logic_error("Unexpected interactive manager"); }
 Action show_countdown(const Model&) { throw std::logic_error("Unexpected interactive countdown"); }
 }
@@ -87,6 +90,122 @@ void select_all(Model& model) {
     model.validate();
 }
 
+void test_rule_edits(const fs::path& root, rf::Log& log) {
+    rf::Config cfg;
+    Model model{root, {}, {}, root, cfg, log, true, false};
+    model.profile = root / "rules.ini";
+    auto app = row("example.client", "local", "client_plugin");
+    auto lib = row("example.library", "local", "library_plugin");
+    const auto add = [](Row& target, std::string id, std::string suffix) {
+        target.package.fixes.emplace(id, false);
+        target.package.rules.emplace(id, rf::workshop::parse_rule(
+            "Test|Test|" + id + "|" + id + "|required" + suffix));
+    };
+    add(app, "profile", "||subgroup");
+    add(app, "subgroup", "||member");
+    add(app, "member", "|example.library.service");
+    add(lib, "service", "|base.mod_observation");
+    add(lib, "alternative", "|base.mod_observation+service");
+    model.rows = {app, lib};
+    select_all(model);
+    const auto edit = [&](bool accept) {
+        rf::manager::confirmation.clear();
+        rf::manager::accept_changes = accept;
+        return model.confirm_edit(nullptr, model.rows.front(), {{"profile", true}}, false);
+    };
+    expect(!edit(false) && model.feature_overrides.empty() &&
+           rf::manager::confirmation.contains(L"member") &&
+           rf::manager::confirmation.contains(L"service") &&
+           !model.base.features.at("mod_observation").requested,
+           "Cancel must discard all proposals including implicit dependencies");
+    model.read_feature_preferences();
+    expect(model.feature_overrides.empty(), "Cancelled changes were saved");
+    expect(edit(true) && model.ready() && model.base.features.at("mod_observation").effective &&
+           model.rows[1].features.at("service").effective &&
+           model.rows[0].features.at("member").bundled &&
+           model.plan.order == rf::managed::Strings{"library_plugin", "client_plugin"},
+           "Nested group must enable transitive prerequisites and order its provider first");
+    auto copy=app;
+    copy.source="workshop:123";
+    copy.package.fixes["member"]=true;
+    model.rows.push_back(copy);
+    model.validate();
+    expect(model.confirm_edit(nullptr,model.rows.back(),{{"member",false}},false) &&
+           model.rows[0].features.at("profile").requested && model.rows[0].features.at("member").effective &&
+           !model.rows.back().features.at("member").requested, "Inactive source affected the running selection");
+    expect(model.confirm_edit(nullptr, model.rows[1], {{"alternative", true}}, false) &&
+           model.confirm_edit(nullptr, model.rows[1], {{"service", false}}, false) &&
+           model.ready() && !model.rows[0].features.at("profile").requested &&
+           !model.rows[0].features.at("member").effective &&
+           model.rows[1].features.at("alternative").effective,
+           "Removing a provider must disable dependent groups but retain satisfied alternatives");
+    Model restored{root, {}, {}, root, cfg, log, true, false};
+    restored.profile = model.profile;
+    restored.read_feature_preferences();
+    expect(restored.feature_overrides == model.feature_overrides, "Confirmed edits did not persist");
+    auto first=row("base.demo","local","client");
+    auto second=row("b","local","provider");
+    auto third=row("c","local","free");
+    add(first,"client_switch","|b.service+c.other");
+    add(second,"service","|base.demo.client_switch");
+    add(third,"other","");
+    first.package.fixes["client_switch"]=second.package.fixes["service"]=third.package.fixes["other"]=true;
+    Model branches{root, {}, {}, root, cfg, log, true, false};
+    branches.rows={first,second,third};
+    select_all(branches);
+    expect(branches.ready() && branches.plan.order==rf::managed::Strings{"free","client","provider"} &&
+        branches.plan.dependencies.at("client").contains("free"), "Alternative with non-cyclic provider rejected");
+    auto staged=std::make_unique<rf::WorkshopPlan>();
+    branches.plan.put(*staged);
+    for (const auto& id:branches.plan.order) {
+        auto& plugin=staged->plugins[staged->plugin_count++];
+        std::ranges::copy(id,plugin.id);
+    }
+    auto actual=cfg;
+    rf::apply_managed_plan(actual,staged.get());
+    expect(!actual.plugins.contains("client_switch") && actual.planned_dependencies==branches.plan.dependencies,
+        "Dotted package incorrectly treated as base or dependencies lost");
+    staged->plugin_count--;
+    bool rejected=false;
+    try { auto invalid=cfg; rf::apply_managed_plan(invalid,staged.get()); }
+    catch (const std::runtime_error&) { rejected=true; }
+    expect(rejected, "Host accepted a different plugin roster");
+    branches.rows[2].package.fixes["other"]=false;
+    branches.validate();
+    expect(!branches.ready(),"Unsatisfied dependency cycle accepted");
+    rf::managed::Dictionary numbers{{"demo.one","1"},{"demo.zero","0"}};
+    expect(rf::managed::satisfied({},numbers,"demo.one@01") &&
+           rf::managed::satisfied({},numbers,"demo.zero@-0") &&
+           !rf::managed::satisfied({},numbers,"demo.one@2:3"), "Typed predicates must use numeric comparisons");
+
+    Model transaction{root, {}, {}, root, cfg, log, true, false};
+    transaction.profile=root/"combined.ini";
+    auto dependent=row("example.dependent","local","dependent");
+    auto provider=row("example.support","local","support");
+    dependent.package.requires_ids.push_back(provider.package.id);
+    add(dependent,"extra","|example.support.service");
+    add(provider,"service","|base.mod_observation");
+    dependent.package.fixes["extra"]=true;
+    transaction.rows={dependent,provider};
+    transaction.validate();
+    rf::manager::accept_changes=false;
+    transaction.toggle(0,nullptr);
+    expect(transaction.choices.empty() && transaction.feature_overrides.empty() &&
+           rf::manager::confirmation.contains(L"example.support") &&
+           rf::manager::confirmation.contains(L"example.dependent") &&
+           rf::manager::confirmation.contains(L"service"),"Cancelled dependency proposal was incomplete or persisted");
+    select_all(transaction);
+    transaction.rows[1].package.digest.assign(64,'b');
+    transaction.validate();
+    rf::manager::accept_changes=true;
+    expect(transaction.confirm_edit(nullptr,transaction.rows[0],{{"extra",false}},false) &&
+           !rf::manager::confirmation.contains(L"SHA-256") && !transaction.ready(),
+           "An unrelated edit must preserve the pending approval");
+    transaction.toggle(1,nullptr,true);
+    expect(transaction.choices.empty(),"Removing a package must remove mandatory dependents together");
+    rf::manager::accept_changes = false;
+}
+
 void test_modes(const fs::path& root, rf::Log& log) {
     rf::Config cfg;
     auto cbp = row("cbp", "local", "cbp_plugin");
@@ -128,6 +247,12 @@ void test_modes(const fs::path& root, rf::Log& log) {
     loaded.read_feature_preferences();
     select_all(loaded);
     expect(loaded.ready() && loaded.modes.at("rng").selected == "cbp", "Mode must persist");
+    loaded.rows[0].package.version="2.0.0";
+    loaded.validate();
+    expect(!loaded.ready() && loaded.modes.at("rng").selected.empty(),"New provider version inherited an old choice");
+    loaded.rows[0].package.version=cbp.package.version;
+    loaded.validate();
+    expect(loaded.ready() && loaded.modes.at("rng").selected=="cbp","Returning to a known combination lost its choice");
     loaded.choose_mode("rng", "mixed");
     expect(loaded.ready() && loaded.rows[1].features.at("mixed_rng").effective &&
         loaded.rows[1].features.at("whole_world").effective && !loaded.rows[0].features.at("cbp_rng").effective,
@@ -237,6 +362,13 @@ void test_managed_pair(const fs::path& root, const fs::path& cbp_path, const fs:
         cfg.fixes[id] = true;
     }
     Model model{root, {}, {}, root, cfg, log, true, false};
+    // Supply the independent map prerequisites so only the RNG choice is under test.
+    for (const auto* id : {"mod_observation", "new_worlds_river_search_budget", "new_worlds_world_coordinate_capacity",
+                           "new_worlds_terrain_picking", "new_worlds_wide_mountain_point_indices",
+                           "new_worlds_wide_region_candidates", "new_worlds_weighted_region_choice",
+                           "new_worlds_large_world_resource_assignment", "new_worlds_wide_border_morph",
+                           "new_worlds_terrain_transition_budget", "new_worlds_whole_world_assets"})
+        if (cfg.fixes.contains(id) || worlds->fixes.contains(id)) cfg.fixes[id] = true;
     model.profile = root / "release-pair.ini";
     model.rows = {{*cbp, "local", L"RONCBPExe", {}, {}, false, false, true},
                   {*worlds, "local", L"RoNNewWorlds", {}, {}, false, false, true}};
@@ -290,6 +422,79 @@ void test_managed_pair(const fs::path& root, const fs::path& cbp_path, const fs:
     for (const auto& id : mixed_map_sizes)
         expect(model.rows[1].features.at(id).effective, "Selecting Mixed must restore the requested larger profiles");
     verify_launch(false);
+}
+
+void test_release_packages(const fs::path& root, const fs::path& cbp, const fs::path& worlds,
+                           const fs::path& fixes, rf::Log& log) {
+    rf::Config cfg;
+    cfg.fixes["multiplayer_fingerprint"] = true;
+    Model model{root, {}, {}, root, cfg, log, true, false};
+    model.profile = root / "releases.ini";
+    for (const auto& path : {cbp, worlds, fixes}) {
+        const auto pkg = rf::workshop::inspect_local(path);
+        expect(pkg && !pkg->rules.empty(), "Expected an installed format 4 add-on");
+        rf::workshop::approve(*pkg, root);
+        model.rows.push_back({*pkg, "local", rf::manager::wide(pkg->name), {}, {}, false, false, true});
+    }
+    select_all(model);
+    auto typed=model;
+    typed.profile=root/"predicate.ini";
+    typed.rows[0].package.rules.at("roncbpexe_random_mapping").needs.push_back(
+        "ron_new_worlds.ron_new_worlds/units_per_player@15000");
+    typed.validate();
+    expect(typed.ready(),"Exact setting requirement rejected default");
+    rf::manager::accept_changes=true;
+    typed.toggle(1,nullptr,true);
+    expect(typed.ready() && !typed.rows[0].features.at("roncbpexe_random_mapping").requested &&
+           rf::manager::confirmation.contains(L"CBP"), "Removing a value provider must include the dependent setting");
+    const auto& nw = model.rows[1];
+    const auto& rfmod = model.rows[2];
+    expect(model.ready() && model.plan.entries.size() == 256 && model.plan.presets.size() == 5 &&
+           nw.values.size() == 5 && rfmod.features.size() == 74 &&
+           rfmod.features.at("multiplayer_create_pre_submit").bundled &&
+           !rfmod.features.at("graphics_device_diagnostics").requested &&
+           !model.plan.entries.contains("serp.ronfixes.multiplayer_fixes"),
+           "Release defaults must include every switch and typed value, excluding DLL containers");
+    rf::manager::accept_changes = true;
+    expect(model.confirm_edit(nullptr, nw, {{"new_worlds_ai_air_raids_profile", true},
+           {"new_worlds_whole_world", true}, {"new_worlds_camera_zoom", true}}, false),
+           "Cannot request the New Worlds feature group");
+    expect(!model.ready() && model.modes.at("camera_zoom").providers.size() == 2 &&
+           model.modes.at("integer_random_mapping").providers.size() == 2,
+           "Both release conflicts must require explicit decisions");
+    model.choose_mode("integer_random_mapping", "cbp_alpha11");
+    expect(!model.ready(), "One mode choice must not resolve another conflict");
+    const auto verify = [&](bool worlds_wins) {
+        expect(model.ready(), "Resolved release selection cannot start");
+        rf::WorkshopSession session;
+        model.stage(session);
+        rf::Config actual = cfg;
+        auto& plan = session.plan();
+        rf::apply_managed_plan(actual, &plan);
+        const auto plugins = std::span(plan.plugins).first(plan.plugin_count);
+        const auto loaded = [&](std::string_view id) {
+            return std::ranges::any_of(plugins, [id](const auto& p) { return id == p.id; });
+        };
+        expect(loaded("farther_zoom") != worlds_wins && !loaded("graphics_device_diagnostics") &&
+               loaded("multiplayer_fixes") && loaded("roncbpexe") && loaded("ron_new_worlds") &&
+               plan.option_count == 239 && actual.planned_labels.size() == 256 &&
+               actual.enabled("new_worlds_camera_zoom") == worlds_wins &&
+               actual.enabled("new_worlds_whole_world") == worlds_wins &&
+               actual.enabled("roncbpexe_random_mapping") != worlds_wins &&
+               actual.enabled("new_worlds_ai_land_army_growth") &&
+               actual.planned_bundled.contains("new_worlds_ai_land_army_mix") &&
+               actual.planned_settings.at("ron_new_worlds/army_scale") == "100" &&
+               actual.enabled("mod_observation") &&
+               actual.planned_required.contains("multiplayer_text_transport") &&
+               !actual.planned_required.contains("farther_zoom"),
+               "Applied host plan differs from the selected release modes or grouping");
+    };
+    model.choose_mode("camera_zoom", "level_3");
+    verify(false);
+    model.choose_mode("integer_random_mapping", "mixed_multiply_high");
+    model.choose_mode("camera_zoom", "level_2");
+    verify(true);
+    rf::manager::accept_changes = false;
 }
 
 void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
@@ -355,8 +560,11 @@ int wmain(int argc, wchar_t** argv) {
         test_selection(model);
         test_preferences(root.path, config, log);
         test_modes(root.path, log);
+        test_rule_edits(root.path, log);
         if (argc >= 2) test_cbp_package(root.path, fs::absolute(argv[1]), log);
-        if (argc == 3) test_managed_pair(root.path, fs::absolute(argv[1]), fs::absolute(argv[2]), log);
+        if (argc >= 3) test_managed_pair(root.path, fs::absolute(argv[1]), fs::absolute(argv[2]), log);
+        if (argc == 4) test_release_packages(root.path, fs::absolute(argv[1]), fs::absolute(argv[2]),
+                                             fs::absolute(argv[3]), log);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

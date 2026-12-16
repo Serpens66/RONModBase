@@ -5,7 +5,7 @@
 
 namespace rf {
 inline constexpr std::uint32_t bootstrap_magic = 0x524f4e46;
-inline constexpr std::uint32_t abi_version = 4;
+inline constexpr std::uint32_t abi_version = 5;
 inline constexpr std::uint32_t abi_without_workshop = 3;
 inline constexpr std::uint32_t abi_without_artifact_outbox = 2;
 inline constexpr std::size_t restart_command_capacity = 32767;
@@ -25,6 +25,7 @@ struct BootstrapRequest {
     std::uint32_t restart_mapping{}; // Duplicate in the owned game process, or zero.
     std::uint32_t artifact_mapping{}; // Optional observation outbox in the owned process.
     std::uint32_t workshop_mapping{}; // Read-only approved plugin plan in the owned process.
+    std::uint32_t status_mapping{}; // Private, versioned confirmation channel for this launch.
 };
 using InitializeFn = DWORD (WINAPI*)(void*);
 }

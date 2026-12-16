@@ -1,5 +1,7 @@
 #include "api.hpp"
 #include "features.hpp"
+#include "activation.hpp"
+#include "managed_plan.hpp"
 #include "module.hpp"
 #include "platform.hpp"
 #include "plugins.hpp"
@@ -51,6 +53,52 @@ rf::NativePlugins* active_plugins{};
 RoNFixesReadModEventV1Fn read_mod_event{};
 std::uint32_t camera_zoom_level{};
 std::string replay_executable_digest;
+
+struct LiveStatus {
+    std::unique_ptr<rf::activation::Channel, decltype(&UnmapViewOfFile)> channel{nullptr, &UnmapViewOfFile};
+    rf::Config plan;
+    rf::FeatureSnapshot actual;
+    std::string inventory, renderer_history;
+    bool german{PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN};
+
+    bool send(bool loaded, rf::Log* log = nullptr) const {
+        auto report = rf::activation::describe(plan, actual, loaded, german, inventory);
+        // The game normally closes graphics just before exit. Preserve the last confirmed renderer result.
+        if (!loaded && !renderer_history.empty()) report.text += renderer_history;
+        if (channel && !rf::activation::publish(*channel, GetCurrentProcessId(), report))
+            throw std::runtime_error("Activation report exceeds available channel capacity");
+        if (log && report.warnings)
+            log->write("Local feature warnings: " + std::to_string(report.warnings));
+        if (log && report.blocked) log->write("Plugin startup rejected: " + report.first_failure);
+        return !report.blocked;
+    }
+};
+std::unique_ptr<LiveStatus> live_status;
+
+// Run only after all renderer subscribers. Avoid calling unrelated plugins in a renderer hook.
+void publish_renderer_status(bool loaded) noexcept {
+    if (!initialized.load(std::memory_order_acquire) || !live_status) return;
+    try {
+        if (loaded) live_status->renderer_history.clear();
+        for (const auto& [id, label] : live_status->plan.planned_labels) {
+            if (!rf::activation::renderer(id)) continue;
+            const auto status = active_plugins->status(id, published_features.status(id));
+            live_status->actual.set(id, status);
+            if (!loaded || !live_status->plan.enabled(id)) continue;
+            const bool active = status == RF_FEATURE_ACTIVE || status == RF_FEATURE_ACTIVE_VIA_BUNDLE;
+            const bool de = live_status->german;
+            live_status->renderer_history += std::string(de ? "\r\nLetztes Grafikmodul / " : "\r\nLast renderer / ") +
+                label + (active ? (de ? " [Aktiv]" : " [Active]") : (de ? " [Nicht verfügbar]" : " [Unavailable]"));
+        }
+        live_status->send(loaded);
+    } catch (...) {
+        auto& channel = *live_status->channel;
+        InterlockedIncrement(&channel.sequence);
+        channel.bytes = 0;
+        InterlockedIncrement(&channel.sequence);
+        rf::runtime_event("Renderer status unavailable");
+    }
+}
 
 rf::replay_archive::Session local_replay_session() noexcept {
     return {replay_executable_digest, {}};
@@ -1795,6 +1843,22 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         rf::Config config;
         try { config=rf::load_config(request.config_path); }
         catch(const std::exception& ex) { log.write(std::string("Configuration rejected: ")+ex.what()); return static_cast<DWORD>(rf::Status::configuration_error); }
+        rf::Handle workshop_channel(with_workshop ? reinterpret_cast<HANDLE>(request.workshop_mapping) : nullptr);
+        std::unique_ptr<const rf::WorkshopPlan, decltype(&UnmapViewOfFile)> workshop(
+            workshop_channel ? static_cast<const rf::WorkshopPlan*>(
+                MapViewOfFile(workshop_channel.get(), FILE_MAP_READ, 0, 0, sizeof(rf::WorkshopPlan))) : nullptr,
+            &UnmapViewOfFile);
+        if (workshop_channel && !workshop) {
+            log.write("Cannot map approved Workshop plugin plan");
+            return static_cast<DWORD>(rf::Status::invalid_request);
+        }
+        if constexpr (!fixture) {
+            try { rf::apply_managed_plan(config, workshop.get()); }
+            catch (const std::exception& ex) {
+                log.write(std::string("Configuration rejected: ") + ex.what());
+                return static_cast<DWORD>(rf::Status::configuration_error);
+            }
+        }
         rf::FeatureSnapshot features(config);
         rf::Handle restart_channel(reinterpret_cast<HANDLE>(request.restart_mapping));
         rf::Handle artifact_channel(with_outbox ? reinterpret_cast<HANDLE>(request.artifact_mapping) : nullptr);
@@ -1824,15 +1888,6 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         for (auto& hook : rf::tooltip_game::hooks(reinterpret_cast<std::uintptr_t>(host)))
             plugins->queue(host, std::move(hook));
 #endif
-        rf::Handle workshop_channel(with_workshop ? reinterpret_cast<HANDLE>(request.workshop_mapping) : nullptr);
-        std::unique_ptr<const rf::WorkshopPlan, decltype(&UnmapViewOfFile)> workshop(
-            workshop_channel ? static_cast<const rf::WorkshopPlan*>(
-                MapViewOfFile(workshop_channel.get(), FILE_MAP_READ, 0, 0, sizeof(rf::WorkshopPlan))) : nullptr,
-            &UnmapViewOfFile);
-        if (workshop_channel && !workshop) {
-            log.write("Cannot map approved Workshop plugin plan");
-            return static_cast<DWORD>(rf::Status::invalid_request);
-        }
         std::uint32_t requested_camera_zoom{};
         try {
             if constexpr (fixture) {
@@ -1955,6 +2010,51 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 }
                 rf::host_commands::bind_host_authority(admitted_host);
                 rf::host_commands::enable_host_virtual_address_space();
+            }
+        }
+        if constexpr (!fixture) {
+            rf::Handle channel(with_workshop ? reinterpret_cast<HANDLE>(request.status_mapping) : nullptr);
+            auto startup = std::make_unique<LiveStatus>();
+            if (channel) {
+                startup->channel.reset(static_cast<rf::activation::Channel*>(
+                    MapViewOfFile(channel.get(), FILE_MAP_WRITE, 0, 0, sizeof(rf::activation::Channel))));
+                if (!startup->channel) {
+                    log.write("Plugin startup rejected: cannot open status channel");
+                    return static_cast<DWORD>(rf::Status::invalid_request);
+                }
+            }
+            startup->plan = config;
+            plugins->append_profile_labels(startup->plan);
+            // A managed package can coexist with extra profile-only switches.
+            for (const auto& [id, enabled] : config.fixes)
+                startup->plan.planned_labels.try_emplace(id, id);
+            // A sender can be registered even if replay configuration later fails.
+            // Archive-only receivers do not require live command admission.
+            const auto registrations = plugins->replay_commands();
+            if (!config.planned_labels.empty() && (plugins->has_host_virtual_address_space() ||
+                std::ranges::any_of(registrations, [](const auto& entry) { return entry.sender_claimed; }))) {
+                const std::string id(rf::simulation_commands_feature);
+                startup->plan.planned_labels[id] = startup->german
+                    ? "Live-Befehle (Modbeobachtung und Replay-Aufzeichnung)"
+                    : "Live commands (mod observation and replay recording)";
+                startup->plan.planned_required.insert(id);
+                startup->plan.fixes[id] = true;
+            }
+            for (const auto& [id, label] : startup->plan.planned_labels) {
+                // Configured IDs begin as UNAVAILABLE. Only an actual provider or a resolved
+                // declaration can establish that a failed request is local.
+                const bool profile_feature = !config.planned_labels.contains(id);
+                const bool unclassified_request = profile_feature && startup->plan.enabled(id);
+                if (plugins->requires_sync(id, unclassified_request)) startup->plan.planned_required.insert(id);
+                const auto actual = plugins->status(id, features.status(id));
+                if (profile_feature) rf::activation::observe_profile(startup->plan, id, actual);
+                startup->actual.set(id, actual);
+            }
+            startup->inventory = plugins->activation_inventory(startup->actual,startup->german);
+            if (!startup->send(false, &log)) return static_cast<DWORD>(rf::Status::plugin_error);
+            if (channel) {
+                live_status = std::move(startup);
+                plugins->observe_renderer(publish_renderer_status);
             }
         }
         HMODULE pinned{};

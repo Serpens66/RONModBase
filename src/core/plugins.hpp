@@ -238,6 +238,10 @@ public:
     void start(Log& log, bool replay_recording_ready = false);
     // Copy the same effective records offered to compatibility plugins during start.
     std::vector<mods::NativeGameplayPlugin> gameplay_plugins() const;
+    std::string activation_inventory(const FeatureSnapshot& actual, bool german) const;
+    void append_profile_labels(Config& plan) const;
+    bool requires_sync(std::string_view id, bool if_unowned) const noexcept;
+    void observe_renderer(void (*observer)(bool) noexcept) noexcept;
     void retain() noexcept;
     void start_context_callbacks(Log& log);
     void* begin_context(const char* mode) noexcept;

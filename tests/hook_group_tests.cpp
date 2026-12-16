@@ -35,8 +35,13 @@ Call resolve(HMODULE image, const char* name) {
 }
 
 void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse_discovery,
-              std::string_view settings, bool prefer_second) {
-    auto config = rf::parse_config(settings);
+              bool prefer_second) {
+    rf::Config config;
+    if (prefer_second) {
+        config.planned_order = {"fixture_group_a", "fixture_group_b"};
+        config.planned_dependencies["fixture_group_a"].insert("fixture_group_b");
+    }
+    config.fixes["missing_ini_feature"] = true;
     rf::FeatureSnapshot snapshot(config);
     rf::WorkshopPlan plan{};
     plan.plugin_count = 2;
@@ -60,6 +65,9 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
                                   directory / "hook-group.log", 0, 0);
         plugins.prepare(config, snapshot, log, true, &plan);
         require(shared() == 7 && first() == 10 && second() == 11 && raw() == 20 && shared_v2() == 42, "Prepare touched fixture code");
+        require(snapshot.status("missing_ini_feature") == RF_FEATURE_UNAVAILABLE &&
+            plugins.requires_sync("missing_ini_feature", true) && !plugins.requires_sync("missing_ini_feature", false),
+            "An absent direct INI provider has no proven local classification");
         require(snapshot.status("fixture_group_a_shared") == static_cast<std::uint32_t>(
                     prefer_second ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_ACTIVE),
             "First plugin reported wrong effective status");
@@ -213,10 +221,11 @@ int wmain(int argc, wchar_t** argv) {
         require(argc == 2 || argc == 3, "Expected fixture directory and optional game image");
         const auto directory = std::filesystem::absolute(argv[1]);
         rf::Log log(directory / "hook-group.log");
-        exercise(directory, log, false, "", false);
-        exercise(directory, log, false, "[plugin_priority]\nfixture_group_b=20\n", true);
-        exercise(directory, log, true, "", true);
-        exercise(directory, log, true, "[plugin_priority]\nfixture_group_a=20\n", false);
+        // Metadata dependencies can specify B before A. Discovery order alone cannot.
+        for (const bool reverse : {false, true}) {
+            exercise(directory, log, reverse, false);
+            exercise(directory, log, reverse, true);
+        }
         if (argc == 3) exercise_map_target_inventory(directory, std::filesystem::absolute(argv[2]), log);
         return 0;
     } catch (const std::exception& error) {

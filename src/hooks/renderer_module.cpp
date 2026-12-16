@@ -86,6 +86,7 @@ void RendererModuleDispatch::loaded(void* module, bool supported) noexcept {
     supported_ = supported;
     const RONModBaseRendererModuleV1 event{sizeof(event), RONMODBASE_RENDERER_MODULE_LOADED, module, supported};
     for (const auto callback : callbacks_) dispatch(callback, event);
+    if (observer_) observer_(true);
 }
 
 void RendererModuleDispatch::closing(void* module) noexcept {
@@ -93,5 +94,6 @@ void RendererModuleDispatch::closing(void* module) noexcept {
     module_ = nullptr;
     const RONModBaseRendererModuleV1 event{sizeof(event), RONMODBASE_RENDERER_MODULE_CLOSING, module, supported_};
     for (auto it = callbacks_.rbegin(); it != callbacks_.rend(); ++it) dispatch(*it, event);
+    if (observer_) observer_(false);
 }
 }

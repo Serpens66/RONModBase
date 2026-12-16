@@ -1,4 +1,6 @@
 #include "core/config.hpp"
+#include "core/activation.hpp"
+#include <memory>
 #include "core/object_capacity_claims.hpp"
 #include "core/features.hpp"
 #include "core/module.hpp"
@@ -16,6 +18,57 @@ static void check(bool value,const char* label) { if(!value) throw std::runtime_
 template<class F> static void rejects(F&& f,const char* label) { bool failed=false; try { f(); } catch(const std::exception&) { failed=true; } check(failed,label); }
 static DWORD WINAPI replacement() { return 99; }
 static void mid(safetyhook::Context& context) { context.eax=41; }
+static void verify_activation_status() {
+    using namespace rf::activation;
+    rf::Config plan;
+    plan.planned_labels = {{"camera","Zoom"}, {"sim","Population"}, {"bundle", "Turns"},
+        {"new_worlds_renderer_profile_guard","Renderer"}, {"disabled","RNG"}};
+    plan.planned_values["camera"] = "2";
+    plan.planned_reasons["disabled"] = "chosen alternative";
+    plan.planned_bundled.insert("bundle");
+    plan.planned_required.insert("sim");
+    plan.fixes["camera"] = plan.fixes["sim"] = plan.fixes["new_worlds_renderer_profile_guard"] = true;
+    rf::FeatureSnapshot status(plan);
+    status.set("bundle",RF_FEATURE_ACTIVE_VIA_BUNDLE);
+    const auto rejected = describe(plan,status,false,false,"Mod v1");
+    check(rejected.blocked == 1 && rejected.warnings == 1 && rejected.first_failure.contains("Population") &&
+        rejected.text.contains("chosen alternative") && rejected.text.contains("Renderer") &&
+        rejected.text.contains("= 2") && rejected.text.contains("[Group]"), "Explain all activation differences");
+    status.set("sim",RF_FEATURE_ACTIVE);
+    const auto allowed = describe(plan,status,false,false,"Mod v1");
+    check(!allowed.blocked && allowed.warnings == 1 && describe(plan,status,true,false,"").warnings == 2,
+        "An unavailable local feature warns, a pending renderer waits for its event");
+    status.set("camera",RF_FEATURE_ACTIVE);
+    status.set("new_worlds_renderer_profile_guard",RF_FEATURE_ACTIVE);
+    const auto active = describe(plan,status,true,true,"Mod v1");
+    check(!active.blocked && !active.warnings && active.text.contains("[Aktiv]"), "Confirm a late renderer");
+    plan.fixes["sim"] = false;
+    check(describe(plan,status,true,false,"").blocked == 1, "Reject unexpected simulation activation");
+    status.set("sim",RF_FEATURE_OFF);
+    observe_profile(plan,"sim",status.status("sim"));
+    check(!describe(plan,status,true,false,"").blocked,"An off profile switch is not a failure");
+    status.set("sim",RF_FEATURE_UNAVAILABLE);
+    observe_profile(plan,"sim",status.status("sim"));
+    check(describe(plan,status,true,false,"").blocked==1,"Reject failed implicit profile requirement");
+    plan.fixes["sim"]=false;
+    status.set("sim",RF_FEATURE_ACTIVE_VIA_BUNDLE);
+    observe_profile(plan,"sim",status.status("sim"));
+    check(!describe(plan,status,true,false,"").blocked,"Admit confirmed profile group members");
+    auto channel = std::make_unique<Channel>();
+    LONG seen{};
+    Report received;
+    check(publish(*channel, 8, rejected) && !read(*channel, 9, seen, received) &&
+        read(*channel, 8, seen, received) && received.text == rejected.text && received.blocked == 1 &&
+        !read(*channel, 8, seen, received), "Isolate the child and read each snapshot once");
+    check(publish(*channel, 8, active) && read(*channel, 8, seen, received) && !received.blocked &&
+        received.text == active.text, "New snapshot replaces stale state");
+    InterlockedIncrement(&channel->sequence);
+    check(!read(*channel, 8, seen, received), "Ignore an interrupted publication");
+    InterlockedIncrement(&channel->sequence);
+    channel->bytes = sizeof(channel->text) + 1;
+    check(!read(*channel, 8, seen, received), "Reject oversized snapshots");
+}
+
 static void verify_object_capacity_claims() {
     using namespace rf::object_capacity;
     static_assert(sizeof(RONModBaseObjectCapacityProfileV1) == 8);
@@ -60,6 +113,7 @@ static void verify_object_capacity_claims() {
 }
 int wmain(int argc,wchar_t** argv) {
     try {
+        verify_activation_status();
         verify_object_capacity_claims();
         check(rf::sha256({})=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","SHA256 empty");
         const auto config = rf::parse_config("\xef\xbb\xbf[fixes]\r\nlocal_mod_scripts=true\r\nexample_option=true\r\n");
@@ -70,12 +124,7 @@ int wmain(int argc,wchar_t** argv) {
         rejects([] { rf::parse_config("[fixes]\ninvalid-id=true"); }, "Reject invalid setting key");
         rejects([] { rf::parse_config("[fixes]\nexample=true\nexample=false"); }, "Reject duplicate setting");
         rejects([] { rf::parse_config("[plugins]\nexample=true\nexample=false"); }, "Reject duplicate plugin");
-        const auto priorities = rf::parse_config("[plugin_priority]\nfirst=32\nsecond=-4\n");
-        check(priorities.priority("first") == 32 && priorities.priority("second") == -4 &&
-              priorities.priority("unknown") == 0, "Parse signed plugin priorities");
-        rejects([] { rf::parse_config("[plugin_priority]\nexample="); }, "Reject missing plugin priority");
-        rejects([] { rf::parse_config("[plugin_priority]\nexample=2147483648"); }, "Reject overflowing plugin priority");
-        rejects([] { rf::parse_config("[plugin_priority]\nexample=1\nexample=2"); }, "Reject duplicate plugin priority");
+        rejects([] { rf::parse_config("[plugin_priority]\nfirst=32\n"); }, "Priority is no longer a configuration mechanism");
         for(auto arg:{L"",L"a b",L"x\"y",L"trailing\\",L"\\\\\"",L"Grüße"}) {
             int count{}; auto command=L"fixture "+rf::quote_argument(arg);
             auto parsed=CommandLineToArgvW(command.c_str(),&count);

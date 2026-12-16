@@ -121,7 +121,7 @@ void WorkshopSession::add(const workshop::Package& package, const fs::path& stat
 }
 
 void WorkshopSession::publish() {
-    if (!plan_ || !plan_->plugin_count) return;
+    if (!plan_ || (!plan_->plugin_count && !plan_->rules_size)) return;
     mapping_ = Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(WorkshopPlan), nullptr));
     if (!mapping_) throw std::runtime_error("Cannot create approved native add-on mapping");
     std::unique_ptr<WorkshopPlan, decltype(&UnmapViewOfFile)> view(
@@ -180,7 +180,7 @@ bool WorkshopSession::prepare(const WorkshopRequest& request, const fs::path& ga
     };
     const auto needs_manager = [&](const workshop::Package& package) {
         return request.action == WorkshopAction::start &&
-            (!package.requires_ids.empty() || !package.conflicts.empty() ||
+            (!package.rules.empty() || !package.minimum_versions.empty() || !package.requires_ids.empty() || !package.conflicts.empty() ||
              !package.claims.empty() || !package.prerequisites.empty());
     };
     for (const auto& candidate : candidates)

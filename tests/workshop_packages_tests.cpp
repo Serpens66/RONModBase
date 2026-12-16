@@ -179,6 +179,20 @@ void validate_feature_capabilities() {
                "Capability metadata changed the feature defaults");
     }
 
+    auto format4=format3;
+    format4.replace(format4.find("format=3"),8,"format=4\r\ngithub=https://github.com/example/pilot/releases/");
+    format4+="[minimum_versions]\r\nbase=1.0.0\r\n[rules]\r\npilot_option=General||Pilot||local\r\n";
+    for (const auto bad : {"", "pilot_option=General||Again||local", "pilot_generator=General||Test||required|a+",
+                           "pilot_generator=General||Test||required|pilot/value@3:1",
+                           "pilot_generator=General||Test||required|pilot/value@1:bad"}) {
+        write(local_manifest,format4+bad);
+        rejects([&] { workshop::inspect_local(temporary.path); }, "Invalid feature rule accepted");
+    }
+    write(local_manifest,format4+"pilot_generator=General||Test||required|base.mod_settings+pilot_option;pilot/value@1:3");
+    const auto parsed=workshop::inspect_local(temporary.path).value();
+    expect(parsed.github=="example/pilot" && parsed.rules.at("pilot_generator").needs.size()==2 &&
+           parsed.minimum_versions.at("base")=="1.0.0", "Feature metadata did not round-trip");
+
     write(local_manifest, legacy);
     const auto plain = workshop::inspect_local(temporary.path).value();
     expect(plain.claims.empty() && plain.prerequisites.empty(),

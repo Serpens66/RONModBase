@@ -15,7 +15,7 @@ namespace rf::workshop {
 namespace {
 namespace fs = std::filesystem;
 constexpr std::uint32_t supported_build = 14787288;
-constexpr std::size_t manifest_limit = 32 * 1024;
+constexpr std::size_t manifest_limit = 256 * 1024;
 constexpr std::size_t dll_limit = 64;
 constexpr std::size_t asset_entry_limit = 512;
 constexpr std::size_t asset_path_limit = 180;
@@ -221,7 +221,7 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
         if (line.front() == '[' && line.back() == ']') {
             section = line.substr(1, line.size() - 2);
             if ((section != "package" && section != "plugins" && section != "fixes" &&
-                 section != "feature_claims" && section != "feature_requires") ||
+                 section != "rules" && section != "minimum_versions" && section != "feature_claims" && section != "feature_requires") ||
                 !sections.insert(section).second)
                 throw std::runtime_error("Invalid or repeated native package manifest section");
             continue;
@@ -233,8 +233,19 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
         if (section == "package") {
             if ((key != "format" && key != "id" && key != "version" && key != "game_build" &&
                  key != "sdk_abi" && key != "name" && key != "requires" && key != "conflicts" &&
-                 key != "github" && key != "homepage") || !details.emplace(key, value).second)
+                 key != "author" && key != "description" && key != "description_de" && key != "github" && key != "homepage") || !details.emplace(key, value).second)
                 throw std::runtime_error("Invalid or repeated native package key");
+            continue;
+        }
+        if (section == "rules") {
+            if (!valid_feature_id(key) || !package.rules.emplace(key, parse_rule(value)).second)
+                throw std::runtime_error("Invalid or repeated feature rule: " + std::string(key));
+            continue;
+        }
+        if (section == "minimum_versions") {
+            static_cast<void>(additive_mods::parse_mod_version(value));
+            if (!package_id(key) || !package.minimum_versions.emplace(key, value).second)
+                throw std::runtime_error("Invalid version requirement");
             continue;
         }
         if (section == "feature_claims" || section == "feature_requires") {
@@ -268,12 +279,24 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
     for (const auto key : {"format", "id", "version", "game_build", "sdk_abi"})
         if (!details.contains(key)) throw std::runtime_error("Incomplete native package header");
     const auto format = details.at("format");
-    if ((format != "1" && format != "2" && format != "3") || !package_id(details.at("id")) ||
+    if ((format != "1" && format != "2" && format != "3" && format != "4") || !package_id(details.at("id")) || details.at("id")=="base" ||
         details.at("version").size() > 80 || package.plugins.empty() ||
         (!local && format == "1" && (details.size() != 5 || !ascii(input))))
         throw std::runtime_error("Invalid native package header");
-    if (format != "3" && (sections.contains("feature_claims") || sections.contains("feature_requires")))
+    if (format != "4" && format != "3" && (sections.contains("feature_claims") || sections.contains("feature_requires")))
         throw std::runtime_error("Feature capability declarations require native package format 3");
+    if (format != "4" && (sections.contains("rules") || sections.contains("minimum_versions")))
+        throw std::runtime_error("Feature rules need package format 4");
+    if (format == "4") {
+        for (const auto& [id, _] : package.fixes)
+            if (!package.rules.contains(id)) throw std::runtime_error("Missing feature rule: " + id);
+        for (const auto& [id, _] : package.rules)
+            if (!package.fixes.contains(id) && !package.plugins.contains(id))
+                throw std::runtime_error("Rule without a feature: " + id);
+    }
+    if (details.contains("author")) package.author = details.at("author");
+    if (details.contains("description")) package.description = details.at("description");
+    if (details.contains("description_de")) package.description_de = details.at("description_de");
     for (const auto& entry : package.claims) {
         if (!package.fixes.contains(entry.first))
             throw std::runtime_error("Feature capability claim is missing from [fixes]: " + entry.first);
@@ -300,8 +323,14 @@ Package parse_manifest(const std::string& item_id, const fs::path& root, std::st
     if (const auto conflicts = details.find("conflicts"); conflicts != details.end())
         package.conflicts = package_ids(conflicts->second, package.id);
     if (const auto github = details.find("github"); github != details.end()) {
-        if (!github_repository(github->second)) throw std::runtime_error("Expected a GitHub owner/repository");
-        package.github = github->second;
+        auto repo = github->second;
+        if (repo.starts_with("https://github.com/")) {
+            repo.remove_prefix(std::string_view("https://github.com/").size());
+            if (repo.ends_with('/')) repo.remove_suffix(1);
+            if (repo.ends_with("/releases")) repo.remove_suffix(9);
+        }
+        if (!github_repository(repo)) throw std::runtime_error("Expected a GitHub owner/repository");
+        package.github = repo;
     }
     if (const auto homepage = details.find("homepage"); homepage != details.end()) {
         if (!supported_homepage(homepage->second)) throw std::runtime_error("Expected an HTTPS Nexus Mods or ModDB page");

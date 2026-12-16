@@ -32,6 +32,8 @@ struct WorkshopPlan {
     std::uint32_t plugin_count{};
     std::uint32_t option_count{};
     std::array<WorkshopPlugin, 64> plugins{};
-    std::array<WorkshopOption, 256> options{};
+    std::array<WorkshopOption, 1024> options{};
+    std::uint32_t rules_size{};
+    std::array<char, 128 * 1024> rules{};
 };
 }

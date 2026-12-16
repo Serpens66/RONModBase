@@ -1,4 +1,7 @@
 #include "manager_ui.hpp"
+#include "mods/base_rules.hpp"
+#include "mods/mod_settings.hpp"
+#include "mods/mod_settings_paths.hpp"
 
 #include "core/features.hpp"
 #include "fixes/additive_mods/rules.hpp"
@@ -83,12 +86,17 @@ const wchar_t* Model::t(const wchar_t* english, const wchar_t* deutsch) const {
 
 std::wstring capability_name(const Model& model, std::string_view capability) {
     if (capability == "integer_random_mapping") return model.t(L"Random number rules", L"Zufallsregeln");
+    if (capability=="camera_zoom") return model.t(L"Camera zoom",L"Kamera-Zoom");
+    if (capability=="great_lakes_data") return model.t(L"Great Lakes map files",L"Great-Lakes-Kartendaten");
+    if (capability.starts_with("choice_")) return model.t(L"Exclusive options",L"Unvereinbare Optionen");
     return wide(capability);
 }
 
 std::wstring mode_name(std::string_view mode) {
     if (mode == "cbp_alpha11") return L"CBP Alpha 11";
     if (mode == "mixed_multiply_high") return L"New Worlds Mixed";
+    if (mode=="level_2") return L"Zoom 2";
+    if (mode=="level_3") return L"Zoom 3";
     return wide(mode);
 }
 
@@ -106,7 +114,7 @@ std::wstring feature_name(const Model& model, std::string_view feature) {
 
 bool Row::can_enable() const {
     return !missing && package.compatible() &&
-        std::ranges::any_of(package.plugins, [](const auto& entry) { return entry.second; });
+        std::ranges::any_of(package.plugins, [&](const auto& entry) { return entry.second || package.rules.contains(entry.first); });
 }
 
 void Model::read() {
@@ -232,7 +240,7 @@ void Model::choose_mode(std::string_view capability, std::string_view mode) {
     const auto active = modes.find(capability);
     if (active == modes.end() || !active->second.providers.contains(mode)) return;
     auto previous = mode_choices;
-    mode_choices.insert_or_assign(std::string(capability), std::string(mode));
+    mode_choices.insert_or_assign(mode_keys.at(std::string(capability)), std::string(mode));
     try { save_feature_preferences(); }
     catch (...) {
         mode_choices.swap(previous);
@@ -320,6 +328,9 @@ void Model::validate() {
     for (auto& row : rows) {
         row.problem = row.note;
         row.features.clear();
+        // Single-feature DLLs are selectable even if their manifest default is off.
+        for (const auto& [id, enabled] : row.package.plugins)
+            if (row.package.rules.contains(id)) row.package.fixes.try_emplace(id,enabled);
         const auto user = feature_overrides.find({row.package.id, row.source});
         for (const auto& [id, value] : row.package.fixes) {
             const auto profile_entry = config.fixes.find(id);
@@ -347,17 +358,6 @@ void Model::validate() {
         if (!row.approved || choice->second.digest != row.package.digest)
             add_problem(row, t(L"Confirm this version before playing.", L"Bestätige vor dem Spielen diese Version."));
         selected.emplace(row.package.id, &row);
-        for (const auto& [plugin, enabled] : row.package.plugins) {
-            if (!enabled) continue;
-            const auto legacy = config.plugins.find(plugin);
-            if (legacy != config.plugins.end() && legacy->second)
-                add_problem(row, t(L"The profile also enables plugin ", L"Das Profil aktiviert ebenfalls Plugin ") + wide(plugin));
-            const auto [other, unique] = plugins.emplace(plugin, &row);
-            if (!unique) {
-                add_problem(row, t(L"Duplicate plugin ", L"Doppeltes Plugin ") + wide(plugin) + L" (" + other->second->name + L")");
-                add_problem(*other->second, t(L"Duplicate plugin ", L"Doppeltes Plugin ") + wide(plugin) + L" (" + row.name + L")");
-            }
-        }
         for (const auto& [option, value] : row.package.fixes) {
             const auto [other, unique] = options.emplace(option, &row);
             if (!unique) {
@@ -368,7 +368,7 @@ void Model::validate() {
     }
     for (const auto& [id, row] : selected) {
         for (const auto& required : row->package.requires_ids) {
-            if (!selected.contains(required))
+            if (required != "base" && !selected.contains(required))
                 add_problem(*row, t(L"Requires active package ", L"Benötigt das aktive Paket ") + wide(required));
         }
         for (const auto& conflict : row->package.conflicts) {
@@ -378,80 +378,455 @@ void Model::validate() {
             }
         }
     }
-    for (const auto& [id, row] : selected) {
-        if (!row->can_enable()) continue;
-        for (const auto& [feature, claim] : row->package.claims)
-            if (row->features.at(feature).requested) {
-                auto& providers = modes[claim.capability].providers[claim.mode];
-                if (std::ranges::find(providers, row->name) == providers.end()) providers.push_back(row->name);
+    resolve_rules();
+    for (auto& row : rows) if (row.selected) {
+        for (const auto& [plugin, enabled] : row.package.plugins) {
+            if (!(row.features.contains(plugin) ? row.features.at(plugin).effective : enabled)) continue;
+            const auto legacy = config.plugins.find(plugin);
+            if (legacy != config.plugins.end() && legacy->second)
+                add_problem(row, t(L"The profile also enables plugin ", L"Das Profil aktiviert ebenfalls Plugin ") + wide(plugin));
+            const auto [other, unique] = plugins.emplace(plugin, &row);
+            if (!unique) {
+                add_problem(row, t(L"Duplicate plugin ", L"Doppeltes Plugin ") + wide(plugin) + L" (" + other->second->name + L")");
+                add_problem(*other->second, t(L"Duplicate plugin ", L"Doppeltes Plugin ") + wide(plugin) + L" (" + row.name + L")");
             }
-    }
-    for (auto& [capability, mode] : modes) {
-        const auto choice = mode_choices.find(capability);
-        if (mode.providers.size() == 1) mode.selected = mode.providers.begin()->first;
-        else if (choice != mode_choices.end() && mode.providers.contains(choice->second))
-            mode.selected = choice->second;
-    }
-    for (const auto& [id, row] : selected) {
-        if (!row->can_enable()) continue;
-        for (const auto& [feature, claim] : row->package.claims) {
-            auto& status = row->features.at(feature);
-            if (!status.requested) continue;
-            const auto& choice = modes.at(claim.capability).selected;
-            if (choice == claim.mode) continue;
-            status.effective = false;
-            if (choice.empty()) {
-                status.reason = t(L"Conflicting modes for ", L"Unvereinbare Modi für ") +
-                    capability_name(*this, claim.capability) +
-                    t(L". Choose a mode before playing.", L". Wähle vor dem Spielen einen Modus.");
-                add_problem(*row, status.reason);
-            } else {
-                status.reason = t(L"Suspended. Selected mode is ", L"Ausgesetzt. Gewählter Modus ist ") +
-                    mode_name(choice) + L".";
-            }
-        }
-        for (const auto& [feature, requirement] : row->package.prerequisites) {
-            auto& status = row->features.at(feature);
-            if (!status.requested) continue;
-            const auto mode = modes.find(requirement.capability);
-            if (mode != modes.end() && mode->second.selected == requirement.mode) continue;
-            status.effective = false;
-            status.reason = t(L"Suspended. Requires ", L"Ausgesetzt. Benötigt ") +
-                mode_name(requirement.mode) + L".";
         }
     }
 }
 
-void Model::toggle(std::size_t index, HWND owner, bool disable) {
-    auto& row = rows.at(index);
-    const auto old = choices.find(row.package.id);
-    const bool changed = row.selected && row.can_enable() &&
-        !row.package.digest.empty() && (!row.approved || old->second.digest != row.package.digest);
-    if (row.selected && disable) {
-        auto previous = choices.extract(old);
-        try { save(); }
-        catch (...) { choices.insert(std::move(previous)); throw; }
-        if (row.missing) rows.erase(rows.begin() + index);
+// Called after package ownership, selection and approval checks.
+void Model::resolve_rules() {
+    plan = {};
+    mode_keys.clear();
+    base = {};
+    base.name = L"RONModBase";
+    base.source = "local";
+    base.package.id = "base";
+    base.package.version = RONMODBASE_RELEASE_VERSION;
+    base.selected = base.approved = true;
+    for (const auto& line : workshop::parts(workshop::base_rules,'\n')) {
+        const auto sep = line.find('=');
+        if (sep!=line.npos) base.package.rules.emplace(line.substr(0,sep),workshop::parse_rule(line.substr(sep+1)));
+    }
+    for (auto id : rf::features) {
+        const auto inherited = config.enabled(id);
+        const auto key = std::string(id);
+        base.package.fixes.emplace(key,inherited);
+        const auto saved = feature_overrides.find({"base","local"});
+        const bool requested = saved!=feature_overrides.end() && saved->second.contains(key) ?
+            saved->second.at(key) : inherited;
+        base.features.emplace(key,FeaturePreview{inherited,requested,requested,{}});
+    }
+    std::vector<Row*> all{&base};
+    for (auto& row : rows) all.push_back(&row);
+    std::map<std::string,Row*,std::less<>> packages, owners;
+    std::map<std::string,std::set<std::string>> dependencies;
+    std::map<std::string,std::vector<std::pair<std::string,std::string>>> providers;
+    const auto full = [](const Row& row,const std::string& id) { return row.package.id+"."+id; };
+    for (auto* row : all) {
+        row->values.clear();
+        const auto& pkg = row->package;
+        if (row->selected) packages[pkg.id]=row;
+        for (auto& [id,f] : row->features) {
+            f.name=feature_name(*this,id);
+            f.category=t(L"General",L"Allgemein");
+            f.networked=true;
+            const auto key=full(*row,id);
+            managed::Entry entry;
+            entry.id=id;
+            if (const auto rule=pkg.rules.find(id); rule!=pkg.rules.end()) {
+                const auto& r=rule->second;
+                f.name=wide(german && !r.name_de.empty()?r.name_de:r.name);
+                f.category=wide(german && !r.category_de.empty()?r.category_de:r.category);
+                f.description=wide(german && !r.help_de.empty()?r.help_de:r.help);
+                f.networked=r.required;
+                for (const auto& group:r.needs) {
+                    std::string normalized;
+                    for (const auto& alt:workshop::parts(group,'+')) {
+                        if (!normalized.empty()) normalized+='+';
+                        normalized+=workshop::qualify(pkg.id,alt);
+                    }
+                    entry.needs.push_back(normalized);
+                }
+                for (const auto& ref:r.includes) entry.includes.push_back(workshop::qualify(pkg.id,ref));
+                for (const auto& ref:r.conflicts) entry.conflicts.push_back(workshop::qualify(pkg.id,ref));
+                entry.claims=r.claims;
+            }
+            if (const auto c=pkg.claims.find(id);c!=pkg.claims.end())
+                entry.claims.push_back(c->second.capability+":"+c->second.mode);
+            entry.required=f.networked || id=="multiplayer_fingerprint";
+            entry.enabled=row->selected && f.requested;
+            entry.label=utf8(row->name+L" / "+f.name);
+            if (!row->selected) { f.effective=false; continue; }
+            owners[key]=row;
+            plan.entries.emplace(key,std::move(entry));
+        }
+    }
+    const auto preview=[&](const std::string& key)->FeaturePreview& {
+        return owners.at(key)->features.at(plan.entries.at(key).id);
+    };
+    const auto describe=[&](const std::string& group) {
+        std::wstring result;
+        for (const auto& key:workshop::parts(group,'+')) {
+            if (!result.empty()) result+=t(L" or ",L" oder ");
+            result+=plan.entries.contains(key)?wide(plan.entries.at(key).label):wide(key);
+        }
+        return result;
+    };
+    const auto block=[&](const std::string& key,const std::wstring& reason,bool fatal) {
+        auto& f=preview(key);
+        f.effective=false;
+        f.reason=reason;
+        plan.entries.at(key).enabled=false;
+        if (fatal) add_problem(*owners.at(key), f.name+L" — "+reason);
+    };
+    for (auto& [id,row]:packages) {
+        for (const auto& dep:row->package.requires_ids) dependencies[id].insert(dep);
+        for (const auto& [dep,minimum]:row->package.minimum_versions) {
+            dependencies[id].insert(dep);
+            if (!packages.contains(dep) || additive_mods::parse_mod_version(packages.at(dep)->package.version) <
+                    additive_mods::parse_mod_version(minimum))
+                add_problem(*row,t(L"Requires ",L"Benötigt ")+wide(dep+" >= "+minimum));
+        }
+    }
+    // Expand profiles before comparing providers, including nested groups.
+    bool changed=true;
+    while (changed) {
+        changed=false;
+        for (const auto& [key,e]:plan.entries) if (e.enabled)
+            for (const auto& member:e.includes) {
+                if (!plan.entries.contains(member)) continue;
+                auto& child=plan.entries.at(member);
+                auto& f=preview(member);
+                if (!child.enabled) {
+                    f.effective=child.enabled=f.bundled=child.bundled=true;
+                    changed=true;
+                }
+            }
+    }
+    for (auto& [key,e]:plan.entries) {
+        auto& f=preview(key);
+        for (const auto& member:e.includes) {
+            f.details+=t(L"Includes: ",L"Enthält: ")+describe(member)+L"\r\n";
+            if (e.enabled && plan.entries.contains(member))
+                preview(member).details+=t(L"Enabled by: ",L"Aktiviert durch: ")+describe(key)+L"\r\n";
+        }
+        for (const auto& need:e.needs) f.details+=t(L"Requires: ",L"Benötigt: ")+describe(need)+L"\r\n";
+        for (const auto& other:e.conflicts) f.details+=t(L"Excludes: ",L"Schließt aus: ")+describe(other)+L"\r\n";
+        for (const auto& claim:e.claims) {
+            const auto pair=workshop::parts(claim,':');
+            f.details+=capability_name(*this,pair[0])+L" — "+mode_name(pair[1])+L"\r\n";
+            if (e.enabled) providers[pair[0]].emplace_back(key,pair[1]);
+        }
+    }
+    // Pair exclusions also use the explicit mode chooser, independent of registration order.
+    for (const auto& [key,e]:plan.entries) if (e.enabled)
+        for (const auto& other:e.conflicts) if (plan.entries.contains(other) && plan.entries.at(other).enabled) {
+            const auto pair=std::minmax(key,other);
+            auto& options=providers["choice_"+plan.entries.at(pair.first).id+"_"+plan.entries.at(pair.second).id];
+            options={{pair.first,plan.entries.at(pair.first).id},{pair.second,plan.entries.at(pair.second).id}};
+        }
+    for (const auto& [cap,list]:providers) {
+        auto& mode=modes[cap];
+        std::string identity=cap;
+        for (const auto& [key,value]:list) {
+            auto& names=mode.providers[value];
+            const auto label=wide(plan.entries.at(key).label);
+            if (std::ranges::find(names,label)==names.end()) names.push_back(label);
+            const auto& provider=*owners.at(key);
+            identity+="\n"+key+"="+value+"@"+provider.source+"/"+provider.package.version;
+        }
+        auto& token=mode_keys[cap];
+        token="m_"+sha256({reinterpret_cast<const std::uint8_t*>(identity.data()),identity.size()}).substr(0,48);
+        if (mode.providers.size()==1) mode.selected=mode.providers.begin()->first;
+        else if (mode_choices.contains(token) && mode.providers.contains(mode_choices.at(token))) mode.selected=mode_choices.at(token);
+        for (const auto& [key,value]:list) {
+            if (mode.selected==value) {
+                if (!cap.starts_with("choice_")) plan.entries.at(key).value+=cap+"="+value+" ";
+                continue;
+            }
+            if (mode.selected.empty())
+                block(key,t(L"Choose a mode for ",L"Modus auswählen für ")+capability_name(*this,cap),true);
+            else block(key,t(L"Suspended. Selected mode: ",L"Ausgesetzt. Gewählter Modus: ")+mode_name(mode.selected),false);
+        }
+    }
+    struct Value { Row* row; std::string id, feature, raw; std::wstring name, text; };
+    std::vector<Value> settings;
+    for (auto* row:all) for (const auto& [plugin,path]:row->package.native_settings) {
+        try {
+            const auto manifest=mod_settings::load_manifest(path);
+            const auto values=mod_settings::resolve(manifest,mod_settings::load_preset(manifest,
+                mod_settings::preset_directory(profile,plugin)));
+            for (const auto& option:manifest.options) {
+                const auto translated=mod_settings::display_text(option,german?"de":"en");
+                const auto& value=values.at(option.id);
+                settings.push_back({row,plugin+"/"+option.id,option.required_feature,value,translated.name,
+                    wide(value)+L" "+translated.unit});
+                if (row->selected) {
+                    plan.presets[plugin+"/"+option.id]=value;
+                    plan.values[full(*row,plugin+"/"+option.id)]=std::to_string(mod_settings::numeric_value(option,value));
+                }
+            }
+            if (plugin=="ron_new_worlds" && values.contains("units_per_player") && values.contains("buildings_per_player") &&
+                managed::number(values.at("units_per_player"))+managed::number(values.at("buildings_per_player"))>32000)
+                add_problem(*row,t(L"Units and buildings combined exceed 32,000.",L"Einheiten und Gebäude zusammen überschreiten 32.000."));
+        } catch (const std::exception& ex) { add_problem(*row,wide(ex.what())); }
+    }
+    // Propagate suspensions without altering the player's preferences.
+    changed=true;
+    while (changed) {
+        changed=false;
+        for (auto& [key,e]:plan.entries) if (e.enabled) {
+            if (e.bundled && !std::ranges::any_of(plan.entries,[&](const auto& pair) {
+                return pair.second.enabled && std::ranges::find(pair.second.includes,key)!=pair.second.includes.end();
+            })) {
+                block(key,t(L"Profile inactive",L"Profil inaktiv"),false);
+                changed=true;
+                continue;
+            }
+            const auto& pkg=owners.at(key)->package;
+            if (const auto p=pkg.prerequisites.find(e.id);p!=pkg.prerequisites.end()) {
+                auto mode=modes.find(p->second.capability);
+                if (mode==modes.end() || mode->second.selected!=p->second.mode) {
+                    block(key,t(L"Suspended. Requires ",L"Ausgesetzt. Benötigt ")+mode_name(p->second.mode),false);
+                    changed=true;
+                    continue;
+                }
+            }
+            const auto missing=managed::missing(plan.entries,plan.values,e);
+            if (!missing.empty()) {
+                const bool suspended=std::ranges::any_of(workshop::parts(missing,'+'),[&](const auto& alt) {
+                    return plan.entries.contains(alt) && !preview(alt).reason.empty();
+                });
+                block(key,t(L"Requires ",L"Benötigt ")+describe(missing),!suspended);
+                changed=true;
+            }
+        }
+    }
+    for (const auto& v:settings) {
+        const auto key=full(*v.row,v.feature);
+        const bool active=v.row->selected && (v.feature.empty() || (plan.entries.contains(key) && plan.entries.at(key).enabled));
+        v.row->values.emplace_back(v.name,v.text+(active?t(L" (planned)",L" (geplant)"):
+            t(L" (inactive) ",L" (inaktiv) "))+(!active && !v.feature.empty()?describe(key):L""));
+        if (active && !v.feature.empty()) plan.entries.at(key).value+=utf8(v.name+L"="+v.text)+ " ";
+    }
+    std::map<std::string,std::vector<std::string>> requirements;
+    for (auto& [key,e]:plan.entries) {
+        auto& f=preview(key);
+        e.reason=utf8(f.reason);
+        if (!e.enabled) continue;
+        const auto& owner=owners.at(key)->package.id;
+        for (const auto& target:e.includes)
+            if (owners.contains(target) && owners.at(target)->package.id!=owner)
+                dependencies[owner].insert(owners.at(target)->package.id);
+        for (const auto& group:e.needs) requirements[owner].push_back(group);
+    }
+    try { managed::verify(plan.entries,plan.values); }
+    catch (const std::exception& error) { add_problem(base,wide(error.what())); }
+    std::map<std::string,std::vector<std::string>> modules;
+    std::set<std::string> ordered;
+    while (ordered.size()<packages.size()) {
+        const auto before=ordered.size();
+        for (auto& [id,row]:packages) {
+            if (ordered.contains(id) || !std::ranges::all_of(dependencies[id],[&](const auto& dep) {
+                return !packages.contains(dep) || ordered.contains(dep);
+            })) continue;
+            // Bind an alternative only once a usable provider can actually precede the client.
+            auto resolved=dependencies[id];
+            if (!std::ranges::all_of(requirements[id],[&](const auto& group) {
+                for (const auto& target:workshop::parts(group,'+')) {
+                    if (!managed::satisfied(plan.entries,plan.values,target)) continue;
+                    const auto dep=target.substr(0,target.rfind('.'));
+                    if (dep==id) return true;
+                    if (ordered.contains(dep)) {
+                        resolved.insert(dep);
+                        return true;
+                    }
+                }
+                return false;
+            })) continue;
+            ordered.insert(id);
+            for (const auto& [plugin,enabled]:row->package.plugins)
+                if (row->features.contains(plugin)?row->features.at(plugin).effective:enabled) {
+                    plan.order.push_back(plugin);
+                    modules[id].push_back(plugin);
+                    for (const auto& dep:resolved)
+                        for (const auto& provider:modules[dep]) plan.dependencies[plugin].insert(provider);
+                }
+        }
+        if (ordered.size()==before) {
+            add_problem(base,t(L"Cyclic mod dependency",L"Zyklische Mod-Abhängigkeit"));
+            break;
+        }
+    }
+}
+
+std::wstring Model::last_report() const {
+    std::ifstream input(profile.parent_path()/L"logs"/L"last-start.txt",std::ios::binary);
+    if (!input) return t(L"No launch report available.",L"Noch kein Startbericht verfügbar.");
+    return wide(std::string(std::istreambuf_iterator<char>(input),{}));
+}
+
+bool Model::confirm_edit(HWND owner,const Row& row,const FeatureOverrides& changes,bool reset) {
+    auto draft=*this;
+    const auto key=std::pair(row.package.id,row.source);
+    if (reset) draft.feature_overrides.erase(key);
+    std::set<std::string> off;
+    for (const auto& [id,on]:changes) if (row.features.contains(id)) {
+        draft.feature_overrides[key][id]=on;
+        if (!on) off.emplace(row.package.id+"."+id);
+    }
+    if (!row.selected) {
+        // A second source can share a package ID with the active one. Its preferences are private.
+        draft.validate();
+        const auto& pending=draft.rows.at(static_cast<std::size_t>(&row-rows.data()));
+        auto summary=row.name+L" ("+wide(row.source)+L")";
+        bool modified=false;
+        for (const auto& [id,f]:pending.features) if (f.requested!=row.features.at(id).requested) {
+            modified=true;
+            summary+=L"\r\n"+f.name+L" — "+(f.requested?t(L"On",L"An"):t(L"Off",L"Aus"));
+        }
+        if (reset) summary+=t(L"\r\nReset preferences",L"\r\nAuswahl zurücksetzen");
+        if ((!modified && !reset) || !confirm_changes(owner,summary,german)) return false;
+        draft.save_feature_preferences();
+        feature_overrides.swap(draft.feature_overrides);
         validate();
-        return;
+        return true;
     }
-    if (!row.can_enable() || (row.selected && !changed)) return;
-    const auto prompt = row.name + L" " + wide(row.package.version) +
-        t(L"\r\n\r\nEnable native code from this publisher?\r\n\r\nSHA-256: ",
-          L"\r\n\r\nNativen Code dieses Herausgebers aktivieren?\r\n\r\nSHA-256: ") + wide(row.package.digest);
-    if (MessageBoxW(owner, prompt.c_str(), L"RONModBase", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
-        return;
-    workshop::approve(row.package, approval_state(*this, row));
-    row.approved = true;
-    auto previous = choices.extract(row.package.id);
-    choices.insert_or_assign(row.package.id, Selection{row.source, row.package.digest});
-    try { save(); }
-    catch (...) {
-        choices.erase(row.package.id);
-        if (previous) choices.insert(std::move(previous));
-        throw;
+    return commit_selection(owner,draft,row,std::move(off),reset,false);
+}
+
+bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std::string> off,bool reset,bool toggle_package) {
+    std::set<std::string> removed;
+    for (const auto& [id,choice]:choices)
+        if (!draft.choices.contains(id)) removed.insert(id);
+    // Expand only unambiguous sources. Missing and ambiguous sources remain visible blockers.
+    const auto require_package=[&](const std::string& id) {
+        if (id=="base" || draft.choices.contains(id) || removed.contains(id)) return false;
+        const Row* match=nullptr;
+        for (const auto& candidate:draft.rows) if (candidate.package.id==id && candidate.can_enable()) {
+            if (match) return false;
+            match=&candidate;
+        }
+        if (!match) return false;
+        draft.choices.emplace(id,Selection{match->source,match->package.digest});
+        return true;
+    };
+    draft.validate();
+    const auto locate=[&](std::string_view ref)->Row* {
+        const auto sep=ref.rfind('.');
+        const auto package=ref.substr(0,sep);
+        if (package=="base") return &draft.base;
+        for (auto& candidate:draft.rows)
+            if (candidate.selected && candidate.package.id==package) return &candidate;
+        return nullptr;
+    };
+    // Find the transitive closure on a copy. Nothing reaches disk before confirmation.
+    for (;;) {
+        bool changed=false;
+        for (const auto& candidate:draft.rows) if (candidate.selected) {
+            const auto& pkg=candidate.package;
+            auto deps=pkg.requires_ids;
+            for (const auto& [id,min_version]:pkg.minimum_versions) deps.insert(deps.end(),id);
+            if (std::ranges::any_of(deps,[&](const auto& id){return removed.contains(id);})) {
+                draft.choices.erase(pkg.id);
+                removed.insert(pkg.id);
+                changed=true;
+            } else for (const auto& id:deps) changed|=require_package(id);
+        }
+        if (changed) { draft.validate(); continue; }
+        for (const auto& previous:rows) if (removed.contains(previous.package.id))
+            for (const auto& [id,f]:previous.features) off.insert(previous.package.id+"."+id);
+        for (const auto& [ref,e]:draft.plan.entries) {
+            auto* parent=locate(ref);
+            if (!parent || (!parent->features.at(e.id).requested && !e.bundled)) continue;
+            const auto disable=[&] {
+                if (off.insert(ref).second) {
+                    draft.feature_overrides[{parent->package.id,parent->source}][e.id]=false;
+                    changed=true;
+                }
+            };
+            for (const auto& member:e.includes) {
+                if (off.contains(member)) disable();
+                else changed|=require_package(member.substr(0,member.rfind('.')));
+            }
+            if (off.contains(ref)) continue;
+            for (const auto& need:e.needs) {
+                auto alternatives=workshop::parts(need,'+');
+                if (std::ranges::any_of(alternatives,[&](const auto& alt){
+                    return !off.contains(alt) && managed::satisfied(draft.plan.entries,draft.plan.values,alt);
+                })) continue;
+                if (std::ranges::any_of(alternatives,[&](const auto& alt) {
+                    return off.contains(alt) || removed.contains(alt.substr(0,alt.rfind('.')));
+                })) {
+                    disable(); break;
+                }
+                if (alternatives.size()!=1) continue; // Only the player chooses between alternatives.
+                changed|=require_package(need.substr(0,need.rfind('.')));
+                auto* provider=locate(need);
+                if (!provider || !draft.plan.entries.contains(need)) continue;
+                const auto& id=draft.plan.entries.at(need).id;
+                if (!provider->features.at(id).requested) {
+                    draft.feature_overrides[{provider->package.id,provider->source}][id]=true;
+                    changed=true;
+                }
+            }
+        }
+        if (!changed) break;
+        draft.validate();
     }
+    std::wstring summary;
+    std::vector<Row*> approvals;
+    for (auto& candidate:draft.rows) {
+        const auto& pkg=candidate.package;
+        const auto& before=rows.at(static_cast<std::size_t>(&candidate-draft.rows.data()));
+        if (candidate.selected && (!before.selected || (toggle_package && &before==&row)) && candidate.can_enable()) {
+            approvals.push_back(&candidate);
+            summary+=t(L"\r\nEnable native code: ",L"\r\nNativen Code aktivieren: ")+candidate.name+
+                L" "+wide(pkg.version+" ("+candidate.source+")")+L"\r\nSHA-256: "+wide(pkg.digest)+L"\r\n";
+        } else if (before.selected && !candidate.selected)
+            summary+=t(L"\r\nDisable package: ",L"\r\nPaket deaktivieren: ")+candidate.name+L" "+wide(candidate.source);
+    }
+    for (const auto& [ref,e]:draft.plan.entries) {
+        const auto old=plan.entries.find(ref);
+        if (old==plan.entries.end() && !e.enabled && e.reason.empty()) continue;
+        const auto* target=locate(ref);
+        const auto& f=target->features.at(e.id);
+        const auto& previous=target==&draft.base?base.features.at(e.id):
+            rows.at(static_cast<std::size_t>(target-draft.rows.data())).features.at(e.id);
+        if (old!=plan.entries.end() && e.enabled==old->second.enabled && f.requested==previous.requested && f.reason==previous.reason) continue;
+        summary+=L"\r\n"+wide(e.label)+L" — "+(e.enabled?t(L"On",L"An"):t(L"Off",L"Aus"));
+        if (!f.reason.empty()) summary+=L" ("+f.reason+L")";
+    }
+    if (summary.empty() && !reset) return false;
+    if (reset) summary=row.name+L" — "+t(L"Reset preferences",L"Auswahl zurücksetzen")+summary;
+    if (!confirm_changes(owner,summary,german)) return false;
+    for (auto* candidate:approvals) {
+        workshop::approve(candidate->package,approval_state(draft,*candidate));
+        candidate->approved=true;
+    }
+    draft.save_feature_preferences();
+    try { draft.save(); }
+    catch (...) { save_feature_preferences(); throw; }
+    choices.swap(draft.choices);
+    feature_overrides.swap(draft.feature_overrides);
+    for (auto* candidate:approvals)
+        rows.at(static_cast<std::size_t>(candidate-draft.rows.data())).approved=true;
+    std::erase_if(rows,[&](const auto& r){return r.missing && removed.contains(r.package.id);});
     validate();
+    return true;
+}
+
+void Model::toggle(std::size_t index, HWND owner, bool disable) {
+    const auto& row=rows.at(index);
+    auto draft=*this;
+    if (disable && row.selected) draft.choices.erase(row.package.id);
+    else {
+        if (!row.can_enable() || (row.selected && row.approved &&
+            choices.at(row.package.id).digest==row.package.digest)) return;
+        draft.choices[row.package.id]={row.source,row.package.digest};
+    }
+    commit_selection(owner,draft,row,{},false,true);
 }
 
 void Model::choose_large_address_aware(bool enabled) {
@@ -464,7 +839,7 @@ void Model::choose_large_address_aware(bool enabled) {
 }
 
 bool Model::ready() const {
-    return std::ranges::none_of(rows, [](const Row& row) { return row.selected && !row.problem.empty(); });
+    return base.problem.empty() && std::ranges::none_of(rows, [](const Row& row) { return row.selected && !row.problem.empty(); });
 }
 
 void Model::stage(WorkshopSession& session) const {
@@ -475,8 +850,18 @@ void Model::stage(WorkshopSession& session) const {
     std::ranges::sort(selected, {}, [](const Row* row) { return row->package.id; });
     for (const auto* row : selected) {
         log.write("MOD_MANAGER selected " + row->package.id + " " + row->package.version + " " + row->source);
-        session.add(row->package, approval_state(*this, *row), launch_overrides(*row));
+        auto staged=row->package;
+        auto overrides=launch_overrides(*row);
+        for (auto& [id,on]:staged.plugins) if (row->features.contains(id)) {
+            on=row->features.at(id).effective;
+            staged.fixes.erase(id);
+            overrides.erase(id);
+        }
+        session.add(staged, approval_state(*this, *row), overrides);
     }
+    plan.put(session.plan());
+    auto validation=config;
+    apply_managed_plan(validation,&session.plan());
     session.publish();
 }
 
@@ -511,7 +896,17 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
     for (;;) {
         if (action == manager::Action::manage) action = manager::show_manager(model);
         if (action == manager::Action::cancel) return false;
-        if (action == manager::Action::base_only) { large_address_aware = model.large_address_aware; return true; }
+        if (action == manager::Action::base_only) {
+            auto base_only=model;
+            base_only.choices.clear();
+            base_only.validate();
+            if (!base_only.ready()) { action=manager::Action::manage; continue; }
+            WorkshopSession staged;
+            base_only.stage(staged);
+            session=std::move(staged);
+            large_address_aware=model.large_address_aware;
+            return true;
+        }
         try {
             WorkshopSession staged;
             model.stage(staged);

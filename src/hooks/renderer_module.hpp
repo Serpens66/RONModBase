@@ -12,6 +12,8 @@ public:
     RendererModuleDispatch& operator=(const RendererModuleDispatch&) = delete;
 
     void subscribe(RONModBaseOnRendererModuleV1Fn callback);
+    using Observer = void (*)(bool loaded) noexcept;
+    void observe(Observer observer) noexcept { observer_ = observer; }
     bool attach();
     std::vector<HookRequest> requests(std::uintptr_t executable) const;
     void loaded(void* module, bool supported) noexcept;
@@ -22,5 +24,6 @@ private:
     void* module_{};
     bool supported_{};
     bool attached_{};
+    Observer observer_{};
 };
 }

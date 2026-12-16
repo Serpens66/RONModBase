@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/platform.hpp"
+#include "feature_rules.hpp"
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -25,6 +26,9 @@ struct Package {
     std::map<std::string, std::filesystem::path, std::less<>> native_settings;
     std::map<std::string, FeatureCapability, std::less<>> claims, prerequisites;
 
+    std::string author, description, description_de;
+    std::map<std::string, Rule, std::less<>> rules;
+    std::map<std::string, std::string, std::less<>> minimum_versions;
     bool compatible() const noexcept;
 };
 

@@ -36,7 +36,7 @@ For a new item, first publish with private visibility, subscribe and compare the
 
 ### Exclusive feature modes
 
-Use native package format 3 for feature claims and prerequisites in local and
+Use [native package format 4](Launcher_Rules.md) for feature claims and prerequisites in local and
 Workshop packages. The two optional sections refer to features declared in the
 same package's `[fixes]` section. A feature can declare one claim or one
 prerequisite. The two identifiers after the equals sign are the capability
@@ -83,7 +83,7 @@ Teste einen neuen Workshop-Eintrag zunächst privat. Abonniere ihn selbst und ve
 
 ### Exklusive Funktionsmodi
 
-Format 3 erlaubt in lokalen Paketen und Workshop-Paketen zwei zusätzliche
+[Format 4](Launcher_Rules.md) erlaubt in lokalen Paketen und Workshop-Paketen zwei zusätzliche
 Abschnitte. Das Beispiel oben zeigt einen Anspruch auf den Mixed-Zufallsmodus
 und die Voraussetzung des New-Worlds-Weltgenerators. Verwende nur
 Funktions-IDs aus `[fixes]` desselben Pakets. Eine Funktion kann entweder einen

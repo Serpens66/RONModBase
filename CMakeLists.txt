@@ -193,6 +193,7 @@ if(BUILD_TESTING)
   add_test(NAME launcher_updates COMMAND LauncherUpdateTests)
   add_executable(LauncherManagerTests
     tests/launcher_manager_tests.cpp src/launcher/manager.cpp src/launcher/workshop.cpp)
+  target_compile_definitions(LauncherManagerTests PRIVATE RONMODBASE_RELEASE_VERSION="${PROJECT_VERSION}")
   target_link_libraries(LauncherManagerTests PRIVATE ronmodbase_workshop ronmodbase_settings_editor shell32)
   add_test(NAME launcher_manager COMMAND LauncherManagerTests)
   add_executable(LauncherSettingsEditorTests tests/launcher_settings_editor_tests.cpp)

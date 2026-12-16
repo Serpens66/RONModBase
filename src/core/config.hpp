@@ -2,16 +2,20 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <set>
+#include <vector>
 #include <string>
 #include <string_view>
 namespace rf {
 struct Config {
     Config();
+    std::map<std::string,std::string,std::less<>> planned_labels, planned_values, planned_reasons, planned_settings;
+    std::set<std::string,std::less<>> planned_required, planned_bundled;
+    std::vector<std::string> planned_order;
+    std::map<std::string,std::set<std::string>> planned_dependencies;
     bool large_address_aware{}; // Launcher selection, not an in-process patch.
     std::map<std::string, bool, std::less<>> fixes;
     std::map<std::string, bool, std::less<>> plugins;
-    std::map<std::string, std::int32_t, std::less<>> plugin_priority;
-    std::int32_t priority(std::string_view id) const;
     bool enabled(std::string_view id) const;
 };
 Config parse_config(std::string_view text);
