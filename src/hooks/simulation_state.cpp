@@ -3,6 +3,7 @@
 #include "game/ee2024/map_size_profiles.hpp"
 #include "core/platform.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
+#include "game/ee2024/local_colored_pings.hpp"
 #include "game/ee2024/object_capacity.hpp"
 #include "game/ee2024/selection_call.hpp"
 #include "game/ee2024/simulation_work.hpp"
@@ -776,6 +777,7 @@ std::uint32_t SimulationStateDispatch::checksum() const noexcept {
 }
 
 void SimulationStateDispatch::reset(bool native_world_close) const noexcept {
+    local_colored_pings::reset_transients();
     if (ground_image_) world_generation::clear_ground();
     if (object_lifetimes_) {
         if (native_world_close)
@@ -884,6 +886,11 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
     object_capacity::LoadTransition capacity;
     if (auto* owner = object_capacity::FreshInitialization::for_image(base)) {
         const auto probe = probe_object_layout(stream, base);
+        if (probe.status == object_capacity::SaveLayoutStatus::unsupported_mode) {
+            runtime_event("Object capacity load declined before replacing the current world: unsupported saved mode");
+            if (kind == LoadKind::recovery) reset();
+            return 6;
+        }
         std::optional<object_capacity::Layout> recorded;
         if (kind == LoadKind::recovery) {
             if (!recovery_layout || probe.status != object_capacity::SaveLayoutStatus::ready ||
@@ -913,6 +920,7 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
         if (kind == LoadKind::recovery) reset();
         return 6;
     }
+    local_colored_pings::reset_transients();
     if (object_lifetimes_) object_lifetimes_->invalidate();
     if (ground_image_) world_generation::clear_ground();
     using NativeLoad = int(__thiscall*)(void*, void*);

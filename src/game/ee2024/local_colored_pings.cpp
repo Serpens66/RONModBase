@@ -5,6 +5,7 @@
 #include "hooks/preserve_thread_state.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cstring>
 #include <optional>
 
@@ -14,7 +15,11 @@ constexpr std::uintptr_t scene_slot = 0x80620c, add_rva = 0x4c0e50;
 constexpr std::uintptr_t clear_call = 0x4c0e59, clear_rva = 0x4ba360;
 constexpr std::size_t x_offset = 0x230, y_offset = 0x24c, owner_offset = 0x268;
 constexpr std::size_t timer_offset = 0x284, deadline_offset = 0x2a0;
-constexpr unsigned first_tag = 0x80;
+constexpr unsigned first_preview_tag = 0x80;
+constexpr unsigned first_transient_tag = first_preview_tag + RONMODBASE_LOCAL_COLORED_PING_MAX;
+constexpr unsigned transient_limit = 32;
+constexpr int native_list_limit = 2048;
+static_assert(first_transient_tag + transient_limit <= 0x100);
 std::uintptr_t image{};
 thread_local std::uintptr_t preserve_scene{};
 thread_local bool skip_next_clear{};
@@ -62,7 +67,7 @@ constexpr std::array offsets{x_offset, y_offset, owner_offset, timer_offset, dea
 std::optional<List> read_list(std::uintptr_t scene) noexcept {
     if (scene < 0x10000) return {};
     List pings{scene, {}, load<int>(scene + x_offset + 4)};
-    if (pings.count < 0 || pings.count > 2048) return {};
+    if (pings.count < 0 || pings.count > native_list_limit) return {};
     for (std::size_t i = 0; i < offsets.size(); ++i) {
         const auto array = scene + offsets[i];
         if (load<int>(array + 4) != pings.count || load<int>(array + 8) < pings.count) return {};
@@ -84,11 +89,25 @@ struct Preview {
     std::size_t count{};
 
     const Marker* find(PingRecord record) const noexcept {
-        const auto index = static_cast<unsigned>(record.timer) - first_tag;
+        const auto index = static_cast<unsigned>(record.timer) - first_preview_tag;
         return index < count && marks[index].record == record ? &marks[index] : nullptr;
     }
 };
 thread_local Preview preview;
+
+struct Transients {
+    std::uintptr_t scene{};
+    std::array<std::optional<Marker>, transient_limit> marks{};
+
+    const Marker* find(PingRecord record) const noexcept {
+        const auto index = static_cast<unsigned>(record.timer) - first_transient_tag;
+        if (index >= marks.size() || !marks[index] || marks[index]->record != record) return nullptr;
+        return &*marks[index];
+    }
+};
+
+thread_local Transients transients;
+thread_local std::uint64_t transient_revision{1};
 
 void __fastcall clear_unless_preview(std::uintptr_t scene, void*) noexcept {
     if (preserve_scene == scene && skip_next_clear) {
@@ -100,12 +119,18 @@ void __fastcall clear_unless_preview(std::uintptr_t scene, void*) noexcept {
 }
 
 void paint(int index, std::uintptr_t color) noexcept {
-    if (!image || !preview.count || preview.revision != object_lifetimes::live_state().revision()) return;
+    if (!image) return;
     const auto scene = load<std::uintptr_t>(image + scene_slot);
-    if (scene != preview.scene) return;
+    const bool has_preview = preview.count && scene == preview.scene &&
+        preview.revision == object_lifetimes::live_state().revision();
+    const bool has_transients = transients.scene && scene == transients.scene;
+    if (!has_preview && !has_transients) return;
     const auto list = read_list(scene);
     if (!list || index < 0 || index >= list->count) return;
-    if (const auto* mark = preview.find(list->get(index))) {
+    const auto record = list->get(index);
+    const auto* mark = has_preview ? preview.find(record) : nullptr;
+    if (!mark && has_transients) mark = transients.find(record);
+    if (mark) {
         for (unsigned byte = 0; byte < 3; ++byte)
             store(color + byte, static_cast<std::uint8_t>(mark->rgb >> (byte * 8)));
     }
@@ -130,6 +155,32 @@ void remove_preview(const List& pings) noexcept {
         ++retained;
     }
     for (const auto offset : offsets) store(pings.scene + offset + 4, retained);
+}
+
+class PreservePings {
+public:
+    explicit PreservePings(std::uintptr_t scene) noexcept {
+        preserve_scene = scene;
+        skip_next_clear = true;
+    }
+    ~PreservePings() {
+        skip_next_clear = false;
+        preserve_scene = 0;
+    }
+};
+
+std::optional<PingRecord> append_record(std::uintptr_t base, const List& previous, int owner,
+    const RONModBaseLocalColoredPingV1& point, unsigned timer) noexcept {
+    const PreservePings preserve(previous.scene);
+    using AddPing = void (__thiscall *)(std::uintptr_t, int, int, int, int);
+    const auto add = reinterpret_cast<AddPing>(base + add_rva);
+    add(previous.scene, point.x, point.y, owner, timer);
+    if (skip_next_clear || load<std::uintptr_t>(base + scene_slot) != previous.scene) return {};
+    const auto current = read_list(previous.scene);
+    if (!current || current->count != previous.count + 1) return {};
+    const auto record = current->get(previous.count);
+    if (record.x != point.x || record.y != point.y || record.owner != owner || record.timer != timer) return {};
+    return record;
 }
 }
 
@@ -167,11 +218,49 @@ bool native_add_ready(std::uintptr_t base) noexcept {
     return base + clear_call + 5 + displacement == reinterpret_cast<std::uintptr_t>(clear_unless_preview);
 }
 
+bool colored_add_ready(std::uintptr_t base) noexcept {
+    return image && base == image && !preserve_scene && native_add_ready(base) &&
+        load<std::uint32_t>(base + clear_call + 1) ==
+            reinterpret_cast<std::uintptr_t>(clear_unless_preview) - (base + clear_call + 5);
+}
+
+std::uint64_t revision() noexcept { return transient_revision; }
+
+void reset_transients() noexcept {
+    ++transient_revision;
+    transients = {};
+}
+
+bool append(std::uintptr_t base, int owner, std::uint64_t expected_revision,
+    const RONModBaseLocalColoredPingV1& point) noexcept {
+    if (expected_revision != transient_revision || owner < 0 || owner >= 8 || point.rgb > 0xffffff ||
+        point.x < 0 || point.y < 0 || !colored_add_ready(base)) return false;
+    const auto scene = load<std::uintptr_t>(base + scene_slot);
+    const auto pings = read_list(scene);
+    if (!pings || pings->count >= native_list_limit) return false;
+
+    std::bitset<transient_limit> occupied;
+    for (int i = 0; i < pings->count; ++i) {
+        const auto slot = static_cast<unsigned>(pings->get(i).timer) - first_transient_tag;
+        if (slot < occupied.size()) occupied.set(slot);
+    }
+    if (occupied.all()) return false;
+    if (transients.scene != scene) transients = {scene};
+    for (std::size_t slot = 0; slot < occupied.size(); ++slot) {
+        if (occupied.test(slot)) continue;
+        // Reuse a tag only after its old native row has expired or been cleared.
+        const auto timer = first_transient_tag + static_cast<unsigned>(slot);
+        const auto record = append_record(base, *pings, owner, point, timer);
+        if (!record || expected_revision != transient_revision) return false;
+        transients.marks[slot] = Marker{*record, point.rgb};
+        return true;
+    }
+    return false;
+}
+
 bool replace(std::uintptr_t base, int owner, std::uint64_t revision,
     std::span<const RONModBaseLocalColoredPingV1> points) noexcept {
-    if (!image || base != image || owner < 0 || owner >= 8 || points.size() > preview.marks.size() || preserve_scene ||
-        !native_add_ready(base) || load<std::uint32_t>(base + clear_call + 1) !=
-            reinterpret_cast<std::uintptr_t>(clear_unless_preview) - (base + clear_call + 5)) return false;
+    if (owner < 0 || owner >= 8 || points.size() > preview.marks.size() || !colored_add_ready(base)) return false;
     const auto scene = load<std::uintptr_t>(base + scene_slot);
     const auto pings = read_list(scene);
     if (!pings) return false;
@@ -179,28 +268,13 @@ bool replace(std::uintptr_t base, int owner, std::uint64_t revision,
     if (preview.scene == scene && preview.revision == revision) remove_preview(*pings);
     preview = {scene, revision};
 
-    using AddPing = void (__thiscall *)(std::uintptr_t, int, int, int, int);
-    const auto add = reinterpret_cast<AddPing>(base + add_rva);
-    struct ClearScope {
-        explicit ClearScope(std::uintptr_t scene) noexcept { preserve_scene = scene; }
-        ~ClearScope() {
-            skip_next_clear = false;
-            preserve_scene = 0;
-        }
-    } keep(scene);
     for (const auto& point : points) {
         const auto previous = read_list(scene);
-        if (!previous || previous->count >= 2048) break;
-        const auto timer = first_tag + static_cast<unsigned>(preview.count);
-        skip_next_clear = true;
-        add(scene, point.x, point.y, owner, timer);
-        if (skip_next_clear) break;
-        const auto current = read_list(scene);
-        if (!current || current->count != previous->count + 1) break;
-        const auto recorded = current->get(previous->count);
-        if (recorded.x != point.x || recorded.y != point.y || recorded.owner != owner || recorded.timer != timer)
-            break;
-        preview.marks[preview.count++] = {recorded, point.rgb};
+        if (!previous || previous->count >= native_list_limit) break;
+        const auto timer = first_preview_tag + static_cast<unsigned>(preview.count);
+        const auto recorded = append_record(base, *previous, owner, point, timer);
+        if (!recorded) break;
+        preview.marks[preview.count++] = {*recorded, point.rgb};
     }
     return preview.count == points.size();
 }

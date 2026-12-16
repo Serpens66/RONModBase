@@ -29,7 +29,7 @@ HookRequest scenario_export_plan(std::uintptr_t base);
 // A partial transition, stale game, or disagreement with the allocators has no layout.
 std::optional<Layout> read_live_layout(std::uintptr_t base, const void* game) noexcept;
 
-enum class SaveLayoutStatus { ready, unsupported_version, malformed, inconsistent_total, stream_error };
+enum class SaveLayoutStatus { ready, unsupported_version, malformed, inconsistent_total, stream_error, unsupported_mode };
 struct SaveLayoutProbe {
     SaveLayoutStatus status{SaveLayoutStatus::malformed};
     Layout layout{};

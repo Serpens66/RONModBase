@@ -61,6 +61,7 @@
 #define RONMODBASE_EXIT_GROUND_GARRISON_SQUAD_V1_EXPORT "RoNModBaseExitGroundGarrisonSquadV1"
 #define RONMODBASE_QUEUE_SIMULATION_MESSAGE_V1_EXPORT "RoNModBaseQueueSimulationMessageV1"
 #define RONMODBASE_QUEUE_SIMULATION_PING_V1_EXPORT "RoNModBaseQueueSimulationPingV1"
+#define RONMODBASE_QUEUE_LOCAL_COLORED_MINIMAP_PING_V1_EXPORT "RoNModBaseQueueLocalColoredMinimapPingV1"
 #define RONMODBASE_SUBSCRIBE_SIMULATION_RULES_V1_EXPORT "RoNModBaseSubscribeSimulationRulesV1"
 #define RONMODBASE_SUBSCRIBE_NAMED_SIMULATION_STATE_V1_EXPORT "RoNModBaseSubscribeNamedSimulationStateV1"
 
@@ -102,6 +103,14 @@ typedef uint32_t (__stdcall *RONModBaseQueueSimulationMessageV1Fn)(int32_t playe
    previous scene marker. No command or network packet is sent. */
 typedef uint32_t (__stdcall *RONModBaseQueueSimulationPingV1Fn)(int32_t player,
     int32_t color_player, int32_t world_x, int32_t world_y);
+
+/* Request the local colored-ping service in prepare. Queues a local, audible
+   world-map and minimap marker without clearing existing pings. Uses
+   0x00BBGGRR and returns a simulation message status. The eight slots are
+   shared with stock pings per frame or command callback dispatch. Delivery
+   uses the current world and native timed-ping lifetime after the callback. */
+typedef uint32_t (__stdcall *RONModBaseQueueLocalColoredMinimapPingV1Fn)(int32_t player,
+    uint32_t rgb, int32_t world_x, int32_t world_y);
 
 typedef uint32_t (__stdcall *RONModBaseWriteSimulationStateV1Fn)(uint8_t* data, uint32_t length);
 typedef uint32_t (__stdcall *RONModBaseValidateSimulationStateV1Fn)(const uint8_t* data, uint32_t length);

@@ -65,6 +65,7 @@ EXPORTS
     RoNModBaseSubscribeNamedSimulationStateV1=_RoNModBaseSubscribeNamedSimulationStateV1@16
     RoNModBaseReadTerritorySnapshotV1=_RoNModBaseReadTerritorySnapshotV1@24
     RoNModBaseReadGarrisonV1=_RoNModBaseReadGarrisonV1@24
+    RoNModBaseRequestObjectCapacityV1=_RoNModBaseRequestObjectCapacityV1@8
     RoNModBaseRequestObjectLifetimesV1=_RoNModBaseRequestObjectLifetimesV1@4
     RoNModBaseReadSimulationPlayerOwnerV1=_RoNModBaseReadSimulationPlayerOwnerV1@4
     RoNModBaseReadBuildingGenerationV1=_RoNModBaseReadBuildingGenerationV1@8
@@ -125,6 +126,7 @@ EXPORTS
     RoNModBaseWriteDiagnosticRecordV1=_RoNModBaseWriteDiagnosticRecordV1@16
     RoNModBaseQueueSimulationMessageV1=_RoNModBaseQueueSimulationMessageV1@12
     RoNModBaseQueueSimulationPingV1=_RoNModBaseQueueSimulationPingV1@16
+    RoNModBaseQueueLocalColoredMinimapPingV1=_RoNModBaseQueueLocalColoredMinimapPingV1@16
     RoNModBaseRequestPathTreeCacheV1=_RoNModBaseRequestPathTreeCacheV1@4
     RoNModBaseReadPathTreeCacheStatsV1=_RoNModBaseReadPathTreeCacheStatsV1@4
     RoNModBaseReadPathTreeCacheStatsV2=_RoNModBaseReadPathTreeCacheStatsV2@4

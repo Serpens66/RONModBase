@@ -62,6 +62,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <intrin.h>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -2192,6 +2193,7 @@ void __fastcall native_placement_close(void*, void*) {}
 void* expected_ping_scene{};
 unsigned fixture_pings{};
 bool ping_entry_available{true};
+bool colored_queue_checked{};
 
 void __fastcall native_scene_ping(void* scene, void*, int x, int y, int color, int timer) {
     require(scene == expected_ping_scene && x == 1535 && y == 767 && color == 3 && timer == 1,
@@ -2218,6 +2220,16 @@ void __stdcall verify_simulation_ping_queue(const RONModBaseSimulationFrameV1*) 
     require(rf::SimulationDispatch::queue_ping(2, 128, 0, 0) == RONMODBASE_SIMULATION_MESSAGE_INVALID_ARGUMENT &&
         rf::SimulationDispatch::queue_ping(2, 3, 1536, 767) == RONMODBASE_SIMULATION_MESSAGE_INVALID_ARGUMENT,
         "Reject custom palette indices and points outside the current world");
+    require(rf::SimulationDispatch::queue_colored_ping(1, 0x00c800, 1535, 767) ==
+            RONMODBASE_SIMULATION_MESSAGE_OTHER_PLAYER &&
+        rf::SimulationDispatch::queue_colored_ping(2, 0xff00c800, 0, 0) ==
+            RONMODBASE_SIMULATION_MESSAGE_INVALID_ARGUMENT &&
+        rf::SimulationDispatch::queue_colored_ping(2, 0x00c800, 1536, 767) ==
+            RONMODBASE_SIMULATION_MESSAGE_INVALID_ARGUMENT &&
+        rf::SimulationDispatch::queue_colored_ping(2, 0x00c800, 1535, 767) ==
+            RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE,
+        "An RGB ping must reject other viewers, invalid RGB, out-of-bounds points and missing color hooks");
+    colored_queue_checked = true;
     const auto result = rf::SimulationDispatch::queue_ping(2, 3, 1535, 767);
     const std::uint32_t expected = ping_entry_available ? RONMODBASE_SIMULATION_MESSAGE_QUEUED :
         RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE;
@@ -2386,7 +2398,10 @@ void verify_placement_checks(rf::HookManager& manager, std::uint8_t* image) {
     require(rf::SimulationDispatch::queue_ping(2, 3, 1535, 767) == RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE,
         "Reject pings outside an admitted callback");
     pings.frame(base, ping_game.data());
-    require(fixture_pings == 1, "The native ping must be issued once after callback completion");
+    require(fixture_pings == 1 && colored_queue_checked,
+        "Issue the deferred stock ping and reject unavailable RGB without a native fallback");
+    require(rf::SimulationDispatch::queue_colored_ping(2, 0x00c800, 1535, 767) ==
+        RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE, "Reject RGB outside an admitted callback");
 
     const auto conflict = layout_probe(image, 0x4c0e50, 5, reinterpret_cast<std::uintptr_t>(native_placement_close));
     manager.install_additional("changed ping entry", std::span(&conflict, 1));
@@ -2930,6 +2945,23 @@ int __fastcall native_capacity_init_probe(void* objects, void*) noexcept {
     return 0;
 }
 
+void verify_capacity_service_plan_sharing(rf::HookManager& manager, std::uint8_t* image) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    for (const bool capacity_first : {false, true}) {
+        auto capacity = rf::object_capacity::FreshInitialization::plans(base, capacity_first);
+        auto world = rf::SimulationStateDispatch::world_load_plans(base, !capacity_first);
+        std::vector<rf::HookRequest> combined;
+        const auto append = [&](auto& plans) { std::ranges::move(plans, std::back_inserter(combined)); };
+        if (capacity_first) { append(capacity); append(world); }
+        else { append(world); append(capacity); }
+        manager.validate(combined);
+    }
+    rf::object_capacity::FreshInitialization pending;
+    require(!pending.attach(base, manager, "capacity group not activated", {15000,3000}) &&
+        !rf::object_capacity::FreshInitialization::for_image(base),
+        "A reserved capacity service cannot attach before its physical startup group exists");
+}
+
 void verify_fresh_capacity_init(rf::HookManager& manager, std::uint8_t* image, std::byte* objects, std::byte* game) {
     using namespace rf::object_capacity;
     constexpr Layout large{15000, 3000};
@@ -2968,6 +3000,22 @@ void verify_fresh_capacity_init(rf::HookManager& manager, std::uint8_t* image, s
         std::memcpy(&count, objects + 0xc + 0x1c * owner, sizeof count);
         return count;
     };
+    const auto saved_top_menu = *reinterpret_cast<const std::uintptr_t*>(image + 0xa3a16c);
+    std::array<std::byte, 0x12d0> top_menu{};
+    write(image, 0xa3a16c, top_menu.data());
+    write(top_menu.data(), 0x12cc, std::uintptr_t{1});
+    for (const bool suspending : {false, true}) {
+        top_menu[0x12a0] = static_cast<std::byte>(suspending);
+        const auto attempts = object_list_attempts;
+        require(run(with_splash, true) == 1 && fixture_native_init_calls == 0 &&
+                object_list_attempts == attempts && !capacity(0),
+            "An opaque suspend functor refuses fresh expansion before allocations even before its flag is set");
+    }
+    write(image, 0xa3a16c, std::uintptr_t{1});
+    require(run(with_splash, true) == 1 && fixture_native_init_calls == 0,
+        "An unreadable native menu must refuse expansion without dereferencing its callback");
+    write(image, 0xa3a16c, top_menu.data());
+    write(top_menu.data(), 0x12cc, std::uintptr_t{});
     object_list_fail_attempt = object_list_attempts + 2;
     require(run(with_splash, true) == 1 && fixture_native_init_calls == 0 &&
         !capacity(0) && !capacity(8) && !object_list_allocations,
@@ -2998,6 +3046,11 @@ void verify_fresh_capacity_init(rf::HookManager& manager, std::uint8_t* image, s
     require(run(without_splash, true) == 0 && fixture_native_init_calls == 4 && fixture_native_init_units == 2000,
         "A fresh native replay without an admitted layout preserves the stock partition");
     write(game, 0x820, std::uint8_t{0});
+    write(objects, 0x1f4, 0);
+    write(image, 0xa3a16c, std::uintptr_t{1});
+    require(run(without_splash, false) == 0 && fixture_native_init_calls == 5 && fixture_native_init_units == 2000,
+        "A stock-only preinitialization does not introduce a new menu-callback requirement");
+    write(image, 0xa3a16c, saved_top_menu);
     fixture_native_init_image = nullptr;
     require(manager.remove("object init probes") && manager.remove(group), "Restore the complete fresh-start adapter");
 }
@@ -3178,6 +3231,80 @@ std::vector<std::uint8_t> original_order_pair(std::uintptr_t base, int type) {
     return bytes;
 }
 
+struct SavedObjectCallProbe {
+    void* objects{};
+    void* walker{};
+    std::uint8_t* image{};
+    int units{};
+    int total{};
+    unsigned calls{};
+    std::span<const rf::HookRequest> expected_partition;
+    bool partition_matches{};
+    unsigned cleanup_calls{};
+    bool cleanup_state_clear{};
+};
+SavedObjectCallProbe saved_object_call_probe;
+
+void __fastcall capture_saved_object_call(void* objects, void*, void* walker) noexcept {
+    auto& probe = saved_object_call_probe;
+    probe.objects = objects;
+    probe.walker = walker;
+    std::memcpy(&probe.units, probe.image + 0x25e12e, sizeof(int));
+    std::memcpy(&probe.total, probe.image + 0x25d1a4, sizeof(int));
+    probe.partition_matches = !probe.expected_partition.empty() &&
+        std::ranges::all_of(probe.expected_partition, [&](const auto& site) {
+            return std::memcmp(probe.image + site.rva, site.expected.data(), site.expected.size()) == 0;
+        });
+    ++probe.calls;
+}
+
+void __fastcall capture_saved_walker_cleanup(const std::byte* string, void*) noexcept {
+    ++saved_object_call_probe.cleanup_calls;
+    saved_object_call_probe.cleanup_state_clear = *reinterpret_cast<const int*>(string + 0xc8) == -1;
+}
+
+// Match the native walker's frame and saved registers; its cleanup restores SEH and returns with RET 4.
+__declspec(naked) void __fastcall invoke_rejected_object_call(void*, void*, std::uintptr_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0xcc
+        mov eax, fs:[0]
+        mov [ebp-0xc], eax
+        mov dword ptr [ebp-4], 0
+        push ebx
+        push esi
+        push edi
+        mov ebx, ecx
+        jmp dword ptr [ebp+8]
+    }
+}
+
+// The outer do_load frame saves these registers at different offsets than the inner walker.
+__declspec(naked) int __fastcall invoke_rejected_load_return(void*, void*, std::uintptr_t) {
+    __asm {
+        push ebp
+        mov ebp, esp
+        sub esp, 0x10
+        mov [ebp-8], ebx
+        mov [ebp-0xc], esi
+        mov [ebp-0x10], edi
+        mov esi, ecx
+        jmp dword ptr [ebp+8]
+    }
+}
+
+// Preserve EBX as the outer walker does; execute its actual PUSH/CALL and both continuations.
+__declspec(naked) void invoke_saved_object_call(void*, std::uintptr_t) {
+    __asm {
+        push ebx
+        mov ebx, [esp+8]
+        call dword ptr [esp+12]
+        pop ebx
+        ret
+    }
+}
+
 void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image, std::byte* objects, std::byte* game,
                                   std::string_view group, rf::object_capacity::Layout saved) {
     using namespace rf::object_capacity;
@@ -3213,9 +3340,29 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         "Start the native load fixture with the stock instruction layout");
     const auto plans = LoadTransition::plans(base);
     manager.install_additional("saved layout hooks", plans);
+    const auto finish_call = [&](unsigned rva) {
+        return rf::HookRequest{"object call return", rva, {image[rva]}, rf::HookKind::bytes, nullptr, nullptr,
+            "object_call_fixture", "fixture", {0xc3}};
+    };
+    const std::array call_probes{
+        layout_probe(image, 0x2541e0, 5, reinterpret_cast<std::uintptr_t>(capture_saved_object_call)),
+        layout_probe(image, 0x61cf40, 6, reinterpret_cast<std::uintptr_t>(capture_saved_walker_cleanup)),
+        finish_call(0x1a2c8d), finish_call(0x1a2d7e),
+    };
+    manager.install_additional("saved object call fixture", call_probes);
+    saved_object_call_probe = {};
+    saved_object_call_probe.image = image;
+    // This native pre-call MOV lies outside the hook span and needs the mapped-image relocation.
+    const auto saved_objects_operand = *reinterpret_cast<const std::uint32_t*>(image + 0x1a2c79);
+    relocate_fixture_operand(image, 0x1a2c79, 0xc0618c);
     FreshInitialization layout_owner;
     require(layout_owner.attach(base, manager, group, requested), "Share the lifetime of the fresh and saved layout owner");
     std::array<std::byte, 0x18> loader{};
+    invoke_saved_object_call(loader.data(), base + 0x1a2c77);
+    require(saved_object_call_probe.calls == 1 && saved_object_call_probe.objects == objects &&
+            saved_object_call_probe.walker == loader.data() && saved_object_call_probe.units == 2000 &&
+            saved_object_call_probe.total == 3000,
+        "An unbound output call preserves native this/stack arguments and takes the output continuation");
     safetyhook::Context walker{};
     walker.ebx = reinterpret_cast<std::uintptr_t>(loader.data());
     walker.eip = base + 0x1a2c8d;
@@ -3223,14 +3370,42 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         reinterpret_cast<void(*)(safetyhook::Context&)>(plans[index].destination)(context);
     };
     {
+        const auto saved_top_menu = *reinterpret_cast<const std::uintptr_t*>(image + 0xa3a16c);
+        std::array<std::byte, 0x12d0> top_menu{};
+        write(top_menu.data(), 0x12cc, std::uintptr_t{1});
+        write(image, 0xa3a16c, top_menu.data());
+        const auto attempts = object_list_attempts;
+        LoadTransition blocked;
+        require(!blocked.begin(layout_owner, loader.data(), probe) && object_list_attempts == attempts &&
+                read_table(objects, 0x14) == old_object_table && read_table(unit_lists, 0x10) == old_view,
+            "An opaque menu callback refuses wide save admission before reserving or replacing either native table");
+        write(image, 0xa3a16c, saved_top_menu);
+    }
+    {
         LoadTransition playing;
         require(playing.begin(layout_owner, loader.data(), probe), "Reserve before the native load state changes");
+        require(playing.start_reconstruction(), "Enter the actual rejected world-reconstruction scope");
         write(loader.data(), 4, 1);
         write(game, 0x558, 1);
         write(game, 0x55c, 1);
-        invoke_hook(0, walker);
+        const auto calls_before_rejection = saved_object_call_probe.calls;
+        const auto cleanup_before_rejection = saved_object_call_probe.cleanup_calls;
+        const auto seh_before_rejection = __readfsdword(0);
+        const auto refresh_before_rejection = *reinterpret_cast<const int*>(image + 0x806254);
+        invoke_rejected_object_call(loader.data(), nullptr, base + 0x1a2c77);
+        require(saved_object_call_probe.calls == calls_before_rejection &&
+                saved_object_call_probe.cleanup_calls == cleanup_before_rejection + 1 &&
+                saved_object_call_probe.cleanup_state_clear && __readfsdword(0) == seh_before_rejection,
+            "The installed rejection skips Objects, runs the native walker epilogue and restores its SEH chain");
+        require(read_table(objects, 0x14) == old_object_table && read_table(unit_lists, 0x10) == old_view,
+            "An executed pre-object refusal retains both existing native table addresses");
+        require(invoke_rejected_load_return(loader.data(), nullptr, base + 0x1a6e9b) == 6 &&
+                *reinterpret_cast<const int*>(game + 0x558) == 0 &&
+                *reinterpret_cast<const int*>(game + 0x55c) == 0,
+            "The installed outer result hook returns native error 6 and disables the incomplete world");
+        write(image, 0x806254, refresh_before_rejection);
         const auto stock_operands = operand_plan({}, {});
-        require(!playing.completed() && walker.eip == base + 0x1a356a &&
+        require(!playing.completed() &&
             std::ranges::all_of(stock_operands, [&](const auto& site) {
                 return std::memcmp(image + site.rva, site.expected.data(), site.expected.size()) == 0;
             }), "Refuse to change object bounds while the native game loop can still run");
@@ -3250,6 +3425,10 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         object_list_poison = false;
         require(load.start_reconstruction(), "Start native reconstruction of the bound world");
         require(!layout_owner.active_layout(), "A same-thread callback must not observe a committed layout during native load");
+        const auto prefix_layout = operand_plan({}, {});
+        require(std::ranges::all_of(prefix_layout, [&](const auto& site) {
+                return std::memcmp(image + site.rva, site.expected.data(), site.expected.size()) == 0;
+            }), "Prefix callbacks retain the previous instruction layout until entering Objects::walk_data");
         bool admitted_concurrent{};
         bool inspected_concurrent{};
         std::thread concurrent([&] {
@@ -3267,13 +3446,19 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         write(loader.data(), 4, 1);
         // Game::walk_data replaces the loader's 1 with the saved loading value, normally 0.
         write(game, 0x55c, 0);
-        invoke_hook(0, walker);
         const auto allocations = object_list_attempts;
         object_list_fail_attempt = allocations + 1;
         ObjectListRetirementCheck retirement{objects + 0x14, unit_lists + 0x10, old_object_table, old_view};
         object_list_retirement_check = &retirement;
-        invoke_hook(1, walker);
+        const auto entry_operands = operand_plan(saved, saved);
+        saved_object_call_probe.expected_partition = entry_operands;
+        const auto native_calls = saved_object_call_probe.calls;
+        invoke_saved_object_call(loader.data(), base + 0x1a2c77);
         object_list_retirement_check = nullptr;
+        require(saved_object_call_probe.calls == native_calls + 1 && saved_object_call_probe.objects == objects &&
+                saved_object_call_probe.walker == loader.data() && saved_object_call_probe.units == saved.units &&
+                saved_object_call_probe.total == saved.total() && saved_object_call_probe.partition_matches,
+            "The installed hook and trampoline pass this and walker once with the saved partition already active");
         require(retirement.observed == 2, "Publish both native views before either old table reaches game free");
         require(load.completed() && walker.eip == base + 0x1a2c8d && object_list_attempts == allocations,
             "Publish the widened layout and both table sets before the native rebuild without another allocation");
@@ -3281,6 +3466,16 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
             "Even an accepted layout stays hidden until the writer leaves the scope");
         object_list_fail_attempt = 0;
     }
+    require(manager.remove("saved object call fixture"), "Restore the native object-call destination and continuations");
+    saved_object_call_probe = {};
+    DWORD operand_protection{};
+    require(VirtualProtect(image + 0x1a2c79, sizeof(saved_objects_operand), PAGE_EXECUTE_WRITECOPY, &operand_protection),
+        "Prepare restoration of the fixture-only relocation");
+    write(image, 0x1a2c79, saved_objects_operand);
+    DWORD ignored_protection{};
+    require(VirtualProtect(image + 0x1a2c79, sizeof(saved_objects_operand), operand_protection, &ignored_protection) &&
+            FlushInstructionCache(GetCurrentProcess(), image + 0x1a2c79, sizeof(saved_objects_operand)),
+        "Restore the original pre-call relocation bytes and protection");
     require(layout_owner.active_layout() == target, "Native load releases the writer and publishes the committed layout");
     const auto* main = read_table(objects, 0x14);
     const auto* local_view = read_table(unit_lists, 0x10);
@@ -3378,7 +3573,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
             const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
             require(allocation.begin(layout_owner, loader.data(), second, {}, &wire), "Reserve an expanded save allocation");
             write(loader.data(), 4, 1);
-            invoke_at(0x1a2967, walker);
+            invoke_at(0x1a2c7d, walker);
             walker.edi = 9;
             walker.esi = reinterpret_cast<std::uintptr_t>(list);
             invoke_at(0x254284, walker);
@@ -3428,7 +3623,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
             LoadTransition payload;
             const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
             require(payload.begin(layout_owner, loader.data(), second, {}, &wire), "Reserve an expanded object payload");
-            invoke_at(0x1a2967, walker);
+            invoke_at(0x1a2c7d, walker);
             walker.edi = 9;
             walker.esi = reinterpret_cast<std::uintptr_t>(list);
             invoke_at(0x254284, walker);
@@ -3483,7 +3678,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         LoadTransition path_payload;
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(path_payload.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the wider saved layout");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -3576,7 +3771,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         LoadTransition queue_load;
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(queue_load.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the queue fixture");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -3669,7 +3864,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         LoadTransition movement;
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(movement.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the movement fixture");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -3732,7 +3927,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         LoadTransition orders;
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(orders.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the order fixture");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -3893,7 +4088,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         LoadTransition graphics;
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(graphics.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the figure fixture");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -3999,7 +4194,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         LoadTransition gather;
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(gather.begin(layout_owner, loader.data(), second, {}, &wire), "Accept the gather fixture");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -4083,7 +4278,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         LoadTransition registration;
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(registration.begin(layout_owner, loader.data(), second, {}, &wire), "Accept early unit registration");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -4146,7 +4341,7 @@ void verify_reserved_load_storage(rf::HookManager& manager, std::uint8_t* image,
         const SaveLayoutProbe second{SaveLayoutStatus::ready, target, static_cast<unsigned>(target.total())};
         require(combined.begin(layout_owner, loader.data(), second, {}, &wire) &&
                 combined.start_reconstruction(), "Begin the combined early and final publication case");
-        invoke_at(0x1a2967, walker);
+        invoke_at(0x1a2c7d, walker);
         walker.edi = 9;
         walker.esi = reinterpret_cast<std::uintptr_t>(list);
         invoke_at(0x254284, walker);
@@ -4390,6 +4585,7 @@ void verify_object_list_storage(rf::HookManager& manager, std::uint8_t* image) {
         "Release the mock save storage and restore the instruction group");
     objects.fill(std::byte{0});
     for (unsigned owner = 0; owner < 10; ++owner) write(objects.data(), 4 + 0x1c * owner, base + 0x7437e4);
+    verify_capacity_service_plan_sharing(manager, image);
     verify_fresh_capacity_init(manager, image, objects.data(), game.data());
     for (unsigned owner = 0; owner < 10; ++owner) release_object_list(table(owner));
     require(!object_list_allocations && manager.remove("object list heap"),
@@ -4445,6 +4641,10 @@ SaveLayoutStream make_save_layout_prefix(int version, rf::object_capacity::Layou
     game_info(u"Second GameInfo", 5);
     bytes.resize(bytes.size() + 0x170);
     append(serialized_total);
+    bytes.resize(bytes.size() + 0x20); // Remainder of Game.frame..balance after num_objects.
+    append(256); // BitMask<256>::bits and size are serialized before the 32-byte payload.
+    append(32);
+    bytes.resize(bytes.size() + 32);
     return stream;
 }
 
@@ -4533,12 +4733,57 @@ int __fastcall fixture_saved_world_load(void* loader, void*, SaveLayoutStream* s
     return static_cast<int>(returning.eax);
 }
 
+unsigned hidden_button_notifications{};
+void __fastcall hidden_button_notice(void*, void*, std::uintptr_t) { ++hidden_button_notifications; }
+void verify_hidden_button_timer(std::uint8_t* image) {
+    // Pre-load Console hide clears visibility. Timer delivery instead checks
+    // enabled flags, so an invisible parent alone does not close this edge.
+    using Tick = void (__thiscall *)(void*, int);
+    const auto tick = reinterpret_cast<Tick>(image + 0x125e20);
+    const auto old_capture = *reinterpret_cast<void* const*>(image + 0xa334f4);
+    const auto old_nonclient_capture = *reinterpret_cast<void* const*>(image + 0xa334f0);
+    for (const auto offset : {0x125ced, 0x125cf6}) relocate_fixture_operand(image, offset, 0xe334f4);
+    relocate_fixture_operand(image, 0x125cfc, 0xe334f0);
+    std::array<void*, 0x2a8 / sizeof(void*)> parent_methods{};
+    for (const auto slot : {0x29c, 0x2a0, 0x2a4})
+        parent_methods[slot / sizeof(void*)] = reinterpret_cast<void*>(hidden_button_notice);
+    std::array<void*, 0xe0 / sizeof(void*)> button_methods{};
+    button_methods[0xdc / sizeof(void*)] = image + 0x125cc0;
+    std::array<std::byte, 0x78> parent{}, other_capture{};
+    std::array<std::byte, 0x328> button{};
+    write(parent.data(), 0, parent_methods.data());
+    write(button.data(), 0, button_methods.data());
+    write(button.data(), 0x74, parent.data());
+    write(button.data(), 0x278, -1);
+    write(image, 0xa334f4, other_capture.data());
+    hidden_button_notifications = 0;
+    const auto run = [&](int parent_flags, int button_flags, unsigned expected) {
+        write(parent.data(), 8, parent_flags);
+        write(button.data(), 8, button_flags);
+        write(button.data(), 0x318, 0);
+        tick(button.data(), 2);
+        require(hidden_button_notifications == expected,
+            "Native repeat dispatch distinguishes disabled parents from hidden parents");
+    };
+    run(0, 1, 3);
+    run(8, 1, 3);
+    run(16, 1, 3);
+    run(1, 1, 6);
+    run(0, 0, 9);
+    require(*reinterpret_cast<void* const*>(image + 0xa334f4) == other_capture.data(),
+        "A different existing mouse capture does not stop the native timer path");
+    write(image, 0xa334f4, old_capture);
+    write(image, 0xa334f0, old_nonclient_capture);
+}
+
 std::uint8_t* timer_fixture_image{};
 std::byte* timer_fixture_record{};
-unsigned timer_fixture_calls{}, timer_fixture_flushes{};
+unsigned timer_fixture_calls{}, timer_fixture_flushes{}, timer_fixture_running_mask{};
 bool timer_fixture_callback_valid{};
 void __cdecl timer_fixture_callback(int id) {
     ++timer_fixture_calls;
+    if (std::to_integer<unsigned>(timer_fixture_record[0x2c]))
+        timer_fixture_running_mask |= 1u << (timer_fixture_calls - 1);
     timer_fixture_callback_valid = timer_fixture_callback_valid && id == 42 &&
         *reinterpret_cast<const int*>(timer_fixture_image + 0xa335bc) == 0x3f &&
         *reinterpret_cast<void* const*>(timer_fixture_record + 0xc) == reinterpret_cast<void*>(timer_fixture_callback);
@@ -4564,7 +4809,8 @@ void verify_timer_stop_quiescence(std::uint8_t* image) {
     const void* graphics = methods.data();
     std::array<std::byte, 0x30> timer{}, other{};
     timer_fixture_image = image; timer_fixture_record = timer.data();
-    timer_fixture_calls = timer_fixture_flushes = 0; timer_fixture_callback_valid = true;
+    timer_fixture_calls = timer_fixture_flushes = timer_fixture_running_mask = 0;
+    timer_fixture_callback_valid = true;
     write(image, 0xa335a0, &graphics);
     write(image, 0xa335ac, static_cast<void*>(nullptr));
     write(image, 0xa335bc, 0);
@@ -4573,15 +4819,15 @@ void verify_timer_stop_quiescence(std::uint8_t* image) {
     write(timer.data(), 0x20, 1);
     write(timer.data(), 0x2c, true);
     stop(timer.data());
-    require(timer_fixture_flushes == 1 && timer_fixture_calls == 1 && timer_fixture_callback_valid &&
+    require(timer_fixture_flushes == 1 && timer_fixture_calls == 1 && timer_fixture_running_mask == 1 && timer_fixture_callback_valid &&
             !std::to_integer<unsigned>(timer[0x2c]) && !*reinterpret_cast<const int*>(image + 0xa335bc),
         "Stopping a periodic timer dispatches a queued callback before returning and clears task flags afterward");
     stop(timer.data());
-    require(timer_fixture_flushes == 2 && timer_fixture_calls == 2 && timer_fixture_callback_valid,
+    require(timer_fixture_flushes == 2 && timer_fixture_calls == 2 && timer_fixture_running_mask == 1 && timer_fixture_callback_valid,
         "An already stopped periodic timer still flushes and the native timer handler does not test running");
     write(timer.data(), 0x2c, true);
     close(timer.data());
-    require(timer_fixture_flushes == 3 && timer_fixture_calls == 3 && timer_fixture_callback_valid &&
+    require(timer_fixture_flushes == 3 && timer_fixture_calls == 3 && timer_fixture_running_mask == 5 && timer_fixture_callback_valid &&
             !*reinterpret_cast<void* const*>(timer.data() + 0xc) &&
             !*reinterpret_cast<const int*>(timer.data() + 4) &&
             *reinterpret_cast<const int*>(timer.data() + 0x24) == 5,
@@ -4897,6 +5143,34 @@ void verify_save_layout_probe(rf::HookManager& manager, std::uint8_t* image) {
     require(modern.status == SaveLayoutStatus::ready && modern.layout == large &&
         modern.declared_total == 18000 && current.position == 4,
         "Follow the structured modern prefix past an earlier decoy; rewind the gzip input");
+
+    for (const auto [byte, bit] : std::array<std::pair<unsigned, unsigned>, 6>{{
+             {1, 0x02}, {1, 0x08}, {1, 0x10}, {1, 0x40}, {2, 0x02}, {2, 0x08}}}) {
+        auto excluded = make_save_layout_prefix(16, large, large.total());
+        excluded.bytes[excluded.bytes.size() - 32 + byte] = static_cast<std::uint8_t>(bit);
+        const auto result = rf::SimulationStateDispatch::probe_object_layout(&excluded, base);
+        require(result.status == SaveLayoutStatus::unsupported_mode && result.layout == large &&
+                result.declared_total == static_cast<unsigned>(large.total()) && excluded.position == 4,
+            "A wide saved mode excluded by fresh initialization must be refused before native reconstruction");
+        auto stock_mode = make_save_layout_prefix(16, {}, 3000);
+        stock_mode.bytes[stock_mode.bytes.size() - 32 + byte] = static_cast<std::uint8_t>(bit);
+        require(rf::SimulationStateDispatch::probe_object_layout(&stock_mode, base).status == SaveLayoutStatus::ready &&
+                stock_mode.position == 4, "Stock layouts retain their native mode admission");
+    }
+    auto legacy_wide = make_save_layout_prefix(15, large, large.total());
+    require(rf::SimulationStateDispatch::probe_object_layout(&legacy_wide, base).status == SaveLayoutStatus::ready &&
+            legacy_wide.position == 4, "Legacy wide saves use the same verified fixed-size mode header");
+    auto replay_mode = make_save_layout_prefix(16, large, large.total());
+    replay_mode.bytes[replay_mode.bytes.size() - 32] = 0x10;
+    replay_mode.bytes[replay_mode.bytes.size() - 31] = 1; // Saved scene bit is cleared by native Game::walk_data.
+    require(rf::SimulationStateDispatch::probe_object_layout(&replay_mode, base).status == SaveLayoutStatus::ready,
+        "An otherwise supported replay/save keeps the admitted partition and ordinary scene-render bit");
+    for (const unsigned header : {0, 4}) {
+        auto bad_mask = make_save_layout_prefix(16, large, large.total());
+        write(bad_mask.bytes.data(), bad_mask.bytes.size() - 40 + header, 0xffffffffu);
+        require(rf::SimulationStateDispatch::probe_object_layout(&bad_mask, base).status == SaveLayoutStatus::malformed &&
+                bad_mask.position == 4, "Reject an invalid fixed-size semaphore header without consuming the caller's cursor");
+    }
 
     auto inconsistent = make_save_layout_prefix(16, large, 17000);
     const auto mismatch = rf::SimulationStateDispatch::probe_object_layout(&inconsistent, base);
@@ -10486,6 +10760,15 @@ void verify_mandatory_recovery_checkpoint(rf::HookManager& manager, std::uint8_t
                 fixture.first_published == Layout{},
                 "Refuse a different donor partition without invalidating the current layout");
 
+        auto unsupported_save = make_save_layout_prefix(16, {15000, 3000}, 18000);
+        unsupported_save.bytes[unsupported_save.bytes.size() - 31] = 0x08;
+        fixture.first = {nullptr, checkpoint_save, 4, 0, checkpoint_offset};
+        fixture.later = {nullptr, unsupported_save.bytes, 4, 5, 0};
+        native_run(game.data());
+        require(fixture.first_status == 0 && fixture.later_status == 6 && fixture.later.position == 4 &&
+                fixture.later_published == Layout{},
+            "A regular unsupported wide save is refused before its native loader while retaining the admitted world");
+
         constexpr unsigned object_slot = 0x80618c, ends_slot = 0x806190, starts_slot = 0x806198;
         constexpr unsigned starts_rva = 0x8ab2fc, ends_rva = 0x8ab2f0;
         std::array<std::byte, 0x1f8> objects{};
@@ -11620,6 +11903,7 @@ int wmain(int argc, wchar_t** argv) {
         verify_save_layout_probe(manager, image.get());
         verify_compressed_save_integrity(manager, image.get());
         verify_timer_stop_quiescence(image.get());
+        verify_hidden_button_timer(image.get());
         verify_group_load_before_objects(image.get());
         verify_saved_world_load(manager, image.get());
         verify_scenario_import_axes(manager, image.get());

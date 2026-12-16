@@ -127,6 +127,9 @@ std::int32_t object_coordinate(const void* object, std::size_t offset) noexcept 
 
 struct FramePing {
     int color_player, x, y;
+    const void* scene{};
+    std::uint64_t revision{};
+    std::uint32_t rgb{};
 };
 
 struct FrameView {
@@ -497,7 +500,15 @@ void show_frame_feedback(const FrameView& view) noexcept {
     const auto add_ping = reinterpret_cast<AddPing>(view.base + add_scene_ping_rva);
     for (std::size_t i = 0; i < view.ping_count; ++i) {
         const auto& ping = view.pings[i];
-        add_ping(scene, ping.x, ping.y, ping.color_player, 1);
+        if (!ping.scene) add_ping(scene, ping.x, ping.y, ping.color_player, 1);
+    }
+    // A stock ping clears the native list. Deliver additive feedback after that stock behavior.
+    for (std::size_t i = 0; i < view.ping_count; ++i) {
+        const auto& ping = view.pings[i];
+        if (!ping.scene || ping.revision != local_colored_pings::revision() ||
+            scene_for_ping(view) != ping.scene || local_player(view.base) != view.ping_player ||
+            !on_world_map(view, ping.x, ping.y)) continue;
+        local_colored_pings::append(view.base, view.ping_player, ping.revision, {ping.x, ping.y, ping.rgb});
     }
 }
 }
@@ -579,6 +590,26 @@ std::uint32_t SimulationDispatch::queue_ping(std::int32_t player, std::int32_t c
     if (view->ping_count == view->pings.size()) return RONMODBASE_SIMULATION_MESSAGE_FULL;
     view->ping_player = player;
     view->pings[view->ping_count++] = {color_player, x, y};
+    return RONMODBASE_SIMULATION_MESSAGE_QUEUED;
+}
+
+std::uint32_t SimulationDispatch::queue_colored_ping(std::int32_t player, std::uint32_t rgb,
+    std::int32_t x, std::int32_t y) noexcept {
+    if (player < 0 || player >= 8 || rgb > 0xffffff || x < 0 || y < 0)
+        return RONMODBASE_SIMULATION_MESSAGE_INVALID_ARGUMENT;
+    auto* view = active_frame;
+    if (!view || !view->cells) return RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE;
+    const auto current = local_player(view->base);
+    if (current < 0 || current >= 8) return RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE;
+    if (player != current || (view->ping_count && view->ping_player != player))
+        return RONMODBASE_SIMULATION_MESSAGE_OTHER_PLAYER;
+    if (!on_world_map(*view, x, y)) return RONMODBASE_SIMULATION_MESSAGE_INVALID_ARGUMENT;
+    const auto* scene = scene_for_ping(*view);
+    if (!scene || !local_colored_pings::colored_add_ready(view->base))
+        return RONMODBASE_SIMULATION_MESSAGE_UNAVAILABLE;
+    if (view->ping_count == view->pings.size()) return RONMODBASE_SIMULATION_MESSAGE_FULL;
+    view->ping_player = player;
+    view->pings[view->ping_count++] = {player, x, y, scene, local_colored_pings::revision(), rgb};
     return RONMODBASE_SIMULATION_MESSAGE_QUEUED;
 }
 

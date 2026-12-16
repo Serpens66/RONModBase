@@ -1,4 +1,5 @@
 #include "core/config.hpp"
+#include "core/object_capacity_claims.hpp"
 #include "core/features.hpp"
 #include "core/module.hpp"
 #include "core/platform.hpp"
@@ -15,8 +16,51 @@ static void check(bool value,const char* label) { if(!value) throw std::runtime_
 template<class F> static void rejects(F&& f,const char* label) { bool failed=false; try { f(); } catch(const std::exception&) { failed=true; } check(failed,label); }
 static DWORD WINAPI replacement() { return 99; }
 static void mid(safetyhook::Context& context) { context.eax=41; }
+static void verify_object_capacity_claims() {
+    using namespace rf::object_capacity;
+    static_assert(sizeof(RONModBaseObjectCapacityProfileV1) == 8);
+    check(valid_profile({2000,1000}) && valid_profile({31000,1000}) && valid_profile({2000,30000}),
+        "Accept the object-capacity boundaries");
+    check(!valid_profile({1999,1000}) && !valid_profile({31001,1000}) &&
+        !valid_profile({2000,999}) && !valid_profile({15000,17001}) &&
+        !valid_profile({UINT32_MAX,1000}) && !valid_profile({2000,UINT32_MAX}),
+        "Reject small, excessive, overflowing and oversized combined profiles");
+    Claims claims;
+    RONModBaseObjectCapacityClaimV1 result{};
+    const RONModBaseObjectCapacityProfileV1 profile{15000,3000};
+    unsigned reserves{};
+    const auto reserve = [&](RONModBaseHookConflictV1*) { ++reserves; return std::uint32_t{RONMODBASE_HOOK_GROUP_OK}; };
+    check(claims.request("first", {1999,1000}, &result, true, reserve) == RONMODBASE_HOOK_GROUP_REFUSED &&
+        !claims.effective() && !reserves, "Invalid profile reserves nothing");
+    check(claims.request("first", profile, &result, false, reserve) == RONMODBASE_HOOK_GROUP_UNAVAILABLE &&
+        !claims.effective() && !reserves && claims.fingerprint().empty(),
+        "A disabled replay provider cannot reserve or fingerprint a profile");
+    check(claims.request("first", profile, &result, true, [&](RONModBaseHookConflictV1* conflict) {
+        ++reserves;
+        std::memcpy(conflict->owner.owner, "native_owner", sizeof("native_owner"));
+        conflict->owner.rva = 0x1234;
+        return std::uint32_t{RONMODBASE_HOOK_GROUP_CONFLICT};
+    }) == RONMODBASE_HOOK_GROUP_CONFLICT && !claims.effective() &&
+        std::strcmp(result.owner,"native_owner") == 0 && result.hook_conflict.owner.rva == 0x1234 &&
+        claims.fingerprint().empty(), "A hook overlap reports its owner without accepting a partial profile");
+    check(claims.request("first", profile, &result, true, reserve) == RONMODBASE_HOOK_GROUP_OK &&
+        reserves == 2 && result.effective.units_per_player == 15000 &&
+        result.effective.buildings_per_player == 3000 && std::strcmp(result.owner,"first") == 0,
+        "The first complete object-capacity request owns its profile");
+    check(claims.request("second", profile, &result, true, reserve) == RONMODBASE_HOOK_GROUP_OK &&
+        reserves == 2 && std::strcmp(result.owner,"first") == 0,
+        "Identical object capacities share the earlier reservation");
+    check(claims.request("third", {16000,3000}, &result, true, reserve) == RONMODBASE_HOOK_GROUP_CONFLICT &&
+        reserves == 2 && result.effective.units_per_player == 15000 && std::strcmp(result.owner,"first") == 0 &&
+        !result.hook_conflict.owner.rva, "A different profile loses without disabling independent groups");
+    check(claims.fingerprint() == "engine:object_capacity=v1/15000/3000\n",
+        "Fingerprint the effective unit and building counts with a versioned contract");
+    check(claims.request("fourth", profile, nullptr, true, reserve) == RONMODBASE_HOOK_GROUP_OK && reserves == 2,
+        "Claims do not require a report buffer");
+}
 int wmain(int argc,wchar_t** argv) {
     try {
+        verify_object_capacity_claims();
         check(rf::sha256({})=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","SHA256 empty");
         const auto config = rf::parse_config("\xef\xbb\xbf[fixes]\r\nlocal_mod_scripts=true\r\nexample_option=true\r\n");
         check(config.enabled("local_mod_scripts"), "Enable platform feature");

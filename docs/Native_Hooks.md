@@ -28,6 +28,14 @@ Resolve `RoNModBaseQueryNativeHooksV1` from the already loaded host using the [C
 
 Some host plans also reserve original bytes that an optimization depends on or bypasses. Queries report these ranges as `RONMODBASE_HOOK_GUARD` with zero displaced bytes. They participate in ownership and integrity checks. Activation and removal leave those bytes in place.
 
+## Object capacity profile
+
+[Request an object-capacity profile](../include/RoNFixes/object_capacity.h) during plugin preparation. The profile supplies unit and building slots per regular player. Units must be 2,000 to 31,000, buildings at least 1,000, and their sum at most 32,000. Identical profiles share one claim. The first different profile in plugin priority order wins. The losing request reports the effective profile and its plugin owner without reserving any new sites. A physical hook conflict instead identifies the native owner and span.
+
+The first accepted claim reserves initialization, all capacity operands, lifetime tracking, native load and save-integrity checks, recovery, scenario export, replay playback and recording together. Existing compatible shared services are reused. The host checks gameplay observation and the artifact/input recording providers before accepting a new claim. If an observation provider is already prepared, its effective feature status must be active. A higher-priority consumer may precede that provider; final replay readiness is checked before any startup activation. A later configuration failure stops initialization before the executable entry point is released.
+
+The host configures replay recording and playback even when no mod command schemas or map-size profiles were registered. It attaches the capacity adapter only after the combined startup hook group is active. The accepted unit/building values enter every successful claimant's required gameplay fingerprint. Editor, scenario and balance initialization keep the stock profile. A configured profile does not guarantee that a fresh allocation succeeds. The native initializer retains its audited failure path. Live loading, replay and multiplayer acceptance remain separate from offline fixture coverage.
+
 ## Managed byte-group retargeting
 
 An internal host feature can retarget all bytes of an installed byte-only feature through the same hook manager. The caller must guarantee that the affected instructions are quiescent and coordinate any associated game state. Retargeting checks the exact feature, owner, sites, and current bytes before writing. A failed write restores the previous owned layout. Removing the group still restores its original byte guards. The object-capacity operand plan uses this contract for its mapped tests. Its 203 spans fit the fixed inspection buffer, including when a native load has already transferred its objects.
@@ -75,6 +83,8 @@ Register a native group-order listener during preparation to send delayed orders
 The same SDK can register an armed command-capture listener. It shares the typed issuance sites used by selection overflow. A listener receives the current local recipients, payload and verified target as a callback-scoped view. If it consumes the order, RONModBase preserves the native group record while deferring the action to the listener. Subsequent listeners run only if earlier listeners pass. [Native group-capture SDK](../include/RoNFixes/selection_orders.h)
 
 Local colored pings let an input, HUD or order-turn callback publish up to 32 world-space markers for the local viewer. They use the native ping shapes on both maps and accept a separate RGB value without replacing the native player index. Replacing the preview removes its earlier marks. Stock and simulation pings retain their own clear and rendering paths. [Local ping SDK](../include/RoNFixes/minimap_terrain.h)
+
+The same prepare request enables additive RGB pings in a simulation frame or registered command callback. The host queues up to eight stock and RGB pings together per dispatch. It publishes stock pings first, then appends colored pings for the current viewer using the native timed marker lifetime. Both maps display the color. Replacing the preview keeps these markers. Stock clears and native expiry still remove them. World close and reconstruction discard the current color metadata. This service adds no persistent state or network message. [Simulation feedback SDK](../include/RoNFixes/simulation.h)
 
 ## Nuke screen effects
 
@@ -548,6 +558,12 @@ Start-Plugins können mit `RoNModBasePrepareHookGroupsV2` neben ihren Schreibste
 Die kleinste belegte Spanne aus vollständigen Instruktionen reservieren. Unveränderte Nachbarinstruktionen einzeln prüfen, wenn der Eingriff von ihnen abhängt, etwa bei der Vorbereitung eines Stackarguments. Benachbarte Hooks können dann zusammen laden, wenn sie diese Voraussetzungen respektieren. Ein Dienst für mehrere Verbraucher dokumentiert Fortsetzung, Aufrufreihenfolge und Multiplayer-Vertrag.
 
 Die [Richtlinie für Stadt-Upgrades bei der Assimilation](../include/RoNFixes/city_capture.h) entscheidet über die automatische Aufwertung zur Großstadt im chinesischen Assimilationspfad. Die Abfragen folgen der Plugin-Priorität. Beim ersten Veto behält die Stadt ihren Typ. Verbraucher sind im Mehrspieler abzugleichen. Besitzerwechsel und die übrigen Assimilationsschritte laufen wie im Original.
+
+## Objektkapazität
+
+Der [gemeinsame Kapazitätsdienst](../include/RoNFixes/object_capacity.h) akzeptiert im Prepare ein Profil mit Einheiten- und Gebäudeplätzen je regulärem Spieler. Gleiche Profile teilen den Anspruch, ein früherer abweichender Anspruch gewinnt und nennt Besitzer sowie wirksame Werte. Der Host reserviert alle Initialisierungs-, Lade-, Integritäts-, Lebensdauer-, Recovery-, Szenarioexport- und Replay-Anschlüsse gemeinsam. Ein Konflikt lässt die neue Anfrage unveröffentlicht. Die wirksamen Zahlen gehören zum Multiplayer-Abgleich.
+
+Gameplay-Beobachtung und Replay-Provider sind Voraussetzungen. Auch ohne eigene Modbefehle müssen Recorder und Playback konfiguriert werden. Der Adapter wird erst nach Aktivierung der gemeinsamen Startup-Gruppe verbunden. Ein später Providerfehler beendet den Start vor Freigabe des EXE-Einstiegs. Editor-, Szenario- und Balance-Initialisierung bleiben beim Stock-Profil. Offline-Tests ersetzen die getrennte Spiel-, Lade-, Replay- und Mehrspielerabnahme nicht.
 
 ## SDK und Abnahme
 

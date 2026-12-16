@@ -46,6 +46,8 @@ public:
         void* context) noexcept;
     static std::uint32_t queue_message(std::int32_t player, const char* message, std::uint32_t length) noexcept;
     static std::uint32_t queue_ping(std::int32_t player, std::int32_t color_player, std::int32_t x, std::int32_t y) noexcept;
+    static std::uint32_t queue_colored_ping(std::int32_t player, std::uint32_t rgb,
+        std::int32_t x, std::int32_t y) noexcept;
     static std::uint32_t read_units(std::uint32_t flags, RONModBaseSimulationUnitV1* units,
         std::uint32_t capacity, std::uint32_t* count) noexcept;
     static std::uint32_t read_garrison(std::int32_t owner, std::int32_t slot, std::uint32_t uid,

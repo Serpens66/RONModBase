@@ -15,6 +15,7 @@
 #include <RoNFixes/command_packages.h>
 #include <RoNFixes/river_search.h>
 #include <RoNFixes/shared_fixes.h>
+#include <RoNFixes/object_capacity.h>
 #include <RoNFixes/path_search_budget.h>
 #include <RoNFixes/path_tree_cache.h>
 #include <RoNFixes/random_ranges.h>
@@ -59,6 +60,9 @@ public:
         RONModBaseSimulationCommandSenderV1* sender, RONModBaseReplayCommandConflictV1* conflict);
     std::span<const host_commands::Registration> replay_commands() const noexcept;
     bool has_map_size_profiles() const noexcept;
+    bool has_object_capacity_profile() const noexcept;
+    std::uint32_t request_object_capacity(void* image, replay_playback::CurrentSession session,
+        const RONModBaseObjectCapacityProfileV1* profile, RONModBaseObjectCapacityClaimV1* claim);
     std::uint32_t claim_map_size_profiles(void* image, replay_playback::CurrentSession session,
         std::span<const map_size_profiles::Profile> profiles, RONModBaseMapSizeProfilesConflictV1* conflict,
         std::span<const RONModBaseXmlPathClaimV1> paths = {}, RONModBaseXmlPathConflictV1* path_conflict = nullptr,
@@ -223,7 +227,7 @@ public:
                                          RONModBaseHookConflictV1* conflict = nullptr);
     std::uint32_t try_queue_shared(void* image, HookRequest hook, bool replace);
     void prepare(Config& config, FeatureSnapshot& features, Log& log, bool fixture, const WorkshopPlan* workshop);
-    void start(Log& log, bool map_recording_ready = false);
+    void start(Log& log, bool replay_recording_ready = false);
     // Copy the same effective records offered to compatibility plugins during start.
     std::vector<mods::NativeGameplayPlugin> gameplay_plugins() const;
     void retain() noexcept;

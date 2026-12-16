@@ -54,6 +54,7 @@
 #include "game/ee2024/audio_backend.hpp"
 #include "game/ee2024/unit_slot_room.hpp"
 #include "game/ee2024/object_capacity.hpp"
+#include "core/object_capacity_claims.hpp"
 #include "game/ee2024/minimap_drag.hpp"
 #include "game/ee2024/minimap_projection.hpp"
 #include "game/ee2024/minimap_zoom.hpp"
@@ -228,6 +229,7 @@ struct NativePlugins::State {
         bool networked{};
         std::uint32_t workshop_package{};
         bool world_coordinate_capacity{};
+        bool object_capacity{};
         bool unit_slot_room{};
         std::uint32_t territory_budget{};
         std::uint32_t ai_spy_ratio{};
@@ -317,6 +319,7 @@ struct NativePlugins::State {
     std::wstring game, profile, builtins, log_path;
     std::uintptr_t restart_mapping{}, artifact_mapping{};
     const Config* config{};
+    const FeatureSnapshot* preparing_features{};
     std::vector<std::unique_ptr<Loaded>> plugins;
     std::map<std::string_view, Loaded*, std::less<>> feature_owners;
     std::vector<Image> images;
@@ -335,6 +338,10 @@ struct NativePlugins::State {
     map_size_profiles::Dispatch map_size_dispatch;
     void* map_size_image{};
     bool map_size_labels{};
+    bool native_load_result_queued{};
+    object_capacity::Claims object_capacity_claims;
+    object_capacity::FreshInitialization object_capacity_dispatch;
+    void* object_capacity_image{};
     bool population_summary_label{};
     bool xml_path_queued{};
     bool xml_exact_queued{};
@@ -827,6 +834,7 @@ struct NativePlugins::State {
                 if (unit_slot_building_queue) plugin.configuration.append("engine:unit_slot_building_queue=1\n");
             }
             plugin.configuration += map_size_claims.fingerprint(plugin.id);
+            if (plugin.object_capacity) plugin.configuration += object_capacity_claims.fingerprint();
             if (plugin.world_coordinate_capacity)
                 plugin.configuration.append("engine:world_coordinate_floor=" +
                     std::to_string(world_coordinate_floor) + "\n");
@@ -1149,6 +1157,52 @@ bool NativePlugins::has_map_size_profiles() const noexcept {
     return !state_->map_size_claims.empty();
 }
 
+bool NativePlugins::has_object_capacity_profile() const noexcept {
+    return state_->object_capacity_claims.effective().has_value();
+}
+
+std::uint32_t NativePlugins::request_object_capacity(void* image, replay_playback::CurrentSession session,
+    const RONModBaseObjectCapacityProfileV1* profile, RONModBaseObjectCapacityClaimV1* claim) {
+    if (claim) *claim = {};
+    if (!profile || !object_capacity::valid_profile(*profile)) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    const auto observation = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->id == "mod_content"; });
+    bool providers_ready = image && session && state_->config && state_->config->enabled("mod_observation") &&
+        find_export("mod_content", mods::bind_replay_artifact_export) &&
+        find_export("mod_content", mods::bind_gameplay_input_export);
+    // A higher-priority consumer can precede mod_content. Its final readiness is
+    // checked before start; an already-prepared provider must be active now.
+    if (observation != state_->plugins.end() && (*observation)->prepared && state_->preparing_features) {
+        const auto status = state_->preparing_features->status("mod_observation");
+        providers_ready &= status == RF_FEATURE_ACTIVE || status == RF_FEATURE_ACTIVE_VIA_BUNDLE;
+    }
+    const auto result = state_->object_capacity_claims.request((*current)->id, *profile, claim, providers_ready,
+        [&](RONModBaseHookConflictV1* conflict) {
+            const auto base = reinterpret_cast<std::uintptr_t>(image);
+            std::vector<HookRequest> plans;
+            const auto append = [&](auto group) {
+                std::ranges::move(group, std::back_inserter(plans));
+            };
+            append(state_->lifetime_plans(base));
+            append(object_capacity::FreshInitialization::plans(base, !state_->native_load_result_queued));
+            if (!state_->simulation_recovery_queued) append(SimulationStateDispatch::recovery_plans(base));
+            if (!state_->stock_scenario_export) plans.push_back(object_capacity::scenario_export_plan(base));
+            append(state_->replay_plans(base, session, true));
+            const auto accepted = try_queue_shared_group(image, plans, conflict);
+            if (accepted != RONMODBASE_HOOK_GROUP_OK) return accepted;
+            state_->enable_lifetimes();
+            state_->simulation_recovery_queued = true;
+            state_->native_load_result_queued = true;
+            state_->stock_scenario_export = true;
+            state_->mark_replay_queued(true, image);
+            state_->object_capacity_image = image;
+            return std::uint32_t{RONMODBASE_HOOK_GROUP_OK};
+        });
+    if (result == RONMODBASE_HOOK_GROUP_OK) (*current)->object_capacity = true;
+    return result;
+}
+
 std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playback::CurrentSession session,
     std::span<const map_size_profiles::Profile> profiles, RONModBaseMapSizeProfilesConflictV1* conflict,
     std::span<const RONModBaseXmlPathClaimV1> paths, RONModBaseXmlPathConflictV1* path_conflict,
@@ -1176,7 +1230,7 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
                 auto lifetime = state_->lifetime_plans(base);
                 auto shape = map_size_profiles::Dispatch::plans(base);
                 auto allocations = map_size_profiles::WorldAllocationScope::plans();
-                auto saved_world = SimulationStateDispatch::world_load_plans(base);
+                auto saved_world = SimulationStateDispatch::world_load_plans(base, !state_->native_load_result_queued);
                 auto scenario = scenario_import::plans(base);
                 auto replay = state_->replay_plans(base, session, true);
                 std::ranges::move(lifetime, std::back_inserter(plans));
@@ -1198,6 +1252,7 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
                 state_->enable_lifetimes();
                 state_->mark_replay_queued(true, image);
                 state_->map_size_image = image;
+                state_->native_load_result_queued = true;
             }
             if (guard_random) state_->map_size_random_guarded = true;
             if (!paths.empty()) state_->mark_xml_path_queued(true, false);
@@ -2512,9 +2567,19 @@ std::uint32_t NativePlugins::request_local_colored_pings(void* image, RONModBase
     if (conflict) *conflict = {};
     if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     if (state_->local_colored_pings_image) return RONMODBASE_HOOK_GROUP_OK;
-    auto hooks = local_colored_pings::plans(reinterpret_cast<std::uintptr_t>(image));
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    auto color_plans = local_colored_pings::plans(base);
+    std::vector<HookRequest> hooks;
+    std::ranges::move(color_plans, std::back_inserter(hooks));
+    if (!state_->simulation_state_queued) {
+        auto lifecycle = state_->simulation_state.plans(base);
+        std::ranges::move(lifecycle, std::back_inserter(hooks));
+    }
     const auto status = try_queue_shared_group(image, hooks, conflict);
-    if (status == RONMODBASE_HOOK_GROUP_OK) state_->local_colored_pings_image = image;
+    if (status == RONMODBASE_HOOK_GROUP_OK) {
+        state_->local_colored_pings_image = image;
+        state_->simulation_state_queued = true;
+    }
     return status;
 }
 
@@ -3886,6 +3951,7 @@ std::uint32_t NativePlugins::try_queue_shared(void* image, HookRequest hook, boo
 void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log, bool fixture,
                             const WorkshopPlan* workshop) {
     state_->config = &config;
+    state_->preparing_features = &snapshot;
     std::set<std::string_view> packaged;
     if (!fixture) {
         for (auto feature : features)
@@ -4102,7 +4168,10 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
     }
 }
 
-void NativePlugins::start(Log& log, bool map_recording_ready) {
+void NativePlugins::start(Log& log, bool replay_recording_ready) {
+    if (has_object_capacity_profile() && !replay_recording_ready)
+        throw std::runtime_error("Object capacity requires configured replay recording and playback");
+    state_->preparing_features = nullptr;
     state_->xml_paths.attach();
     boat_collision::attach(state_->boat_collision_rules);
     garrison_rules::rules = state_->garrison_rules;
@@ -4142,7 +4211,7 @@ void NativePlugins::start(Log& log, bool map_recording_ready) {
         unit_slot_room::attach_notifications(reinterpret_cast<std::uintptr_t>(state_->unit_slot_notifications_image));
     if (state_->world_coordinate_floor) world_coordinates::attach(state_->world_coordinate_floor);
     if (state_->map_size_image && !state_->map_size_dispatch.attach(reinterpret_cast<std::uintptr_t>(state_->map_size_image),
-            state_->map_size_claims.profiles(), map_recording_ready, state_->map_size_labels,
+            state_->map_size_claims.profiles(), replay_recording_ready, state_->map_size_labels,
             state_->map_size_claims.menu_labels()))
         throw std::logic_error("Invalid map size registry");
     if (state_->terrain_transition_limit) state_->terrain_transition.attach(*state_->terrain_transition_limit);
@@ -4183,6 +4252,15 @@ void NativePlugins::start(Log& log, bool map_recording_ready) {
     for (auto& target : state_->images) {
         target.manager->activate();
         target.plans.clear();
+    }
+    if (state_->object_capacity_image) {
+        const auto target = std::ranges::find(state_->images, state_->object_capacity_image, &State::Image::base);
+        const auto& profile = *state_->object_capacity_claims.effective();
+        if (target == state_->images.end() ||
+            !state_->object_capacity_dispatch.attach(reinterpret_cast<std::uintptr_t>(target->base),
+                *target->manager, "startup plugins",
+                {static_cast<int>(profile.units_per_player), static_cast<int>(profile.buildings_per_player)}))
+            throw std::runtime_error("Object capacity adapter could not attach to its active startup group");
     }
     for (auto& plugin : state_->plugins) {
         const auto host = state_->host(*plugin);

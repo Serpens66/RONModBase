@@ -61,7 +61,8 @@ thread_local bool scoped_fresh{};
 thread_local bool scoped_allows_expansion{};
 thread_local LoadTransition* load_transition{};
 constexpr unsigned pause_loaded_game = 0x1a295d;
-constexpr unsigned loaded_game_data = 0x1a2967;
+// Keep the prefix's network and asset pumps before the instruction-layout transition.
+constexpr unsigned loaded_game_data = 0x1a2c7d;
 constexpr unsigned game_playing = 0x558;
 constexpr unsigned game_loading = 0x55c;
 constexpr unsigned saved_object_list = 0x254284;
@@ -189,6 +190,18 @@ T image_read(std::uintptr_t base, std::size_t rva) noexcept {
 template<class T>
 void write(void* ptr, std::size_t offset, const T& value) noexcept {
     std::memcpy(static_cast<std::byte*>(ptr) + offset, &value, sizeof(value));
+}
+
+bool native_callbacks_ready(std::uintptr_t base) noexcept {
+    const PreserveThreadState preserve;
+    // NetDaemon may invoke this erased functor across a native loading pump.
+    // Refuse a nonempty callback even before suspending is set; never downgrade one peer's layout.
+    const auto* menu = image_read<const std::byte*>(base, 0xa3a16c);
+    if (!menu) return true;
+    const void* callback{};
+    SIZE_T transferred{};
+    return ReadProcessMemory(GetCurrentProcess(), menu + 0x12cc, &callback, sizeof(callback), &transferred) &&
+        transferred == sizeof(callback) && !callback;
 }
 
 bool stock_scenario_layout(std::uintptr_t base) noexcept {
@@ -374,7 +387,19 @@ SaveLayoutProbe read_save_layout(std::uint32_t version, SavePrefixReader reader)
         !reader.skip(reader.context, num_objects_offset) || !reader.read(reader.context, count)) return {};
     const auto declared = word(count.data());
     const Layout layout{static_cast<int>(units), static_cast<int>(total - units)};
-    return {declared == total ? SaveLayoutStatus::ready : SaveLayoutStatus::inconsistent_total, layout, declared};
+    if (declared != total) return {SaveLayoutStatus::inconsistent_total, layout, declared};
+    if (layout != Layout{}) {
+        // Admit the same modes as fresh expansion before any native prefix callbacks can run.
+        constexpr auto game_block_end = 0x6e4;
+        std::array<std::uint8_t, 8> mask_header{};
+        std::array<std::uint8_t, 32> flags{};
+        if (!reader.skip(reader.context, game_block_end - native_total - sizeof(std::uint32_t)) ||
+            !reader.read(reader.context, mask_header) || word(mask_header.data()) != 256 ||
+            word(mask_header.data() + 4) != flags.size() || !reader.read(reader.context, flags)) return {};
+        if ((flags[1] & 0x5a) || (flags[2] & 0x0a))
+            return {SaveLayoutStatus::unsupported_mode, layout, declared};
+    }
+    return {SaveLayoutStatus::ready, layout, declared};
 }
 
 HookRequest scenario_export_plan(std::uintptr_t base) {
@@ -498,8 +523,13 @@ int FreshInitialization::initialize(void* objects) noexcept {
         const auto archived = scoped_fresh && playback ? replay_playback::object_layout_for_world(base_, game) : std::nullopt;
         if (archived && !eligible) return 1;
         const auto target = playback ? archived.value_or(Layout{}) : configured_;
+        const auto admitted = eligible ? target : Layout{};
+        if ((admitted != Layout{} || active_ != Layout{}) && !native_callbacks_ready(base_)) {
+            runtime_event("Object capacity initialization declined: configured native suspend callback");
+            return 1;
+        }
         bool prepared{};
-        try { prepared = prepare_layout(eligible ? target : Layout{}); }
+        try { prepared = prepare_layout(admitted); }
         catch (...) {}
         if (!prepared) {
             runtime_event("Object capacity initialization declined: could not prepare the requested layout");
@@ -799,7 +829,7 @@ LoadTransition::~LoadTransition() {
 
 std::vector<HookRequest> LoadTransition::plans(std::uintptr_t base, bool include_shared_result) {
     std::vector<HookRequest> requests{
-        {"object capacity before saved objects", loaded_game_data, {0xe8,0x94,0xe9,0x3a,0}, HookKind::mid_hook,
+        {"object capacity before saved objects", loaded_game_data, {0x53,0xe8,0x5d,0x15,0x0b,0}, HookKind::mid_hook,
             reinterpret_cast<void*>(before_saved_objects), nullptr, load_feature, "ronmodbase"},
         {"object capacity before unit view", loaded_object_data, {0x83,0x7b,0x04,0,0x0f,0x84,0xf1,0,0,0}, HookKind::mid_hook,
             reinterpret_cast<void*>(before_units_rebuild), nullptr, load_feature, "ronmodbase"},
@@ -969,7 +999,8 @@ bool LoadTransition::begin(FreshInitialization& owner, void* loader, SaveLayoutP
     if (!mutation.owns_lock()) return false;
     const auto base = owner.base_;
     game_ = image_read<std::byte*>(base, game_global);
-    if (!game_) return false;
+    if (!game_ || ((probe.layout != Layout{} || owner.active_ != Layout{}) && !native_callbacks_ready(base)))
+        return false;
     saved_ = target_ = probe.layout;
     if (recorded_layout && (!recorded_layout->valid() || recorded_layout->units != saved_.units ||
         recorded_layout->buildings < saved_.buildings || (saved_.units == Layout{}.units && *recorded_layout != saved_)))
@@ -1049,6 +1080,7 @@ void LoadTransition::enter_objects(safetyhook::Context& context) noexcept {
     const auto* starts = image_read<const int*>(base, starts_global);
     const auto* ends = image_read<const int*>(base, ends_global);
     if (phase_ != Phase::checked || !native_playing_is_clear() ||
+        ((saved_ != Layout{} || owner_->active_ != Layout{}) && !native_callbacks_ready(base)) ||
         starts != reinterpret_cast<const int*>(base + starts_rva) ||
         ends != reinterpret_cast<const int*>(base + ends_rva) || starts[0] != 0 ||
         starts[1] != saved_.units || starts[2] != saved_.total() || ends[0] != saved_.units ||
@@ -1597,7 +1629,8 @@ void LoadTransition::finish_object_payload(safetyhook::Context& context) noexcep
 void LoadTransition::publish_objects(safetyhook::Context& context) noexcept {
     if (!writing_objects(context)) return;
     const PreserveThreadState preserve;
-    if (phase_ != Phase::saved || !native_playing_is_clear()) {
+    if (phase_ != Phase::saved || !native_playing_is_clear() ||
+        ((saved_ != Layout{} || target_ != Layout{}) && !native_callbacks_ready(owner_->base_))) {
         abort_walker(context);
         return;
     }

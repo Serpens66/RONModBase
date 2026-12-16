@@ -2,6 +2,7 @@
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/local_colored_pings.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
+#include "hooks/simulation.hpp"
 
 #include <array>
 #include <cstring>
@@ -140,8 +141,28 @@ int wmain(int argc, wchar_t** argv) {
             native_color(hooks[3], 1, false) == 0x7f0000ff &&
             native_color(hooks[5], 2, true) == 0x7fff6e00,
             "Each native surface gets the correct RGB without replacing alpha or stock color");
-        require(rf::local_colored_pings::replace(base, 1, rev, {}) && scene.count() == 1 && scene.x[0] == 10,
-            "Clearing the valid preview must retain the ordinary marker");
+        const auto append_rev = rf::local_colored_pings::revision();
+        require(rf::local_colored_pings::append(base, 1, append_rev, {90, 100, 0x00c800}) &&
+            rf::local_colored_pings::append(base, 1, append_rev, {95, 105, 0x0000ff}) && scene.count() == 5 &&
+            scene.owner[3] == 1 && scene.owner[4] == 1 && scene.timer[3] != scene.timer[4],
+            "Two timed RGB pings must leave preview and stock markers intact");
+        require(native_color(hooks[3], 3, false) == 0x7f00c800 &&
+            native_color(hooks[5], 4, true) == 0x7f0000ff &&
+            native_color(hooks[3], 1, false) == 0x7f0000ff,
+            "Transient RGB renders independently on each native surface");
+        require(rf::local_colored_pings::replace(base, 1, rev, {}) && scene.count() == 3 && scene.x[0] == 10 &&
+            native_color(hooks[3], 1, false) == 0x7f00c800 &&
+            native_color(hooks[5], 2, true) == 0x7f0000ff,
+            "Clearing the preview moves and retains stock and transient rows");
+        rf::local_colored_pings::reset_transients();
+        require(native_color(hooks[3], 1, false) == 0x7fabcdef &&
+            native_color(hooks[5], 2, true) == 0x7fabcdef &&
+            !rf::local_colored_pings::append(base, 1, append_rev, {90, 100, 0x00c800}) && scene.count() == 3,
+            "A world reset discards transient colors and refuses prior revisions");
+        require(rf::local_colored_pings::append(base, 1, rf::local_colored_pings::revision(), {90, 100, 0x00c800}) &&
+            scene.count() == 4 && scene.timer[3] != scene.timer[1] && scene.timer[3] != scene.timer[2] &&
+            native_color(hooks[5], 3, true) == 0x7f00c800,
+            "Live native rows reserve their tags even after their transient metadata resets");
 
         require(rf::local_colored_pings::replace(base, 1, rev, markers), "Could not republish colored preview");
         stock_add(scene.address(), 50, 60, 1, 1);
@@ -152,10 +173,49 @@ int wmain(int argc, wchar_t** argv) {
         lifetimes.begin_new_world();
         require(native_color(hooks[3], 1, false) == 0x7fabcdef,
             "Older markers must not inherit colors in a new world");
+        std::array<std::byte, 0x822> game{};
+        std::array<std::byte, 0x138> world{};
+        std::array<std::byte, 0x29c> console{};
+        std::array<std::byte, 28> world_cell{};
+        const auto address = [](const auto& data) { return reinterpret_cast<std::uintptr_t>(data.data()); };
+        write(address(game) + 0x558, 1);
+        write(address(world), 1);
+        write(address(world) + 4, 1);
+        write(address(world) + 8, 1);
+        write(address(world) + 0x134, address(world_cell));
+        write(address(console) + 0x298, 1);
+        mapped_write(0x806188, address(world));
+        mapped_write(0x8061e8, address(game));
+        mapped_write(0x8061ec, address(game));
+        mapped_write(0x806208, address(world));
+        mapped_write(0x806210, address(console));
+
+        struct Feedback {
+            SceneFixture& scene;
+            bool queue_checked{};
+            bool accept{};
+        } feedback{scene};
+        const auto command = [](void* context, std::int32_t) noexcept {
+            auto& fixture = *static_cast<Feedback*>(context);
+            const auto prior_count = fixture.scene.count();
+            const auto color = rf::SimulationDispatch::queue_colored_ping(1, 0x00c800, 200, 201);
+            const auto stock = rf::SimulationDispatch::queue_ping(1, 2, 100, 101);
+            fixture.queue_checked = color == RONMODBASE_SIMULATION_MESSAGE_QUEUED &&
+                stock == RONMODBASE_SIMULATION_MESSAGE_QUEUED && fixture.scene.count() == prior_count;
+            return fixture.accept;
+        };
+        const auto current = rf::SimulationDispatch::command_world(base);
+        require(!rf::SimulationDispatch::apply_command(base, current, command, &feedback) &&
+            feedback.queue_checked && scene.count() == 3, "Rejected command discards its queued feedback");
+        feedback.accept = true;
+        require(rf::SimulationDispatch::apply_command(base, current, command, &feedback) &&
+            feedback.queue_checked && scene.count() == 2 && scene.x[0] == 100 && scene.owner[0] == 2 &&
+            scene.x[1] == 200 && scene.owner[1] == 1 && native_color(hooks[5], 1, true) == 0x7f00c800,
+            "Accepted command flushes stock before deferred additive RGB and preserves both records");
         rf::local_colored_pings::attach(0);
         require(manager.remove("shared colored previews") && manager.recheck() == 0 &&
             rf::local_colored_pings::native_add_ready(base), "Hook rollback must restore native clear path");
-        std::cout << "PASS mapped local preview, colors, lifecycle and stock pings\n";
+        std::cout << "PASS mapped local preview, transient RGB, lifecycle and stock pings\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

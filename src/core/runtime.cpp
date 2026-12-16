@@ -699,6 +699,11 @@ extern "C" std::uint32_t WINAPI RoNModBaseQueueSimulationPingV1(
     return rf::SimulationDispatch::queue_ping(player, color_player, x, y);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseQueueLocalColoredMinimapPingV1(
+    std::int32_t player, std::uint32_t rgb, std::int32_t x, std::int32_t y) noexcept {
+    return rf::SimulationDispatch::queue_colored_ping(player, rgb, x, y);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadTerritorySnapshotV1(RONModBaseTerritoryCellV1* cells,
     std::uint32_t cell_capacity, std::uint32_t* cell_count, RONModBaseTerritoryCityV1* cities,
     std::uint32_t city_capacity, std::uint32_t* city_count) noexcept {
@@ -723,6 +728,15 @@ extern "C" std::uint32_t WINAPI RoNModBaseReadBuildingGarrisonRoomV1(std::int32_
 extern "C" std::uint32_t WINAPI RoNModBaseCheckBuildingGarrisonV1(const RONModBaseGarrisonObjectV1* unit,
     const RONModBaseGarrisonObjectV1* building, std::uint32_t* incoming_cost) noexcept {
     return rf::SimulationDispatch::check_building_garrison(unit, building, incoming_cost);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestObjectCapacityV1(
+    const RONModBaseObjectCapacityProfileV1* profile, RONModBaseObjectCapacityClaimV1* claim) noexcept {
+    if (claim) *claim = {};
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try {
+        return pending_fixes->plugins.request_object_capacity(pending_fixes->image, local_replay_session, profile, claim);
+    } catch (...) { return RONMODBASE_HOOK_GROUP_REFUSED; }
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseRequestObjectLifetimesV1(RONModBaseHookConflictV1* conflict) noexcept {
@@ -1794,7 +1808,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             plugins->find_export("mod_content", rf::mods::bind_replay_artifact_export));
         const auto bind_gameplay_input = reinterpret_cast<rf::mods::BindGameplayInput>(
             plugins->find_export("mod_content", rf::mods::bind_gameplay_input_export));
-        bool map_recording_ready = false;
+        bool replay_recording_ready = false;
         if constexpr (!fixture) {
             features.set(rf::replay_archive_feature, RF_FEATURE_OFF);
             features.set(rf::simulation_commands_feature, RF_FEATURE_OFF);
@@ -1803,13 +1817,14 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 return entry.simulation.execute != nullptr;
             });
             const auto has_map_sizes = plugins->has_map_size_profiles();
-            const bool can_record = (has_simulation_commands || has_map_sizes) &&
+            const auto has_object_capacity = plugins->has_object_capacity_profile();
+            const bool can_record = (has_simulation_commands || has_map_sizes || has_object_capacity) &&
                 features.status("mod_observation") == RF_FEATURE_ACTIVE && bind_replay && bind_gameplay_input;
             if (has_simulation_commands) {
                 features.set(rf::simulation_commands_feature, can_record ? RF_FEATURE_ACTIVE : RF_FEATURE_UNAVAILABLE);
                 plugins->refresh_network_inventory(features);
             }
-            if (!registrations.empty() || has_map_sizes) {
+            if (!registrations.empty() || has_map_sizes || has_object_capacity) {
                 features.set(rf::replay_archive_feature, RF_FEATURE_UNAVAILABLE);
                 try {
                     const auto game = path.parent_path();
@@ -1823,7 +1838,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                     rf::host_commands::configure(registrations);
                     replay_executable_digest = identity.sha256;
                     if (can_record) rf::replay_recording::configure(registrations, environment);
-                    map_recording_ready = has_map_sizes && can_record;
+                    replay_recording_ready = can_record;
                     features.set(rf::replay_archive_feature, RF_FEATURE_ACTIVE);
                 } catch (const std::exception& error) {
                     replay_executable_digest.clear();
@@ -1832,10 +1847,11 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                         plugins->refresh_network_inventory(features);
                     }
                     log.write(std::string("Extended replay unavailable: ") + error.what());
+                    if (has_object_capacity) return static_cast<DWORD>(rf::Status::plugin_error);
                 }
             }
         }
-        try { plugins->start(log, map_recording_ready); }
+        try { plugins->start(log, replay_recording_ready); }
         catch (const std::exception& ex) {
             log.write(std::string("Plugin startup rejected: ") + ex.what());
             return static_cast<DWORD>(rf::Status::plugin_error);
@@ -1858,12 +1874,20 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 bind_gameplay_input(observe_replay_gameplay_input);
                 rf::replay_playback::enable_gameplay_input_observation(true);
             }
-            if (features.status(rf::simulation_commands_feature) == RF_FEATURE_ACTIVE) {
-                rf::replay_playback::bind_network_lobby(
+            if (features.status(rf::simulation_commands_feature) == RF_FEATURE_ACTIVE ||
+                plugins->has_object_capacity_profile()) {
+                const bool lobby_bound = rf::replay_playback::bind_network_lobby(
                     reinterpret_cast<rf::multiplayer_fingerprint::BindReplayLobby>(plugins->find_export(
                         "multiplayer_fingerprint", rf::multiplayer_fingerprint::bind_replay_lobby_export)),
                     reinterpret_cast<rf::multiplayer_fingerprint::ConsumeReplayLobby>(plugins->find_export(
                         "multiplayer_fingerprint", rf::multiplayer_fingerprint::consume_replay_lobby_export)));
+                if (!lobby_bound && plugins->has_object_capacity_profile() &&
+                    features.status("multiplayer_fingerprint") == RF_FEATURE_ACTIVE) {
+                    log.write("Object capacity replay lobby binding failed");
+                    return static_cast<DWORD>(rf::Status::plugin_error);
+                }
+            }
+            if (features.status(rf::simulation_commands_feature) == RF_FEATURE_ACTIVE) {
                 rf::host_commands::enable_live_plugin_commands(true);
             }
         }
