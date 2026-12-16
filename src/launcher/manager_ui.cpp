@@ -297,6 +297,7 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             const bool legacy = std::ranges::any_of(model.config.plugins, [](const auto& entry) { return entry.second; });
             label(window, IDC_BASE_ONLY, legacy ? model.t(L"Play once without listed mods", L"Einmal ohne gelistete Mods spielen") :
                 model.t(L"Play once without patch mods", L"Einmal ohne Patch-Mods spielen"));
+            label(window, IDC_LARGE_ADDRESS_AWARE, model.t(L"Larger address space (LAA)", L"Größerer Adressraum (LAA)"));
             label(window, IDC_QUICK_START, model.t(L"Play directly next time", L"Künftig direkt spielen"));
             label(window, IDC_DISABLE_MOD, model.t(L"Disable", L"Deaktivieren"));
             label(window, IDC_EDIT_MOD_SETTINGS, model.t(L"Mod settings", L"Mod-Einstellungen"));
@@ -310,6 +311,7 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             label(window, IDC_OPEN_RELEASE, model.t(L"Open download page", L"Downloadseite öffnen"));
             label(window, IDC_OPEN_LOG, model.t(L"Open log", L"Log öffnen"));
             CheckDlgButton(window, IDC_QUICK_START, model.quick ? BST_CHECKED : BST_UNCHECKED);
+            CheckDlgButton(window, IDC_LARGE_ADDRESS_AWARE, model.large_address_aware ? BST_CHECKED : BST_UNCHECKED);
             const auto issue = std::ranges::find_if(model.rows, [](const Row& row) {
                 return row.selected && !row.problem.empty();
             });
@@ -379,6 +381,14 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             std::filesystem::create_directories(model.state);
             open_folder(window, model, model.state);
             return TRUE;
+        case IDC_LARGE_ADDRESS_AWARE: {
+            try { model.choose_large_address_aware(IsDlgButtonChecked(window, IDC_LARGE_ADDRESS_AWARE) == BST_CHECKED); }
+            catch (...) {
+                CheckDlgButton(window, IDC_LARGE_ADDRESS_AWARE, model.large_address_aware ? BST_CHECKED : BST_UNCHECKED);
+                throw;
+            }
+            return TRUE;
+        }
         case IDC_QUICK_START: {
             const bool previous = model.quick;
             model.quick = IsDlgButtonChecked(window, IDC_QUICK_START) == BST_CHECKED;

@@ -16,6 +16,8 @@ struct NativeGameplayPlugin {
     std::string configuration;
 };
 
+std::vector<std::string> effective_native_features(std::span<const NativeGameplayPlugin> plugins);
+
 struct DeclaredGameplayPackage {
     std::string id;
     std::filesystem::path root;
@@ -25,6 +27,8 @@ struct GameplayInventory {
     std::string installed;
     std::string supplement;
     std::vector<DeclaredGameplayPackage> packages;
+    // Immutable effective REQUIRED feature IDs from accepted native startup declarations.
+    std::vector<std::string> native_features;
 };
 
 struct NativeGameplayDigest {
@@ -41,11 +45,14 @@ struct GameplayInventoryDetails {
 
 // Reads the declared installation and the supplemental snapshot beside the active profile.
 // The native plugin records must come from the host after effective feature selection.
+// A nonempty executable_sha256 is the actual already-validated game hash, never a setting:
+// the exact LAA-only variant is required inventory; Stock retains its protocol digest.
 GameplayInventory inspect_gameplay_inventory(const std::filesystem::path& game_root,
                                               const std::filesystem::path& profile,
                                               std::span<const std::filesystem::path> workshop_roots,
                                               std::span<const NativeGameplayPlugin> plugins,
-                                              GameplayInventoryDetails* details = nullptr);
+                                              GameplayInventoryDetails* details = nullptr,
+                                              std::string_view executable_sha256 = {});
 
 // Precedence for native callbacks is carried by the accepted configuration
 // supplied by the host. Discovery order and absolute install paths are local.

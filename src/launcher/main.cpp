@@ -5,6 +5,7 @@
 #include "game/ee2024/build.hpp"
 #include "mods/artifact_sidecar.hpp"
 #include "manager_ui.hpp"
+#include "laa_executable.hpp"
 #include <tlhelp32.h>
 #include <algorithm>
 #include <chrono>
@@ -286,7 +287,11 @@ int wmain(int argc,wchar_t** argv) {
         }
         if(game.empty()) throw std::runtime_error("--game is required");
         game=std::filesystem::absolute(game); dll=std::filesystem::absolute(dll);
+        const auto source_game = game;
         auto identity=rf::inspect_binary(game); auto dll_identity=rf::inspect_binary(dll);
+        bool large_address_aware = false;
+        try { large_address_aware = rf::load_config(config).large_address_aware; }
+        catch (const std::exception&) { /* Preserve the bootstrap's normal configuration error path. */ }
         if(dll_identity.machine!=IMAGE_FILE_MACHINE_I386) throw std::runtime_error("DLL must be x86");
         rf::Log logger(log); logger.write("Launcher " RONMODBASE_RELEASE_VERSION "; "+rf::environment_description()+"; game="+rf::utf8(game.wstring()));
         rf::WorkshopSession workshop;
@@ -309,9 +314,7 @@ int wmain(int argc,wchar_t** argv) {
                    workshop_request.action != rf::WorkshopAction::disabled) {
             throw std::runtime_error("Workshop discovery requires the supported game build");
         }
-        std::wstring original_command=rf::quote_argument(game.wstring());
-        for(const auto& argument:arguments) original_command+=L" "+rf::quote_argument(argument);
-        auto command = original_command;
+        std::wstring command;
         bool restarted = false;
         rf::Handle managed_guard;
         std::wstring managed_failure;
@@ -319,11 +322,24 @@ int wmain(int argc,wchar_t** argv) {
         for (;;) {
             if (choose_mods) {
                 if (!rf::manage_mods(std::filesystem::absolute(config).parent_path(), game, log, config, *managed_profile,
-                    logger, workshop_request.action == rf::WorkshopAction::disabled, managed_failure, managed_guard, workshop)) {
+                    logger, workshop_request.action == rf::WorkshopAction::disabled, managed_failure, managed_guard, workshop, large_address_aware)) {
                     logger.write("MOD_MANAGER_CANCELLED");
                     return 0;
                 }
                 choose_mods = false;
+            }
+            auto prepared = rf::launcher::select_game_executable(source_game, large_address_aware);
+            game = prepared.path;
+            identity = prepared.identity;
+            if (large_address_aware) {
+                logger.write(std::string("ENGINE_MODE=large_address_aware; derivative=") +
+                    (prepared.created ? "created" : "reused") + "; game=" + rf::utf8(game.wstring()) + "; SHA256=" + identity.sha256);
+            } else {
+                logger.write("ENGINE_MODE=stock; game=" + rf::utf8(game.wstring()) + "; SHA256=" + identity.sha256);
+            }
+            if (!restarted) {
+                command = rf::quote_argument(game.wstring());
+                for (const auto& argument : arguments) command += L" " + rf::quote_argument(argument);
             }
             bool observe_artifacts = false;
             if (rf::is_ee2024(identity)) {
@@ -339,7 +355,7 @@ int wmain(int argc,wchar_t** argv) {
             if (result.bootstrap_failed && managed_profile) {
                 managed_failure = bootstrap_diagnostic(log, log_error ? 0 : offset, result.exit);
                 workshop = {};
-                command = original_command;
+                command.clear();
                 restarted = false;
                 choose_mods = true;
                 continue;

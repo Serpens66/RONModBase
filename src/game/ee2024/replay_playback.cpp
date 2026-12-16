@@ -67,6 +67,7 @@ constexpr unsigned game_setup_script_offset = 0x500;
 constexpr unsigned scenario_script_flags_rva = 0x8c21b0;
 constexpr unsigned game_setup_path_offset = 0x514;
 constexpr unsigned game_setup_directory_offset = 0x528;
+constexpr unsigned game_save_name_offset = 0x53c;
 constexpr unsigned setup_script_decision_rva = 0x1ad7ba;
 constexpr unsigned setup_script_compile_call_rva = 0x1ad83a;
 constexpr unsigned script_compile_rva = 0x5bf160;
@@ -255,6 +256,20 @@ struct PinnedSetupScript {
     Handle file;
 };
 
+struct SetupScriptTrace {
+    const char* status{"not checked"};
+    DWORD open_error{};
+};
+
+struct SetupCompileTrace {
+    const char* status{"native compiler arguments refused"};
+    int reload{};
+    DWORD file_error{};
+    bool compiler_called{};
+    bool cache_gate_seen{};
+    std::string paths;
+};
+
 bool same_text(std::wstring_view first, std::wstring_view second) noexcept {
     return first.size() == second.size() && (first.empty() ||
         CompareStringOrdinal(first.data(), static_cast<int>(first.size()), second.data(),
@@ -262,11 +277,13 @@ bool same_text(std::wstring_view first, std::wstring_view second) noexcept {
 }
 
 constexpr std::uint32_t max_setup_script_size = 16 * 1024 * 1024;
+constexpr wchar_t setup_script_directory[] = L"scenario\\scripts";
 
 std::optional<PinnedSetupScript> pin_setup_script(const replay_header::Selection& selection,
     const replay_header::WorldStart& start, const mods::ActivePackage& game_package,
-    const replay_archive::ObservedInput& expected) {
+    const replay_archive::ObservedInput& expected, SetupScriptTrace& trace) {
     const auto& name = selection.scenario_script;
+    trace.status = "header constraints refused";
     if (start.starts_from_save || start.alternate_start || selection.scenario.id ||
         !selection.scenario.directory.empty() || !selection.scenario_path.empty() || name.empty() ||
         name.size() > 200 || name.find_first_of(L"\\/:*?\"<>|") != name.npos || name.back() == L'.' ||
@@ -276,16 +293,26 @@ std::optional<PinnedSetupScript> pin_setup_script(const replay_header::Selection
     auto file_name = std::filesystem::path(name);
     if (!same_text(file_name.extension().native(), L".bhs")) file_name += L".bhs";
     std::error_code error;
-    auto path = std::filesystem::absolute(game_package.root / L"scenario" / L"scripts" / file_name, error);
+    auto path = std::filesystem::absolute(game_package.root / setup_script_directory / file_name, error);
+    trace.status = "package path unavailable";
     if (error) return std::nullopt;
     path = path.lexically_normal();
     Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!file || GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &info) ||
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        info.nFileSizeHigh || info.nFileSizeLow != expected.size || file_handle_sha256(file.get()) != expected.sha256)
+    if (!file) {
+        trace = {"setup file open failed", GetLastError()};
         return std::nullopt;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    trace.status = "setup file type refused";
+    if (GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        return std::nullopt;
+    trace.status = "setup file size differs";
+    if (info.nFileSizeHigh || info.nFileSizeLow != expected.size) return std::nullopt;
+    trace.status = "setup file hash differs";
+    if (file_handle_sha256(file.get()) != expected.sha256) return std::nullopt;
+    trace.status = "setup file pinned";
     return PinnedSetupScript{name, std::move(path), std::move(file)};
 }
 
@@ -308,6 +335,7 @@ class StagedFile {
     std::uint32_t packet_count_{};
     bool input_failed_{};
     bool header_named_setup_script_{};
+    SetupScriptTrace setup_trace_;
     std::optional<PinnedSetupScript> setup_script_;
     std::uint32_t* owned_setup_script_flags_{};
 
@@ -323,9 +351,11 @@ class StagedFile {
         const auto script = reinterpret_cast<const NativeString*>(bound_game_ + game_setup_script_offset);
         const auto flags = *reinterpret_cast<const std::uint32_t*>(image + scenario_script_flags_rva);
         runtime_event(std::format("REPLAY initial BHS: header named setup script {}, live name length {}, "
-                                  "native load flags 0x{:08x}, expected sha256 {}, actual sha256 {}",
+                                  "native load flags 0x{:08x}, expected sha256 {}, actual sha256 {}, "
+                                  "setup status: {}, setup open error {}",
                                   header_named_setup_script_, script->length, flags, expected.sha256,
-                                  read_digest.empty() ? std::string_view("unavailable") : read_digest));
+                                  read_digest.empty() ? std::string_view("unavailable") : read_digest,
+                                  setup_trace_.status, setup_trace_.open_error));
     }
 
 public:
@@ -434,45 +464,109 @@ public:
         } catch (const std::exception&) {
         }
     }
+    SetupScriptTrace& setup_trace() noexcept { return setup_trace_; }
     void admit_setup_script(PinnedSetupScript script) { setup_script_ = std::move(script); }
     void begin_setup_script(std::uintptr_t game) noexcept {
-        if (!setup_script_ || owned_setup_script_flags_ || next_input_ || input_failed_ || !game ||
-            game != bound_game_ || !(*reinterpret_cast<const std::uint8_t*>(game + 0x820) & 0x10) ||
+        if (!setup_script_) return;
+        if (owned_setup_script_flags_ || next_input_ || input_failed_) return;
+        setup_trace_.status = "native game binding differs";
+        if (!game || game != bound_game_) return;
+        // Setup::build_game's first argument controls the splash screen.
+        // Game::run distinguishes a saved start by the native save name.
+        setup_trace_.status = "live replay has a save name";
+        const auto* save = reinterpret_cast<const NativeString*>(game + game_save_name_offset);
+        if (save->length) return;
+        setup_trace_.status = "native playback mode refused";
+        if (!(*reinterpret_cast<const std::uint8_t*>(game + 0x820) & 0x10) ||
             (*reinterpret_cast<const std::uint8_t*>(game + 0x822) & 2)) return;
         const auto* name = reinterpret_cast<const NativeString*>(game + game_setup_script_offset);
         const auto* path = reinterpret_cast<const NativeString*>(game + game_setup_path_offset);
         const auto* directory = reinterpret_cast<const NativeString*>(game + game_setup_directory_offset);
-        if (path->length || directory->length || !same_text(string_view(*name), setup_script_->name)) return;
+        setup_trace_.status = "live scenario path or directory is set";
+        if (path->length || directory->length) return;
+        setup_trace_.status = name->length ? "live setup name differs" : "live setup name is empty";
+        if (!same_text(string_view(*name), setup_script_->name)) return;
         auto& flags = *reinterpret_cast<std::uint32_t*>(image + scenario_script_flags_rva);
+        setup_trace_.status = "native setup flags already set";
         if (flags) return;
         owned_setup_script_flags_ = &flags;
         flags = setup_script_flag;
+        setup_trace_.status = "native setup activated";
     }
     bool owns_setup_script_start() const noexcept { return owned_setup_script_flags_ && setup_script_; }
-    bool matches_resolved_setup_script(const NativeString& native) const {
+    NativeString* setup_compile_name(NativeString* native, NativeString& restored, SetupCompileTrace& trace) const {
+        const auto text = string_view(*native);
+        const auto file = setup_script_->path.filename();
+        if (text.empty() || text.front() != L'\\' || !same_text(text.substr(1), file.native())) return native;
+
+        // The fresh replay header has no live scenario_dir. Restore the search category for its exact pinned basename.
+        trace.status = "could not restore the relative setup script path";
+        const auto relative = std::filesystem::path(setup_script_directory) / file;
+        using AssignWide = NativeString* (__thiscall *)(NativeString*, const wchar_t*);
+        reinterpret_cast<AssignWide>(image + wide_string_assign_rva)(&restored, relative.c_str());
+        return same_text(string_view(restored), relative.native()) ? &restored : nullptr;
+    }
+    bool matches_resolved_setup_script(const NativeString& native, SetupCompileTrace& trace) const {
         const auto resolved = string_view(native);
+        trace.status = "native resolver returned an empty path";
         if (resolved.empty()) return false;
         std::error_code error;
+        trace.status = "native path could not be made absolute";
         const auto path = std::filesystem::absolute(std::filesystem::path(resolved), error).lexically_normal();
-        if (error || !same_text(path.native(), setup_script_->path.native())) return false;
+        if (error) {
+            trace.file_error = static_cast<DWORD>(error.value());
+            return false;
+        }
+        if (!same_text(path.native(), setup_script_->path.native())) {
+            trace.status = "native path differs from the pinned path";
+            try {
+                trace.paths = std::format(", resolved {:?}, pinned {:?}", utf8(path.native()),
+                                          utf8(setup_script_->path.native()));
+            } catch (const std::exception&) {
+            }
+            return false;
+        }
         Handle current(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                   FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
         BY_HANDLE_FILE_INFORMATION pinned{}, now{};
-        return current && GetFileInformationByHandle(setup_script_->file.get(), &pinned) &&
-            GetFileInformationByHandle(current.get(), &now) && !(now.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+        if (!current) {
+            trace.status = "native path could not be opened";
+            trace.file_error = GetLastError();
+            return false;
+        }
+        if (!GetFileInformationByHandle(setup_script_->file.get(), &pinned) ||
+            !GetFileInformationByHandle(current.get(), &now)) {
+            trace.status = "setup file identity unavailable";
+            trace.file_error = GetLastError();
+            return false;
+        }
+        trace.status = "setup file identity differs or is a reparse point";
+        return !(now.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
             pinned.dwVolumeSerialNumber == now.dwVolumeSerialNumber &&
             pinned.nFileIndexHigh == now.nFileIndexHigh && pinned.nFileIndexLow == now.nFileIndexLow;
     }
-    bool finish_setup_script(int result) noexcept {
+    bool finish_setup_script(int result, const SetupCompileTrace& trace) noexcept {
         if (result || input_failed_ || !next_input_) {
+            const auto prior_input_failed = input_failed_;
             input_failed_ = true;
             release_setup_script_flags();
             setup_script_.reset();
-            runtime_event("REPLAY could not verify the native setup script before running it");
+            try {
+                const auto* status = result ? trace.status : prior_input_failed ?
+                    "gameplay read rejected during setup compilation" : "compiler produced no verified setup BHS read";
+                runtime_event(std::format("REPLAY could not verify the native setup script before running it: {} "
+                                          "(reload {}, file error {}, compiler called {}, compiler return {}, "
+                                          "cache gate {}, matched reads {}, read rejected {}{})",
+                                          status, trace.reload, trace.file_error, trace.compiler_called, result,
+                                          trace.cache_gate_seen, next_input_, prior_input_failed, trace.paths));
+            } catch (const std::exception&) {
+                runtime_event("REPLAY could not verify the native setup script before running it");
+            }
             return false;
         }
         // Keep the flag through the replay. The first read now has its own verified evidence.
         setup_script_.reset();
+        setup_trace_.status = "native setup verified";
         return true;
     }
     void release_setup_script_flags() noexcept {
@@ -549,9 +643,8 @@ thread_local std::unique_ptr<StagedFile> metadata_stage;
 thread_local bool network_header_ok;
 thread_local bool network_request_refused;
 
-void restore_setup_script_at_native_gate(safetyhook::Context& context) noexcept {
-    // Game::init holds its first argument in EDI here, after aligning EBP's stack frame.
-    if (!staged || !playing_file || opening_file || context.edi != 0) return;
+void restore_setup_script_at_native_gate(safetyhook::Context&) noexcept {
+    if (!staged || !playing_file || opening_file) return;
     const PreserveThreadState preserve;
     staged->begin_setup_script(*reinterpret_cast<const std::uintptr_t*>(game_slot));
 }
@@ -588,22 +681,34 @@ int __fastcall compile_setup_script(void* compiler, void*, NativeString* name, i
     const auto* const selected = staged.get();
     const auto selected_file = playing_file;
     int result = 1;
+    SetupCompileTrace trace;
+    trace.reload = reload;
     try {
+        GameString restored{};
+        auto* compile_name = name;
         bool verified = false;
         if (name && reload == 1) {
             const PreserveThreadState preserve;
-            GameString resolved{};
-            using Resolve = NativeString* (__thiscall *)(NativeString*, NativeString*, int, const char*, int);
-            reinterpret_cast<Resolve>(image + resolve_name_rva)(name, &resolved.value, 0, "script\\compiler.cpp", 100);
-            verified = selected->matches_resolved_setup_script(resolved.value);
+            compile_name = selected->setup_compile_name(name, restored.value, trace);
+            if (compile_name) {
+                GameString resolved{};
+                using Resolve = NativeString* (__thiscall *)(NativeString*, NativeString*, int, const char*, int);
+                trace.status = "native path resolver did not return";
+                reinterpret_cast<Resolve>(image + resolve_name_rva)(compile_name, &resolved.value, 0, "script\\compiler.cpp", 100);
+                verified = selected->matches_resolved_setup_script(resolved.value, trace);
+            }
         }
         if (verified) {
-            SetupCompileScope scope(selected, compiler, name);
-            result = compile(compiler, name, reload);
+            SetupCompileScope scope(selected, compiler, compile_name);
+            trace.status = "native compiler did not return";
+            trace.compiler_called = true;
+            result = compile(compiler, compile_name, reload);
+            trace.cache_gate_seen = !scope.name;
+            trace.status = "native compiler returned failure";
         }
     } catch (const std::exception&) {
     }
-    if (staged.get() != selected || playing_file != selected_file || !staged->finish_setup_script(result)) return 1;
+    if (staged.get() != selected || playing_file != selected_file || !staged->finish_setup_script(result, trace)) return 1;
     return 0;
 }
 
@@ -686,6 +791,8 @@ struct SoloAdmission {
         const auto inputs = playback.required_inputs();
         const bool setup_candidate = setup_script_restore_enabled && !self.metadata && !inputs.empty() &&
             inputs.front().source == RF_MOD_BHS_READ && !inputs.front().after_packets;
+        auto& setup_trace = self.stage->setup_trace();
+        setup_trace.status = !setup_script_restore_enabled ? "restore hooks unavailable" : "no eligible initial BHS read";
         if ((playback.map_start() || setup_candidate) && !self.metadata) self.native_start.emplace();
         auto selection = read_native_selection(self.stage->name(), self.wide_mode, self.mode, self.metadata,
                                                self.native_start ? &*self.native_start : nullptr);
@@ -700,7 +807,7 @@ struct SoloAdmission {
 
         const auto& inventory = *package_environment.gameplay_inventory;
         const mods::ActiveXmlLoader loader{package_environment.game_exe.parent_path(),
-            std::string(game_language::active_or_english()), package_environment.xml_patches};
+            std::string(game_language::active_or_english()), package_environment.xml_patches, inventory.native_features, true, package_environment.additive_mods};
         const auto projected = multiplayer_fingerprint::project_replay_packages(
             static_cast<std::uint32_t>(image), package_environment.game_exe, inventory.packages,
             *selection, package_environment.additive_mods);
@@ -719,10 +826,16 @@ struct SoloAdmission {
             if (!self.metadata) runtime_event("REPLAY projected gameplay fingerprint differs from the archive");
             return false;
         }
-        if (setup_candidate && self.native_start && projected.selected.game &&
-            !projected.selected.scenario && !expected_packages.empty()) {
-            if (auto script = pin_setup_script(*selection, *self.native_start, *projected.selected.game, inputs.front()))
-                self.stage->admit_setup_script(std::move(*script));
+        if (setup_candidate) {
+            setup_trace.status = "native world header unavailable";
+            if (self.native_start) {
+                setup_trace.status = "verified game package unavailable";
+                if (projected.selected.game && !projected.selected.scenario && !expected_packages.empty()) {
+                    if (auto script = pin_setup_script(*selection, *self.native_start, *projected.selected.game,
+                                                      inputs.front(), setup_trace))
+                        self.stage->admit_setup_script(std::move(*script));
+                }
+            }
         }
         self.stage->expect_solo({std::move(*selection), std::string(recorded_digest), std::string(expected_packages)});
         return true;
@@ -901,7 +1014,7 @@ int read_record(std::uintptr_t record, bool network) noexcept {
                 reinterpret_cast<const NativeString*>(image + empty_string_rva));
             return 0;
         }
-        host_commands::begin_replay(staged->schemas());
+        host_commands::begin_replay(staged->schemas(), true);
     }
     return result;
 }
@@ -1138,13 +1251,15 @@ std::string selected_packages_fingerprint(std::uintptr_t base, const PackageEnvi
         static_cast<std::uint32_t>(base), packages.game_exe, selection, packages.additive_mods);
     if (!measure) return {};
     const auto language = game_language::active_or_english();
-    const mods::ActiveXmlLoader loader{packages.game_exe.parent_path(), std::string(language), packages.xml_patches};
+    const mods::ActiveXmlLoader loader{packages.game_exe.parent_path(), std::string(language), packages.xml_patches,
+        packages.gameplay_inventory ? packages.gameplay_inventory->native_features : std::vector<std::string>{},
+        static_cast<bool>(packages.gameplay_inventory), packages.additive_mods};
     return multiplayer_fingerprint::replay_packages_fingerprint(selected, loader);
 }
 
 std::string current_gameplay_fingerprint(std::uintptr_t base, const PackageEnvironment& packages) {
     const mods::ActiveXmlLoader loader{packages.game_exe.parent_path(), std::string(game_language::active_or_english()),
-                                       packages.xml_patches};
+                                       packages.xml_patches, packages.gameplay_inventory->native_features, true, packages.additive_mods};
     return multiplayer_fingerprint::current_gameplay_fingerprint(
         static_cast<std::uint32_t>(base), *packages.gameplay_inventory, loader, packages.additive_mods);
 }
@@ -1173,6 +1288,11 @@ std::optional<object_capacity::Layout> object_layout_for_load(std::uintptr_t bas
 void enable_gameplay_input_observation(bool enabled) noexcept { gameplay_input_observation_enabled = enabled; }
 
 void enable_setup_script_restore(bool enabled) noexcept { setup_script_restore_enabled = enabled; }
+
+HookRequest wide_string_assign_guard() {
+    return {"assign native replay strings", wide_string_assign_rva,
+            {0x55,0x8b,0xec,0x56,0x57,0x8b,0x7d,0x08}, HookKind::guard, nullptr, nullptr, feature, "ronmodbase"};
+}
 
 std::array<HookRequest, 3> setup_script_plans(std::uintptr_t base) {
     std::vector<std::uint8_t> decision{0x83,0x3d,0,0,0,0,0};
@@ -1294,6 +1414,7 @@ std::vector<HookRequest> plans(std::uintptr_t base, CurrentSession session,
     result.push_back({"clear rejected replay's native name", string_assign_rva,
                       {0x55, 0x8b, 0xec, 0x56, 0x57, 0x8b, 0x7d, 0x08},
                       HookKind::guard, nullptr, nullptr, feature, "ronmodbase"});
+    result.push_back(wide_string_assign_guard());
     for (const auto site : {0x552e4cu, 0x552e92u, 0x552ea7u, 0x552ebfu, 0x552ee3u})
         result.push_back(replace_call("check replay field and payload length", site, cloud_read_rva,
                                       reinterpret_cast<std::uintptr_t>(replay_field_bridge)));

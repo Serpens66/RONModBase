@@ -13,6 +13,7 @@
 #define RONMODBASE_READ_LOCAL_MAP_FOG_V1_EXPORT "RoNModBaseReadLocalMapFogV1"
 #define RONMODBASE_READ_LOCAL_MAP_TERRAIN_V1_EXPORT "RoNModBaseReadLocalMapTerrainV1"
 #define RONMODBASE_REGISTER_MAP_TARGET_INPUT_V1_EXPORT "RoNModBaseRegisterMapTargetInputV1"
+#define RONMODBASE_REGISTER_MAP_TARGET_INPUT_V2_EXPORT "RoNModBaseRegisterMapTargetInputV2"
 #define RONMODBASE_FIND_LOCAL_BUILDING_NEAR_V1_EXPORT "RoNModBaseFindLocalBuildingNearV1"
 #define RONMODBASE_READ_LOCAL_SELECTED_BUILDINGS_V1_EXPORT "RoNModBaseReadLocalSelectedBuildingsV1"
 #define RONMODBASE_READ_LOCAL_BUILDING_GARRISON_V1_EXPORT "RoNModBaseReadLocalBuildingGarrisonV1"
@@ -151,6 +152,57 @@ typedef struct RONModBaseMapTargetListenerV1 {
    rejects the whole registration and reports the earlier owner. Local only. */
 typedef uint32_t (__stdcall *RONModBaseRegisterMapTargetInputV1Fn)(
     const RONModBaseMapTargetListenerV1* listener, RONModBaseHookConflictV1* conflict);
+
+enum RONModBaseMapTargetAnchorV2 {
+    RONMODBASE_MAP_TARGET_PROJECTED = 0,
+    RONMODBASE_MAP_TARGET_NATIVE_POSITION = 1,
+    RONMODBASE_MAP_TARGET_NATIVE_OBJECT = 2,
+    RONMODBASE_MAP_TARGET_UNAVAILABLE = 3,
+};
+
+enum RONModBaseMapTargetCaptureV2 {
+    RONMODBASE_MAP_CAPTURE_SELECTION = 1,
+    RONMODBASE_MAP_CAPTURE_WITHOUT_GROUP = 2,
+    RONMODBASE_MAP_CAPTURE_SELECTION_FOLLOWUPS = 4,
+};
+
+typedef struct RONModBaseMapTargetInputV2 {
+    uint32_t size;
+    uint32_t surface;
+    int32_t world_x;
+    int32_t world_y;
+    uint32_t anchor_kind;
+    int32_t anchor_x;
+    int32_t anchor_y;
+    int32_t target_owner;
+    int32_t target_slot;
+    uint32_t target_uid;
+    uint64_t target_generation;
+    uint64_t world_revision;
+} RONModBaseMapTargetInputV2;
+
+typedef struct RONModBaseMapTargetListenerV2 {
+    uint32_t size;
+    void* context;
+    uint32_t (__stdcall *arm)(void* context, const RONModBaseMapTargetInputV1* projected);
+    const char* (__stdcall *target)(void* context, const RONModBaseMapTargetInputV2* input);
+} RONModBaseMapTargetListenerV2;
+
+/* Prepare only. Return SELECTION from arm to accept one gesture, optionally
+   with WITHOUT_GROUP or SELECTION_FOLLOWUPS. An armed main-map
+   click can use the native command's point or live object anchor. Optional
+   follow-ups are limited to that same native click and its current group.
+   An armed drag or minimap release uses the projected point. Earlier V1 and
+   V2 listeners retain priority. arm may update local listener state. target runs once
+   after native classification and may queue a checked order. Object fields
+   apply only to NATIVE_OBJECT. A zero generation means native identity was
+   checked locally without a lifetime record. UNAVAILABLE must not be used as
+   an anchor. The view is borrowed for the callback. The gestures are local.
+   The shared lifetime backend contributes to the simulation checksum, so
+   successful registration marks the plugin required for multiplayer.
+   Consumers own the network classification of orders they submit. */
+typedef uint32_t (__stdcall *RONModBaseRegisterMapTargetInputV2Fn)(
+    const RONModBaseMapTargetListenerV2* listener, RONModBaseHookConflictV1* conflict);
 
 typedef struct RONModBaseLocalHudTickV1 {
     uint32_t size;

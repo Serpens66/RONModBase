@@ -34,6 +34,7 @@ using XmlCombinationChoices = std::map<std::wstring, std::wstring>;
 struct XmlCombination {
     std::vector<XmlConflict> conflicts;
     std::map<std::filesystem::path, std::string> files;
+    std::vector<std::string> native_features;
 };
 
 inline constexpr auto combination_asset_manifest = L"ronmodbase-combination-assets.xml";

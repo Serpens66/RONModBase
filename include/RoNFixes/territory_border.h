@@ -4,6 +4,25 @@
 #include <RoNFixes/hook_groups.h>
 
 #define RONMODBASE_REQUEST_TERRITORY_BORDER_OPACITY_V1_EXPORT "RoNModBaseRequestTerritoryBorderOpacityV1"
+#define RONMODBASE_REQUEST_TERRITORY_BORDER_WIDTH_V1_EXPORT "RoNModBaseRequestTerritoryBorderWidthV1"
+
+typedef struct RONModBaseTerritoryBorderWidthClaimV1 {
+    float multiplier; /* Zero when an earlier physical hook owns the readers. */
+    char owner[64];
+    RONModBaseHookConflictV1 hook_conflict;
+} RONModBaseTerritoryBorderWidthClaimV1;
+
+/* During prepare, request a finite positive multiplier for the native positive
+   breadth of regular and animated territory borders. The first accepted value
+   wins; equal values share both readers. 1.0 reserves the unmodified readers.
+   Native basis, field edits, rebuild flags, saves and territory simulation are
+   unchanged. Zero/negative/nonfinite native bases keep their original value.
+   Local presentation only; no multiplayer match or checkpoint is required.
+   On OK/CONFLICT the claim reports the accepted multiplier and owner. A
+   physical overlap reports multiplier zero and its owner/site. Invalid
+   multipliers return REFUSED; calls outside prepare return UNAVAILABLE. */
+typedef uint32_t (__stdcall *RONModBaseRequestTerritoryBorderWidthV1Fn)(
+    float multiplier, RONModBaseTerritoryBorderWidthClaimV1* claim);
 #define RONMODBASE_REQUEST_WIDE_BORDER_CLEANUP_V1_EXPORT "RoNModBaseRequestWideBorderCleanupV1"
 #define RONMODBASE_REQUEST_WIDE_BORDER_CACHE_V1_EXPORT "RoNModBaseRequestWideBorderCacheV1"
 #define RONMODBASE_REQUEST_WIDE_BORDER_MORPH_V1_EXPORT "RoNModBaseRequestWideBorderMorphV1"

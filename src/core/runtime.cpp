@@ -8,7 +8,9 @@
 #include "game/ee2024/camera_zoom.hpp"
 #include "game/ee2024/caravan_search_budget.hpp"
 #include "game/ee2024/unit_path_slices.hpp"
+#include "game/ee2024/unit_exit_placement.hpp"
 #include "game/ee2024/army_mustering.hpp"
+#include "game/ee2024/ai_gather_points.hpp"
 #include "game/ee2024/path_search_budget.hpp"
 #include "game/ee2024/command_uid.hpp"
 #include "game/ee2024/command_feedback.hpp"
@@ -658,6 +660,29 @@ extern "C" std::uint32_t WINAPI RoNModBaseSubscribeCommandPackagesV1(
     return RONMODBASE_HOOK_GROUP_REFUSED;
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseRequestSentGroupCacheV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_sent_group_cache(pending_fixes->image, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestHostVirtualAddressSpaceV1(RONModBaseHookConflictV1* conflict) noexcept {
+    if (conflict) *conflict = {};
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_host_virtual_address_space(pending_fixes->image, local_replay_session, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadHostVirtualAddressSpaceV1(
+    RONModBaseHostVirtualAddressSpaceV1* sample) noexcept {
+    return rf::host_commands::read_host_virtual_address_space(sample);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseSubscribeSimulationFrameV1(RONModBaseOnSimulationFrameV1Fn callback) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.subscribe_simulation_frame(pending_fixes->image, callback); }
@@ -890,6 +915,16 @@ extern "C" std::uint32_t WINAPI RoNModBaseCountResidentUnitFamiliesV1(std::int32
         counts, total);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseReadAiUnitTrainingV3(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV3* training) noexcept {
+    return rf::SimulationDispatch::read_ai_unit_training_v3(owner, family, training);
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseReadAiGatherPointDiagnosticsV1(std::int32_t owner,
+    std::int32_t building_type, RONModBaseAiGatherPointDiagnosticsV1* output, std::uint32_t size) noexcept {
+    return rf::ai_gather_points::read_diagnostics(owner, building_type, output, size);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadAiUnitTrainingV2(std::int32_t owner, std::int32_t family,
     RONModBaseAiUnitTrainingV2* training) noexcept {
     return rf::SimulationDispatch::read_ai_unit_training_v2(owner, family, training);
@@ -1090,6 +1125,11 @@ extern "C" std::uint32_t WINAPI RoNModBaseReadUnitPathSliceDiagnosticsV1(
     return out && size == sizeof(*out) && rf::unit_path_slices::read_diagnostics(*out);
 }
 
+extern "C" std::uint32_t WINAPI RoNModBaseReadUnitExitPlacementDiagnosticsV1(
+    RONModBaseUnitExitPlacementDiagnosticsV1* out, std::uint32_t size) noexcept {
+    return out && size == sizeof(*out) && rf::unit_exit_placement::read_diagnostics(*out);
+}
+
 extern "C" std::uint32_t WINAPI RoNModBaseReadArmyMusteringDiagnosticsV1(
     RONModBaseArmyMusteringDiagnosticsV1* out, std::uint32_t size) noexcept {
     return out && size == sizeof(*out) && rf::army_mustering::read_diagnostics(*out);
@@ -1194,6 +1234,13 @@ extern "C" std::uint32_t WINAPI RoNModBaseRequestIntegerRandomMappingV1(std::uin
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRequestTerritoryBorderWidthV1(float multiplier,
+    RONModBaseTerritoryBorderWidthClaimV1* claim) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.request_territory_border_width(pending_fixes->image, multiplier, claim); }
+    catch (...) { return RONMODBASE_HOOK_GROUP_REFUSED; }
 }
 
 extern "C" std::uint32_t WINAPI RoNModBaseRequestTerritoryBorderOpacityV1(std::uint32_t opacity,
@@ -1364,6 +1411,15 @@ extern "C" std::uint32_t WINAPI RoNModBaseRegisterMapTargetInputV1(const RONModB
     RONModBaseHookConflictV1* conflict) noexcept {
     if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     try { return pending_fixes->plugins.register_map_target_input(pending_fixes->image, listener, conflict); }
+    catch (const std::exception& error) { rf::runtime_event(error.what()); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_REFUSED;
+}
+
+extern "C" std::uint32_t WINAPI RoNModBaseRegisterMapTargetInputV2(const RONModBaseMapTargetListenerV2* listener,
+    RONModBaseHookConflictV1* conflict) noexcept {
+    if (!pending_fixes) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    try { return pending_fixes->plugins.register_map_target_input_v2(pending_fixes->image, listener, conflict); }
     catch (const std::exception& error) { rf::runtime_event(error.what()); }
     catch (...) {}
     return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -1830,7 +1886,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                     const auto game = path.parent_path();
                     const auto inventory = std::make_shared<const rf::mods::GameplayInventory>(
                         rf::mods::inspect_gameplay_inventory(game, request.config_path,
-                                                            rf::mods::steam_workshop_roots(game), plugins->gameplay_plugins()));
+                                                            rf::mods::steam_workshop_roots(game), plugins->gameplay_plugins(), nullptr, identity.sha256));
                     const rf::replay_playback::PackageEnvironment environment{path,
                         features.status("additive_mods") == RF_FEATURE_ACTIVE,
                         features.status("xml_patches") == RF_FEATURE_ACTIVE, inventory};
@@ -1889,6 +1945,16 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             }
             if (features.status(rf::simulation_commands_feature) == RF_FEATURE_ACTIVE) {
                 rf::host_commands::enable_live_plugin_commands(true);
+            }
+            if (plugins->has_host_virtual_address_space()) {
+                const auto admitted_host = reinterpret_cast<rf::multiplayer_fingerprint::ReadHostAuthority>(
+                    plugins->find_export("multiplayer_fingerprint", rf::multiplayer_fingerprint::read_host_authority_export));
+                if (!admitted_host && features.status("multiplayer_fingerprint") == RF_FEATURE_ACTIVE) {
+                    log.write("Host virtual address-space sampling requires the matching multiplayer fingerprint provider");
+                    return static_cast<DWORD>(rf::Status::plugin_error);
+                }
+                rf::host_commands::bind_host_authority(admitted_host);
+                rf::host_commands::enable_host_virtual_address_space();
             }
         }
         HMODULE pinned{};

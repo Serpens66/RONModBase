@@ -1,4 +1,6 @@
 #include "mods/installed_packages.hpp"
+#include "game/ee2024/build.hpp"
+#include "mods/lobby_fingerprint.hpp"
 #include "mods/session_snapshot.hpp"
 #include "fixes/multiplayer_fingerprint/native_lobby.hpp"
 #include <algorithm>
@@ -81,6 +83,21 @@ void verify_gameplay_installation(const fs::path& directory) {
     plugins[1].path = relocated;
     check(gameplay_installation_fingerprint("required-fixture", plugins) == first,
           "Discovery order or an absolute install path entered the gameplay fingerprint");
+    auto revised = plugins;
+    for (auto& plugin : revised) plugin.configuration += "engine:simulation_sdk=2\n";
+    const auto revision_two = gameplay_installation_fingerprint("required-fixture", revised);
+    check(revision_two != first &&
+          gameplay_installation_fingerprint("required-fixture", revised) == revision_two,
+          "The same DLLs and features must distinguish missing SDK revision from stable revision two");
+    const auto revision_two_effective = effective_gameplay_fingerprint({revision_two, "supplement", {}}, "registrations", "active");
+    check(revision_two_effective != effective_gameplay_fingerprint({first, "supplement", {}}, "registrations", "active"),
+          "The SDK implementation revision must reach the shared multiplayer/replay effective fingerprint");
+    for (auto& plugin : revised) {
+        constexpr std::string_view marker = "engine:simulation_sdk=2\n";
+        plugin.configuration.replace(plugin.configuration.find(marker), marker.size(), "engine:simulation_sdk=3\n");
+    }
+    check(gameplay_installation_fingerprint("required-fixture", revised) != revision_two,
+          "Another SDK implementation revision must not match with identical consumer DLLs and features");
     std::swap(plugins[0].configuration, plugins[1].configuration);
     check(gameplay_installation_fingerprint("required-fixture", plugins) != first,
           "Changing the effective plugin order did not change the gameplay fingerprint");
@@ -158,6 +175,27 @@ void verify_replay_packages(const fs::path& game) {
           "Replay selection used a recorded Workshop directory or confused a local mod's Workshop number");
     check(packages[0][0x151] == 0 && packages[3][0x151] == 0,
           "Replay selection activated an installed package during lookup");
+    auto historical = selection;
+    historical.game.directory = L"mods\\NoLongerInstalled";
+    historical.scenario.directory = L"C:\\Missing Historical Library";
+    const auto legacy_content = project_load_packages(base,game,historical,true,false);
+    check(legacy_content == project_packages(base,game,{},0,0,false),
+        "v15 must retain current active content and ignore missing historical saved mod names");
+    rejects([&] { project_load_packages(base,game,historical,false,false); },"missing");
+    write(local_game / L"Data/rules.xml","ordinary content");
+    write(fs::path(workshop) / L"Data/rules.xml","ordinary overlay");
+    write(local_scenario / L"Data/rules.xml","ordinary scenario");
+    const auto unrelated = game / L"mods/installed-inactive-prerequisite";
+    write(unrelated / L"ronfixes-info.xml","<ROOT format=\"2\"><INFO id=\"test.unselected\" name=\"Unselected\" description=\"Native requirement fixture\" version=\"1.0.0\" networkMode=\"1\"/>"
+        "<NATIVE_FEATURES><FEATURE id=\"new_worlds_object_capacity\"/></NATIVE_FEATURES></ROOT>");
+    check(has_installed_native_requirements(std::array{game / L"mods"},{}),"Installed inactive requirements should request the guard");
+    check(!active_packages_fingerprint(legacy_content.active).empty(),
+        "A different installed prerequisite must not veto ordinary current content during legacy load");
+    manifest(fs::path(workshop),"test.current.required",'1',
+        "<NATIVE_FEATURES><FEATURE id=\"new_worlds_object_capacity\"/></NATIVE_FEATURES>");
+    ActiveXmlLoader missing_required{}; missing_required.native_features_available = true; missing_required.additive_rules = false;
+    rejects([&] { active_packages_fingerprint(legacy_content.active,nullptr,&missing_required); },"requires the effective native feature");
+    fs::remove(fs::path(workshop) / L"ronfixes-info.xml");
     native_field(packages[2].data(), 0x124, native_string(L"WORLD PACK"));
     rejects([&] { resolve_replay_packages(base, game, selection, false); }, "multiple native registrations");
     native_field(packages[2].data(), 0x124, native_string(L"Scenario Pack"));
@@ -283,6 +321,27 @@ int main() try {
           base.packages[0].id == "demo.alpha" && base.packages[0].root == workshop / L"80123" / L"Package" &&
           base.packages[1].id == "demo.zeta" && startup_details.declared.packages.size() == 3,
           "The shared startup inventory did not retain the required roots and dependency closure");
+    const auto stock = inspect_gameplay_inventory(game, profile, std::array{workshop}, {}, nullptr, rf::ee2024_hash);
+    const auto laa = inspect_gameplay_inventory(game, profile, std::array{workshop}, {}, nullptr, rf::ee2024_laa_hash);
+    check(stock.installed == base.installed && laa.installed != stock.installed &&
+        effective_gameplay_fingerprint(stock, "registration", "active") != effective_gameplay_fingerprint(laa, "registration", "active"),
+        "LAA is required inventory while the Stock protocol remains unchanged");
+    rejects([&] { (void)inspect_gameplay_inventory(game, profile, {}, {}, nullptr, std::string(64, '0')); },
+        "Unsupported executable");
+    namespace exchange = rf::mods::lobby_fingerprint;
+    exchange::View view{"laa-test", "host", "host", "installation", stock.installed, {{"host", {}}, {"guest", {}}}};
+    exchange::Exchange admission;
+    const auto challenge = [] { return std::string(32, '1'); };
+    auto proposal = admission.poll(view, challenge);
+    view.members[0].property = proposal.desired_property;
+    view.members[1].property = "2:" + std::string(32, '1') + ":" + laa.installed;
+    const auto mismatch = admission.poll(view, challenge);
+    check(mismatch.status == exchange::Status::mismatch &&
+        exchange::StartWindow{}.check(mismatch.status, 0, 1000) == exchange::StartDecision::reject,
+        "Actual Stock/LAA installation fingerprints refuse the existing lobby start gate");
+    view.members[1].property = proposal.desired_property;
+    check(admission.poll(view, challenge).status == exchange::Status::matched,
+        "Identical effective engine modes match the same lobby challenge");
     const auto companion = game / L"New Worlds.ronmods";
     SessionSnapshot snapshot;
     snapshot.context = "solo-test";

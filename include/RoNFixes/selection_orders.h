@@ -7,6 +7,7 @@
 #define RONMODBASE_REQUEST_FORWARDED_ORDER_FEEDBACK_V1_EXPORT "RoNModBaseRequestForwardedOrderFeedbackV1"
 #define RONMODBASE_READ_FORWARDED_ORDER_FEEDBACK_V1_EXPORT "RoNModBaseReadForwardedOrderFeedbackV1"
 #define RONMODBASE_REQUEST_SELECTION_OVERFLOW_V1_EXPORT "RoNModBaseRequestSelectionOverflowV1"
+#define RONMODBASE_READ_SELECTION_OVERFLOW_DIAGNOSTICS_V1_EXPORT "RoNModBaseReadSelectionOverflowDiagnosticsV1"
 #define RONMODBASE_REQUEST_NAMED_SELECTION_SPELLS_V1_EXPORT "RoNModBaseRequestNamedSelectionSpellsV1"
 #define RONMODBASE_REQUEST_NAMED_SELECTION_AREA_SPELL_V1_EXPORT "RoNModBaseRequestNamedSelectionAreaSpellV1"
 #define RONMODBASE_REQUEST_SELECTION_GROUP_SPELLS_V1_EXPORT "RoNModBaseRequestSelectionGroupSpellsV1"
@@ -44,6 +45,81 @@ typedef struct RONModBaseForwardedOrderFeedbackV1 {
 
 typedef uint32_t (__stdcall *RONModBaseReadForwardedOrderFeedbackV1Fn)(
     RONModBaseForwardedOrderFeedbackV1* snapshot, uint32_t size);
+
+enum {
+    RONMODBASE_OVERFLOW_DIAG_NONE = 0,
+    RONMODBASE_OVERFLOW_DIAG_PREPARED = 1,
+    RONMODBASE_OVERFLOW_DIAG_CONSUMED = 2,
+    RONMODBASE_OVERFLOW_DIAG_BUSY = 3,
+    RONMODBASE_OVERFLOW_DIAG_ISSUER = 4,
+    RONMODBASE_OVERFLOW_DIAG_SESSION = 5,
+    RONMODBASE_OVERFLOW_DIAG_QUEUE_FULL = 6,
+    RONMODBASE_OVERFLOW_DIAG_GROUP = 7,
+    RONMODBASE_OVERFLOW_DIAG_PACKAGE_SIZE = 8,
+    RONMODBASE_OVERFLOW_DIAG_PAYLOAD = 9,
+    RONMODBASE_OVERFLOW_DIAG_TARGET = 10,
+    RONMODBASE_OVERFLOW_DIAG_FILTERED = 11,
+    RONMODBASE_OVERFLOW_DIAG_ALLOCATION = 12,
+    RONMODBASE_OVERFLOW_DIAG_QUEUED = 13,
+    RONMODBASE_OVERFLOW_DIAG_NATIVE_REFUSED = 14,
+    RONMODBASE_OVERFLOW_DIAG_STAMP = 15,
+    RONMODBASE_OVERFLOW_DIAG_COMMIT_BYTES = 16,
+    RONMODBASE_OVERFLOW_DIAG_PACKAGE_BUSY = 17,
+    RONMODBASE_OVERFLOW_DIAG_FRAME_USED = 18,
+    RONMODBASE_OVERFLOW_DIAG_BUILD_WAITING = 19,
+    RONMODBASE_OVERFLOW_DIAG_BUILD_UNSEALED = 20,
+    RONMODBASE_OVERFLOW_DIAG_NO_BATCH = 21,
+    RONMODBASE_OVERFLOW_DIAG_APPEND_WAITING = 22,
+    RONMODBASE_OVERFLOW_DIAG_APPEND_REFUSED = 23,
+    RONMODBASE_OVERFLOW_DIAG_APPEND_CLOSED = 24,
+    RONMODBASE_OVERFLOW_DIAG_APPENDED = 25,
+    RONMODBASE_OVERFLOW_DIAG_APPENDED_BEFORE_CLOSE = 26,
+    RONMODBASE_OVERFLOW_DIAG_SOLO_OPEN = 27,
+    RONMODBASE_OVERFLOW_DIAG_SOLO_NETWORK = 28,
+    RONMODBASE_OVERFLOW_DIAG_SOLO_STOPPING = 29,
+    RONMODBASE_OVERFLOW_DIAG_SOLO_AGREEMENT = 30,
+    RONMODBASE_OVERFLOW_DIAG_SOLO_WORLD = 31,
+    RONMODBASE_OVERFLOW_DIAG_SOLO_LIFETIME = 32
+};
+
+typedef struct RONModBaseSelectionOverflowStageV1 {
+    uint64_t order; /* Local diagnostic ID, shared by prepare, commit and drain. */
+    uint64_t world_generation;
+    uint64_t order_generation;
+    uint64_t lifetime_revision;
+    uint64_t order_lifetime_revision;
+    int32_t frame;
+    int32_t package_size;
+    uint32_t reason;
+    uint32_t opcode;
+    uint32_t offered;
+    uint32_t selected;
+    uint32_t identity_filtered;
+    uint32_t duplicate_filtered;
+    uint32_t military_filtered;
+    uint32_t queue_depth;
+    uint32_t mode_flags; /* Native game flag bytes when captured by the solo-window check. */
+} RONModBaseSelectionOverflowStageV1;
+
+typedef struct RONModBaseSelectionOverflowDiagnosticsV1 {
+    uint64_t prepare_calls;
+    uint64_t commit_calls;
+    uint64_t before_calls;
+    uint64_t after_calls;
+    RONModBaseSelectionOverflowStageV1 prepare;
+    RONModBaseSelectionOverflowStageV1 commit;
+    RONModBaseSelectionOverflowStageV1 before_turn;
+    RONModBaseSelectionOverflowStageV1 after_turn;
+    RONModBaseSelectionOverflowStageV1 drain_terminal;
+    RONModBaseSelectionOverflowStageV1 solo_window;
+} RONModBaseSelectionOverflowDiagnosticsV1;
+
+/* Read the latest bounded diagnostics from the calling game thread, for example
+   in a frame callback. order zero means no observation. A frame or package_size
+   of -1 means unavailable. Empty queue ticks preserve the last nonempty results.
+   This local query exposes no native pointers or recipient identities. */
+typedef uint32_t (__stdcall *RONModBaseReadSelectionOverflowDiagnosticsV1Fn)(
+    RONModBaseSelectionOverflowDiagnosticsV1* snapshot, uint32_t size);
 
 /* During prepare, request guarded single-caster spell routing for the active
    extended selection. Requires an accepted selection-overflow request.

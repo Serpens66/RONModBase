@@ -20,5 +20,6 @@ public:
     void bind_replay_lobby(ReadReplayOffer provider);
     bool consume_replay_lobby(std::string_view manifest) noexcept;
     std::string_view replay_simulation(std::uintptr_t game) const noexcept;
+    bool read_host_authority(std::uintptr_t game, HostAuthority& role) const noexcept;
 };
 }

@@ -86,6 +86,7 @@ struct ModMetadata {
     NetworkMode network_mode{};
     std::vector<std::string> affects;
     std::vector<ModDependency> dependencies;
+    std::vector<std::string> native_features;
     std::wstring name;
     std::wstring version;
     std::wstring summary;
@@ -99,6 +100,10 @@ bool valid_mod_id(std::string_view id) noexcept;
 ModVersion parse_mod_version(std::string_view text);
 std::wstring to_wide(std::string_view utf8);
 ModMetadata load_mod_metadata(const std::filesystem::path& path);
+// A pure unmaterialized rules fragment has no native input when additive_mods is off.
+bool inert_rules_fragment(const std::filesystem::path& root);
+// Effective required startup declarations; absence/unknown providers fail closed only when requirements exist.
+void require_native_features(const ModMetadata& metadata, std::span<const std::string> active, bool available);
 // Legacy packages have no ModBase ID or network declaration.
 std::optional<ModMetadata> load_vanilla_mod_metadata(const std::filesystem::path& info_xml);
 std::wstring rule_field_identifier(const RuleField& field);

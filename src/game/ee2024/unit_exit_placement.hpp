@@ -1,6 +1,8 @@
 #pragma once
 
 #include "hooks/manager.hpp"
+#include "unit_exit_origin.hpp"
+#include <RoNFixes/shared_fixes.h>
 
 #include <array>
 #include <cstdint>
@@ -29,7 +31,7 @@ inline bool accepts(std::uint16_t cell, int movement, bool prefer_clear) noexcep
 }
 
 inline bool find_cell(std::span<const std::uint16_t> grid, int width, int height, Point origin,
-                      int movement, int radius, Point& result) noexcept {
+                      int movement, int radius, Point& result, int* found_ring = nullptr) noexcept {
     if (width < 3 || height < 3 || width > 4096 || height > 4096 ||
         grid.size() != static_cast<std::size_t>(width) * height || radius < 1 ||
         radius > static_cast<int>(max_radius) || movement < 0 || movement > 2 ||
@@ -50,6 +52,7 @@ inline bool find_cell(std::span<const std::uint16_t> grid, int width, int height
                     if (x <= 0 || x >= width - 1 || !accepts(grid[y * width + x], movement, prefer_clear))
                         continue;
                     result = {x * cell_size + cell_size / 2, y * cell_size + cell_size / 2};
+                    if (found_ring) *found_ring = ring + (prefer_clear ? 0 : 100);
                     return true;
                 }
             }
@@ -71,7 +74,8 @@ struct Placement {
     std::uintptr_t image{};
     int radius{};
 
-    bool fallback(const void* type, Point origin, Point& result) const noexcept {
+    bool fallback(const void* type, Point origin, Point& result,
+                  RONModBaseUnitExitPlacementDiagnosticsV1* diagnostic = nullptr) const noexcept {
         const auto* world = read<const void*>(reinterpret_cast<const void*>(image), world_slot);
         if (!world) return false;
         const auto width = read<int>(world, 0x18);
@@ -80,11 +84,37 @@ struct Placement {
         if (!cells || width < 3 || height < 3 || width > 4096 || height > 4096) return false;
         const auto count = static_cast<std::size_t>(width) * height;
         if (read<std::uint32_t>(world, 0x20) != count) return false;
-        return find_cell({cells, count}, width, height, origin, read<int>(type, 0x218), radius, result);
+        const auto movement = read<int>(type, 0x218);
+        if (diagnostic && origin.x >= 0 && origin.y >= 0 && origin.x / cell_size < width &&
+            origin.y / cell_size < height && movement >= 0 && movement <= 2) {
+            diagnostic->flags |= RONMODBASE_UNIT_EXIT_HAS_GRID;
+            diagnostic->origin_cell_x = origin.x / cell_size;
+            diagnostic->origin_cell_y = origin.y / cell_size;
+            diagnostic->movement = movement;
+            for (int dy = -6; dy <= 6; ++dy) for (int dx = -6; dx <= 6; ++dx) {
+                const auto x = diagnostic->origin_cell_x + dx, y = diagnostic->origin_cell_y + dy;
+                if (x < 0 || y < 0 || x >= width || y >= height) continue;
+                const auto cell = cells[y * width + x];
+                ++diagnostic->sampled_cells;
+                diagnostic->blocked_cells += (cell & 0x4000) != 0;
+                diagnostic->building_cells += (cell & 0x80) != 0;
+                diagnostic->water_cells += (cell & 0x30) == 0x20;
+            }
+        }
+        return find_cell({cells, count}, width, height, origin, movement, radius, result,
+                         diagnostic ? &diagnostic->ring : nullptr);
     }
 };
 
 inline Placement placement;
+inline thread_local RONModBaseUnitExitPlacementDiagnosticsV1 diagnostics{};
+
+inline bool read_diagnostics(RONModBaseUnitExitPlacementDiagnosticsV1& out) noexcept {
+    if (!placement.image || !placement.radius) return false;
+    out = diagnostics;
+    return true;
+}
+static_assert(sizeof(RONModBaseUnitExitPlacementDiagnosticsV1) == 80);
 
 inline int __fastcall search(void* type, void*, int x, int y, int* out_x, int* out_y, int minimum,
     int maximum, int step, std::uint32_t angle, int filter, int unit, int player, int relaxed,
@@ -96,8 +126,27 @@ inline int __fastcall search(void* type, void*, int x, int y, int* out_x, int* o
                                relaxed, formation, holder, holder_player, region);
     if (!status || !placement.radius) return status;
 
+    // Copy diagnostics only at this authenticated synchronous native exit.
+    const auto origin = unit_exit_origin::capture(placement.image,
+        static_cast<std::uint8_t>(player), static_cast<std::int16_t>(unit), type);
+    const auto failures = diagnostics.native_failures + 1;
+    const auto successes = diagnostics.fallback_successes;
+    diagnostics = {};
+    diagnostics.native_failures = failures;
+    diagnostics.fallback_successes = successes;
+    diagnostics.flags = RONMODBASE_UNIT_EXIT_HAS_FAILURE;
+    diagnostics.origin_cell_x = diagnostics.origin_cell_y = diagnostics.movement = diagnostics.ring = -1;
+    diagnostics.unit_owner = origin.owner;
+    diagnostics.unit_slot = origin.slot;
+    diagnostics.unit_uid = origin.unit_uid;
+    diagnostics.unit_type = origin.unit_type;
+    diagnostics.holder_kind = static_cast<std::uint32_t>(origin.holder);
+    diagnostics.building_type = origin.building_type;
+    if (origin.unit_type >= 0) diagnostics.flags |= RONMODBASE_UNIT_EXIT_HAS_UNIT;
+
     Point result{};
-    if (!placement.fallback(type, {x, y}, result)) return status;
+    if (!placement.fallback(type, {x, y}, result, &diagnostics)) return status;
+    ++diagnostics.fallback_successes;
     *out_x = result.x;
     *out_y = result.y;
     return 0;

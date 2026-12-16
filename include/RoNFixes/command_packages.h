@@ -5,6 +5,7 @@
 
 #define RONMODBASE_REQUEST_SOLO_CHECKSUM_SHORTCUT_V1_EXPORT "RoNModBaseRequestSoloChecksumShortcutV1"
 #define RONMODBASE_SUBSCRIBE_COMMAND_PACKAGES_V1_EXPORT "RoNModBaseSubscribeCommandPackagesV1"
+#define RONMODBASE_REQUEST_SENT_GROUP_CACHE_V1_EXPORT "RoNModBaseRequestSentGroupCacheV1"
 
 typedef struct RONModBaseCommandPackageV1 {
     uint32_t size;
@@ -45,5 +46,11 @@ typedef uint32_t (__stdcall *RONModBaseSubscribeCommandPackagesV1Fn)(
    Native script cleanup, replay diagnostics and multiplayer checks are retained.
    Matching requests share the same group. Local only. */
 typedef uint32_t (__stdcall *RONModBaseRequestSoloChecksumShortcutV1Fn)(RONModBaseHookConflictV1* conflict);
+
+/* During prepare, request restoration of the sender's previous group cache
+   when a native group append returns zero after changing it. Identical
+   requests share one native entry. This local policy leaves receiver and
+   wire formats unchanged. An optional conflict identifies the prior owner. */
+typedef uint32_t (__stdcall *RONModBaseRequestSentGroupCacheV1Fn)(RONModBaseHookConflictV1* conflict);
 
 #endif

@@ -42,6 +42,7 @@ public:
     using ExecuteCommand = bool (*)(void*, std::int32_t frame) noexcept;
     // Open a simulation view only while applying an already-admitted native package record.
     static CommandWorld command_world(std::uintptr_t base) noexcept;
+    static bool in_callback(std::uintptr_t base) noexcept;
     static bool apply_command(std::uintptr_t base, const CommandWorld& expected, ExecuteCommand execute,
         void* context) noexcept;
     static std::uint32_t queue_message(std::int32_t player, const char* message, std::uint32_t length) noexcept;
@@ -99,6 +100,8 @@ public:
         RONModBaseAiUnitTrainingV1* training) noexcept;
     static std::uint32_t read_ai_unit_training_v2(std::int32_t owner, std::int32_t family,
         RONModBaseAiUnitTrainingV2* training) noexcept;
+    static std::uint32_t read_ai_unit_training_v3(std::int32_t owner, std::int32_t family,
+        RONModBaseAiUnitTrainingV3* training) noexcept;
     static std::uint32_t read_player_unit_budget(std::int32_t owner, RONModBasePlayerUnitBudgetV1* budget) noexcept;
     static std::uint32_t queue_ai_unit_training(const RONModBaseGarrisonObjectV1* trainer, std::int32_t type_index) noexcept;
     static std::uint32_t read_simulation_buildings_v2(std::int32_t owner, std::int32_t type_index,

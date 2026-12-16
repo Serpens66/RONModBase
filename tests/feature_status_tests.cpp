@@ -11,7 +11,8 @@ int wmain(int argc, wchar_t** argv) {
         for (auto id : rf::features) {
             const bool enabled = id == "game_restart" || id == "local_mod_startup" ||
                 id == "local_mod_scripts" || id == "mod_settings" || id == "multiplayer_fingerprint";
-            if (selected.status(id) != (enabled ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_OFF))
+            const auto expected = static_cast<std::uint32_t>(enabled ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_OFF);
+            if (selected.status(id) != expected)
                 throw std::runtime_error("Unexpected standard status for " + std::string(id));
         }
         if (selected.status("farther_zoom") != RF_FEATURE_UNKNOWN)

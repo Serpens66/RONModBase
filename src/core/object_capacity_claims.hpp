@@ -43,7 +43,7 @@ public:
     }
     std::string fingerprint() const {
         if (!effective_) return {};
-        return "engine:object_capacity=v1/" + std::to_string(effective_->units_per_player) + "/" +
+        return "engine:object_capacity=v2/" + std::to_string(effective_->units_per_player) + "/" +
             std::to_string(effective_->buildings_per_player) + "\n";
     }
 private:

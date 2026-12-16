@@ -173,12 +173,17 @@ void Model::read_feature_preferences() {
     if (!std::getline(input, line) || (line != "format=1" && line != "format=1\r")) return;
     decltype(feature_overrides) overrides;
     decltype(mode_choices) choices_by_mode;
+    std::optional<bool> laa;
     while (std::getline(input, line)) {
         if (line.ends_with('\r')) line.pop_back();
         std::istringstream fields(line);
         std::string type, first, second, feature, value, extra;
         if (!(fields >> type >> first >> second)) return;
-        if (type == "mode") {
+        if (type == "engine") {
+            if ((fields >> extra) || first != "large_address_aware" || laa ||
+                (second != "true" && second != "false")) return;
+            laa = second == "true";
+        } else if (type == "mode") {
             if ((fields >> extra) || !valid_feature_id(first) || !valid_feature_id(second) ||
                 !choices_by_mode.emplace(first, second).second) return;
         } else if (type == "feature") {
@@ -189,6 +194,7 @@ void Model::read_feature_preferences() {
         } else return;
     }
     if (!input.eof()) return;
+    if (laa) { large_address_aware = *laa; large_address_aware_override = *laa; }
     feature_overrides.swap(overrides);
     mode_choices.swap(choices_by_mode);
 }
@@ -196,6 +202,8 @@ void Model::read_feature_preferences() {
 void Model::save_feature_preferences() const {
     std::ostringstream content;
     content << "format=1\r\n";
+    if (large_address_aware_override)
+        content << "engine large_address_aware " << (*large_address_aware_override ? "true" : "false") << "\r\n";
     for (const auto& [key, values] : feature_overrides)
         for (const auto& [id, value] : values)
             content << "feature " << key.first << ' ' << key.second << ' ' << id << ' ' <<
@@ -446,6 +454,15 @@ void Model::toggle(std::size_t index, HWND owner, bool disable) {
     validate();
 }
 
+void Model::choose_large_address_aware(bool enabled) {
+    const bool previous = large_address_aware;
+    const auto previous_override = large_address_aware_override;
+    large_address_aware = enabled;
+    large_address_aware_override = enabled;
+    try { save_feature_preferences(); }
+    catch (...) { large_address_aware = previous; large_address_aware_override = previous_override; throw; }
+}
+
 bool Model::ready() const {
     return std::ranges::none_of(rows, [](const Row& row) { return row.selected && !row.problem.empty(); });
 }
@@ -468,7 +485,7 @@ void Model::stage(WorkshopSession& session) const {
 namespace rf {
 bool manage_mods(const std::filesystem::path& installation, const std::filesystem::path& game,
                  const std::filesystem::path& log_path, const std::filesystem::path& profile, const Config& config, Log& log,
-                 bool no_workshop, std::wstring_view failure, Handle& guard, WorkshopSession& session) {
+                 bool no_workshop, std::wstring_view failure, Handle& guard, WorkshopSession& session, bool& large_address_aware) {
     const auto state = manager::install_state(installation);
     if (!guard) {
         const auto name = L"Local\\RONModBase.Manager." + state.filename().wstring();
@@ -483,6 +500,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
     }
     const bool german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
     manager::Model model{installation, game, log_path, state, config, log, no_workshop, german};
+    model.large_address_aware = large_address_aware;
     model.message = failure;
     model.profile = profile;
     model.read();
@@ -493,11 +511,12 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
     for (;;) {
         if (action == manager::Action::manage) action = manager::show_manager(model);
         if (action == manager::Action::cancel) return false;
-        if (action == manager::Action::base_only) return true;
+        if (action == manager::Action::base_only) { large_address_aware = model.large_address_aware; return true; }
         try {
             WorkshopSession staged;
             model.stage(staged);
             session = std::move(staged);
+            large_address_aware = model.large_address_aware;
             return true;
         } catch (const std::exception& error) {
             log.write("MOD_MANAGER stage rejected: " + std::string(error.what()));

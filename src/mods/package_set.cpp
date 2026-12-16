@@ -263,6 +263,12 @@ std::string dependency_contract(const Package& package) {
         append_field(result, dependency->minimum ? dependency->minimum->text() : std::string_view{});
         append_field(result, dependency->maximum ? dependency->maximum->text() : std::string_view{});
     }
+    if (!package.metadata.native_features.empty()) {
+        append_field(result, "native-features-v1");
+        auto required = package.metadata.native_features;
+        std::ranges::sort(required);
+        for (const auto& feature : required) append_field(result, feature);
+    }
     return result;
 }
 
@@ -358,8 +364,13 @@ std::string fingerprint_packages(std::span<const ActivePackage> packages,
             auto package = inspect_package(root);
             if (package.metadata.network_mode != mode)
                 throw std::runtime_error("Active package mode changed during inspection: " + location(root));
+            if (!explicit_selection && loader && !loader->additive_rules &&
+                !package.metadata.native_features.empty() && additive_mods::inert_rules_fragment(root)) continue;
             identity = "declared:" + package.metadata.id;
             version = rf::utf8(package.metadata.version);
+            additive_mods::require_native_features(package.metadata,
+                loader ? std::span<const std::string>(loader->native_features) : std::span<const std::string>{},
+                loader && loader->native_features_available);
             dependencies = dependency_contract(package);
             payload = std::move(package.files);
         } else {

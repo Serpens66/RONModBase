@@ -2,6 +2,7 @@
 #include "xml_combination.hpp"
 #include "xml_nodes.hpp"
 #include "core/platform.hpp"
+#include "core/features.hpp"
 
 #include <MsXml6.h>
 #include <algorithm>
@@ -241,6 +242,30 @@ std::strong_ordering ModVersion::operator<=>(const ModVersion& other) const noex
     return prerelease_.size() <=> other.prerelease_.size();
 }
 
+bool inert_rules_fragment(const path& root) {
+    if (std::filesystem::exists(root / L"info.xml") || !std::filesystem::is_regular_file(root / L"Data/rules.patch.xml")) return false;
+    const auto same = [](std::wstring_view first, std::wstring_view second) {
+        return first.size() == second.size() && first.size() <= INT_MAX &&
+            CompareStringOrdinal(first.data(),static_cast<int>(first.size()),second.data(),
+                static_cast<int>(second.size()),TRUE) == CSTR_EQUAL;
+    };
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        if (!entry.is_regular_file()) continue;
+        const auto relative = entry.path().lexically_relative(root).generic_wstring();
+        if (same(relative,L"Data/rules.patch.xml") || same(relative,L"ronfixes-info.xml") ||
+            same(entry.path().extension().native(),L".md") || same(relative,L"LICENSE.txt")) continue;
+        return false;
+    }
+    return true;
+}
+
+void require_native_features(const ModMetadata& metadata, std::span<const std::string> active, bool available) {
+    for (const auto& feature : metadata.native_features)
+        if (!available || std::ranges::find(active, feature) == active.end())
+            throw ContentError(metadata.id + " requires the effective native feature " + feature +
+                ". Enable it in RONModBase and resolve any reported conflict before using this data package.");
+}
+
 ModMetadata load_mod_metadata(const path& file) {
     const Apartment apartment;
     auto doc = read_xml(file);
@@ -250,7 +275,7 @@ ModMetadata load_mod_metadata(const path& file) {
     check_attributes(*root, {L"format"});
     for (auto& child : elements(*root, true)) {
         const auto name = node_name(*child);
-        require(name == L"INFO" || name == L"DESCRIPTION" || name == L"AFFECTS" || name == L"DEPENDENCIES",
+        require(name == L"INFO" || name == L"DESCRIPTION" || name == L"AFFECTS" || name == L"DEPENDENCIES" || name == L"NATIVE_FEATURES",
                 "Unknown RoNFixes manifest section " + rf::utf8(name));
     }
     auto info = named_child(*root, L"INFO", true);
@@ -293,6 +318,21 @@ ModMetadata load_mod_metadata(const path& file) {
         }
     }
 
+    if (const auto native = named_child(*root, L"NATIVE_FEATURES", false)) {
+        check_attributes(*native, {});
+        require(result.network_mode == NetworkMode::networked, "Native feature requirements need networkMode=1");
+        std::set<std::string> seen;
+        for (auto& feature : elements(*native, true)) {
+            require(node_name(*feature) == L"FEATURE", "Expected FEATURE under NATIVE_FEATURES");
+            check_attributes(*feature, {L"id"}); check_empty(*feature);
+            auto id = rf::utf8(attribute(*feature, L"id"));
+            require(id.size() <= 63 && rf::valid_feature_id(id) && seen.insert(id).second,
+                "Invalid or repeated native feature requirement " + id);
+            result.native_features.push_back(std::move(id));
+        }
+        require(!result.native_features.empty(), "NATIVE_FEATURES must not be empty");
+        std::ranges::sort(result.native_features);
+    }
     if (const auto dependencies = named_child(*root, L"DEPENDENCIES", false)) {
         check_attributes(*dependencies, {});
         std::set<std::string> seen;
@@ -527,7 +567,7 @@ path combination_path(const path& mods_root, std::wstring_view name) {
 namespace {
 
 path save_xml_files(const path& mods_root, std::wstring_view name,
-                    const std::map<path, std::string_view>& files, bool legacy) {
+                    const std::map<path, std::string_view>& files, bool legacy, std::span<const std::string> native_features = {}) {
     require(!files.empty(), "The combination has no XML changes to save");
     const auto destination = combination_path(mods_root, name);
     require(!std::filesystem::exists(destination), "A combination named " + rf::utf8(name) + " already exists");
@@ -581,6 +621,19 @@ path save_xml_files(const path& mods_root, std::wstring_view name,
     if (!asset_entries.empty())
         write_new_file(stage / combination_asset_manifest, "<ASSETS>\r\n" + asset_entries + "</ASSETS>\r\n");
     write_new_file(stage / L"info.xml", manifest);
+    if (!native_features.empty()) {
+        std::string identity;
+        const auto append = [&](std::string_view value) { identity += std::to_string(value.size()) + ":"; identity += value; };
+        for (const auto& [relative, bytes] : files) { append(location(relative)); append(bytes); }
+        for (const auto& feature : native_features) append(feature);
+        const auto digest = rf::sha256({reinterpret_cast<const std::uint8_t*>(identity.data()),identity.size()});
+        std::string contract = "<ROOT format=\"2\"><INFO id=\"combined." + digest +
+            "\" name=\"" + xml_escape(name) + "\" description=\"" + xml_escape(to_wide(summary)) +
+            "\" version=\"1.0.0\" networkMode=\"1\"/><NATIVE_FEATURES>";
+        for (const auto& feature : native_features) contract += "<FEATURE id=\"" + feature + "\"/>";
+        contract += "</NATIVE_FEATURES></ROOT>\r\n";
+        write_new_file(stage / L"ronfixes-info.xml",contract);
+    }
     require(MoveFileExW(stage.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH),
             "Could not save combination " + rf::utf8(name) + ". Check for an existing package with that name.");
     return destination;
@@ -595,7 +648,7 @@ path save_combination(const path& mods_root, std::wstring_view name, std::string
 path save_xml_combination(const path& mods_root, std::wstring_view name, const XmlCombination& combination) {
     std::map<path, std::string_view> files;
     for (const auto& [relative, bytes] : combination.files) files.emplace(relative, bytes);
-    return save_xml_files(mods_root, name, files, false);
+    return save_xml_files(mods_root, name, files, false, combination.native_features);
 }
 
 }

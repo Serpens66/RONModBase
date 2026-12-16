@@ -91,7 +91,8 @@ static uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) {
     RoNFixesNetworkedPluginV1 entry;
     if (!host->networked_plugin(host->context, 0, &entry) ||
         strcmp(entry.id, "fixture_plugin") != 0 ||
-        strcmp(entry.configuration, feature_selected ? "fixture_option\n" : "") != 0 ||
+        strcmp(entry.configuration, feature_selected ? "fixture_option\nengine:simulation_sdk=2\n" :
+            "engine:simulation_sdk=2\n") != 0 ||
         host->networked_plugin(host->context, 1, &entry))
         return ERROR_INVALID_STATE;
     return 0;
@@ -107,7 +108,9 @@ static uint32_t __stdcall start(const RoNFixesPluginHostV1* host) {
     RoNFixesNetworkedPluginV1 entry;
     if (!host->networked_plugin(host->context, 0, &entry) ||
         strcmp(entry.id, "fixture_plugin") != 0 ||
-        strcmp(entry.configuration, feature_selected ? "fixture_bundle_option\nfixture_option\n" : "") != 0 ||
+        strcmp(entry.configuration, feature_selected ?
+            "fixture_bundle_option\nfixture_option\nengine:simulation_sdk=2\n" :
+            "engine:simulation_sdk=2\n") != 0 ||
         host->networked_plugin(host->context, 1, &entry))
         return ERROR_INVALID_STATE;
 #endif

@@ -4,7 +4,7 @@
 
 # Game version, asset loading, and local mods
 
-RONModBase supports the x86 version of Rise of Nations Extended Edition, Steam build **14787288** (June 2024, version `00.2024.06.2000`). Use your own Steam installation of the game. Production code checks the full SHA-256 hash, PE machine type, and CodeView GUID and age. Network modules have their own identity checks. Compatibility requires these checks in addition to the file path and version name. [EXE identity](../src/game/ee2024/build.hpp).
+RONModBase supports the x86 version of Rise of Nations Extended Edition, Steam build **14787288** (June 2024, version `00.2024.06.2000`). Use your own Steam installation of the game. Production code checks the full SHA-256 hash, PE machine type, and CodeView GUID and age. Network modules have their own identity checks. Compatibility requires these checks in addition to the file path and version name. [EXE identity](../src/game/ee2024/build.hpp). The optional [LAA start](Large_Address_Aware.md) accepts one separately pinned header-only derivative, retains the original and keeps both actual hashes distinct.
 
 ## Mod status at startup
 
@@ -31,7 +31,7 @@ The Windows test loaded a local script using the separate script selector and ob
 
 # Spielversion, Dateiladen und lokale Mods
 
-RONModBase unterstützt die x86-Fassung von Rise of Nations Extended Edition, Steam-Build **14787288** (Juni 2024, Version `00.2024.06.2000`). Das Spiel wird über eine eigene Steam-Installation bereitgestellt. Die Produktion prüft vollständige SHA-256, PE-Maschine und CodeView-GUID/Age. Netzwerkmodule haben eigene Identitätsprüfungen. Pfade und Versionsnamen allein bestimmen keine Kompatibilität. [EXE-Identität](../src/game/ee2024/build.hpp).
+RONModBase unterstützt die x86-Fassung von Rise of Nations Extended Edition, Steam-Build **14787288** (Juni 2024, Version `00.2024.06.2000`). Das Spiel wird über eine eigene Steam-Installation bereitgestellt. Die Produktion prüft vollständige SHA-256, PE-Maschine und CodeView-GUID/Age. Netzwerkmodule haben eigene Identitätsprüfungen. Pfade und Versionsnamen allein bestimmen keine Kompatibilität. [EXE-Identität](../src/game/ee2024/build.hpp). Der optionale [LAA-Start](Large_Address_Aware.md#optional-größerer-adressraum-laa) lässt ein separat festgeschriebenes Header-Derivat zu, erhält das Original und führt beide tatsächlichen Hashes getrennt.
 
 ## Modstatus beim Start
 

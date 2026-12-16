@@ -1,7 +1,9 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/host_commands.hpp"
+#include "game/ee2024/host_virtual_address_space.hpp"
 #include "game/ee2024/command_outbox.hpp"
+#include "game/ee2024/group_append.hpp"
 #include "game/ee2024/map_target_input.hpp"
 #include "game/ee2024/map_size_profiles.hpp"
 #include "game/ee2024/minimap_drag.hpp"
@@ -14,6 +16,7 @@
 #include "game/ee2024/replay_selection.hpp"
 #include "game/ee2024/selection_call.hpp"
 #include "game/ee2024/selection_named_spells.hpp"
+#include "game/ee2024/selection_orders.hpp"
 #include "game/ee2024/selection_spell_receive.hpp"
 #include "hooks/command_packages.hpp"
 #include "hooks/simulation.hpp"
@@ -374,6 +377,50 @@ void verify_replay_schema_scope(Package& package) {
             "A feedback-only decoder must defer stock framing decisions to Vanilla");
 }
 
+void verify_address_space_measurement() {
+    namespace memory = rf::host_virtual_address_space;
+    constexpr std::uint64_t mib = std::uint64_t{1} << 20;
+    constexpr memory::Sample below{RONMODBASE_HOST_VIRTUAL_ADDRESS_SPACE_MEASURED, 3199};
+    constexpr memory::Sample threshold{RONMODBASE_HOST_VIRTUAL_ADDRESS_SPACE_MEASURED, 3200};
+    constexpr memory::Sample failed{RONMODBASE_HOST_VIRTUAL_ADDRESS_SPACE_MEASUREMENT_FAILED, 0};
+    require(sizeof(RONModBaseHostVirtualAddressSpaceV1) == 12 &&
+        memory::observation(true, 4096 * mib, 896 * mib + 1) == below &&
+        memory::observation(true, 4096 * mib, 896 * mib) == threshold &&
+        memory::observation(true, 4096 * mib, 0).occupied_mib == 4096 &&
+        memory::observation(false, 4096 * mib, 896 * mib) == failed &&
+        memory::observation(true, 0, 0) == failed && memory::observation(true, 1, 2) == failed &&
+        memory::observation(true, UINT64_MAX, 0) == failed,
+        "Address-space measurements must use validated 64-bit virtual space and whole occupied MiB");
+    auto invalid = memory::encode(failed);
+    invalid[1] = 1;
+    require(memory::decode(memory::encode(threshold)) == threshold && !memory::decode(invalid) &&
+        !memory::decode(memory::encode({})) && memory::decode(memory::encode({}), true) == memory::Sample{},
+        "Only canonical published observations belong to the wire; the default belongs to a checkpoint");
+
+    memory::State state;
+    require(state.due(12) && !state.pending(), "A new run awaits its first sample");
+    state.observe(12, threshold);
+    require(state.pending() == threshold && state.applied() == memory::Sample{} && !state.due(161) &&
+        state.due(162) && state.due(11), "Sampling and native append retries must precede any applied change");
+    state.sent();
+    state.observe(162, below);
+    require(!state.pending() && state.applied() == memory::Sample{}, "A newer measurement waits behind the native echo");
+    state.apply(threshold);
+    require(state.pending() == below && state.applied() == threshold, "The echo applies first, then the latest sample is eligible");
+    state.clear_publisher();
+    require(!state.pending() && state.applied() == threshold && state.due(0),
+        "Losing publication must leave the last committed sample available");
+    state.restore(failed);
+    require(!state.pending() && state.applied() == failed, "Recovery must clear only local sampling progress");
+
+    rf::multiplayer_fingerprint::HostAuthorityGrant grant{seat, true};
+    const auto first_read_after_owner_change = grant.observe(false, false);
+    const auto owner_pointer_restored = grant.observe(true, true);
+    require(first_read_after_owner_change.seat == seat && !first_read_after_owner_change.can_publish &&
+        owner_pointer_restored.seat == seat && !owner_pointer_restored.can_publish,
+        "A migration before the first read preserves the start-approved receiver seat and revokes publication");
+}
+
 unsigned ordinary_checksum_calls{}, scenario_checksum_calls{}, script_checksum_calls{};
 std::uintptr_t checksum_probe_exit{};
 
@@ -641,6 +688,8 @@ void verify_shared_replay_plans(std::uint8_t* image, const rf::BuildIdentity& id
     write_mapped(image, 0x53eecc, host + 0xaa51c4);
     write_mapped(image, 0x5432b8, host + current_game);
     write_mapped(image, 0x552e16, host + 0xae12e4);
+    write_mapped(image, 0x1ad7bc, host + 0x8c21b0);
+    write_mapped(image, 0x5bf2d9, host + 0x88cbb0);
 
     const auto session = +[]() noexcept -> rf::replay_archive::Session { return {}; };
     const auto validate = +[](std::span<const std::uint8_t>) noexcept { return true; };
@@ -652,13 +701,16 @@ void verify_shared_replay_plans(std::uint8_t* image, const rf::BuildIdentity& id
         std::ranges::move(group, std::back_inserter(plans));
     };
     append(rf::host_commands::plans(host, registrations));
-    append(rf::replay_recording::plans(host, session, registrations, packages));
     append(rf::replay_playback::plans(host, session, registrations, nullptr, packages));
+    append(rf::replay_recording::reserve_plans(host, session));
+    append(rf::replay_playback::setup_script_plans(host));
     append(rf::object_lifetimes::plans());
     append(rf::object_lifetimes::world_start_plans(host));
     rf::SimulationStateDispatch simulation_state;
     append(simulation_state.plans(host));
     rf::HookManager manager(image, identity.image_size);
+    require(std::ranges::count(plans, rf::replay_playback::wide_string_assign_rva, &rf::HookRequest::rva) == 1,
+            "Replay recording and fresh setup must share one guarded native string assignment");
     manager.install("shared replay and simulation", plans);
     require(manager.count() == plans.size() && manager.recheck() == 0,
             "Replay, mod observation and simulation hooks could not share one validated image");
@@ -687,12 +739,20 @@ void verify_replay_service(Package& package, const unsigned& calls) {
 }
 
 std::uintptr_t admitted_network_game;
+int fixture_host_seat = seat + 1;
 char active_digest = 'a';
 
 std::uint32_t __stdcall read_scoped_agreement(std::uintptr_t game, char* output, std::uint32_t size) noexcept {
     if (!admitted_network_game || game != admitted_network_game || !output ||
         size != rf::multiplayer_fingerprint::simulation_digest_size) return 0;
     std::memset(output, active_digest, size);
+    return 1;
+}
+
+std::uint32_t __stdcall read_fixture_host_authority(std::uintptr_t game,
+    rf::multiplayer_fingerprint::HostAuthority* role) noexcept {
+    if (game != admitted_network_game) return 0;
+    *role = {fixture_host_seat, 0};
     return 1;
 }
 
@@ -910,6 +970,79 @@ void verify_simulation_command_scope(std::uint8_t* image) {
     require(invoke(0, true) == 6 && probe.runs == 2 && probe.frame == 745 && probe.generation == 2 && sdk_unavailable(),
             "A declared archive can execute the same public subscription with live commands off");
     rf::host_commands::end_replay();
+
+    namespace host = rf::host_commands;
+    namespace memory = rf::host_virtual_address_space;
+    const auto& memory_command = host::host_virtual_address_space_command();
+    const auto& memory_checkpoint = host::host_virtual_address_space_checkpoint();
+    const std::array memory_records{Registration{memory::kind, memory::version, nullptr, nullptr, {}, false, memory_command}};
+    host::configure(memory_records);
+    host::enable_host_virtual_address_space();
+    host::enable_live_plugin_commands(true);
+    host::bind_network_simulation(read_scoped_agreement);
+    admitted_network_game = reinterpret_cast<std::uintptr_t>(game.data());
+    fixture_host_seat = seat + 1;
+    host::bind_host_authority(read_fixture_host_authority);
+    const auto read_sample = [&](RONModBaseHostVirtualAddressSpaceV1& result) {
+        return rf::SimulationDispatch::apply_command(base, rf::SimulationDispatch::command_world(base),
+            [](void* output, std::int32_t) noexcept {
+                return host::read_host_virtual_address_space(static_cast<RONModBaseHostVirtualAddressSpaceV1*>(output)) == 1;
+            }, &result);
+    };
+    RONModBaseHostVirtualAddressSpaceV1 snapshot{sizeof(snapshot), 98, 99};
+    require(!host::read_host_virtual_address_space(&snapshot) && snapshot.status == 98 && snapshot.occupied_mib == 99,
+        "Address-space SDK must leave output untouched outside the owning simulation callback");
+    memory_checkpoint.restore(nullptr, 0);
+    store(game.data(), 0x820, std::uint8_t{4});
+    auto unknown_size = snapshot;
+    --unknown_size.size;
+    require(!read_sample(unknown_size) && unknown_size.status == 98 && unknown_size.occupied_mib == 99,
+        "An incorrect public address-space structure size leaves output untouched");
+
+    const auto play_sample = [&](memory::Sample sample) {
+        const auto body = memory::encode(sample);
+        const auto used = host::encode(memory::kind, memory::version, body, {package.cursor(), 64});
+        package.remaining(static_cast<std::int16_t>(used));
+        simulated_pad = 0;
+        return package.invoke(package.cursor());
+    };
+    constexpr memory::Sample measured{RONMODBASE_HOST_VIRTUAL_ADDRESS_SPACE_MEASURED, 3200};
+    constexpr memory::Sample failed{RONMODBASE_HOST_VIRTUAL_ADDRESS_SPACE_MEASUREMENT_FAILED, 0};
+    require(play_sample(measured) == 10 && read_sample(snapshot) &&
+        snapshot.status == RONMODBASE_HOST_VIRTUAL_ADDRESS_SPACE_WAITING && !snapshot.occupied_mib,
+        "A structurally valid record from a guest cannot set the address-space observation");
+    fixture_host_seat = seat;
+    require(play_sample(measured) == 10 && read_sample(snapshot) && snapshot.status == measured.status &&
+        snapshot.occupied_mib == measured.occupied_mib,
+        "All peers must commit the same admitted host record even when local publication is disabled");
+
+    std::array<std::uint8_t, memory::sample_size> saved_sample{};
+    require(memory_checkpoint.write(saved_sample.data(), saved_sample.size()) &&
+        memory_checkpoint.validate(saved_sample.data(), saved_sample.size()) && memory::decode(saved_sample) == measured,
+        "Checkpoint must store the last applied sample");
+    store(game.data(), 0x820, std::uint8_t{0});
+    require(read_sample(snapshot) && snapshot.occupied_mib == measured.occupied_mib,
+        "A formerly multiplayer game preserves its admitted state while holding after host loss");
+    store(game.data(), 0x820, std::uint8_t{4});
+    host::bind_host_authority(nullptr);
+    require(!read_sample(snapshot) && snapshot.occupied_mib == measured.occupied_mib,
+        "An unavailable multiplayer authority is distinct from a measured failure");
+
+    host::begin_replay({});
+    require(!read_sample(snapshot) && play_sample(failed) == -999,
+        "A native-only playback neither reads nor applies the address-space schema");
+    memory_checkpoint.restore(saved_sample.data(), saved_sample.size());
+    host::begin_replay({}, true);
+    require(read_sample(snapshot) && snapshot.occupied_mib == measured.occupied_mib,
+        "A verified archive can restore a saved observation without a subsequent memory command");
+    constexpr std::array memory_schemas{host::Schema{memory::kind, memory::version}};
+    host::begin_replay(memory_schemas, true);
+    require(play_sample(failed) == 10 && read_sample(snapshot) && snapshot.status == failed.status && !snapshot.occupied_mib,
+        "A declared replay applies a recorded failed measurement without a live producer");
+    host::end_replay();
+    host::enable_live_plugin_commands(false);
+    host::bind_network_simulation(nullptr);
+    memory_checkpoint.restore(nullptr, 0);
     write_mapped(image, use_mp_playback_rva, original_playback);
     write_mapped(image, current_game, original_game);
     write_mapped(image, world_slot, original_world);
@@ -1105,6 +1238,83 @@ const char* __stdcall observe_map_target(void* context, const RONModBaseMapTarge
     return probe.consume ? "" : nullptr;
 }
 
+struct NativeMapTargetProbe {
+    enum class Output { flight, position, missing_object, unchecked_generation, replaced_object };
+    RONModBaseMapTargetInputV2 input{};
+    Output output{};
+    std::uint8_t* target{};
+    unsigned calls{}, stock_checks{};
+    bool mask_passed{}, accepted{}, followup_consumed{}, unrelated_passed{};
+};
+
+NativeMapTargetProbe* native_map_target_probe{};
+unsigned stock_map_group_appends{}, stock_map_command_appends{};
+
+__declspec(naked) void native_map_group_append_probe() {
+    __asm {
+        inc stock_map_group_appends
+        mov eax, 7
+        mov esp, ebp
+        pop ebp
+        ret 4
+    }
+}
+
+__declspec(naked) void native_map_command_append_probe() {
+    __asm {
+        inc stock_map_command_appends
+        mov eax, 7
+        pop edi
+        pop esi
+        mov esp, ebp
+        pop ebp
+        ret 8
+    }
+}
+
+std::uint32_t __stdcall arm_native_map_target(void*, const RONModBaseMapTargetInputV1*) {
+    return RONMODBASE_MAP_CAPTURE_SELECTION | RONMODBASE_MAP_CAPTURE_SELECTION_FOLLOWUPS;
+}
+
+const char* __stdcall finish_native_map_target(void* context, const RONModBaseMapTargetInputV2* input) {
+    auto& probe = *static_cast<NativeMapTargetProbe*>(context);
+    ++probe.calls;
+    probe.input = *input;
+    return "";
+}
+
+void __fastcall inspect_native_right_click(void*, void*) {
+    using Output = NativeMapTargetProbe::Output;
+    auto& probe = *native_map_target_probe;
+    ++probe.stock_checks;
+    const auto primary = rf::selection_orders::primary_group(base, 2);
+    auto* const package = reinterpret_cast<void*>(base + rf::command_outbox::package_rva);
+    using NativeGroupAppend = int (__thiscall *)(void*, const void*);
+    using NativeCommandAppend = int (__thiscall *)(void*, const std::uint8_t*, std::int16_t);
+    const auto group_entry = reinterpret_cast<NativeGroupAppend>(base + rf::group_append::entry_rva);
+    const auto command_entry = reinterpret_cast<NativeCommandAppend>(base + rf::group_append::command_entry_rva);
+    const auto emit = [&](auto& body, std::uintptr_t group) {
+        return group_entry(package, reinterpret_cast<void*>(group)) == 7 &&
+            command_entry(package, body.data(), static_cast<std::int16_t>(body.size())) == 1;
+    };
+    std::array<std::uint8_t, 9> unitmask{0x20};
+    store(unitmask.data(), 1, 0x40000);
+    store(unitmask.data(), 5, 1);
+    probe.mask_passed = !emit(unitmask, primary);
+    std::array<std::uint8_t, 25> flight{0x1c};
+    store(flight.data(), 1, probe.output == Output::missing_object ? 999 :
+        probe.output == Output::unchecked_generation ? 122 : 120);
+    store(flight.data(), 5, 5);
+    store(flight.data(), 13, 1);
+    std::array<std::uint8_t, 17> point{0x16};
+    store(point.data(), 1, 370);
+    store(point.data(), 5, 510);
+    probe.accepted = probe.output == Output::position ? emit(point, primary) : emit(flight, primary);
+    probe.followup_consumed = probe.accepted && emit(point, primary);
+    probe.unrelated_passed = !emit(point, primary + 1);
+    if (probe.output == Output::replaced_object) store(probe.target, 0x30, std::uint16_t{99});
+}
+
 std::uintptr_t main_target_cleanup{}, minimap_target_exit{};
 unsigned stock_main_target_calls{}, stock_minimap_target_calls{};
 
@@ -1150,15 +1360,21 @@ __declspec(naked) void __stdcall invoke_map_target(std::uintptr_t, void*, int, i
     }
 }
 
-void verify_map_target_input(rf::HookManager& manager, std::uint8_t* image, std::uint8_t* console) {
+void verify_map_target_input(rf::HookManager& manager, std::uint8_t* image, std::uint8_t* console,
+    std::uint8_t* target) {
     using namespace rf::map_target_input;
     constexpr unsigned active_minimap = 0xa399ac, current_options = 0x806204, preferences = 0xacd064;
     constexpr unsigned key_state_slot = 0x6c53e8, key_state_reference = 0x4c7263;
+    constexpr unsigned native_click = 0x3c4e70;
+    constexpr unsigned after_group_start = rf::group_append::entry_rva + 5;
+    constexpr unsigned after_command_start = rf::group_append::command_entry_rva + 10;
+    constexpr unsigned building_range_end = 0x8ab304;
     const auto old_map = load<std::uintptr_t>(base, active_minimap);
     const auto old_options = load<std::uintptr_t>(base, current_options);
     const auto old_preferences = load<unsigned>(base, preferences);
     const auto old_key_state = load<std::uintptr_t>(base, key_state_slot);
     const auto old_reference = load<std::uintptr_t>(base, key_state_reference);
+    const auto old_range_end = load<int>(base, building_range_end);
     std::array<std::uint8_t, 0x28> options{};
     std::uint32_t map{};
     write_mapped(image, active_minimap, &map);
@@ -1166,6 +1382,7 @@ void verify_map_target_input(rf::HookManager& manager, std::uint8_t* image, std:
     write_mapped(image, preferences, 0u);
     write_mapped(image, key_state_slot, &mock_map_key_state);
     write_mapped(image, key_state_reference, base + key_state_slot);
+    write_mapped(image, building_range_end, 124);
     main_target_cleanup = base + 0x3cd8c8;
     minimap_target_exit = base + 0x4c76e7;
     stock_main_target_calls = stock_minimap_target_calls = 0;
@@ -1173,10 +1390,22 @@ void verify_map_target_input(rf::HookManager& manager, std::uint8_t* image, std:
                                    reinterpret_cast<std::uintptr_t>(native_minimap_target_probe));
     auto main_probe = jump_probe(0x3cd5aa, {0xa1,0,0,0,0}, reinterpret_cast<std::uintptr_t>(native_main_target_probe));
     std::memcpy(main_probe.expected.data() + 1, image + 0x3cd5ab, sizeof(std::uintptr_t));
-    const std::array probes{std::move(main_probe), std::move(minimap_probe)};
+    const std::array probes{std::move(main_probe), std::move(minimap_probe),
+        jump_probe(native_click, {image + native_click, image + native_click + 5},
+            reinterpret_cast<std::uintptr_t>(inspect_native_right_click)),
+        jump_probe(after_group_start, {image + after_group_start, image + after_group_start + 5},
+            reinterpret_cast<std::uintptr_t>(native_map_group_append_probe)),
+        jump_probe(after_command_start, {image + after_command_start, image + after_command_start + 5},
+            reinterpret_cast<std::uintptr_t>(native_map_command_append_probe))};
     const auto sites = Dispatch::plans(base);
     manager.install_additional("map target native fixture probes", probes);
     manager.install_additional("map target gesture", sites);
+    const std::array native_guard{Dispatch::native_target_guard()};
+    manager.install_additional("map target native call", native_guard);
+    auto append_entries = std::array{rf::group_append::plan(), rf::group_append::command_plan()};
+    manager.install_additional("map target shared append entries", append_entries);
+    rf::group_append::bind(base);
+    rf::group_append::bind_command(base);
     Dispatch dispatch;
     MapTargetProbe early{}, late{};
     dispatch.add({sizeof(RONModBaseMapTargetListenerV1), &early, observe_map_target});
@@ -1222,13 +1451,68 @@ void verify_map_target_input(rf::HookManager& manager, std::uint8_t* image, std:
     require(early.calls == 4 && late.calls == 3 && stock_minimap_target_calls == 3 &&
             late.input.world_x == 345 && late.input.world_y == 123,
             "One minimap gesture is consumed and unrelated or invalid input stays native");
-    require(manager.recheck() == 0 && manager.remove("map target gesture") &&
+
+    NativeMapTargetProbe native{};
+    native.target = target;
+    native_map_target_probe = &native;
+    stock_map_group_appends = stock_map_command_appends = 0;
+    dispatch.add(RONModBaseMapTargetListenerV2{sizeof(RONModBaseMapTargetListenerV2), &native,
+        arm_native_map_target, finish_native_map_target});
+    const auto click = [&] {
+        store(console, 0x2f0, 1);
+        invoke_map_target(main, nullptr, 0, console_register);
+    };
+    click();
+    require(!native.stock_checks && !native.calls, "An earlier V1 claimant still wins over an armed V2");
+    late.consume = false;
+    click();
+    require(native.stock_checks == 1 && native.calls == 1 && native.mask_passed && native.accepted &&
+        native.followup_consumed && native.unrelated_passed &&
+        stock_map_group_appends == 4 && stock_map_command_appends == 2 &&
+        native.input.anchor_kind == RONMODBASE_MAP_TARGET_NATIVE_OBJECT &&
+        native.input.world_x == 120 && native.input.world_y == 234 &&
+        native.input.anchor_x == 128 && native.input.anchor_y == 384 &&
+        native.input.target_owner == 5 && native.input.target_slot == 120 &&
+        native.input.target_uid == 10 && native.input.target_generation == 1,
+        "Flight keeps its native object anchor, passes the preparatory command and takes one scoped target");
+    inspect_native_right_click(nullptr, nullptr);
+    require(!native.accepted && !native.followup_consumed, "Outside the gesture scope, stock commands always pass");
+    native.output = NativeMapTargetProbe::Output::position;
+    click();
+    require(native.accepted && native.input.anchor_kind == RONMODBASE_MAP_TARGET_NATIVE_POSITION &&
+        native.input.anchor_x == 370 && native.input.anchor_y == 510 && native.input.target_slot == -1,
+        "A native point command supplies its own signed position");
+    native.output = NativeMapTargetProbe::Output::missing_object;
+    click();
+    require(!native.accepted && native.input.anchor_kind == RONMODBASE_MAP_TARGET_UNAVAILABLE,
+        "An out-of-range Flight target continues natively without yielding a projected replacement");
+    native.output = NativeMapTargetProbe::Output::unchecked_generation;
+    click();
+    require(native.accepted && native.input.anchor_kind == RONMODBASE_MAP_TARGET_NATIVE_OBJECT &&
+        native.input.target_slot == 122 && native.input.target_uid == 30 && !native.input.target_generation,
+        "A verified native Flight object works without an optional lifetime record");
+    native.output = NativeMapTargetProbe::Output::replaced_object;
+    click();
+    require(native.accepted && native.input.anchor_kind == RONMODBASE_MAP_TARGET_UNAVAILABLE &&
+        native.input.target_slot == -1, "The selected anchor cannot escape the gesture after slot reuse");
+    store(target, 0x30, std::uint16_t{10});
+    const auto previous_clicks = native.stock_checks;
+    invoke_map_target(mini, &map, 123, 345);
+    require(native.stock_checks == previous_clicks &&
+        native.input.anchor_kind == RONMODBASE_MAP_TARGET_PROJECTED &&
+        native.input.anchor_x == 123 && native.input.anchor_y == 345,
+        "The V2 minimap gesture retains its terrain projection");
+    native_map_target_probe = nullptr;
+    require(manager.recheck() == 0 && manager.remove("map target shared append entries") &&
+            manager.remove("map target native call") && manager.remove("map target gesture") &&
             manager.remove("map target native fixture probes"), "Native map target hooks must roll back");
+    rf::group_append::unbind();
     write_mapped(image, key_state_reference, old_reference);
     write_mapped(image, key_state_slot, old_key_state);
     write_mapped(image, preferences, old_preferences);
     write_mapped(image, current_options, old_options);
     write_mapped(image, active_minimap, old_map);
+    write_mapped(image, building_range_end, old_range_end);
 }
 
 struct HudTickProbe {
@@ -1871,7 +2155,7 @@ void verify_local_building_selection(rf::HookManager& manager, std::uint8_t* ima
         "The verified retired record remains usable without the deactivated UnitData entry");
     require(lifetimes.record(local_owner, 123, 40) &&
         observe_retirement(RONMODBASE_READ_RETIRED_UNIT_UNCONFIRMED), "A wrapped UID does not confirm the prior generation");
-    verify_map_target_input(manager, image, console.data());
+    verify_map_target_input(manager, image, console.data(), first.data());
     write_mapped(image, units_list + 4, old_units_count);
     write_mapped(image, units_list + 8, old_units_capacity);
     write_mapped(image, units_list + 0x10, old_units_data);
@@ -3649,6 +3933,8 @@ __declspec(naked) void read_replay_preference_probe() {
 }
 
 std::wstring setup_script_resolved_path;
+std::wstring setup_script_assigned_path;
+constexpr std::wstring_view setup_script_relative_path = LR"(scenario\scripts\Fixture Script.bhs)";
 constexpr std::array<std::uint8_t, 4> startup_script_bytes{'b', 'h', 's', '\n'};
 unsigned setup_script_compiles{};
 bool setup_script_consumes_input{};
@@ -3676,8 +3962,8 @@ __declspec(naked) int __cdecl check_startup_script_cache(std::uintptr_t, void*, 
 }
 
 int __fastcall native_setup_compile_probe(void* compiler, void*, const FixtureString* name, int reload) {
-    require(reload == 1 && name->view() == LR"(\Fixture Script.bhs)",
-            "The host changed the original setup compiler arguments");
+    require(reload == 1 && name->view() == setup_script_relative_path,
+            "The compiler must receive the native category-relative path and its original reload type");
     ++setup_script_compiles;
     const FixtureString other_name(L"another script");
     require(compiler == reinterpret_cast<void*>(0x1234) &&
@@ -3717,10 +4003,25 @@ __declspec(naked) int __cdecl invoke_setup_script_compiler(const void*, const Fi
     }
 }
 
+FixtureString* __fastcall assign_setup_path_probe(FixtureString* name, void*, const wchar_t* text) {
+    setup_script_assigned_path = text;
+    *name = FixtureString(setup_script_assigned_path);
+    return name;
+}
+
+__declspec(naked) void native_setup_path_assignment_tail() {
+    __asm {
+        pop edi
+        pop esi
+        pop ebp
+        jmp assign_setup_path_probe
+    }
+}
+
 FixtureString* __fastcall resolve_replay_preference_probe(const FixtureString* name, void*, FixtureString* result,
                                                           int mode, const char*, int line) {
     require(mode == 0 && (line == 0xb7 || line == 100), "Replay used a different native content resolution mode");
-    *result = line == 100 ? FixtureString(setup_script_resolved_path) : *name;
+    *result = line == 100 && name->view() == setup_script_relative_path ? FixtureString(setup_script_resolved_path) : *name;
     return result;
 }
 
@@ -4043,6 +4344,7 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
                         rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0x0f,0x95,0xc0,0x0f,0xb6,0xc0,0xc3,0x90}},
         jump_probe(0x5bf160, {0x55,0x8b,0xec,0x6a,0xff}, reinterpret_cast<std::uintptr_t>(native_setup_compile_probe)),
         jump_probe(0x1ad83f, {0x85,0xc0,0x0f,0x84,0xe1,0,0,0}, reinterpret_cast<std::uintptr_t>(return_from_probe)),
+        jump_probe(0x61dc68, {0x8b,0xf1,0x85,0xff,0x74,0x3f}, reinterpret_cast<std::uintptr_t>(native_setup_path_assignment_tail)),
         rf::HookRequest{"setup compiler cache result", 0x5bf2dd, {0x8b,0x0c,0x81,0xe8,0x8b,0x57,0,0},
                         rf::HookKind::bytes, nullptr, nullptr, {}, {}, {0xb8,0,0,0,0,0xc3,0x90,0x90}},
         rf::HookRequest{"setup compiler reload result", 0x5bf30d, {0x8b,0x45,0x0c,0x89,0x43,0x10},
@@ -4071,16 +4373,36 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
     require(check_startup_script_cache(startup_script_cache_gate, nullptr, &original_script, 0) == 0 &&
             check_startup_script_cache(startup_script_cache_gate, nullptr, &original_script, -1) == 1,
             "Regular compiles must keep the original compiler cache decision");
-    const auto native_gate = [&] (int saved) { return invoke_setup_script_gate(image + 0x1ad7ba, saved); };
+    const auto native_gate = [&] (int show_splash) { return invoke_setup_script_gate(image + 0x1ad7ba, show_splash); };
     const auto native_compile = [&] { return invoke_setup_script_compiler(image + 0x1ad83a, &original_script); };
-    require(invoke_replay_header(record_game.data()) == 1 && native_gate(1) == 0 && native_gate(0) == 1 &&
-            *flags == 0x80, "Only the fresh native replay start may activate the verified BHS");
+    require(invoke_replay_header(record_game.data()) == 1, "The loose-script archive must open");
+    store(game.data(), 0x53c, FixtureString(L"fixture.svx"));
+    require(native_gate(1) == 0 && native_gate(0) == 0 && !*flags,
+            "The live save name prevents loose BHS activation with or without a splash screen");
+    store(game.data(), 0x53c, FixtureString(L""));
+    store(game.data(), 0x500, FixtureString(L""));
+    require(native_gate(0) == 0 && !*flags, "A missing live setup name must not activate the pinned BHS");
+    store(game.data(), 0x500, FixtureString(L"fixture script"));
+    store(game.data(), 0x528, FixtureString(L"scenario"));
+    require(native_gate(0) == 0 && !*flags, "A live scenario directory is outside the loose-setup contract");
+    store(game.data(), 0x528, FixtureString(L""));
+    require(native_gate(1) == 1 && *flags == 0x80,
+            "The normal fresh replay uses the splash screen and must activate the verified BHS");
     setup_script_resolved_path = (local_root / L"Fixture Script.bhs").native();
     require(native_compile() == 1 && !setup_script_compiles && !*flags,
             "A different native resolution must fail before invoking the compiler");
+    require(original_script.view() == LR"(\Fixture Script.bhs)", "The native GameInfo-derived string stays intact");
     invoke_replay_close(file);
 
     setup_script_resolved_path = script.native();
+    const FixtureString wrong_script(LR"(\Other Script.bhs)");
+    setup_script_assigned_path.clear();
+    require(invoke_replay_header(record_game.data()) == 1 && native_gate(1) == 1 &&
+            invoke_setup_script_compiler(image + 0x1ad83a, &wrong_script) == 1 && !*flags &&
+            !setup_script_compiles && setup_script_assigned_path.empty(),
+            "An unrelated root-only native name must not be rewritten into the pinned setup script");
+    invoke_replay_close(file);
+
     require(invoke_replay_header(record_game.data()) == 1 && native_gate(0) == 1 && native_compile() == 1 &&
             setup_script_compiles == 1 && !*flags,
             "A forced native recompile without observed BHS bytes must not activate the replay script");
@@ -4507,6 +4829,7 @@ int wmain(int argc, wchar_t** argv) {
             static_cast<std::uint8_t*>(MapViewOfFile(mapped.get(), FILE_MAP_READ, 0, 0, 0)), unmap);
         require(static_cast<bool>(image), "Could not map fixture executable");
         verify_shared_replay_plans(image.get(), identity);
+        verify_address_space_measurement();
         verify_solo_checksum_shortcut(image.get(), identity.image_size);
         verify_forwarded_order_feedback(image.get(), identity.image_size);
         verify(image.get(), identity.image_size);

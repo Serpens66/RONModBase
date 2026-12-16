@@ -79,6 +79,48 @@ int main() try {
     Workspace::file(local_art / "art" / "overlay.tga", "first art");
     Workspace::file(other_art / "art" / "overlay.tga", "second art");
 
+    const auto guard = workspace.package(L"guard", "test.guard", "1", "1.0.0",
+        "<NATIVE_FEATURES><FEATURE id=\"new_worlds_object_capacity\"/></NATIVE_FEATURES>");
+    Workspace::file(guard / "Data" / "rules.xml","guarded complete package");
+    const auto guarded = inspect_package_set(std::array{guard});
+    SessionSnapshot guarded_snapshot;
+    guarded_snapshot.context = "solo"; guarded_snapshot.packages = guarded;
+    const auto encoded_guard = serialize_snapshot(guarded_snapshot);
+    const auto decoded_guard = parse_snapshot(encoded_guard);
+    check(decoded_guard.packages.packages.front().metadata.native_features ==
+        guarded.packages.front().metadata.native_features && serialize_snapshot(decoded_guard) == encoded_guard,
+        "Snapshot discarded native prerequisites");
+    auto removed_guard = guarded;
+    removed_guard.packages.front().metadata.native_features.clear(); finalize_package_set(removed_guard);
+    check(removed_guard.network_sha256 != guarded.network_sha256,"Removing a native prerequisite did not change required content");
+    const auto inactive = workspace.package(L"inactive", "test.inactive", "1", "1.0.0",
+        "<NATIVE_FEATURES><FEATURE id=\"new_worlds_object_capacity\"/></NATIVE_FEATURES>");
+    Workspace::file(inactive / "Data/rules.patch.xml","<ROOT><CONSTANTS><MAX_POP_LIMIT value=\"9999\"/></CONSTANTS></ROOT>");
+    ActiveXmlLoader disabled_combiner{}; disabled_combiner.native_features_available = true; disabled_combiner.additive_rules = false;
+    check(active_packages_fingerprint(std::array{ActivePackage{inactive}},nullptr,&disabled_combiner) ==
+        active_packages_fingerprint({},nullptr,&disabled_combiner),"An unselected pure fragment with the combiner off must remain inert");
+    rejects([&] { selected_package_fingerprint(ActivePackage{inactive},disabled_combiner); },"requires the effective native feature");
+    const auto mixed_case = workspace.directory / L"inactive-mixed-case";
+    Workspace::file(mixed_case / "data/RULES.PATCH.XML","<ROOT><CONSTANTS><MAX_POP_LIMIT value=\"9999\"/></CONSTANTS></ROOT>");
+    fs::copy_file(inactive / "ronfixes-info.xml",mixed_case / "RONFIXES-INFO.XML");
+    Workspace::file(mixed_case / "README.MD","case-insensitive non-gameplay documentation");
+    check(rf::additive_mods::inert_rules_fragment(mixed_case) &&
+        active_packages_fingerprint(std::array{ActivePackage{mixed_case}},nullptr,&disabled_combiner) ==
+            active_packages_fingerprint({},nullptr,&disabled_combiner),
+        "Windows case variants of an inactive pure fragment must remain inert with the combiner off");
+    Workspace::file(mixed_case / "data/unitrules.xml","<ROOT/>");
+    check(!rf::additive_mods::inert_rules_fragment(mixed_case),"Case folding must not hide another gameplay input");
+    ActiveXmlLoader missing_native{};
+    missing_native.native_features_available = true;
+    rejects([&] { active_packages_fingerprint(std::array{ActivePackage{guard}},nullptr,&missing_native); },"requires the effective native feature");
+    ActiveXmlLoader accepted_native{};
+    accepted_native.native_features_available = true;
+    accepted_native.native_features = {"some_other_required_feature"};
+    rejects([&] { selected_package_fingerprint(ActivePackage{guard},accepted_native); },"requires the effective native feature");
+    accepted_native.native_features = {"new_worlds_object_capacity"};
+    check(!active_packages_fingerprint(std::array{ActivePackage{guard}},nullptr,&accepted_native).empty(),
+        "An accepted immutable native roster did not admit its selected complete data package");
+    rejects([&] { selected_package_fingerprint(ActivePackage{guard},missing_native); },"requires the effective native feature");
     const auto original = inspect_package_set(std::array{base, balance, local_art});
     check(original.packages.front().metadata.affects.size() == 3, "Context declaration was lost");
     check(original.overlaps.size() == 1

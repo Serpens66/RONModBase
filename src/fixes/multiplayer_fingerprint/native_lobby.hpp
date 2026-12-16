@@ -33,6 +33,9 @@ struct ReplayPackages {
 ReplayPackages resolve_replay_packages(std::uint32_t rise, const std::filesystem::path& game,
                                        const replay_header::Selection& recorded, bool additive_mods);
 std::string replay_packages_fingerprint(const ReplayPackages& packages, const mods::ActiveXmlLoader& loader);
+// v15 ignores historical saved paths and retains current data; v16 applies its saved selections.
+PackageProjection project_load_packages(std::uint32_t rise, const std::filesystem::path& game,
+    const replay_header::Selection& saved, bool legacy_game_info, bool additive_mods);
 
 // Predict registered package eligibility for the GameInfo replay header load.
 // This reads the live gate for unloading and leaves the registry unchanged.

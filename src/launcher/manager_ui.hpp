@@ -2,6 +2,7 @@
 
 #include "manager.hpp"
 #include <map>
+#include <optional>
 
 namespace rf::manager {
 struct Selection {
@@ -33,6 +34,8 @@ struct Model {
     Log& log;
     const bool no_workshop, german;
     bool quick{};
+    bool large_address_aware{config.large_address_aware};
+    std::optional<bool> large_address_aware_override;
     std::wstring message;
     std::map<std::string, Selection, std::less<>> choices;
     std::vector<Row> rows;
@@ -50,6 +53,7 @@ struct Model {
     void save_feature_preferences() const;
     void edit_features(const Row& row, const FeatureOverrides& changes, bool reset);
     void choose_mode(std::string_view capability, std::string_view mode);
+    void choose_large_address_aware(bool enabled);
     FeatureOverrides launch_overrides(const Row& row) const;
     void toggle(std::size_t row, HWND owner, bool disable = false);
     bool ready() const;

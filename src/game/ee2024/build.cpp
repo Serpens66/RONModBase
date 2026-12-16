@@ -73,6 +73,6 @@ bool is_ee2024_net(const BuildIdentity& identity) noexcept {
         && identity.guid == "51c234a4-72ac-40a1-9c6e-752f236961d7";
 }
 bool is_ee2024(const BuildIdentity& identity) {
-    return identity.machine==IMAGE_FILE_MACHINE_I386 && identity.sha256==ee2024_hash && identity.guid==ee2024_guid && identity.age==1;
+    return identity.machine==IMAGE_FILE_MACHINE_I386 && (identity.sha256==ee2024_hash || identity.sha256==ee2024_laa_hash) && identity.guid==ee2024_guid && identity.age==1;
 }
 }

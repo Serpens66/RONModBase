@@ -314,6 +314,35 @@ void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
     Model edited{root, {}, {}, root, config, log, true, false};
     edited.read();
     expect(edited.quick && edited.choices.empty(), "An edited INI with BOM and spaces must remain usable");
+    config.large_address_aware = true;
+    Model engine{root, {}, {}, root, config, log, true, false};
+    engine.profile = root / L"Laa.ini";
+    expect(engine.large_address_aware, "Manager inherits the profile's explicit LAA default");
+    engine.choose_large_address_aware(false);
+    Model remembered{root, {}, {}, root, config, log, true, false};
+    remembered.profile = engine.profile;
+    remembered.read_feature_preferences();
+    expect(!remembered.large_address_aware, "Manager remembers explicit Stock mode for this profile");
+    remembered.choose_large_address_aware(true);
+    engine.read_feature_preferences();
+    expect(engine.large_address_aware, "Manager can re-enable and remember LAA");
+    Model other_profile{root, {}, {}, root, config, log, true, false};
+    other_profile.profile = root / L"Other.ini";
+    other_profile.read_feature_preferences();
+    expect(other_profile.large_address_aware, "A different profile retains its own configured engine mode");
+    // Saving unrelated mod preferences must not freeze an inherited engine default.
+    other_profile.save_feature_preferences();
+    config.large_address_aware = false;
+    Model changed_default{root, {}, {}, root, config, log, true, false};
+    changed_default.profile = other_profile.profile;
+    changed_default.read_feature_preferences();
+    expect(!changed_default.large_address_aware && !changed_default.large_address_aware_override,
+        "Unrelated preference saves must preserve later profile-default changes");
+    Model still_explicit{root, {}, {}, root, config, log, true, false};
+    still_explicit.profile = engine.profile;
+    still_explicit.read_feature_preferences();
+    expect(still_explicit.large_address_aware && still_explicit.large_address_aware_override,
+        "Only an explicit manager choice overrides a changed profile default");
 }
 }
 

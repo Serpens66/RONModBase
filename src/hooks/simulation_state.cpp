@@ -1,4 +1,6 @@
 #include "hooks/simulation_state.hpp"
+#include "fixes/multiplayer_fingerprint/native_lobby.hpp"
+#include <RoNFixes/feature_status.h>
 #include "game/ee2024/replay_playback.hpp"
 #include "game/ee2024/map_size_profiles.hpp"
 #include "core/platform.hpp"
@@ -473,6 +475,33 @@ void checksum_hook(safetyhook::Context& context) noexcept {
 }
 }
 
+namespace {
+void require_saved_native_features(std::uintptr_t base, const object_capacity::SaveLayoutProbe& probe,
+    std::span<const std::string> active, bool available, bool additive) {
+    if (probe.status != object_capacity::SaveLayoutStatus::ready)
+        throw std::runtime_error("Saved package prerequisites could not be inspected before loading");
+    const auto game = std::filesystem::path(module_path(reinterpret_cast<HMODULE>(base)));
+    const auto verify = [&](std::span<const mods::ActivePackage> packages) {
+        for (const auto& selected : packages) {
+            const auto metadata_path = selected.root / L"ronfixes-info.xml";
+            if (!additive && additive_mods::inert_rules_fragment(selected.root)) continue;
+            if (std::filesystem::is_regular_file(metadata_path))
+                additive_mods::require_native_features(additive_mods::load_mod_metadata(metadata_path),active,available);
+        }
+    };
+    if (probe.legacy_game_info) {
+        // Current EE ignores the four historical v15 strings. Never resolve them as v16 mod selections.
+        const auto current = multiplayer_fingerprint::project_load_packages(static_cast<std::uint32_t>(base),game,probe.selections[0],true,additive);
+        verify(current.active);
+        return;
+    }
+    for (const auto& selection : probe.selections) {
+        const auto projected = multiplayer_fingerprint::project_load_packages(static_cast<std::uint32_t>(base),game,selection,false,additive);
+        verify(projected.active);
+    }
+}
+}
+
 SimulationStateDispatch::~SimulationStateDispatch() {
     if (attached_) dispatcher.store(nullptr, std::memory_order_release);
 }
@@ -884,8 +913,24 @@ bool SimulationStateDispatch::verify_capacity_save_stream(void* stream, std::uin
 int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_t base, LoadKind kind) const noexcept {
     const simulation_work::Suspension load_excluded;
     object_capacity::LoadTransition capacity;
+    // Inspect before invalidating tokens or invoking native GameInfo::walk_data/its void mod loader.
+    std::optional<object_capacity::SaveLayoutProbe> package_probe;
+    if (native_requirements_) {
+        try {
+            package_probe = probe_object_layout(stream,base);
+            require_saved_native_features(base,*package_probe,native_features_,native_features_available_,additive_content_);
+        } catch (const std::exception& error) {
+            runtime_event(std::string("Saved data package declined before replacing the current world: ") + error.what());
+            if (kind == LoadKind::recovery) reset();
+            return 6;
+        } catch (...) {
+            runtime_event("Saved data package prerequisites could not be validated before replacing the current world");
+            if (kind == LoadKind::recovery) reset();
+            return 6;
+        }
+    }
     if (auto* owner = object_capacity::FreshInitialization::for_image(base)) {
-        const auto probe = probe_object_layout(stream, base);
+        const auto probe = package_probe ? std::move(*package_probe) : probe_object_layout(stream, base);
         if (probe.status == object_capacity::SaveLayoutStatus::unsupported_mode) {
             runtime_event("Object capacity load declined before replacing the current world: unsupported saved mode");
             if (kind == LoadKind::recovery) reset();

@@ -26,7 +26,6 @@ constexpr unsigned game_walk_rva = 0x189600;
 constexpr unsigned save_walk_table_rva = 0x735ac4;
 constexpr unsigned save_walk_bytes_rva = 0x3d730;
 constexpr unsigned save_walk_tag_rva = 0x3d840;
-constexpr unsigned assign_string_rva = 0x61dc60;
 constexpr unsigned record_rva = 0xa8f7a8;
 constexpr unsigned filename_offset = 0x18;
 constexpr unsigned package_rva = 0x552fb0;
@@ -221,7 +220,7 @@ void __fastcall begin(std::uintptr_t record, void*) noexcept {
         const auto address = image + record_rva + filename_offset;
         private_recording.emplace(string_view(address));
         using Assign = void* (__thiscall *)(void*, const wchar_t*);
-        reinterpret_cast<Assign>(image + assign_string_rva)(reinterpret_cast<void*>(address),
+        reinterpret_cast<Assign>(image + replay_playback::wide_string_assign_rva)(reinterpret_cast<void*>(address),
                                                             private_recording->source.c_str());
         if (string_view(address) != private_recording->source.native()) {
             private_recording.reset();
@@ -505,6 +504,7 @@ std::vector<HookRequest> plans(std::uintptr_t base, replay_playback::CurrentSess
                               std::span<const host_commands::Registration> installed,
                               replay_playback::PackageEnvironment packages) {
     auto hooks = reserve_plans(base, session);
+    hooks.push_back(replay_playback::wide_string_assign_guard());
     rf::replay_recording::configure(installed, std::move(packages));
     return hooks;
 }
@@ -515,8 +515,6 @@ std::vector<HookRequest> reserve_plans(std::uintptr_t base, replay_playback::Cur
     current_session = session;
     configured = false;
     return {
-        {"assign private replay filename", assign_string_rva, {0x55, 0x8b, 0xec, 0x56, 0x57, 0x8b, 0x7d, 0x08},
-         HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
         replace_call("begin private replay capture", 0x553941, header_rva, reinterpret_cast<std::uintptr_t>(begin)),
         replace_call("observe native replay header serialization", 0x552af4, game_walk_rva,
                      reinterpret_cast<std::uintptr_t>(observe_game_header)),

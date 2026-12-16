@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hooks/manager.hpp"
+#include "game/ee2024/replay_header.hpp"
 
 #include <array>
 #include <atomic>
@@ -34,6 +35,8 @@ struct SaveLayoutProbe {
     SaveLayoutStatus status{SaveLayoutStatus::malformed};
     Layout layout{};
     std::uint32_t declared_total{};
+    std::array<replay_header::Selection,2> selections{};
+    bool legacy_game_info{};
 };
 
 struct SavePrefixReader {

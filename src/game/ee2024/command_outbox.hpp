@@ -2,6 +2,7 @@
 
 #include "command_framing.hpp"
 #include "command_feedback.hpp"
+#include "group_append.hpp"
 
 #include <array>
 #include <cstddef>
@@ -17,7 +18,7 @@ inline constexpr std::uintptr_t stamp_rva = 0xa8ff84;
 inline constexpr std::size_t count_offset = 0x10;
 inline constexpr std::size_t data_offset = 0x12;
 inline constexpr int data_capacity = 512;
-inline constexpr std::size_t group_capacity = 128;
+inline constexpr std::size_t group_capacity = group_append::cache_capacity;
 inline constexpr std::size_t group_size = 0x9f0;
 
 inline constexpr std::uintptr_t manager_rva = 0xa8ff60;
@@ -72,14 +73,6 @@ enum class AppendResult { waiting, rejected, appended, closed, appended_before_c
 
 namespace detail {
 
-struct GroupCache {
-    std::array<std::int16_t, group_capacity> slots;
-    std::array<std::uint16_t, group_capacity> uids;
-    int owner;
-    std::uint8_t count;
-};
-
-
 template <class SessionStillOpen>
 AppendResult append(std::uintptr_t image, int owner, std::span<const std::int16_t> slots,
                     std::span<const std::uint8_t> payload, SessionStillOpen session_still_open) noexcept {
@@ -108,17 +101,9 @@ AppendResult append(std::uintptr_t image, int owner, std::span<const std::int16_
     };
 
     const auto packet = read.template operator()<std::array<std::uint8_t, 536>>(package_rva);
-    std::optional<GroupCache> cache;
-    if (!slots.empty()) {
-        // AddGroup publishes compression state before its capacity check.
-        cache.emplace(GroupCache{
-            read.template operator()<std::array<std::int16_t, group_capacity>>(0x8bfeb0),
-            read.template operator()<std::array<std::uint16_t, group_capacity>>(0x8bffb0),
-            read.template operator()<int>(0x806354),
-            read.template operator()<std::uint8_t>(0x8ae5fb)});
-    }
-    using AddGroup = int (__thiscall *)(std::uintptr_t, const void*);
-    using AddCommand = int (__thiscall *)(std::uintptr_t, const std::uint8_t*, std::int16_t);
+    std::optional<group_append::SentCache> cache;
+    // AddGroup publishes compression state before its capacity check.
+    if (!slots.empty()) cache = group_append::read_sent_cache(image);
     bool appended = false;
     std::uint64_t feedback_ticket = 0;
     try {
@@ -129,11 +114,11 @@ AppendResult append(std::uintptr_t image, int owner, std::span<const std::int16_
             std::memcpy(group.data() + 0x0c, &count, sizeof count);
             group[0x4a] = static_cast<std::uint8_t>(owner);
             std::memcpy(group.data() + 0x8cc, slots.data(), slots.size_bytes());
-            ready = reinterpret_cast<AddGroup>(image + 0x54bb60)(package, group.data()) && still_open();
+            ready = group_append::append_original(image, reinterpret_cast<void*>(package), group.data()) && still_open();
         }
         if (ready) {
             feedback_ticket = command_feedback::before_append(image, package, payload);
-            appended = reinterpret_cast<AddCommand>(image + 0x54bae0)(package, payload.data(),
+            appended = group_append::append_command_original(image, reinterpret_cast<void*>(package), payload.data(),
                 static_cast<std::int16_t>(payload.size())) != 0;
         }
     } catch (...) {
@@ -144,12 +129,7 @@ AppendResult append(std::uintptr_t image, int owner, std::span<const std::int16_
     if (appended) return AppendResult::appended;
 
     std::memcpy(reinterpret_cast<void*>(package), packet.data(), packet.size());
-    if (cache) {
-        std::memcpy(reinterpret_cast<void*>(image + 0x8bfeb0), cache->slots.data(), sizeof cache->slots);
-        std::memcpy(reinterpret_cast<void*>(image + 0x8bffb0), cache->uids.data(), sizeof cache->uids);
-        std::memcpy(reinterpret_cast<void*>(image + 0x806354), &cache->owner, sizeof cache->owner);
-        std::memcpy(reinterpret_cast<void*>(image + 0x8ae5fb), &cache->count, sizeof cache->count);
-    }
+    if (cache) group_append::write_sent_cache(image, *cache);
     return AppendResult::rejected;
 }
 

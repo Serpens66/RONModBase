@@ -28,6 +28,10 @@ private:
     std::uintptr_t ground_image_{};
     std::uintptr_t image_{};
     bool attached_{};
+    bool native_requirements_{};
+    bool native_features_available_{};
+    bool additive_content_{};
+    std::vector<std::string> native_features_;
     void* original_save_{};
     [[nodiscard]] std::vector<std::uint8_t> encode_plugins() const;
 public:
@@ -40,6 +44,8 @@ public:
     void enable_object_lifetimes(object_lifetimes::State& state, LifetimeCheckpoints checkpoints);
     void enable_ground_checkpoint(std::uintptr_t image) noexcept { ground_image_ = image; }
     void remove_last() noexcept;
+    void enable_native_requirements() noexcept { native_requirements_ = true; }
+    void bind_native_features(std::vector<std::string> accepted, bool additive) { native_features_ = std::move(accepted); additive_content_ = additive; native_features_available_ = true; }
     std::vector<HookRequest> plans(std::uintptr_t base);
     // Install with the shared save and load plan before using recovery-only requirements.
     static std::array<HookRequest, 5> recovery_plans(std::uintptr_t base);

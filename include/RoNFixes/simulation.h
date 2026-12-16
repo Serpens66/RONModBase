@@ -21,6 +21,7 @@
 #define RONMODBASE_COUNT_RESIDENT_UNITS_V1_EXPORT "RoNModBaseCountResidentUnitsV1"
 #define RONMODBASE_READ_AI_UNIT_TRAINING_V1_EXPORT "RoNModBaseReadAiUnitTrainingV1"
 #define RONMODBASE_READ_AI_UNIT_TRAINING_V2_EXPORT "RoNModBaseReadAiUnitTrainingV2"
+#define RONMODBASE_READ_AI_UNIT_TRAINING_V3_EXPORT "RoNModBaseReadAiUnitTrainingV3"
 #define RONMODBASE_READ_PLAYER_UNIT_BUDGET_V1_EXPORT "RoNModBaseReadPlayerUnitBudgetV1"
 #define RONMODBASE_QUEUE_AI_UNIT_TRAINING_V1_EXPORT "RoNModBaseQueueAiUnitTrainingV1"
 #define RONMODBASE_DETACH_AI_LAND_ARMY_SQUAD_V1_EXPORT "RoNModBaseDetachAiLandArmySquadV1"
@@ -429,6 +430,19 @@ typedef struct RONModBaseAiUnitTrainingV2 {
 
 typedef uint32_t (__stdcall *RONModBaseReadAiUnitTrainingV2Fn)(
     int32_t owner, int32_t family, RONModBaseAiUnitTrainingV2* training);
+
+/* Same native calls and weighted validation as V2. native_availability is the
+   exact signed native result, even if V2 validation clears unit.unit.available.
+   availability_queried is 0 when no usable variant/upgrade could be resolved;
+   then native_availability is 0 without implying a native rejection. */
+typedef struct RONModBaseAiUnitTrainingV3 {
+    RONModBaseAiUnitTrainingV2 unit;
+    int32_t native_availability;
+    uint32_t availability_queried;
+} RONModBaseAiUnitTrainingV3;
+
+typedef uint32_t (__stdcall *RONModBaseReadAiUnitTrainingV3Fn)(
+    int32_t owner, int32_t family, RONModBaseAiUnitTrainingV3* training);
 
 typedef struct RONModBasePlayerUnitBudgetV1 {
     uint32_t live_slots;           /* Includes contained units and squad members. */

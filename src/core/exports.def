@@ -59,6 +59,9 @@ EXPORTS
     RoNModBaseQueryBuildingCityV1=_RoNModBaseQueryBuildingCityV1@12
     RoNModBaseSubscribeEconomyV1=_RoNModBaseSubscribeEconomyV1@4
     RoNModBaseSubscribeCommandPackagesV1=_RoNModBaseSubscribeCommandPackagesV1@8
+    RoNModBaseRequestSentGroupCacheV1=_RoNModBaseRequestSentGroupCacheV1@4
+    RoNModBaseRequestHostVirtualAddressSpaceV1=_RoNModBaseRequestHostVirtualAddressSpaceV1@4
+    RoNModBaseReadHostVirtualAddressSpaceV1=_RoNModBaseReadHostVirtualAddressSpaceV1@4
     RoNModBaseRequestSoloChecksumShortcutV1=_RoNModBaseRequestSoloChecksumShortcutV1@4
     RoNModBaseSubscribeSimulationFrameV1=_RoNModBaseSubscribeSimulationFrameV1@4
     RoNModBaseSubscribeSimulationRulesV1=_RoNModBaseSubscribeSimulationRulesV1@8
@@ -103,6 +106,8 @@ EXPORTS
     RoNModBaseCountResidentUnitFamiliesV1=_RoNModBaseCountResidentUnitFamiliesV1@28
     RoNModBaseReadAiTrainersV1=_RoNModBaseReadAiTrainersV1@20
     RoNModBaseReadAiUnitTrainingV2=_RoNModBaseReadAiUnitTrainingV2@12
+    RoNModBaseReadAiUnitTrainingV3=_RoNModBaseReadAiUnitTrainingV3@12
+    RoNModBaseReadAiGatherPointDiagnosticsV1=_RoNModBaseReadAiGatherPointDiagnosticsV1@16
     RoNModBaseReadPlayerUnitBudgetV1=_RoNModBaseReadPlayerUnitBudgetV1@8
     RoNModBaseReadAiPopulationV1=_RoNModBaseReadAiPopulationV1@8
     RoNModBaseReadSimulationCityCentersV1=_RoNModBaseReadSimulationCityCentersV1@12
@@ -135,6 +140,7 @@ EXPORTS
     RoNModBaseReadRouteSearchDiagnosticsV1=_RoNModBaseReadRouteSearchDiagnosticsV1@8
     RoNModBaseRequestUnitPathSlicesV1=_RoNModBaseRequestUnitPathSlicesV1@8
     RoNModBaseRequestArmyMusteringV1=_RoNModBaseRequestArmyMusteringV1@12
+    RoNModBaseReadUnitExitPlacementDiagnosticsV1=_RoNModBaseReadUnitExitPlacementDiagnosticsV1@8
     RoNModBaseReadArmyMusteringDiagnosticsV1=_RoNModBaseReadArmyMusteringDiagnosticsV1@8
     RoNModBaseReadUnitPathSliceDiagnosticsV1=_RoNModBaseReadUnitPathSliceDiagnosticsV1@8
     RoNModBaseRequestCaravanSearchBudgetV1=_RoNModBaseRequestCaravanSearchBudgetV1@12
@@ -147,6 +153,7 @@ EXPORTS
     RoNModBaseRequestIntegerRandomMappingV1=_RoNModBaseRequestIntegerRandomMappingV1@8
     RoNModBaseRequestWideRegionCandidatesV1=_RoNModBaseRequestWideRegionCandidatesV1@4
     RoNModBaseRequestWeightedRegionChoiceV1=_RoNModBaseRequestWeightedRegionChoiceV1@4
+    RoNModBaseRequestTerritoryBorderWidthV1=_RoNModBaseRequestTerritoryBorderWidthV1@8
     RoNModBaseRequestTerritoryBorderOpacityV1=_RoNModBaseRequestTerritoryBorderOpacityV1@8
     RoNModBaseRequestWideBorderCleanupV1=_RoNModBaseRequestWideBorderCleanupV1@4
     RoNModBaseRequestWideBorderCacheV1=_RoNModBaseRequestWideBorderCacheV1@4
@@ -156,6 +163,7 @@ EXPORTS
     RoNModBaseReadForwardedOrderFeedbackV1=_RoNModBaseReadForwardedOrderFeedbackV1@8
     RoNModBaseRequestForwardedOrderFeedbackV1=_RoNModBaseRequestForwardedOrderFeedbackV1@4
     RoNModBaseRequestSelectionOverflowV1=_RoNModBaseRequestSelectionOverflowV1@8
+    RoNModBaseReadSelectionOverflowDiagnosticsV1=_RoNModBaseReadSelectionOverflowDiagnosticsV1@8
     RoNModBaseRequestNamedSelectionSpellsV1=_RoNModBaseRequestNamedSelectionSpellsV1@4
     RoNModBaseRequestNamedSelectionAreaSpellV1=_RoNModBaseRequestNamedSelectionAreaSpellV1@4
     RoNModBaseRequestSelectionGroupSpellsV1=_RoNModBaseRequestSelectionGroupSpellsV1@4
@@ -166,6 +174,7 @@ EXPORTS
     RoNModBaseRegisterMinimapBlipFilterV1=_RoNModBaseRegisterMinimapBlipFilterV1@8
     RoNModBaseRegisterMinimapMarkerObserverV1=_RoNModBaseRegisterMinimapMarkerObserverV1@8
     RoNModBaseRegisterMapTargetInputV1=_RoNModBaseRegisterMapTargetInputV1@8
+    RoNModBaseRegisterMapTargetInputV2=_RoNModBaseRegisterMapTargetInputV2@8
     RoNModBaseFindLocalBuildingNearV1=_RoNModBaseFindLocalBuildingNearV1@24
     RoNModBaseReadLocalSelectedBuildingsV1=_RoNModBaseReadLocalSelectedBuildingsV1@16
     RoNModBaseReadLocalBuildingGarrisonV1=_RoNModBaseReadLocalBuildingGarrisonV1@20

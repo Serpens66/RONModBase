@@ -14,7 +14,7 @@ The bootstrap request contains magic, version, size, and bounded UTF-16 paths. S
 
 ## Identity and modules
 
-The production DLL verifies the full EXE SHA-256, PE32 machine type, and RSDS CodeView GUID and age. It accepts only the baseline pinned in `src/game/ee2024/build.hpp`. Each hook has an RVA and a complete validated byte sequence. Its address is the loaded module base plus that RVA. Unrecognized binaries remain unpatched.
+The production DLL verifies the full EXE SHA-256, PE32 machine type, and RSDS CodeView GUID and age. It accepts only the original baseline and its exact LAA-only derivative pinned in `src/game/ee2024/build.hpp`; their raw hashes remain distinct. [Optional LAA launch](Large_Address_Aware.md). Each hook has an RVA and a complete validated byte sequence. Its address is the loaded module base plus that RVA. Unrecognized binaries remain unpatched.
 
 Base compatibility settings live in [RONModBase.ini](../config/RONModBase.ini). Installed native add-ons use the [plugin interface](Mod_Packages.md#start-a-native-plugin) and enable their DLLs under `[plugins]`. A plugin can read individual settings under `[fixes]` when several behaviors share native hooks or process state.
 
@@ -99,7 +99,7 @@ Die Bootstrap-Anforderung hat Magic, Version, Größe und begrenzte UTF-16-Pfade
 
 ## Identität und Module
 
-Die Produktions-DLL prüft vollständigen EXE-SHA-256, PE32-Maschine und RSDS-CodeView-GUID/Age. Nur die unter `src/game/ee2024/build.hpp` festgeschriebene Baseline ist zugelassen. Jeder Hook besitzt einen RVA und eine vollständige geprüfte Bytefolge; Adresse = geladene Modulbasis + RVA. Unbekannte Binärdateien erhalten keine Hooks.
+Die Produktions-DLL prüft vollständigen EXE-SHA-256, PE32-Maschine und RSDS-CodeView-GUID/Age. Nur das unter `src/game/ee2024/build.hpp` festgeschriebene Original und sein exaktes LAA-Derivat sind zugelassen; ihre tatsächlichen Hashes bleiben getrennt. [Optionaler LAA-Start](Large_Address_Aware.md#optional-größerer-adressraum-laa). Jeder Hook besitzt einen RVA und eine vollständige geprüfte Bytefolge; Adresse = geladene Modulbasis + RVA. Unbekannte Binärdateien erhalten keine Hooks.
 
 Einstellungen der Basis stehen in [RONModBase.ini](../config/RONModBase.ini). Installierte native Zusatzpakete verwenden die [Plugin-Schnittstelle](Mod_Packages.md#native-plugins) und aktivieren ihre DLLs unter `[plugins]`. Teilen sich mehrere Funktionen dieselben Hooks oder denselben Prozesszustand, kann das Plugin ihre Schalter unter `[fixes]` lesen.
 

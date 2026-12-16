@@ -21,6 +21,7 @@
 #include "game/ee2024/caravan_search_resume.hpp"
 #include "game/ee2024/commerce_rate_ceiling.hpp"
 #include "game/ee2024/embark_search.hpp"
+#include "game/ee2024/unit_exit_origin.hpp"
 #include "game/ee2024/unit_exit_placement.hpp"
 #include "game/ee2024/unit_soft_collision.hpp"
 #include "game/ee2024/placement_checks.hpp"
@@ -241,6 +242,154 @@ void verify_territory_border_opacity(rf::HookManager& manager, std::uint8_t* ima
         require(manager.remove("shared territory border opacity") &&
                 std::equal(plan.expected.begin(), plan.expected.end(), site), "Border alpha rollback changed native bytes");
     }
+}
+
+void verify_border_breadth_load(const std::uint8_t* entry, std::size_t path,
+                                std::uint32_t input, std::uint32_t result) {
+    constexpr std::size_t breadth = 0x144 / sizeof(std::uint32_t);
+    constexpr auto seed = 0xffffffffu;
+    std::uint32_t regular[breadth + 1]{};
+    std::uint32_t morph[breadth + 1]{};
+    regular[breadth] = path == 0 ? input : 0x3f800000;
+    morph[breadth] = path == 1 ? input : 0x3f800000;
+    const auto* regular_base = regular;
+    const auto* morph_base = morph;
+    std::uint32_t xmm0_after[4]{}, xmm1_after[4]{}, xmm2_after[4]{};
+    std::uint32_t flags_before{}, flags_after{}, eax_after{};
+    constexpr DWORD error_marker = 0x6719;
+    const auto saved_error = GetLastError();
+    SetLastError(error_marker);
+    __asm {
+        mov ecx, entry
+        mov edx, regular_base
+        mov eax, morph_base
+        pcmpeqd xmm0, xmm0
+        pcmpeqd xmm1, xmm1
+        pcmpeqd xmm2, xmm2
+        cmp eax, eax
+        pushfd
+        pop flags_before
+        push ebx
+        mov ebx, eax
+        mov eax, 0x273b4d5f
+        call ecx
+        pop ebx
+        pushfd
+        pop flags_after
+        mov eax_after, eax
+        lea ecx, xmm0_after
+        movups [ecx], xmm0
+        lea ecx, xmm1_after
+        movups [ecx], xmm1
+        lea ecx, xmm2_after
+        movups [ecx], xmm2
+    }
+    const auto after_error = GetLastError();
+    SetLastError(saved_error);
+    const auto* destination = path == 0 ? xmm2_after : xmm0_after;
+    const auto* other = path == 0 ? xmm0_after : xmm2_after;
+    require(destination[0] == result && destination[1] == 0 &&
+            destination[2] == 0 && destination[3] == 0,
+            "Border breadth must return in its native XMM register with the upper lanes cleared");
+    const auto all_seeded = [](const std::uint32_t* values) {
+        return std::all_of(values, values + 4, [](std::uint32_t v) { return v == seed; });
+    };
+    require(all_seeded(other) && all_seeded(xmm1_after) && flags_before == flags_after &&
+            eax_after == 0x273b4d5f && after_error == error_marker,
+            "Border breadth disturbed an unrelated register, native flags, or LastError");
+    require((path == 0 ? regular[breadth] : morph[breadth]) == input,
+            "Border breadth must not overwrite the engine parameter");
+}
+
+void verify_territory_border_width(rf::HookManager& manager, std::uint8_t* image) {
+    namespace width = rf::territory_border;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const auto native = width::width_plans(base, false);
+    const auto patched = width::width_plans(base, true);
+    const auto opacity = width::opacity_plan(255);
+    const auto expect_native = [&] {
+        for (const auto& hook : native)
+            require(std::equal(hook.expected.begin(), hook.expected.end(), image + hook.rva),
+                    "The border-width group must retain or restore both native loads");
+    };
+
+    // Return from each mapped slice exactly where the original MOVSS would continue.
+    const std::array<rf::HookRequest, 2> continuations{{
+        {"regular border fixture return", 0x47fb32, {0xf3}, rf::HookKind::bytes, nullptr, nullptr,
+            {}, {}, {0xc3}},
+        {"morph border fixture return", 0x481053, {0xf3}, rf::HookKind::bytes, nullptr, nullptr,
+            {}, {}, {0xc3}},
+    }};
+    manager.install("border-width fixture returns", continuations);
+    manager.install("shared territory border opacity", std::span(&opacity, 1));
+    expect_native();
+
+    // An owner of the second site must prevent the whole group from becoming visible.
+    auto occupied = native[1];
+    occupied.feature_id = "fixture_width_conflict";
+    occupied.owner = "fixture";
+    manager.install("foreign border width slot", std::span(&occupied, 1));
+    bool conflicted = false;
+    try { manager.install("shared territory border width", patched); }
+    catch (const std::runtime_error&) { conflicted = true; }
+    require(conflicted && manager.count() == 4 && manager.recheck() == 0,
+            "The border width group must reject a conflict on its second site atomically");
+    expect_native();
+    require(manager.remove("foreign border width slot"), "Could not remove the width conflict fixture");
+
+    // Simulate a byte changing after preflight, when activation must roll back its first write.
+    manager.prepare("shared territory border width", patched);
+    auto* const second_site = image + patched[1].rva;
+    DWORD previous{};
+    require(VirtualProtect(second_site, 1, PAGE_EXECUTE_WRITECOPY, &previous),
+            "Could not change the prepared border width site in the fixture");
+    const auto second_opcode = *second_site;
+    *second_site = 0xcc;
+    bool mismatched = false;
+    try { manager.activate(); }
+    catch (const std::runtime_error&) { mismatched = true; }
+    const bool foreign_byte_preserved = *second_site == 0xcc;
+    *second_site = second_opcode;
+    DWORD discarded{};
+    require(VirtualProtect(second_site, 1, previous, &discarded) &&
+            FlushInstructionCache(GetCurrentProcess(), second_site, 1),
+            "Could not restore the changed border width fixture byte");
+    require(mismatched && foreign_byte_preserved && manager.count() == 3 && manager.recheck() == 0,
+            "Border width activation must roll back its first site and preserve the changed second site");
+    expect_native();
+
+    struct WidthCase {
+        float factor;
+        std::uint32_t stock;
+        std::uint32_t changed;
+    };
+    constexpr WidthCase cases[]{
+        {1.0f, 0x3e800000, 0x3f400000},
+        {2.0f, 0x3f000000, 0x3fc00000},
+        {0.5f, 0x3e000000, 0x3ec00000},
+    };
+    const auto saved_factor = width::width_multiplier;
+    for (const auto& example : cases) {
+        width::width_multiplier = example.factor;
+        const auto& group = example.factor == 1.0f ? native : patched;
+        manager.install("shared territory border width", group);
+        require(manager.count() == 5 && manager.recheck() == 0,
+                "Both border width sites must coexist with the opacity plan");
+        for (std::size_t path = 0; path < group.size(); ++path) {
+            verify_border_breadth_load(image + group[path].rva, path, 0x3e800000, example.stock);
+            verify_border_breadth_load(image + group[path].rva, path, 0x3f400000, example.changed);
+            for (const auto invalid : {0x00000000u, 0x80000000u, 0xbe800000u, 0x7f800000u,
+                                       0xff800000u, 0x7fc18765u, 0x7fa18765u})
+                verify_border_breadth_load(image + group[path].rva, path, invalid, invalid);
+        }
+        require(manager.remove("shared territory border width") && manager.recheck() == 0,
+                "Border width rollback must preserve the separate opacity claim");
+        expect_native();
+    }
+    width::width_multiplier = saved_factor;
+    require(manager.remove("shared territory border opacity") &&
+            manager.remove("border-width fixture returns") && manager.count() == 0,
+            "Border width fixture cleanup failed");
 }
 
 void verify_minimap_mountains(rf::HookManager& manager, std::uint8_t* image) {
@@ -1124,7 +1273,10 @@ void verify_ai_army_detach(rf::HookManager& manager, std::uint8_t* image) {
     list(0xa85f10, 512, groups.data());
     list(0x80aeb0, 4, unit_table.data());
     list(0x80a264, 414, type_table.data());
-    list(0xa85dc8, 414, type_table.data());
+    // Types::Types puts its own vtable before the PtrArray<Type> list.
+    point(0xa85dc8, image + 0x744660);
+    point(0xa85dcc, image + 0x743eec);
+    list(0xa85dcc, 414, type_table.data());
     point(0x8061fc, image + 0x80a264);
 
     const std::array probes{
@@ -1356,14 +1508,44 @@ void verify_ai_gather_points(rf::HookManager& manager, std::uint8_t* image) {
 
     gather::image = reinterpret_cast<std::uintptr_t>(image);
     gather::blocked_types = {447, 1000};
+    gather::prepare_diagnostic_type(447);
+    gather::prepare_diagnostic_type(1000);
+    static_assert(sizeof(RONModBaseAiGatherPointDiagnosticsV1) == 8);
+    RONModBaseAiGatherPointDiagnosticsV1 totals{999};
+    require(!gather::read_diagnostics(0, 447, &totals, sizeof(totals)) && totals.blocked == 999,
+        "An inactive filter leaves diagnostics output untouched");
+    const auto baseline = gather::diagnostics.at(447).owners[0].load();
+    const auto other_type_baseline = gather::diagnostics.at(1000).owners[0].load();
     manager.install("shared gather point filter", std::span(&plan, 1));
     require(!order(1, 0, 447, 0) && !order(1, 0, 447, 2) && !order(1, 0, 1000, 2) &&
             order(5, 0, 447, 2) && order(0, 0, 447, 2) && order(1, 8, 447, 2) &&
             order(1, 0, 446, 2) && order(1, 0, -1, 2),
             "Only the configured building types of active AI owners must bypass new gather points");
+    require(gather::read_diagnostics(0, 447, &totals, sizeof(totals)) && totals.blocked == baseline + 2 &&
+        gather::read_diagnostics(0, 1000, &totals, sizeof(totals)) && totals.blocked == other_type_baseline + 1,
+        "Count exact blocked types once, excluding human/inactive/unconfigured native passes");
+    gather::prepare_diagnostic_type(447);
+    require(gather::read_diagnostics(0, 447, &totals, sizeof(totals)) && totals.blocked == baseline + 2,
+        "Repeated claims retain process totals");
+    const auto previous_owner1_flags = *reinterpret_cast<const std::uint32_t*>(image + leader + 0x6eec);
+    const auto owner1_baseline = gather::diagnostics.at(447).owners[1].load();
+    write(image, leader + 0x6eec, 1u);
+    require(!order(1, 1, 447, 0) && gather::read_diagnostics(1, 447, &totals, sizeof(totals)) &&
+        totals.blocked == owner1_baseline + 1 && gather::read_diagnostics(0, 447, &totals, sizeof(totals)) &&
+        totals.blocked == baseline + 2, "Keep blocked counts separate for each owner");
+    write(image, leader + 0x6eec, previous_owner1_flags);
+    totals.blocked = 999;
+    require(!gather::read_diagnostics(-1, 447, &totals, sizeof(totals)) &&
+        !gather::read_diagnostics(8, 447, &totals, sizeof(totals)) &&
+        !gather::read_diagnostics(0, 446, &totals, sizeof(totals)) &&
+        !gather::read_diagnostics(0, 447, &totals, sizeof(totals) - 1) &&
+        !gather::read_diagnostics(0, 447, nullptr, sizeof(totals)) && totals.blocked == 999,
+        "Invalid and unregistered gather diagnostic requests do not publish partial output");
     require(manager.recheck() == 0 && manager.remove("shared gather point filter") && !gather::original_add_point &&
             order(1, 0, 447, 2) && manager.remove("stock gather point fixture"),
             "Removing the filter must restore the original gather point entry");
+    require(!gather::read_diagnostics(0, 447, &totals, sizeof(totals)) && totals.blocked == 999,
+        "Removed filters stop publishing without resetting process counters");
     write(image, leader, previous_flags);
     gather::blocked_types.clear();
     gather::image = 0;
@@ -2432,11 +2614,14 @@ const void* fixture_ai_build_leader{};
 const void* fixture_ai_build_type{};
 unsigned fixture_ai_build_calls{}, fixture_ai_queue_calls{};
 bool fixture_ai_training{};
+unsigned fixture_ai_available_calls{}, fixture_ai_graft_calls{}, fixture_ai_upgrade_calls{};
+int fixture_ai_graft_result{304}, fixture_ai_upgrade_result{305};
 int fixture_ai_build_availability{4}, fixture_ai_build_money{1}, fixture_ai_build_result{};
 
 int __fastcall native_ai_build_available(const void* leader, void*, int type, int mode) {
     require(leader == fixture_ai_build_leader && type == (fixture_ai_training ? 305 : 447) && mode == 1,
         "Query the real AI Leader and native availability mode");
+    ++fixture_ai_available_calls;
     return fixture_ai_build_availability;
 }
 int __fastcall native_ai_build_can_pay(const void* type, void*, int player, int city, int object, int escrow) {
@@ -2454,11 +2639,13 @@ int __fastcall native_ai_build_produce(void* leader, void*, int type, int center
 
 int __fastcall native_ai_graft(const void* leader, void*, int line) {
     require(leader == fixture_ai_build_leader && line == 304, "Query the requested base lineage");
-    return line;
+    ++fixture_ai_graft_calls;
+    return fixture_ai_graft_result;
 }
 int __fastcall native_ai_upgrade(const void* leader, void*, int type) {
     require(leader == fixture_ai_build_leader && type == 304, "Resolve the current upgraded variant");
-    return 305;
+    ++fixture_ai_upgrade_calls;
+    return fixture_ai_upgrade_result;
 }
 int __fastcall native_ai_queue(void*, void*, int type, int escrow) {
     require(type == 305 && escrow == 0, "Queue the actual upgraded unit without use of escrow");
@@ -2750,6 +2937,46 @@ void __stdcall check_ai_unit_training(const RONModBaseSimulationFrameV1*) {
     require(rf::SimulationDispatch::read_ai_unit_training_v2(0, 304, &weighted) == RONMODBASE_SIMULATION_UNITS_OK &&
             weighted.unit.type_index == 305 && weighted.population_cost == 2 && weighted.unit_slots == 3,
         "Read weighted costs from the current upgrade, not the base family");
+    static_assert(sizeof(RONModBaseAiUnitTrainingV1) == 16 && sizeof(RONModBaseAiUnitTrainingV2) == 24 &&
+        sizeof(RONModBaseAiUnitTrainingV3) == 32);
+    RONModBaseAiUnitTrainingV3 raw{};
+    for (const int code : {4, 2, 0, -7}) {
+        fixture_ai_build_availability = code;
+        const auto calls = fixture_ai_available_calls;
+        const auto grafts = fixture_ai_graft_calls;
+        const auto upgrades = fixture_ai_upgrade_calls;
+        require(rf::SimulationDispatch::read_ai_unit_training_v3(0, 304, &raw) == RONMODBASE_SIMULATION_UNITS_OK &&
+            raw.availability_queried == 1 && raw.native_availability == code &&
+            raw.unit.unit.available == static_cast<std::uint32_t>(code == 4) && raw.unit.unit.type_index == 305 &&
+            raw.unit.population_cost == weighted.population_cost && raw.unit.unit_slots == weighted.unit_slots &&
+            fixture_ai_available_calls == calls + 1 && fixture_ai_graft_calls == grafts + 1 &&
+            fixture_ai_upgrade_calls == upgrades + 1,
+            "V3 retains signed availability without adding any native query or changing weighted data");
+    }
+    fixture_ai_build_availability = 4;
+    for (const bool invalid_graft : {true, false}) {
+        fixture_ai_graft_result = invalid_graft ? -1 : 304;
+        fixture_ai_upgrade_result = invalid_graft ? 305 : -1;
+        const auto calls = fixture_ai_available_calls;
+        const auto upgrades = fixture_ai_upgrade_calls;
+        require(rf::SimulationDispatch::read_ai_unit_training_v3(0, 304, &raw) == RONMODBASE_SIMULATION_UNITS_OK &&
+            raw.unit.unit.type_index == -1 && raw.availability_queried == 0 && raw.native_availability == 0 &&
+            fixture_ai_available_calls == calls && fixture_ai_upgrade_calls == upgrades + (invalid_graft ? 0u : 1u),
+            "A missing variant or upgrade does not fabricate a native availability result");
+    }
+    fixture_ai_graft_result = 304;
+    fixture_ai_upgrade_result = 305;
+    const auto calls = fixture_ai_available_calls;
+    require(rf::SimulationDispatch::read_ai_unit_training(0, 304, &raw.unit.unit) == RONMODBASE_SIMULATION_UNITS_OK &&
+        rf::SimulationDispatch::read_ai_unit_training_v2(0, 304, &raw.unit) == RONMODBASE_SIMULATION_UNITS_OK &&
+        fixture_ai_available_calls == calls + 2, "V1 and V2 retain one native availability call each");
+    raw.native_availability = 99;
+    raw.availability_queried = 99;
+    require(rf::SimulationDispatch::read_ai_unit_training_v3(8, 304, &raw) == RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT &&
+        raw.availability_queried == 0 && raw.native_availability == 0 && raw.unit.unit.type_index == -1 &&
+        fixture_ai_available_calls == calls + 2 &&
+        rf::SimulationDispatch::read_ai_unit_training_v3(0, 304, nullptr) == RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT,
+        "Invalid V3 requests clear their result without entering native code");
     const auto read_trainers = rf::SimulationDispatch::read_ai_trainers;
     RONModBaseAiTrainerV1 candidate{};
     candidate.identity.object_slot = -1;
@@ -5133,6 +5360,9 @@ void verify_save_layout_probe(rf::HookManager& manager, std::uint8_t* image) {
 
     auto stock = make_save_layout_prefix(15, {}, 3000);
     const auto older = rf::SimulationStateDispatch::probe_object_layout(&stock, base);
+    require(older.selections[0].scenario.directory == L"mod path" &&
+        older.legacy_game_info && older.selections[0].scenario.id == 0 && older.selections[0].game.id == 0,
+        "Legacy paths are diagnostic history and must not invent a v16 package selection");
     require(older.status == SaveLayoutStatus::ready && older.layout == Layout{} && stock.position == 4,
         "Legacy prefixed save must report the stock tuple and leave the input cursor untouched");
 
@@ -5144,6 +5374,12 @@ void verify_save_layout_probe(rf::HookManager& manager, std::uint8_t* image) {
         modern.declared_total == 18000 && current.position == 4,
         "Follow the structured modern prefix past an earlier decoy; rewind the gzip input");
 
+    require(modern.selections[0].scenario.id == 0xafafafafafafafafULL &&
+        modern.selections[0].game.id == 0xeaeaeaeaeaeaeaeaULL &&
+        modern.selections[0].scenario.directory == L"mod path" &&
+        modern.selections[1].scenario.directory == L"mod path" &&
+        modern.selections[1].game.directory == modern.selections[0].game.directory,
+        "Preserve both independently serialized native selections while rewinding the stream");
     for (const auto [byte, bit] : std::array<std::pair<unsigned, unsigned>, 6>{{
              {1, 0x02}, {1, 0x08}, {1, 0x10}, {1, 0x40}, {2, 0x02}, {2, 0x08}}}) {
         auto excluded = make_save_layout_prefix(16, large, large.total());
@@ -5997,8 +6233,64 @@ void verify_object_capacity_operands(rf::HookManager& manager, std::uint8_t* ima
     constexpr Layout large{15000, 3000}, maximum{31000, 1000}, more_buildings{15000, 17000};
     constexpr char group[] = "object capacity fixture", feature[] = "object_capacity_operands";
     const auto plan = operand_plan({}, large);
-    require(plan.size() == 203 && !Layout{31000, 1001}.valid() && !Layout{1000, 1000}.valid(),
-        "Generate the complete layout within the signed object-ID limit");
+    require(plan.size() == 204 && !Layout{31000, 1001}.valid() && !Layout{1000, 1000}.valid(),
+        "Generate the inherited layout and BHS validator within the signed object-ID limit");
+
+    relocate_fixture_operand(image, 0x5e3315, 0xe3a390);
+    relocate_fixture_operand(image, 0x5e3333, 0xc0618c);
+    using ValidateBuilding = int(__fastcall*)(int, int);
+    const auto validate = reinterpret_cast<ValidateBuilding>(image + 0x5e3300);
+    constexpr auto leaders = 0xa3a390;
+    constexpr auto last_leader = leaders + 7 * 0x6eec;
+    constexpr auto object_ref = 0x80618c;
+    std::uint32_t saved_leader{}, saved_last_leader{};
+    const void* saved_objects{};
+    std::memcpy(&saved_leader, image + leaders, sizeof(saved_leader));
+    std::memcpy(&saved_last_leader, image + last_leader, sizeof(saved_last_leader));
+    std::memcpy(&saved_objects, image + object_ref, sizeof(saved_objects));
+
+    // The real BuildData virtual slot +0x10 returns SubObjectData::is_active.
+    std::array<const void*, 5> build_vtable{};
+    build_vtable[4] = image + 0x6cda0;
+    struct BuildingFixture {
+        const void* const* table;
+        std::uint32_t unused;
+        std::uint8_t flags;
+    };
+    static_assert(offsetof(BuildingFixture, flags) == 8);
+    const BuildingFixture active{build_vtable.data(), 0, 1};
+    const BuildingFixture inactive{build_vtable.data(), 0, 2};
+    // Populate even the ranges that must be rejected to distinguish bounds from null checks.
+    std::vector<const BuildingFixture*> slots(32001, &active);
+    constexpr auto last_object_list = 0x14 + 7 * 0x1c;
+    std::array<std::uint8_t, last_object_list + sizeof(void*)> object_lists{};
+    write(object_lists.data(), 0x14, slots.data());
+    write(object_lists.data(), last_object_list, slots.data());
+    write(image, object_ref, object_lists.data());
+    write(image, last_leader, std::uint32_t{3});
+
+    const auto check_validator = [&](Layout layout) {
+        const auto first = layout.units;
+        const auto last = layout.total() - 1;
+        slots[first + 1] = nullptr;
+        slots[first + 2] = &inactive;
+        write(image, leaders, std::uint32_t{3});
+        require(validate(0, first - 1) == 0 && validate(0, first) == 1 && validate(0, first + 999) == 1 &&
+                validate(0, first + 1000) == (layout.buildings > 1000) &&
+                validate(0, last) == 1 && validate(0, last + 1) == 0 && validate(7, last) == 1,
+            "The native BHS validator should admit exactly the active regular player's building partition");
+        require(validate(0, first + 1) == 0 && validate(0, first + 2) == 0 &&
+                validate(-1, first) == 0 && validate(8, first) == 0 &&
+                validate(0, (std::numeric_limits<int>::min)()) == 0 &&
+                validate(0, (std::numeric_limits<int>::max)()) == 0,
+            "The native BHS validator should retain null, inactive, owner and unsigned index gates");
+        for (const auto flags : {0u, 1u, 2u}) {
+            write(image, leaders, flags);
+            require(validate(0, first) == 0, "Both native Leader status bits are required");
+        }
+        slots[first + 1] = slots[first + 2] = &active;
+    };
+    check_validator({});
 
     const auto& late = plan.back();
     auto rival = late;
@@ -6010,8 +6302,37 @@ void verify_object_capacity_operands(rf::HookManager& manager, std::uint8_t* ima
     catch (const std::runtime_error&) { conflicted = true; }
     require(conflicted && !manager.has_group(group) &&
         std::memcmp(image + plan.front().rva, plan.front().expected.data(), plan.front().expected.size()) == 0,
-        "An earlier reservation at the last operand prevents all 203 writes");
+        "An earlier reservation at the last operand prevents every write");
     require(manager.remove("other_mod"), "Restore the earlier reservation");
+
+    // Change the new operand after preparation so activation has to undo prior writes.
+    const auto building_bound = std::ranges::find(plan, 0x5e332bu, &rf::HookRequest::rva);
+    require(building_bound != plan.end(), "The capacity plan must own the complete BHS upper bound instruction");
+    auto* const width_byte = image + building_bound->rva + 1;
+    const auto original_width_byte = *width_byte;
+    const auto write_width_byte = [&](std::uint8_t value) {
+        DWORD previous{}, discarded{};
+        require(VirtualProtect(width_byte, 1, PAGE_EXECUTE_WRITECOPY, &previous),
+            "Could not change the prepared BHS fixture byte");
+        *width_byte = value;
+        require(VirtualProtect(width_byte, 1, previous, &discarded) &&
+                FlushInstructionCache(GetCurrentProcess(), width_byte, 1),
+            "Could not publish the changed BHS fixture byte");
+    };
+    manager.prepare(group, plan);
+    const auto foreign_byte = static_cast<std::uint8_t>(original_width_byte ^ 1);
+    write_width_byte(foreign_byte);
+    bool changed = false;
+    try { manager.activate(); }
+    catch (const std::runtime_error&) { changed = true; }
+    const auto retained_foreign_byte = *width_byte;
+    write_width_byte(original_width_byte);
+    require(changed && retained_foreign_byte == foreign_byte && !manager.has_group(group),
+        "Activation must refuse a changed BHS bound while retaining the other writer's byte");
+    for (const auto& instruction : plan)
+        require(std::equal(instruction.expected.begin(), instruction.expected.end(), image + instruction.rva),
+            "Activation failure must restore the complete original capacity instruction set");
+    check_validator({});
 
     manager.install_additional(group, plan);
     const auto check = [&](Layout layout) {
@@ -6026,17 +6347,24 @@ void verify_object_capacity_operands(rf::HookManager& manager, std::uint8_t* ima
         return value;
     };
     check(large);
+    check_validator(large);
     require(read(0x25e12e) == 15000 && read(0x25ed2f) == 72000 && read(0x31f5a2) == -29999,
         "Cross-check native unit, byte-stride and signed command operands");
     require(manager.rewrite_byte_group(group, feature, operand_plan(large, maximum)), "Retarget to maximum unit IDs");
     check(maximum);
+    check_validator(maximum);
     require(manager.rewrite_byte_group(group, feature, operand_plan(maximum, more_buildings)),
         "Change the unit/building partition even when the total stays constant");
     check(more_buildings);
+    check_validator(more_buildings);
     require(read(0x5e3267) == 31999 && read(0x25e12e) == 15000 && manager.recheck() == 0,
         "Verify both the total and unit boundaries in the updated live group");
     require(manager.remove(group), "Restore the stock instruction group");
     check({});
+    check_validator({});
+    write(image, object_ref, saved_objects);
+    write(image, leaders, saved_leader);
+    write(image, last_leader, saved_last_leader);
 }
 
 __declspec(naked) void invoke_carrier_queue(void*, int, int, std::uintptr_t) {
@@ -6319,6 +6647,7 @@ void verify_ai_city_construction(rf::HookManager& manager, std::uint8_t* image) 
     types[447] = type.data();
     types[304] = bomber.data();
     types[305] = upgraded_bomber.data();
+    auto shared_types = types;
 
     auto* const leader = image + 0xa3a390;
     fixture_ai_build_leader = leader;
@@ -6384,10 +6713,18 @@ void verify_ai_city_construction(rf::HookManager& manager, std::uint8_t* image) 
     write(image, 0x8061ec, game.data());
     write(image, 0x8061f4, image + 0x80aa90);
     write(image, 0x8061fc, image + 0x80a264);
-    for (const auto offset : {0x80aa90, 0x80a264, 0xa85dc8}) {
+    std::array<std::byte, 0x1c> saved_build_types{}, saved_unit_types{};
+    std::array<std::byte, 0x20> saved_types{};
+    std::memcpy(saved_build_types.data(), image + 0x80aa90, saved_build_types.size());
+    std::memcpy(saved_unit_types.data(), image + 0x80a264, saved_unit_types.size());
+    std::memcpy(saved_types.data(), image + 0xa85dc8, saved_types.size());
+    // Match the native Types::Types object and its nested PtrArray<Type> list.
+    write(image, 0xa85dc8, image + 0x744660);
+    write(image, 0xa85dcc, image + 0x743eec);
+    for (const auto offset : {0x80aa90, 0x80a264, 0xa85dcc}) {
         write(image, offset + 4, static_cast<int>(types.size()));
         write(image, offset + 8, static_cast<int>(types.size()));
-        write(image, offset + 0x10, types.data());
+        write(image, offset + 0x10, offset == 0xa85dcc ? shared_types.data() : types.data());
     }
     write(image, 0x809964, 2);
     write(image, 0x809968, 2);
@@ -6426,9 +6763,27 @@ void verify_ai_city_construction(rf::HookManager& manager, std::uint8_t* image) 
     manager.install_additional("city construction probes", probes);
     rf::SimulationDispatch simulation;
     simulation.subscribe(check_ai_city_construction);
-    const RONModBaseGarrisonObjectV1 id{0, 2000, 200};
+    RONModBaseGarrisonObjectV1 id{0, 2000, 200};
     require(rf::SimulationDispatch::produce_ai_city_building(&id, 1, 447) == RONMODBASE_AI_CITY_BUILDING_UNAVAILABLE,
         "Only admitted simulation frames may request construction");
+    std::swap(shared_types[447], shared_types[305]);
+    const auto reject_mismatched_types = [](void* context, std::int32_t) noexcept {
+        const auto* center = static_cast<const RONModBaseGarrisonObjectV1*>(context);
+        using Dispatch = rf::SimulationDispatch;
+        RONModBaseAiUnitTrainingV1 training{};
+        require(Dispatch::produce_ai_city_building(center, 1, 447) == RONMODBASE_AI_CITY_BUILDING_TYPE_UNAVAILABLE &&
+                !fixture_ai_build_calls, "Reject a building whose type differs from the shared registry");
+        require(Dispatch::read_ai_unit_training(0, 305, &training) == RONMODBASE_SIMULATION_UNITS_UNAVAILABLE &&
+                training.type_index == -1, "Reject a unit whose type differs from the shared registry");
+        require(Dispatch::queue_ai_unit_training(center, 305) == RONMODBASE_AI_UNIT_TRAINING_TYPE_UNAVAILABLE &&
+                !fixture_ai_queue_calls, "An inconsistent unit type must not reach the native queue");
+        return true;
+    };
+    write(game.data(), 0x558, 1);
+    require(rf::SimulationDispatch::apply_command(base, rf::SimulationDispatch::command_world(base),
+                reject_mismatched_types, &id), "Check mismatched type entries in an admitted simulation frame");
+    write(game.data(), 0x558, 0);
+    std::swap(shared_types[447], shared_types[305]);
     simulation.frame(base, game.data());
     require(fixture_ai_build_calls == 2, "Run both native construction outcomes");
     fixture_ai_training = true;
@@ -6464,8 +6819,11 @@ void verify_ai_city_construction(rf::HookManager& manager, std::uint8_t* image) 
     write(image, 0x8ab300, old_first_building);
     write(image, 0x8ab304, old_end_building);
     std::memcpy(image + 0x80aeb0, saved_unit_descriptor.data(), saved_unit_descriptor.size());
+    std::memcpy(image + 0x80aa90, saved_build_types.data(), saved_build_types.size());
+    std::memcpy(image + 0x80a264, saved_unit_types.data(), saved_unit_types.size());
+    std::memcpy(image + 0xa85dc8, saved_types.data(), saved_types.size());
     for (const auto offset : {0x806188, 0x80618c, 0x806190, 0x806198, 0x8061e8, 0x8061ec, 0x8061f4,
-                              0x8061fc, 0x809970, 0x80a274, 0x80aaa0, 0xa85dd8})
+                              0x8061fc, 0x809970})
         write(image, offset, static_cast<void*>(nullptr));
     write(leader, 0, 0);
     write(leader, 0x408, 0);
@@ -11501,8 +11859,185 @@ void verify_native_training(rf::HookManager& manager, std::uint8_t* image) {
             "Training observation must be reversible");
 }
 
+void verify_unit_exit_origin(rf::HookManager& manager, std::uint8_t* image) {
+    using namespace rf::unit_exit_origin;
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    constexpr unsigned objects = 0x80ab70, units = 0x80aeb0;
+    constexpr unsigned starts = 0x8ab2fc, ends = 0x8ab2f0;
+    constexpr unsigned shared_types = 0xa85dcc, unit_types = 0x80a264, build_types = 0x80aa90;
+    constexpr int unit_type = 304, build_type = 447, long_chain = 401;
+
+    struct SavedImage {
+        std::uint8_t* base;
+        std::vector<std::pair<unsigned, std::vector<std::uint8_t>>> ranges;
+        void save(unsigned rva, unsigned bytes) {
+            ranges.emplace_back(rva, std::vector<std::uint8_t>(base + rva, base + rva + bytes));
+        }
+        ~SavedImage() {
+            for (const auto& [rva, bytes] : ranges) std::memcpy(base + rva, bytes.data(), bytes.size());
+        }
+    } saved{image, {}};
+    saved.save(0x806188, 0x14);
+    saved.save(0x8061ec, 0x14);
+    saved.save(ends, 24);
+    saved.save(objects, 0x1f8);
+    saved.save(units, 0x1c);
+    saved.save(shared_types - 4, 0x20);
+    saved.save(unit_types, 0x1c);
+    saved.save(build_types, 0x1c);
+
+    std::array<std::byte, 0x6c4> game{};
+    std::array<std::byte, 0x13c> world{};
+    std::vector<std::array<std::byte, 0x3f>> object_rows(long_chain + 1);
+    std::vector<std::array<std::byte, 0xb5>> unit_rows(long_chain + 1);
+    std::array<std::byte, 0x3f> building{};
+    std::array<std::uint32_t, 2> unit_type_record{base + 0x741fd4, unit_type};
+    std::array<std::uint32_t, 2> build_type_record{base + 0x742b94, build_type};
+    std::vector<const void*> object_entries(18000);
+    std::array<const void*, long_chain + 1> unit_entries{};
+    std::array<const void*, build_type + 1> unit_type_entries{}, build_type_entries{}, shared_type_entries{};
+    shared_type_entries[unit_type] = unit_type_entries[unit_type] = unit_type_record.data();
+    shared_type_entries[build_type] = build_type_entries[build_type] = build_type_record.data();
+
+    const auto array_header = [&](unsigned rva, unsigned vtable, int count, const void* entries) {
+        write(image, rva, base + vtable);
+        write(image, rva + 4, count);
+        write(image, rva + 8, count);
+        write(image, rva + 0x10, entries);
+    };
+    write(image, 0x806188, world.data());
+    write(image, 0x80618c, image + objects);
+    write(image, 0x806190, image + ends);
+    write(image, 0x806198, image + starts);
+    write(image, 0x8061ec, game.data());
+    write(image, 0x8061f4, image + build_types);
+    write(image, 0x8061fc, image + unit_types);
+    write(image, shared_types - 4, base + 0x744660);
+    array_header(shared_types, 0x743eec, static_cast<int>(shared_type_entries.size()), shared_type_entries.data());
+    array_header(unit_types, 0x7243fc, static_cast<int>(unit_type_entries.size()), unit_type_entries.data());
+    array_header(build_types, 0x724404, static_cast<int>(build_type_entries.size()), build_type_entries.data());
+    array_header(objects + 4, 0x7437e4, static_cast<int>(object_entries.size()), object_entries.data());
+    array_header(units, 0x741d00, static_cast<int>(unit_entries.size()), unit_entries.data());
+    write(image, objects + 0x15c, static_cast<int>(unit_entries.size()));
+    write(image, objects + 0x1f4, 1);
+
+    const auto layout = [&](int unit_slots, int total) {
+        write(image, starts, std::array{0, unit_slots, total});
+        write(image, ends, std::array{unit_slots, total, total});
+        write(image, objects + 0x184, unit_slots + 1);
+        write(game.data(), 0x6c0, total);
+    };
+    const auto identity = [&](void* row, int slot, unsigned vtable, const void* type, std::uint16_t uid) {
+        write(row, 0, base + vtable);
+        write(row, 8, std::uint8_t{1});
+        write(row, 0xa, static_cast<std::int16_t>(slot));
+        write(row, 0x18, type);
+        write(row, 0x28, std::int16_t{-1});
+        write(row, 0x30, uid);
+    };
+    for (int slot = 0; slot <= long_chain; ++slot) {
+        const auto uid = static_cast<std::uint16_t>(0xffff - slot);
+        object_entries[slot] = object_rows[slot].data();
+        unit_entries[slot] = unit_rows[slot].data();
+        identity(object_rows[slot].data(), slot, 0x7417d0, unit_type_record.data(), uid);
+        identity(unit_rows[slot].data(), slot, 0x741b08, unit_type_record.data(), uid);
+        write(unit_rows[slot].data(), 0x82, std::int16_t{-1});
+    }
+    const auto link = [&](int child, int parent, void* parent_row) {
+        write(unit_rows[child].data(), 0x82, static_cast<std::int16_t>(parent));
+        write(parent_row, 0x28, static_cast<std::int16_t>(child));
+    };
+    const auto sample = [&] { return capture(base, 0, 0, unit_type_record.data()); };
+
+    layout(2000, 3000);
+    const auto free = sample();
+    require(free.holder == Holder::none && free.owner == 0 && free.slot == 0 && free.unit_uid == 0xffff &&
+                free.unit_type == unit_type && free.building_type == -1, "Copy a verified uncontained native unit");
+    require(capture(base, 0x100, 0, unit_type_record.data()).unit_type == -1 &&
+                capture(base, 0, 0x10000, unit_type_record.data()).unit_type == -1,
+            "Do not narrow DWORD owner or slot arguments onto a live unit");
+
+    link(0, 1, object_rows[1].data());
+    require(sample().holder == Holder::unit, "Recognize the terminal transport unit");
+    auto* const transport = object_rows[1].data();
+    write(transport, 0x28, std::int16_t{2});
+    require(sample().holder == Holder::unavailable, "Refuse a nonreciprocal holder link");
+    write(transport, 0x28, std::int16_t{0});
+    write(unit_rows[1].data(), 0x30, std::uint16_t{7});
+    require(sample().holder == Holder::unavailable, "Refuse a holder with contradictory native UID views");
+    write(unit_rows[1].data(), 0x30, std::uint16_t{0xfffe});
+    write(unit_rows[0].data(), 0x18, build_type_record.data());
+    require(sample().unit_type == -1, "Refuse an exit identity with contradictory native type views");
+    write(unit_rows[0].data(), 0x18, unit_type_record.data());
+    object_entries[1] = reinterpret_cast<const void*>(1);
+    require(sample().holder == Holder::unavailable, "Refuse an unreadable holder record");
+    object_entries[1] = transport;
+
+    identity(building.data(), 2000, 0x742174, build_type_record.data(), 41);
+    object_entries[2000] = building.data();
+    link(1, 2000, building.data());
+    write(object_rows[0].data(), 8, std::uint8_t{0});
+    write(object_rows[1].data(), 8, std::uint8_t{0});
+    const auto contained = sample();
+    require(contained.holder == Holder::building && contained.unit_type == unit_type &&
+                contained.unit_uid == 0xffff && contained.building_type == build_type,
+            "Find the building through reciprocally contained off-map units");
+    shared_type_entries[build_type] = unit_type_record.data();
+    require(sample().holder == Holder::unavailable, "Refuse a building type that disagrees with Types::list");
+    shared_type_entries[build_type] = build_type_record.data();
+    write(game.data(), 0x55c, 1);
+    require(sample().unit_type == -1, "Suppress object reads while a world is being loaded");
+    write(game.data(), 0x55c, 0);
+
+    layout(15000, 18000);
+    identity(building.data(), 15000, 0x742174, build_type_record.data(), 41);
+    object_entries[15000] = building.data();
+    link(1, 15000, building.data());
+    require(sample().unit_type == -1, "Refuse a published table that disagrees with its live allocators");
+    const auto push = [](int limit) {
+        std::vector<std::uint8_t> instruction{0x68, 0, 0, 0, 0};
+        std::memcpy(instruction.data() + 1, &limit, sizeof(limit));
+        return instruction;
+    };
+    const std::array limits{
+        rf::HookRequest{"exit origin unit limit", 0x25e12d, push(2000), rf::HookKind::bytes, nullptr, nullptr,
+                        "exit_origin_fixture", "fixture", push(15000)},
+        rf::HookRequest{"exit origin total limit", 0x25d1a3, push(3000), rf::HookKind::bytes, nullptr, nullptr,
+                        "exit_origin_fixture", "fixture", push(18000)},
+        rf::HookRequest{"exit origin building start", 0x25d1a8, push(2000), rf::HookKind::bytes, nullptr, nullptr,
+                        "exit_origin_fixture", "fixture", push(15000)}
+    };
+    manager.install_additional("exit origin expanded fixture", limits);
+    const auto expanded = sample();
+    require(manager.remove("exit origin expanded fixture"), "Restore the stock allocator bytes");
+    layout(2000, 3000);
+    require(expanded.holder == Holder::building && expanded.building_type == build_type,
+            "Use the verified expanded boundary for a holder in the first building slot");
+
+    write(object_rows[0].data(), 8, std::uint8_t{1});
+    write(object_rows[1].data(), 8, std::uint8_t{1});
+    link(1, 0, object_rows[0].data());
+    require(sample().holder == Holder::unavailable, "Refuse a reciprocal cycle back to the exit origin");
+    for (int child = 0; child < 400; ++child) link(child, child + 1, object_rows[child + 1].data());
+    require(sample().holder == Holder::unit, "Accept a holder chain with exactly 400 diagnostic links");
+    link(400, long_chain, object_rows[long_chain].data());
+    require(sample().holder == Holder::unavailable, "Do not follow a 401st diagnostic link");
+}
+
 void verify_unit_exit_placement(rf::HookManager& manager, std::uint8_t* image) {
     using namespace rf::unit_exit_placement;
+    using Diagnostic = RONModBaseUnitExitPlacementDiagnosticsV1;
+    using Holder = rf::unit_exit_origin::Holder;
+    static_assert(sizeof(Diagnostic) == 80 && offsetof(Diagnostic, fallback_successes) == 8 &&
+                  offsetof(Diagnostic, flags) == 16 && offsetof(Diagnostic, blocked_cells) == 32 &&
+                  offsetof(Diagnostic, ring) == 48 && offsetof(Diagnostic, unit_owner) == 52 &&
+                  offsetof(Diagnostic, holder_kind) == 68 && offsetof(Diagnostic, reserved) == 76);
+    static_assert(RONMODBASE_UNIT_EXIT_HAS_FAILURE == 1 && RONMODBASE_UNIT_EXIT_HAS_GRID == 2 &&
+                  RONMODBASE_UNIT_EXIT_HAS_UNIT == 4);
+    static_assert(static_cast<unsigned>(Holder::unavailable) == RONMODBASE_UNIT_EXIT_HOLDER_UNAVAILABLE &&
+                  static_cast<unsigned>(Holder::none) == RONMODBASE_UNIT_EXIT_HOLDER_NONE &&
+                  static_cast<unsigned>(Holder::unit) == RONMODBASE_UNIT_EXIT_HOLDER_UNIT &&
+                  static_cast<unsigned>(Holder::building) == RONMODBASE_UNIT_EXIT_HOLDER_BUILDING);
     const auto base = reinterpret_cast<std::uintptr_t>(image);
     const auto requests = plans(base, true);
     const auto preserve = plans(base, false);
@@ -11548,32 +12083,85 @@ void verify_unit_exit_placement(rf::HookManager& manager, std::uint8_t* image) {
     write(world.data(), 0x138, grid.data());
     write(image, world_slot, world.data());
     write(div3_slot, 0, div3.data());
+    const auto previous_placement = placement;
+    const auto previous_diagnostics = diagnostics;
     placement = {base, 24};
+    diagnostics = {};
+    constexpr auto valid_grid = RONMODBASE_UNIT_EXIT_HAS_FAILURE | RONMODBASE_UNIT_EXIT_HAS_GRID;
+    Diagnostic last{};
 
     constexpr int cx = 30;
     constexpr int cy = 27;
     constexpr int x = cx * cell_size + 1;
     constexpr int y = cy * cell_size + 1;
     Point point{};
-    const auto run = [&] {
-        return search(type.data(), nullptr, x, y, &point.x, &point.y,
+    const auto run = [&](int origin_x, int origin_y) {
+        return search(type.data(), nullptr, origin_x, origin_y, &point.x, &point.y,
                       0, 0, 0, 0x80000000u, 0, 123, 3, 1, 0, -1, 0, -1);
     };
-    require(run() == 0 && point.x == x + 23 && point.y == y + 23,
+    require(run(x, y) == 0 && point.x == x + 23 && point.y == y + 23,
             "The original thiscall must keep its successful, finer-grained output");
+    require(read_diagnostics(last) && !last.native_failures && !last.fallback_successes && !last.flags,
+            "Native placement success must not create a diagnostic event");
+
     grid.fill(0x4000);
-    require(run() == 1 && point.x == x && point.y == y,
+    require(run(x, y) == 1 && point.x == x && point.y == y,
             "Exhaustion must preserve native failure and its output pair");
+    require(read_diagnostics(last) && last.native_failures == 1 && !last.fallback_successes &&
+                last.flags == valid_grid && last.sampled_cells == 169 && last.blocked_cells == 169 &&
+                last.ring == -1 && last.unit_owner == 3 && last.unit_slot == 123 && last.unit_type == -1 &&
+                last.holder_kind == RONMODBASE_UNIT_EXIT_HOLDER_UNAVAILABLE && last.building_type == -1,
+            "Record one native failure without an invented unit identity or holder");
+
+    grid[0] = 0x40a0;
+    grid[1] = 0x4080;
+    grid[width] = 0x4020;
+    constexpr int edge_x = 2 * cell_size + 1, edge_y = 3 * cell_size + 1;
+    require(run(edge_x, edge_y) == 1 && point.x == edge_x && point.y == edge_y,
+            "A blocked edge origin must retain the native failure");
+    require(read_diagnostics(last) && last.native_failures == 2 && !last.fallback_successes &&
+                last.flags == valid_grid && last.origin_cell_x == 2 && last.origin_cell_y == 3 &&
+                last.movement == 0 && last.sampled_cells == 90 && last.blocked_cells == 90 &&
+                last.building_cells == 2 && last.water_cells == 2 && last.ring == -1,
+            "Clip the diagnostic window to the map and count overlapping blocked, building and water flags");
 
     grid[(cy - 1) * width + cx] = 0x2000;
     grid[(cy - 24) * width + cx] = 0;
-    require(run() == 0 && point.x == cx * cell_size + 96 && point.y == (cy - 24) * cell_size + 96,
+    require(run(x, y) == 0 && point.x == cx * cell_size + 96 && point.y == (cy - 24) * cell_size + 96,
             "Clear land at radius 24 must win over the nearer relaxed candidate");
+    require(read_diagnostics(last) && last.native_failures == 3 && last.fallback_successes == 1 &&
+                last.flags == valid_grid && last.ring == 24,
+            "A successful fallback counts one native failure and one fixed placement");
     placement.radius = 23;
-    require(run() == 0 && point.y == (cy - 1) * cell_size + 96,
+    require(run(x, y) == 0 && point.y == (cy - 1) * cell_size + 96,
             "A smaller radius must keep the z38 relaxed land pass");
+    require(read_diagnostics(last) && last.native_failures == 4 && last.fallback_successes == 2 && last.ring == 101,
+            "Encode the relaxed land pass as 100 plus the ring");
+
+    write(world.data(), 0x20, width * height - 1);
+    require(run(x, y) == 1 && point.x == x && point.y == y,
+            "An inconsistent fallback grid must leave the native result intact");
+    require(read_diagnostics(last) && last.native_failures == 5 && last.fallback_successes == 2 &&
+                last.flags == RONMODBASE_UNIT_EXIT_HAS_FAILURE && last.origin_cell_x == -1 &&
+                last.origin_cell_y == -1 && last.movement == -1 && last.ring == -1 &&
+                !last.sampled_cells && !last.blocked_cells && !last.building_cells && !last.water_cells,
+            "Clear the previous grid sample when the new failure has an invalid fallback raster");
+    write(world.data(), 0x20, width * height);
+
+    const auto before_disabled = last;
     placement.radius = 0;
-    require(run() == 1 && point.y == y, "Native mode must preserve the blocked result");
+    require(run(x, y) == 1 && point.y == y, "Native mode must preserve the blocked result");
+    last.flags = 0xff;
+    const auto sentinel = last;
+    require(!read_diagnostics(last) && std::memcmp(&last, &sentinel, sizeof(last)) == 0,
+            "A disabled fallback diagnostic must leave the caller output unchanged");
+    placement.radius = 23;
+    require(read_diagnostics(last) && std::memcmp(&last, &before_disabled, sizeof(last)) == 0,
+            "Native mode must not replace the last diagnostic or its counters");
+    grid.fill(0);
+    require(run(x, y) == 0 && read_diagnostics(last) &&
+                std::memcmp(&last, &before_disabled, sizeof(last)) == 0,
+            "Native success must preserve existing diagnostic history");
 
     grid.fill(0);
     grid[(cy - 1) * width + cx - 1] = 0x20;
@@ -11589,7 +12177,8 @@ void verify_unit_exit_placement(rf::HookManager& manager, std::uint8_t* image) {
 
     write(image, world_slot, previous_world);
     write(div3_slot, 0, previous_div3);
-    placement = {};
+    placement = previous_placement;
+    diagnostics = previous_diagnostics;
     require(manager.remove("unit exit fallback") && manager.count() == 0, "The exit call patches must roll back");
     for (const auto& request : requests)
         require(std::equal(request.expected.begin(), request.expected.end(), image + request.rva),
@@ -11866,6 +12455,7 @@ int wmain(int argc, wchar_t** argv) {
         verify_airbase_garrison(manager, image.get());
         verify_air_garrison_roster(manager, image.get());
         verify_native_training(manager, image.get());
+        verify_unit_exit_origin(manager, image.get());
         verify_unit_exit_placement(manager, image.get());
         verify_unit_snapshot(image.get());
         verify_garrison_snapshot(manager, image.get());
@@ -11875,6 +12465,7 @@ int wmain(int argc, wchar_t** argv) {
         verify_weighted_region_choice(manager, image.get());
         verify_large_world_resource_assignment(manager, image.get());
         verify_territory_border_opacity(manager, image.get());
+        verify_territory_border_width(manager, image.get());
         verify_minimap_mountains(manager, image.get());
         verify_smoke_underlay_guard(manager, image.get());
         verify_coast_blend(manager, image.get());

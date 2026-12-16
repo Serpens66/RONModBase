@@ -1,8 +1,12 @@
 #include "core/platform.hpp"
 #include "core/plugins.hpp"
 #include "core/workshop_plan.hpp"
+#include "game/ee2024/build.hpp"
+#include "game/ee2024/map_target_input.hpp"
 #include <algorithm>
+#include <cstring>
 #include <iostream>
+#include <memory>
 
 #pragma comment(linker, "/EXPORT:HookGroupFixtureShared=_HookGroupFixtureShared@0")
 #pragma comment(linker, "/EXPORT:HookGroupFixtureA=_HookGroupFixtureA@0")
@@ -85,9 +89,17 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
         const std::string_view primary = prefer_second ? "fixture_group_b" : "fixture_group_a";
         const std::string_view secondary = prefer_second ? "fixture_group_a" : "fixture_group_b";
         require(gameplay.size() == 2 && gameplay[0].id == primary && gameplay[1].id == secondary &&
-            gameplay[0].configuration == std::string(primary) + "_shared\n" + (prefer_second ? "load-order:1\n" : "") &&
-            gameplay[1].configuration == (prefer_second ? "load-order:2\n" : ""),
+            gameplay[0].configuration == std::string(primary) + "_shared\nengine:simulation_sdk=2\n" +
+                (prefer_second ? "load-order:1\n" : "") &&
+            gameplay[1].configuration == std::string("engine:simulation_sdk=2\n") +
+                (prefer_second ? "load-order:2\n" : ""),
             "Host's copied gameplay inventory differs from the compatibility callback");
+        plugins.refresh_network_inventory(snapshot);
+        const auto refreshed = plugins.gameplay_plugins();
+        require(refreshed.size() == gameplay.size() &&
+                refreshed[0].configuration == gameplay[0].configuration &&
+                refreshed[1].configuration == gameplay[1].configuration,
+                "Refreshing effective inventory must retain exactly one simulation SDK revision marker");
         const auto profile = directory / "hook-group.ini";
         const auto install = rf::mods::inspect_gameplay_inventory(directory, profile, {}, gameplay);
         require(install.installed.size() == 64 &&
@@ -99,17 +111,113 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
     }
     require(shared() == 7 && first() == 10 && second() == 11 && raw() == 20 && shared_v2() == 42, "Host teardown failed to restore code");
 }
+
+struct MapRegistration {
+    rf::NativePlugins& plugins;
+    HMODULE image;
+    bool native;
+    std::uint32_t status{RONMODBASE_HOOK_GROUP_UNAVAILABLE};
+};
+
+const char* __stdcall projected_target(void*, const RONModBaseMapTargetInputV1*) { return nullptr; }
+const char* __stdcall native_target(void*, const RONModBaseMapTargetInputV2*) { return nullptr; }
+std::uint32_t __stdcall arm_map(void*, const RONModBaseMapTargetInputV1*) { return 0; }
+
+void __stdcall prepare_map(void* context) {
+    auto& test = *static_cast<MapRegistration*>(context);
+    if (test.native) {
+        constexpr RONModBaseMapTargetListenerV2 listener{sizeof(listener), nullptr, arm_map, native_target};
+        test.status = test.plugins.register_map_target_input_v2(test.image, &listener, nullptr);
+    } else {
+        constexpr RONModBaseMapTargetListenerV1 listener{sizeof(listener), nullptr, projected_target};
+        test.status = test.plugins.register_map_target_input(test.image, &listener, nullptr);
+    }
+}
+
+void exercise_map_target_inventory(const std::filesystem::path& directory, const std::filesystem::path& executable,
+                                   rf::Log& log) {
+    require(rf::is_ee2024(rf::inspect_binary(executable)), "Unexpected game module for map-target inventory fixture");
+    const auto release = [](void* handle) { FreeLibrary(static_cast<HMODULE>(handle)); };
+    const std::unique_ptr<void, decltype(release)> image(
+        LoadLibraryExW(executable.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES), release);
+    require(static_cast<bool>(image), "Could not load a nonexecuting game image for map-target claims");
+    const auto base = reinterpret_cast<std::uintptr_t>(image.get());
+    // Both map target versions validate the relocated GetKeyState operand.
+    auto* const operand = reinterpret_cast<void*>(base + 0x4c7263);
+    const auto relocated = base + 0x6c53e8;
+    DWORD protection{}, ignored{};
+    require(VirtualProtect(operand, sizeof(relocated), PAGE_EXECUTE_WRITECOPY, &protection) != FALSE,
+        "Could not relocate the map-target fixture operand");
+    std::memcpy(operand, &relocated, sizeof(relocated));
+    require(VirtualProtect(operand, sizeof(relocated), protection, &ignored) != FALSE,
+        "Could not restore the map-target fixture operand protection");
+
+    using Configure = void (__stdcall *)(void (__stdcall *)(void*), void*);
+    const std::unique_ptr<void, decltype(release)> first(LoadLibraryW((directory / L"fixture_group_a.dll").c_str()), release);
+    const std::unique_ptr<void, decltype(release)> second(LoadLibraryW((directory / L"fixture_group_b.dll").c_str()), release);
+    require(first && second, "Could not keep both map-target fixture descriptors loaded");
+    const auto configure_a = reinterpret_cast<Configure>(GetProcAddress(static_cast<HMODULE>(first.get()),
+        "HookGroupFixtureConfigureMap"));
+    const auto configure_b = reinterpret_cast<Configure>(GetProcAddress(static_cast<HMODULE>(second.get()),
+        "HookGroupFixtureConfigureMap"));
+    require(configure_a && configure_b, "Could not access the map-target fixture prepare callbacks");
+
+    rf::WorkshopPlan plan{};
+    plan.plugin_count = 2;
+    const auto path = directory.wstring();
+    for (std::size_t i = 0; i != plan.plugin_count; ++i) {
+        auto& plugin = plan.plugins[i];
+        require(path.size() < std::size(plugin.directory), "Fixture path too long");
+        std::ranges::copy(path, plugin.directory);
+        std::ranges::copy(std::string_view(i ? "fixture_group_b" : "fixture_group_a"), plugin.id);
+        plugin.package = static_cast<std::uint32_t>(i + 1);
+    }
+    const auto check = [&](bool native, bool blocked) {
+        auto config = rf::parse_config("");
+        rf::FeatureSnapshot snapshot(config);
+        rf::NativePlugins plugins(rf::module_path(), directory / "hook-group.ini", directory,
+                                  directory / "hook-group.log", 0, 0);
+        if (blocked) {
+            auto guard = rf::map_target_input::Dispatch::native_target_guard();
+            guard.owner = "fixture_blocked_map";
+            plugins.queue(image.get(), std::move(guard));
+        }
+        MapRegistration a{plugins, static_cast<HMODULE>(image.get()), native};
+        MapRegistration b{plugins, static_cast<HMODULE>(image.get()), native};
+        configure_a(prepare_map, &a);
+        configure_b(prepare_map, &b);
+        plugins.prepare(config, snapshot, log, true, &plan);
+        configure_a(nullptr, nullptr);
+        configure_b(nullptr, nullptr);
+        const auto expected = blocked ? RONMODBASE_HOOK_GROUP_CONFLICT : RONMODBASE_HOOK_GROUP_OK;
+        require(a.status == expected && b.status == expected,
+                "The local map fixtures did not receive the expected registration result");
+        const auto gameplay = plugins.gameplay_plugins();
+        if (native && !blocked) {
+            require(gameplay.size() == 2 && gameplay[0].id == "fixture_group_a" && gameplay[1].id == "fixture_group_b" &&
+                std::ranges::all_of(gameplay, [](const auto& entry) {
+                    return entry.configuration == "engine:object_lifetimes=v1/optional\nengine:simulation_sdk=2\n";
+                }), "Initial and shared V2 claims must both carry the lifetime capability");
+        } else {
+            require(gameplay.empty(), "V1 and conflicting V2 requests must remain local");
+        }
+    };
+    check(false, false);
+    check(true, true);
+    check(true, false);
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
     try {
-        require(argc == 2, "Expected fixture directory");
+        require(argc == 2 || argc == 3, "Expected fixture directory and optional game image");
         const auto directory = std::filesystem::absolute(argv[1]);
         rf::Log log(directory / "hook-group.log");
         exercise(directory, log, false, "", false);
         exercise(directory, log, false, "[plugin_priority]\nfixture_group_b=20\n", true);
         exercise(directory, log, true, "", true);
         exercise(directory, log, true, "[plugin_priority]\nfixture_group_a=20\n", false);
+        if (argc == 3) exercise_map_target_inventory(directory, std::filesystem::absolute(argv[2]), log);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

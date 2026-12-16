@@ -6,6 +6,12 @@
 #define RONFIXES_QUERY_FEATURE_V1_EXPORT "RoNFixesQueryFeatureV1"
 #define RONFIXES_FEATURE_ID_MAX_BYTES 63u
 
+/* NATIVE_FEATURES data-package contract: strict parsing, combination carry,
+   selected-content fingerprint and pre-world-replacement native save checks.
+   Query ACTIVE after startup only when the installed package guard is admitted. */
+#define RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1 1u
+#define RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE "data_native_requirements_v1"
+
 enum RoNFixesFeatureStatus {
     RF_FEATURE_ACTIVE = 1,
     RF_FEATURE_ACTIVE_VIA_BUNDLE = 2,

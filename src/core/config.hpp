@@ -7,6 +7,7 @@
 namespace rf {
 struct Config {
     Config();
+    bool large_address_aware{}; // Launcher selection, not an in-process patch.
     std::map<std::string, bool, std::less<>> fixes;
     std::map<std::string, bool, std::less<>> plugins;
     std::map<std::string, std::int32_t, std::less<>> plugin_priority;

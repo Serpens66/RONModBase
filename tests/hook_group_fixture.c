@@ -8,6 +8,7 @@
 #pragma comment(linker, "/EXPORT:RoNModBasePrepareHookGroupsV2=_RoNModBasePrepareHookGroupsV2@12")
 #pragma comment(linker, "/EXPORT:HookGroupFixtureCheckLate=_HookGroupFixtureCheckLate@0")
 #pragma comment(linker, "/EXPORT:HookGroupFixtureRoster=_HookGroupFixtureRoster@0")
+#pragma comment(linker, "/EXPORT:HookGroupFixtureConfigureMap=_HookGroupFixtureConfigureMap@8")
 
 #if RON_HOOK_GROUP_FIXTURE_OWNER == 1
 #define PLUGIN_ID "fixture_group_a"
@@ -33,6 +34,14 @@ static Target shared;
 static Target shared_raw;
 static uint32_t shared_status;
 static uint32_t roster;
+typedef void (__stdcall *MapPrepare)(void*);
+static MapPrepare prepare_map;
+static void* map_context;
+
+void __stdcall HookGroupFixtureConfigureMap(MapPrepare prepare, void* context) {
+    prepare_map = prepare;
+    map_context = context;
+}
 
 static DWORD WINAPI on_shared(void) { return ((Target)shared_original)() + INCREMENT; }
 static DWORD WINAPI on_private(void) { return ((Target)private_original)() + INCREMENT; }
@@ -105,6 +114,10 @@ uint32_t __stdcall RoNModBasePrepareHookGroupsV1(const RoNFixesPluginHostV1* hos
 
 uint32_t __stdcall RoNModBasePrepareHookGroupsV2(const RoNFixesPluginHostV1* host,
         const RONModBaseHookGroupHostV1* groups, const RONModBaseHookGroupHostV2* v2) {
+    if (prepare_map) {
+        prepare_map(map_context);
+        return 0;
+    }
     const uint32_t legacy = RoNModBasePrepareHookGroupsV1(host, groups);
     if (legacy) return legacy;
     if (!v2 || v2->size != sizeof(*v2)) return 20;
@@ -178,5 +191,7 @@ const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) {
     static const char* const features[] = {SHARED_FEATURE, NULL};
     static const RoNFixesPluginV1 plugin = {sizeof(plugin), PLUGIN_ID, "1.0.0", RF_NETWORK_REQUIRED,
         NULL, NULL, legacy_prepare, start, feature_status, NULL, features};
-    return &plugin;
+    static const RoNFixesPluginV1 local_map = {sizeof(local_map), PLUGIN_ID, "1.0.0", RF_NETWORK_LOCAL,
+        NULL, NULL, legacy_prepare, start, NULL, NULL, NULL};
+    return prepare_map ? &local_map : &plugin;
 }

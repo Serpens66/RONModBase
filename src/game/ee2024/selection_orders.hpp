@@ -22,6 +22,10 @@ using TargetLookup = std::optional<Recipient> (*)(int owner, int index) noexcept
 using IsLive = bool (*)(const Recipient&) noexcept;
 
 enum class DrainResult { idle, waiting, discarded, appended };
+enum class DrainWindow { before_turn, after_turn };
+
+// Bounded process-local diagnostics. The public reader admits only game-thread callbacks.
+RONModBaseSelectionOverflowDiagnosticsV1& diagnostics() noexcept;
 
 struct GroupOrderIdentity {
     std::uint16_t index{};
@@ -45,6 +49,16 @@ struct GroupOrderCapture {
     std::size_t count{};
     std::optional<RONModBaseNativeOrderIdentityV1> target;
 };
+
+struct TargetPosition {
+    RONModBaseNativeOrderIdentityV1 identity;
+    std::int32_t x;
+    std::int32_t y;
+};
+
+std::uintptr_t primary_group(std::uintptr_t image, int seat) noexcept;
+std::optional<TargetPosition> target_position(std::uintptr_t image, const object_lifetimes::State& lifetimes,
+    int owner, int slot) noexcept;
 
 // Called only at a typed issuer that already passed the native group append.
 std::optional<GroupOrderCapture> capture_planned_order(std::uintptr_t image, std::uintptr_t package,
@@ -89,6 +103,7 @@ public:
         std::uintptr_t image_{};
         std::uintptr_t package_{};
         std::uint64_t revision_{};
+        std::uint64_t diagnostic_order_{};
         std::uint32_t stamp_{};
         std::uint32_t package_stamp_{};
         int size_{};
@@ -117,7 +132,8 @@ public:
     void finish_build_package(std::uintptr_t image, std::uintptr_t package, std::uint64_t world_generation) noexcept;
 
     // Only on the game thread, immediately before native turn processing.
-    DrainResult drain(std::uintptr_t image, std::uint64_t world_generation, IsLive is_live) noexcept;
+    DrainResult drain(std::uintptr_t image, std::uint64_t world_generation, IsLive is_live,
+        DrainWindow window = DrainWindow::before_turn) noexcept;
     void reset() noexcept;
 
 private:

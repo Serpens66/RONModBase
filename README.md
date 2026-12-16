@@ -18,6 +18,8 @@ Steam's regular **Play** button starts the unmodified game. See the [portable gu
 
 Subscribe to ordinary XML and BHS packages through Steam and select them in the game as usual. The Workshop-enabled starter also finds subscribed native add-ons and asks you to approve their content before loading. Native add-ons are still available as local archives. [Workshop setup and package format](docs/Workshop.md).
 
+[Optional larger address space (LAA)](docs/Large_Address_Aware.md) uses an exactly validated sibling executable and leaves the original intact. The setting defaults off and must match in multiplayer.
+
 ## Build or write a mod
 
 [Build the Win32 host and package it](docs/Build_and_Packaging.md) or use the [plugin interface](docs/Mod_Packages.md#start-a-native-plugin) to build your own native plugin. See the [runtime contract](docs/Architecture.md), [native hook guide](docs/Native_Hooks.md#english) and [shared context callbacks](docs/Mod_Observation.md#win32-context-callbacks). [Additive rule mods](docs/Additive_Mods.md) cover data-only fragments. For subscription distribution, follow the [native Workshop guide](docs/Workshop.md#author-a-native-package).
@@ -53,6 +55,8 @@ Gewöhnliche XML- und BHS-Pakete abonnierst du über Steam und wählst sie wie g
 ### Mod-Einstellungen
 
 [Mod-Einstellungen im Spiel](docs/Mod_Settings.md#deutsch) ermöglichen konfigurierbare XML- und BHS-Pakete und Startwerte für native Plugins.
+
+[Optional größerer Adressraum (LAA)](docs/Large_Address_Aware.md#optional-größerer-adressraum-laa) nutzt eine exakt geprüfte zusätzliche EXE und erhält das Original. Der Schalter ist standardmäßig aus und muss im Mehrspieler übereinstimmen.
 
 ## Selbst bauen oder Mods erstellen
 

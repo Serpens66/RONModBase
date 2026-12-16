@@ -521,6 +521,10 @@ SimulationDispatch::CommandWorld SimulationDispatch::command_world(std::uintptr_
     return world && frame >= 0 ? CommandWorld{game, world, frame} : CommandWorld{};
 }
 
+bool SimulationDispatch::in_callback(std::uintptr_t base) noexcept {
+    return active_frame && active_frame->base == base && active_frame->cells;
+}
+
 bool SimulationDispatch::apply_command(std::uintptr_t base, const CommandWorld& expected, ExecuteCommand execute,
                                        void* context) noexcept {
     if (active_frame || !expected.game || expected != command_world(base)) return false;
@@ -1372,9 +1376,10 @@ const void* production_unit_type(std::uintptr_t image, int index) noexcept {
     const auto* unit_types = *reinterpret_cast<const void* const*>(image + 0x8061fc);
     if (unit_types != reinterpret_cast<const void*>(image + 0x80a264)) return nullptr;
     const auto* type = object_entry(unit_list(unit_types), index);
+    // Types embeds its PtrArray at +4; this is not the start of the outer Types object.
     if (!pointer_entry(type) || field<std::uintptr_t>(type, 0) != image + 0x741fd4 ||
         field<int>(type, 4) != index ||
-        object_entry(unit_list(reinterpret_cast<const void*>(image + 0xa85dc8)), index) != type) return nullptr;
+        object_entry(unit_list(reinterpret_cast<const void*>(image + 0xa85dcc)), index) != type) return nullptr;
     return type;
 }
 
@@ -1462,8 +1467,10 @@ std::uint32_t SimulationDispatch::read_ai_population(std::int32_t owner, RONModB
     return RONMODBASE_SIMULATION_UNITS_OK;
 }
 
-std::uint32_t SimulationDispatch::read_ai_unit_training(std::int32_t owner, std::int32_t family,
-    RONModBaseAiUnitTrainingV1* training) noexcept {
+static std::uint32_t read_ai_unit_training_core(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV1* training, std::int32_t* raw, std::uint32_t* queried) noexcept {
+    if (raw) *raw = 0;
+    if (queried) *queried = 0;
     if (training) *training = {-1, 0, 0, 0};
     if (!training || owner < 0 || owner >= 8 || !trainable_unit_index(family))
         return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
@@ -1487,15 +1494,23 @@ std::uint32_t SimulationDispatch::read_ai_unit_training(std::int32_t owner, std:
     if (!production_unit_type(image, type)) return RONMODBASE_SIMULATION_UNITS_OK;
     training->type_index = type;
     training->queued = field<std::uint16_t>(leader, 0x5a22 + type * 2);
-    training->available = available(leader, type, 1) == 4;
+    const auto result = available(leader, type, 1);
+    if (raw) *raw = result;
+    if (queried) *queried = 1;
+    training->available = result == 4;
     return RONMODBASE_SIMULATION_UNITS_OK;
 }
 
-std::uint32_t SimulationDispatch::read_ai_unit_training_v2(std::int32_t owner, std::int32_t family,
-    RONModBaseAiUnitTrainingV2* training) noexcept {
+std::uint32_t SimulationDispatch::read_ai_unit_training(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV1* training) noexcept {
+    return read_ai_unit_training_core(owner, family, training, nullptr, nullptr);
+}
+
+static std::uint32_t read_ai_unit_training_weighted(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV2* training, std::int32_t* raw, std::uint32_t* queried) noexcept {
     if (!training) return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
     *training = {};
-    const auto status = read_ai_unit_training(owner, family, &training->unit);
+    const auto status = read_ai_unit_training_core(owner, family, &training->unit, raw, queried);
     if (status != RONMODBASE_SIMULATION_UNITS_OK || training->unit.type_index < 0) return status;
     const auto* type = production_unit_type(active_frame->base, training->unit.type_index);
     if (!type) return RONMODBASE_SIMULATION_UNITS_UNAVAILABLE;
@@ -1508,6 +1523,19 @@ std::uint32_t SimulationDispatch::read_ai_unit_training_v2(std::int32_t owner, s
         training->unit_slots = static_cast<std::uint32_t>(slots);
     }
     return RONMODBASE_SIMULATION_UNITS_OK;
+}
+
+std::uint32_t SimulationDispatch::read_ai_unit_training_v2(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV2* training) noexcept {
+    return read_ai_unit_training_weighted(owner, family, training, nullptr, nullptr);
+}
+
+std::uint32_t SimulationDispatch::read_ai_unit_training_v3(std::int32_t owner, std::int32_t family,
+    RONModBaseAiUnitTrainingV3* training) noexcept {
+    if (!training) return RONMODBASE_SIMULATION_UNITS_INVALID_ARGUMENT;
+    *training = {};
+    return read_ai_unit_training_weighted(owner, family, &training->unit,
+        &training->native_availability, &training->availability_queried);
 }
 
 std::uint32_t SimulationDispatch::read_player_unit_budget(std::int32_t owner,
@@ -1873,7 +1901,7 @@ std::uint32_t SimulationDispatch::produce_ai_city_building(const RONModBaseGarri
     if (build_types != reinterpret_cast<const void*>(image + 0x80aa90))
         return RONMODBASE_AI_CITY_BUILDING_UNAVAILABLE;
     const auto* type = object_entry(unit_list(build_types), building_type);
-    const auto types = unit_list(reinterpret_cast<const void*>(image + 0xa85dc8));
+    const auto types = unit_list(reinterpret_cast<const void*>(image + 0xa85dcc));
     if (!pointer_entry(type) || field<std::uintptr_t>(type, 0) != image + 0x742b94 ||
         field<int>(type, 4) != building_type || object_entry(types, building_type) != type)
         return RONMODBASE_AI_CITY_BUILDING_TYPE_UNAVAILABLE;

@@ -16,7 +16,7 @@ namespace rf::object_capacity {
 namespace {
 enum class Value : std::uint8_t {
     units, negative_units, last_unit, negative_last_unit, after_units, total, last_object,
-    units_bytes, after_units_bytes, total_bytes, negative_double_unit_boundary
+    units_bytes, after_units_bytes, total_bytes, negative_double_unit_boundary, last_building_offset
 };
 
 struct Site {
@@ -258,14 +258,18 @@ std::uint32_t word(const std::uint8_t* bytes) noexcept {
     return bytes[0] | (std::uint32_t(bytes[1]) << 8) | (std::uint32_t(bytes[2]) << 16) | (std::uint32_t(bytes[3]) << 24);
 }
 
-bool skip_save_string(SavePrefixReader reader) noexcept {
+bool skip_save_string(SavePrefixReader reader, std::wstring* output = nullptr) {
     std::array<std::uint8_t, 4> count{};
     if (!reader.read(reader.context, count)) return false;
     const auto characters = word(count.data());
-    return characters <= 65535 && reader.skip(reader.context, 2 * characters);
+    if (characters > 65535) return false;
+    if (!output) return reader.skip(reader.context,2 * characters);
+    output->resize(characters);
+    return reader.read(reader.context,{reinterpret_cast<std::uint8_t*>(output->data()),2 * characters}) &&
+        output->find(L'\0') == output->npos;
 }
 
-bool skip_game_info(std::uint32_t version, SavePrefixReader reader) noexcept {
+bool skip_game_info(std::uint32_t version, SavePrefixReader reader, replay_header::Selection* selection = nullptr) {
     const auto skip = [&](std::size_t bytes) { return reader.skip(reader.context, bytes); };
     if (!skip(1) || !skip_save_string(reader) || !skip(54)) return false;
 
@@ -275,10 +279,18 @@ bool skip_game_info(std::uint32_t version, SavePrefixReader reader) noexcept {
         if ((player_prefix[1] & 1) && (!skip(57) || !skip_save_string(reader))) return false;
     }
     const auto workshop = version == current_save_version;
-    if (workshop && !skip(8)) return false;
-    for (int string = 0; string < 3; ++string)
-        if (!skip_save_string(reader)) return false;
-    return (!workshop || skip(8)) && skip_save_string(reader);
+    const auto id = [&](replay_header::PackageSelection* package) {
+        if (!workshop) return true;
+        if (!package) return skip(8);
+        return reader.read(reader.context,{reinterpret_cast<std::uint8_t*>(&package->id),sizeof(package->id)});
+    };
+    if (!id(selection ? &selection->scenario : nullptr) ||
+        !skip_save_string(reader,selection ? &selection->scenario_script : nullptr) ||
+        !skip_save_string(reader,selection ? &selection->scenario_path : nullptr) ||
+        !skip_save_string(reader,selection ? &selection->scenario.directory : nullptr) ||
+        !id(selection ? &selection->game : nullptr) ||
+        !skip_save_string(reader,selection ? &selection->game.directory : nullptr)) return false;
+    return true;
 }
 
 constexpr Site sites[]{
@@ -300,6 +312,7 @@ constexpr std::int32_t operand(Value value, Layout layout) noexcept {
     case Value::after_units_bytes: return 4 * (units + 1);
     case Value::total_bytes: return 4 * total;
     case Value::negative_double_unit_boundary: return 1 - 2 * units;
+    case Value::last_building_offset: return layout.buildings - 1;
     }
     return 0;
 }
@@ -320,7 +333,8 @@ constexpr bool valid_inventory() noexcept {
     }
     return true;
 }
-static_assert(std::size(sites) == 203 && valid_inventory());
+// The 203 z38 operands plus the BHS building validator's building-count operand.
+static_assert(std::size(sites) == 204 && valid_inventory());
 
 std::vector<std::uint8_t> instruction(const Site& site, Layout layout) {
     std::vector<std::uint8_t> bytes(site.original.begin(), site.original.begin() + site.length);
@@ -364,13 +378,14 @@ std::vector<HookRequest> operand_plan(Layout from, Layout to) {
     return plan;
 }
 
-SaveLayoutProbe read_save_layout(std::uint32_t version, SavePrefixReader reader) noexcept {
+SaveLayoutProbe read_save_layout(std::uint32_t version, SavePrefixReader reader) noexcept try {
     if (version != legacy_save_version && version != current_save_version)
         return {SaveLayoutStatus::unsupported_version};
     if (!reader.read || !reader.skip) return {};
 
     constexpr unsigned console_bytes = 32 + 10 + 116;
-    if (!skip_game_info(version, reader) || !reader.skip(reader.context, console_bytes)) return {};
+    std::array<replay_header::Selection,2> selections;
+    if (!skip_game_info(version, reader, &selections[0]) || !reader.skip(reader.context, console_bytes)) return {};
     std::array<std::uint8_t, 24> ranges{};
     if (!reader.read(reader.context, ranges)) return {};
 
@@ -383,7 +398,7 @@ SaveLayoutProbe read_save_layout(std::uint32_t version, SavePrefixReader reader)
     // Game::walk_data starts with another section marker and an independently serialized GameInfo.
     constexpr auto num_objects_offset = native_total - 0x550;
     std::array<std::uint8_t, 4> count{};
-    if (!reader.skip(reader.context, 1) || !skip_game_info(version, reader) ||
+    if (!reader.skip(reader.context, 1) || !skip_game_info(version, reader, &selections[1]) ||
         !reader.skip(reader.context, num_objects_offset) || !reader.read(reader.context, count)) return {};
     const auto declared = word(count.data());
     const Layout layout{static_cast<int>(units), static_cast<int>(total - units)};
@@ -399,8 +414,8 @@ SaveLayoutProbe read_save_layout(std::uint32_t version, SavePrefixReader reader)
         if ((flags[1] & 0x5a) || (flags[2] & 0x0a))
             return {SaveLayoutStatus::unsupported_mode, layout, declared};
     }
-    return {SaveLayoutStatus::ready, layout, declared};
-}
+    return {SaveLayoutStatus::ready, layout, declared, std::move(selections),version == legacy_save_version};
+} catch (...) { return {}; }
 
 HookRequest scenario_export_plan(std::uintptr_t base) {
     scenario_export_image = base;

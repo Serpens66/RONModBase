@@ -494,6 +494,12 @@ ReplayPackageProjection project_replay_packages(std::uint32_t rise, const fs::pa
             project_registered_packages(registered, packages, 0, 0)};
 }
 
+PackageProjection project_load_packages(std::uint32_t rise, const fs::path& game,
+    const replay_header::Selection& saved, bool legacy, bool additive_mods) {
+    if (legacy) return project_packages(rise,game,{},0,0,additive_mods);
+    return project_replay_packages(rise,game,{},saved,additive_mods).effective;
+}
+
 std::string replay_packages_fingerprint(const ReplayPackages& packages, const mods::ActiveXmlLoader& loader) {
     std::string material = "RONModBase replay selected packages v1\n";
     for (const auto* package : {&packages.game, &packages.scenario}) {

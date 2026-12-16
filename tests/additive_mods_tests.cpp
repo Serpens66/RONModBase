@@ -59,6 +59,21 @@ public:
 
 int main() try {
     const Fixtures files;
+    const auto required = files / L"native-required.xml";
+    fixture(required,"<ROOT format=\"2\"><INFO id=\"test.population\" name=\"Population\" description=\"Native requirement fixture\" version=\"1.0.0\" networkMode=\"1\"/>"
+        "<NATIVE_FEATURES><FEATURE id=\"new_worlds_object_capacity\"/></NATIVE_FEATURES></ROOT>");
+    const auto native = load_mod_metadata(required);
+    verify(native.native_features == std::vector<std::string>{"new_worlds_object_capacity"},"Native prerequisite was lost");
+    const std::array<std::string,1> accepted{"new_worlds_object_capacity"};
+    require_native_features(native,accepted,true);
+    rejects([&] { require_native_features(native,accepted,false); },"requires the effective native feature");
+    rejects([&] { require_native_features(native,{},true); },"new_worlds_object_capacity");
+    fixture(required,"<ROOT format=\"2\"><INFO id=\"test.population\" name=\"Population\" description=\"Native requirement fixture\" version=\"1.0.0\" networkMode=\"1\"/>"
+        "<NATIVE_FEATURES><FEATURE id=\"duplicate\"/><FEATURE id=\"duplicate\"/></NATIVE_FEATURES></ROOT>");
+    rejects([&] { load_mod_metadata(required); },"repeated native");
+    fixture(required,"<ROOT format=\"2\"><INFO id=\"test.population\" name=\"Population\" description=\"Native requirement fixture\" version=\"1.0.0\" networkMode=\"0\"/>"
+        "<NATIVE_FEATURES><FEATURE id=\"new_worlds_object_capacity\"/></NATIVE_FEATURES></ROOT>");
+    rejects([&] { load_mod_metadata(required); },"networkMode=1");
     const auto generic_base = files / L"generic-base.xml";
     const auto generic_patch = files / L"generic-base.patch.xml";
     const std::string original =

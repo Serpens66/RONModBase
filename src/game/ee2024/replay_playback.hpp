@@ -28,6 +28,10 @@ void enable_setup_script_restore(bool enabled) noexcept;
 std::array<HookRequest, 3> setup_script_plans(std::uintptr_t base);
 void observe_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept;
 
+// The base replay reader reserves this dependency for setup and recording.
+inline constexpr unsigned wide_string_assign_rva = 0x61dc60;
+HookRequest wide_string_assign_guard();
+
 // The active archive can supply its limits only to its own game and save stream.
 std::optional<object_capacity::Layout> object_layout_for_world(std::uintptr_t base, const void* game) noexcept;
 bool is_playback_stream(std::uintptr_t base, const void* stream) noexcept;

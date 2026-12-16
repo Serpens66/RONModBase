@@ -8,6 +8,7 @@
 #include "rules.hpp"
 #include "xml_combination.hpp"
 #include <RoNFixes/xml_paths.h>
+#include <RoNFixes/feature_status.h>
 
 #include <MsXml6.h>
 #include <array>
@@ -21,6 +22,10 @@
 namespace rf::additive_mods {
 namespace {
 namespace fs = std::filesystem;
+RoNFixesQueryFeatureV1Fn native_query{};
+bool prepare_rules_enabled{};
+std::vector<std::string> native_feature_snapshot;
+bool native_snapshot_available{};
 
 constexpr std::uint32_t mod_manager = 0xad6760;
 constexpr std::uint32_t game_pointer = 0x8061ec;
@@ -290,9 +295,20 @@ void prepare_solo_start(safetyhook::Context& context) {
     if (static_cast<std::int32_t>(context.eax) <= 0 || !(field<const unsigned>(setup, setup_flags) & setup_solo)) return;
     prepared.reset();
     const auto package = selected_for_start(setup);
-    if (!is_partial(package)) return;
     try {
         const auto root = game_root();
+        if (package) {
+            if (const auto directory = package_root(package,root); directory && fs::is_regular_file(*directory / metadata_filename)) {
+                const auto metadata = load_mod_metadata(*directory / metadata_filename);
+                constexpr std::string_view contract = RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE;
+                if (!metadata.native_features.empty() && (!native_query || native_query(contract.data(),
+                        static_cast<std::uint32_t>(contract.size())) != RF_FEATURE_ACTIVE))
+                    throw ContentError("This data package requires RONModBase contract data_native_requirements_v1; restart with a matching current Host and mod_content build.");
+                require_native_features(metadata,native_feature_snapshot,native_snapshot_available);
+            }
+        }
+        if (!is_partial(package)) return;
+        if (!prepare_rules_enabled) throw ContentError("This partial rules package needs additive_mods to materialize its XML. Complete packages only need their declared native prerequisites.");
         const auto directory = package_root(package, root);
         if (!directory || !field<const std::uint8_t>(package, package_enabled))
             throw std::runtime_error("The selected RoNFixes mod is unavailable.");
@@ -614,6 +630,9 @@ void __fastcall pane_click(void* self, void*, const void* id) {
 }
 }
 
+void bind_native_feature_query(RoNFixesQueryFeatureV1Fn query) noexcept { native_query = query; }
+void bind_native_features(std::vector<std::string> accepted, bool available) { native_feature_snapshot = std::move(accepted); native_snapshot_available = available; }
+
 ModuleCheck check(const BuildIdentity& identity) {
     if (!is_ee2024(identity)) return {Status::unsupported_build, "Unsupported additive mods build"};
     return {Status::ok, "Solo additive rule mods and Workshop mod details"};
@@ -633,7 +652,8 @@ const wchar_t* __stdcall rules_path(const RONModBaseXmlPathEventV1* event) noexc
     return prepared->file.c_str();
 }
 
-std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& profile, bool shared_xml_path) {
+std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& profile, bool shared_xml_path, bool metadata_guard) {
+    prepare_rules_enabled = with_rules;
     base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     show_rules_buttons = with_rules;
     settings_profile = profile;
@@ -652,9 +672,13 @@ std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& pro
         {"additive_mod_unload", 0x1a98b0, {0x55,0x8b,0xec,0x64,0xa1,0x00,0x00,0x00,0x00}, HookKind::inline_hook,
             reinterpret_cast<void*>(unload_mod), &original_unload_mod},
     };
+    if (metadata_guard && !with_rules)
+        plan.push_back({"native data prerequisites before Solo start",0x1c5d4e,{0x8b,0xf0,0x85,0xf6,0x7e,0x38},
+            HookKind::mid_hook,reinterpret_cast<void*>(prepare_solo_start)});
     if (with_rules && !shared_xml_path)
         plan.push_back({"additive_rules_filename", 0x627c8a, {0xc6,0x45,0xfc,0x00,0x8d,0x4d,0xd4},
             HookKind::mid_hook, reinterpret_cast<void*>(redirect_rules)});
+    if (metadata_guard && !with_rules && profile.empty()) return plan;
     plan.push_back({"additive_mod_manager_buttons", 0x2acb80, {0x55,0x8b,0xec,0x56,0x8b,0xf1}, HookKind::inline_hook,
         reinterpret_cast<void*>(pane_init), &original_pane_init});
     plan.push_back({"additive_mod_manager_click", 0x2ac620, {0x55,0x8b,0xec,0x83,0xe4,0xf8}, HookKind::inline_hook,

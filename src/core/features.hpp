@@ -21,12 +21,12 @@ inline constexpr bool valid_feature_id(std::string_view id) noexcept {
 }
 
 inline constexpr std::string_view fix_plugin(std::string_view id) noexcept {
-    if (id == "mod_observation" || id == "mod_settings" || id == "additive_mods") return "mod_content";
+    if (id == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE || id == "mod_observation" || id == "mod_settings" || id == "additive_mods") return "mod_content";
     return id;
 }
 
 inline constexpr bool is_fix_plugin(std::string_view id) noexcept {
-    return id == "mod_content" ||
+    return id == "mod_content" || id == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE ||
         (std::ranges::find(features, id) != features.end() && fix_plugin(id) == id);
 }
 

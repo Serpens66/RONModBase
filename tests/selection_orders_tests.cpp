@@ -3,12 +3,14 @@
 #include "game/ee2024/host_commands.hpp"
 #include "game/ee2024/command_framing.hpp"
 #include "game/ee2024/command_outbox.hpp"
+#include "game/ee2024/group_append.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/selection_orders.hpp"
 #include "game/ee2024/selection_orders_service.hpp"
 #include "game/ee2024/selection_spell_command.hpp"
 #include "game/ee2024/selection_spell_receive.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +18,9 @@
 #include <memory>
 #include <utility>
 #include <vector>
+
+extern "C" std::uint32_t __stdcall RoNModBaseReadSelectionOverflowDiagnosticsV1(
+    RONModBaseSelectionOverflowDiagnosticsV1* snapshot, std::uint32_t size) noexcept;
 
 using namespace rf::selection_orders;
 
@@ -107,6 +112,25 @@ int __fastcall add_command(std::uintptr_t package, void*, const std::uint8_t* pa
         write(package + 0x214, std::uint32_t{567});
     }
     return !reject_command;
+}
+
+struct SentCacheProbe {
+    rf::group_append::SentCache next{};
+    int calls{};
+    int result{};
+    bool change{};
+    bool close{};
+} sent_cache_probe;
+
+int __fastcall model_group_cache(void* package, void*, const void* group) {
+    ++sent_cache_probe.calls;
+    if (!group) return 0;
+    if (sent_cache_probe.change) rf::group_append::write_sent_cache(base, sent_cache_probe.next);
+    if (sent_cache_probe.close) {
+        write(base + rf::command_outbox::stamp_rva, std::uint32_t{42});
+        write(reinterpret_cast<std::uintptr_t>(package), std::uint32_t{42});
+    }
+    return sent_cache_probe.result;
 }
 
 int __fastcall unit_predicate(std::uintptr_t, void*) { return 1; }
@@ -1409,11 +1433,231 @@ void test_native_group_order_capture(Fixture& fixture) {
     lifetimes.invalidate();
     expected_command = halt;
 }
+
+struct SoloTurnProbe {
+    int calls{};
+    std::int16_t incoming_size{};
+    std::uintptr_t replacement_world{};
+} solo_turn_probe;
+
+int __fastcall consume_solo_turn(std::uintptr_t incoming_ecx, void*) {
+    require(incoming_ecx == 0x1234, "The solo turn must preserve native ECX");
+    ++solo_turn_probe.calls;
+    solo_turn_probe.incoming_size = read<std::int16_t>(base + package_rva + 0x10);
+    write(base + package_rva + 0x10, std::int16_t{0});
+    if (solo_turn_probe.replacement_world) {
+        write(base + 0x806188, solo_turn_probe.replacement_world);
+        write(base + 0x8061d0, solo_turn_probe.replacement_world);
+    }
+    return 17;
+}
+
+void __stdcall read_overflow_in_turn(void* context, const RONModBaseNativeGroupOrderTurnV1*) {
+    auto& snapshot = *static_cast<RONModBaseSelectionOverflowDiagnosticsV1*>(context);
+    require(RoNModBaseReadSelectionOverflowDiagnosticsV1(&snapshot, sizeof(snapshot)) == RONMODBASE_HOOK_GROUP_OK,
+        "An admitted native group turn may read the bounded local overflow snapshot");
+}
+
+void test_solo_turn_after_native_package(Fixture& fixture) {
+    namespace service = rf::selection_orders_service;
+    constexpr std::array<std::uint8_t, 22> move{0x07, 0x20, 0x4c};
+    auto& lifetimes = rf::object_lifetimes::live_state();
+    lifetimes.begin_new_world();
+    RONModBaseSelectionOverflowDiagnosticsV1 observed{};
+    observed.prepare.reason = 123;
+    require(RoNModBaseReadSelectionOverflowDiagnosticsV1(&observed, sizeof(observed) - 1) == RONMODBASE_HOOK_GROUP_REFUSED &&
+            RoNModBaseReadSelectionOverflowDiagnosticsV1(&observed, sizeof(observed)) == RONMODBASE_HOOK_GROUP_UNAVAILABLE &&
+            observed.prepare.reason == 123, "Refused and out-of-scope diagnostics reads preserve the caller buffer");
+    service::Dispatch diagnostics_reader;
+    diagnostics_reader.add({sizeof(RONModBaseNativeGroupOrderListenerV1), read_overflow_in_turn, &observed});
+    diagnostics_reader.attach();
+    const auto plans = service::plans(base, 4);
+    const auto find_plan = [&](std::uint32_t rva) -> const rf::HookRequest& {
+        const auto plan = std::ranges::find(plans, rva, &rf::HookRequest::rva);
+        require(plan != plans.end(), "Expected an audited overflow or turn site");
+        return *plan;
+    };
+    const auto target_of_call = [&](std::uint32_t rva) {
+        const auto& plan = find_plan(rva);
+        std::int32_t displacement{};
+        std::memcpy(&displacement, plan.replacement.data() + 1, sizeof(displacement));
+        return base + plan.rva + 5 + displacement;
+    };
+    install(0x53ef10, consume_solo_turn);
+    const auto group = Fixture::address(fixture.group);
+    const auto saved_group = fixture.group;
+    const auto world = read<std::uintptr_t>(base + 0x806188);
+    const auto selection_world = read<std::uintptr_t>(base + 0x8061d0);
+    write(base + 0x8061d0, world);
+    array(base + 0x80ab74, static_cast<int>(fixture.object_table.size()), Fixture::address(fixture.object_table));
+    const auto stage = [&] {
+        fixture.next_frame();
+        write(group + 0x0c, 128);
+        for (std::int16_t slot = 0; slot < 128; ++slot)
+            write(group + 0x8cc + slot * 2, slot);
+        std::array<std::uint32_t, 4> arguments{0, 128, 0, 0};
+        safetyhook::Context context{};
+        context.ecx = group;
+        context.esp = Fixture::address(arguments);
+        reinterpret_cast<safetyhook::MidHookFn>(find_plan(0x316c10).destination)(context);
+
+        constexpr std::array<std::uint8_t, 5> native_group{0, 1, 0, 0, 0};
+        write(fixture.package + 0x10, static_cast<std::int16_t>(native_group.size()));
+        write(fixture.package + 0x12, native_group);
+        expected_command = move;
+        require(invoke_move_capture(group, target_of_call(0x54178a), fixture.package, move.data(), move.size()) == 1,
+                "The typed MoveTo issuer appends the native action and queues its overflow");
+    };
+    const auto turn = [&](std::uint32_t rva) {
+        using TurnHook = int (__fastcall *)(std::uintptr_t, void*);
+        require(reinterpret_cast<TurnHook>(target_of_call(rva))(0x1234, nullptr) == 17,
+                "The hooked turn must preserve the native result");
+    };
+
+    stage();
+    constexpr std::array<std::uint8_t, 10> camera{0x48, 5};
+    write(fixture.package + 0x10, static_cast<std::int16_t>(camera.size()));
+    write(fixture.package + 0x12, camera);
+    const auto first_calls = command_calls;
+    turn(0x5557ae);
+    require(solo_turn_probe.calls == 1 &&
+            solo_turn_probe.incoming_size == static_cast<std::int16_t>(camera.size()) &&
+            command_calls == first_calls + 1 && read<std::int16_t>(base + 0x8bfeb0) == 128 &&
+            read<std::array<std::uint8_t, move.size()>>(fixture.package + 0x12 + 5) == move,
+            "The Solo turn must consume its camera first and queue the exact overflow MoveTo for the next packet");
+    const auto& trace = diagnostics();
+    require(observed.prepare.reason == RONMODBASE_OVERFLOW_DIAG_PREPARED && observed.prepare.offered == 1 &&
+            observed.prepare.selected == 1 && observed.commit.reason == RONMODBASE_OVERFLOW_DIAG_QUEUED &&
+            observed.prepare.order == observed.commit.order &&
+            observed.before_turn.reason == RONMODBASE_OVERFLOW_DIAG_PACKAGE_BUSY &&
+            observed.before_turn.package_size == 10 && trace.after_calls == observed.after_calls + 1 &&
+            trace.solo_window.reason == RONMODBASE_OVERFLOW_DIAG_SOLO_OPEN && trace.solo_window.package_size == 0 &&
+            trace.after_turn.reason == RONMODBASE_OVERFLOW_DIAG_APPENDED &&
+            trace.after_turn.order == observed.prepare.order && trace.drain_terminal.selected == 1,
+            "The real capture and turn path must expose its correlated prepare, commit and drain results");
+    turn(0x5557ae);
+    require(solo_turn_probe.calls == 2 && command_calls == first_calls + 1,
+            "Consuming the staged overflow must not append the same MoveTo twice");
+
+    stage();
+    const auto unchanged = command_calls;
+    turn(0x555636);
+    require(command_calls == unchanged && read<std::int16_t>(fixture.package + 0x10) == 0,
+            "The multiplayer call site retains only its existing pre-turn output window");
+    fixture.next_frame();
+    write(fixture.package + 0x10, static_cast<std::int16_t>(camera.size()));
+    write(fixture.package + 0x12, camera);
+    solo_turn_probe.replacement_world = Fixture::address(fixture.objects);
+    turn(0x5557ae);
+    require(command_calls == unchanged && read<std::int16_t>(fixture.package + 0x10) == 0 &&
+            diagnostics().solo_window.reason == RONMODBASE_OVERFLOW_DIAG_SESSION,
+            "A successor world must not inherit a queued move in the post-turn window");
+
+    solo_turn_probe = {};
+    write(base + 0x806188, world);
+    write(base + 0x8061d0, selection_world);
+    fixture.group = saved_group;
+    install(0x53ef10, finish_native_turn);
+    service::plans(base, 4);
+    lifetimes.invalidate();
+    expected_command = halt;
+}
+
+void test_shared_group_append(Fixture& fixture) {
+    namespace append = rf::group_append;
+    namespace outbox = rf::command_outbox;
+    using NativeEntry = int(__thiscall*)(void*, const void*);
+    const auto forwarded = reinterpret_cast<NativeEntry>(base + append::entry_rva);
+    const auto* group = fixture.group.data();
+    auto* package = reinterpret_cast<void*>(fixture.package);
+    const auto initial_cache = append::read_sent_cache(base);
+    const auto offered_packet = read<std::array<std::uint8_t, 536>>(fixture.package);
+    const auto original_stamp = read<std::uint32_t>(base + outbox::stamp_rva);
+
+    append::SentCache previous{};
+    previous.owner = 3;
+    previous.count = 2;
+    previous.slots.front() = 50;
+    previous.uids.back() = 91;
+    sent_cache_probe.next = previous;
+    sent_cache_probe.next.owner = 4;
+    sent_cache_probe.next.count = 1;
+    sent_cache_probe.next.slots.back() = 15;
+    sent_cache_probe.next.uids.front() = 112;
+
+    // The audited five-byte entry is displaced into a real trampoline. The continuation
+    // discards that prologue's frame and passes the original arguments to the model.
+    std::array<std::uint8_t, 15> native_code{0x55,0x8b,0xec,0x6a,0xff,0x8b,0xe5,0x5d,
+                                            0xb8,0,0,0,0,0xff,0xe0};
+    const auto destination = reinterpret_cast<std::uintptr_t>(model_group_cache);
+    std::memcpy(native_code.data() + 9, &destination, sizeof(destination));
+    auto* const entry = reinterpret_cast<void*>(base + append::entry_rva);
+    DWORD previous_protection{};
+    require(VirtualProtect(entry, native_code.size(), PAGE_EXECUTE_READWRITE, &previous_protection) != 0,
+            "mapped group append update");
+    write(base + append::entry_rva, native_code);
+    DWORD ignored{};
+    require(VirtualProtect(entry, native_code.size(), previous_protection, &ignored) != 0 &&
+            FlushInstructionCache(GetCurrentProcess(), entry, native_code.size()) != 0,
+            "mapped group append protection");
+    const auto hook = append::plan();
+    rf::HookManager manager(reinterpret_cast<void*>(base), 0xb00000);
+    append::bind(base);
+    manager.install("shared group append", std::span(&hook, 1));
+    append::write_sent_cache(base, previous);
+    sent_cache_probe.change = true;
+    const auto first_call = sent_cache_probe.calls;
+    require(forwarded(package, group) == 0 && append::read_sent_cache(base) == sent_cache_probe.next &&
+            sent_cache_probe.calls == first_call + 1,
+            "outbox-only adapter must forward the native failure without cache correction");
+
+    append::restore_sent_cache_on_failure();
+    append::restore_sent_cache_on_failure();
+    append::write_sent_cache(base, previous);
+    require(forwarded(package, group) == 0 && append::read_sent_cache(base) == previous,
+            "the native group fix restores all four cache fields after a failed append");
+    sent_cache_probe.change = false;
+    require(forwarded(package, group) == 0 && append::read_sent_cache(base) == previous,
+            "an unchanged cache remains intact after native failure");
+    sent_cache_probe.change = true;
+    const auto before_null = sent_cache_probe.calls;
+    require(forwarded(package, nullptr) == 0 && append::read_sent_cache(base) == previous &&
+            sent_cache_probe.calls == before_null + 1, "the native null-group path returns unchanged");
+
+    sent_cache_probe.result = 1;
+    require(forwarded(package, group) == 1 && append::read_sent_cache(base) == sent_cache_probe.next,
+            "successful native group append must commit its cache");
+
+    sent_cache_probe.result = 0;
+    append::write_sent_cache(base, previous);
+    write(base + outbox::stamp_rva, std::uint32_t{41});
+    write(fixture.package, std::uint32_t{41});
+    write(fixture.package + 0x10, std::int16_t{0});
+    constexpr std::array<std::int16_t, 1> slots{3};
+    require(outbox::append(base, 0, slots, halt, [] { return true; }) == outbox::AppendResult::rejected &&
+            append::read_sent_cache(base) == previous, "a still-open outbox transaction owns its rollback");
+
+    sent_cache_probe.close = true;
+    const auto commands = command_calls;
+    require(outbox::append(base, 0, slots, halt, [] { return true; }) == outbox::AppendResult::closed &&
+            append::read_sent_cache(base) == sent_cache_probe.next && command_calls == commands &&
+            read<std::uint32_t>(fixture.package) == 42,
+            "a closed outbox transaction must bypass the native fix and preserve the successor package and cache");
+    require(manager.remove("shared group append") && manager.count() == 0,
+            "shared group append rollback");
+    append::unbind();
+    install(append::entry_rva, add_group);
+    write(fixture.package, offered_packet);
+    write(base + outbox::stamp_rva, original_stamp);
+    append::write_sent_cache(base, initial_cache);
+}
+
 }
 
 int main() {
     Fixture fixture;
     test_append_and_batches(fixture);
+    test_shared_group_append(fixture);
     test_world_and_object_identity(fixture);
     test_rollback(fixture);
     test_military_preference(fixture);
@@ -1449,6 +1693,7 @@ int main() {
     test_planned_group_submission(fixture);
     test_native_group_order_turn(fixture);
     test_native_group_order_capture(fixture);
+    test_solo_turn_after_native_package(fixture);
     std::puts("PASS selection orders, registered sender, receiver capacity, build placement and per-unit spells");
 }
 

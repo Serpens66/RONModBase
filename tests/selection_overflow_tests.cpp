@@ -1,5 +1,6 @@
 #include "core/platform.hpp"
 #include "game/ee2024/build.hpp"
+#include "game/ee2024/group_append.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "hooks/simulation_state.hpp"
 #include "game/ee2024/selection_overflow.hpp"
@@ -483,6 +484,27 @@ int wmain(int argc, wchar_t** argv) {
         const auto shared_outbox = rf::selection_orders_service::outbox_plans(base);
         require(after_existing_outbox.size() + shared_outbox.size() == service.size(),
             "Use the same native send plan regardless of the order of registrations");
+
+        for (const bool cache_first : {false, true}) {
+            const auto group_append = rf::group_append::plan();
+            const auto turns = rf::selection_orders_service::outbox_plans(base, !cache_first);
+            rf::group_append::bind(base);
+            if (cache_first) {
+                manager.install("sent group cache", std::span(&group_append, 1));
+                rf::group_append::restore_sent_cache_on_failure();
+            }
+            manager.install("outbox turns", turns);
+            if (!cache_first) rf::group_append::restore_sent_cache_on_failure();
+            const auto owners = manager.overlapping(rf::group_append::entry_rva, group_append.expected.size());
+            require(owners.size() == 1 && owners.front().feature_id == "native_group_append" &&
+                    owners.front().kind == rf::HookKind::inline_hook &&
+                    manager.count() == shared_outbox.size() && manager.recheck() == 0,
+                    "Both cache/outbox reservation orders must share the same native group append");
+            require(manager.remove("outbox turns") && (!cache_first || manager.remove("sent group cache")) &&
+                    manager.count() == 0, "Could not roll back cache and outbox ownership");
+            rf::group_append::unbind();
+            require_guards(shared_outbox, image.get());
+        }
         rf::SimulationStateDispatch simulation_state;
         auto lifetime = simulation_state.plans(base);
         auto lifetimes = rf::object_lifetimes::plans();

@@ -29,13 +29,20 @@ Config parse_config(std::string_view text) {
         if (line.empty() || line.front() == '#' || line.front() == ';') continue;
         if (line.front() == '[' && line.back() == ']') {
             section = trim(line.substr(1, line.size() - 2));
-            if (section != "fixes" && section != "plugins" && section != "plugin_priority")
+            if (section != "fixes" && section != "plugins" && section != "plugin_priority" && section != "launcher")
                 throw std::runtime_error("Unknown configuration section");
             continue;
         }
         auto split = line.find('=');
         if (section.empty() || split == line.npos) throw std::runtime_error("Invalid configuration line");
         std::string key(trim(line.substr(0, split))); auto value = trim(line.substr(split + 1));
+        if (section == "launcher") {
+            if (key != "large_address_aware" || !assigned.insert("launcher:" + key).second ||
+                (value != "true" && value != "false"))
+                throw std::runtime_error("Invalid or duplicate launcher option: " + key);
+            result.large_address_aware = value == "true";
+            continue;
+        }
         if (section == "plugin_priority") {
             if (value.empty()) throw std::runtime_error("Missing plugin priority: " + key);
             std::int32_t priority{};

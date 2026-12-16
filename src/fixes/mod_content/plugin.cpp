@@ -4,6 +4,7 @@
 #include "fixes/mod_observation/module.hpp"
 #include "mods/artifact_sidecar.hpp"
 #include "mods/runtime_observation.hpp"
+#include "mods/gameplay_inventory.hpp"
 #include <RoNFixes/feature_status.h>
 #include <RoNFixes/xml_paths.h>
 
@@ -18,7 +19,9 @@
 
 namespace rf::additive_mods {
 ModuleCheck check(const BuildIdentity& identity);
-std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& settings_profile, bool shared_xml_path);
+std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& settings_profile, bool shared_xml_path, bool metadata_guard);
+void bind_native_feature_query(RoNFixesQueryFeatureV1Fn query) noexcept;
+void bind_native_features(std::vector<std::string> features, bool available);
 const wchar_t* __stdcall rules_path(const RONModBaseXmlPathEventV1* event) noexcept;
 }
 
@@ -28,6 +31,7 @@ bool observation{};
 bool additive_rules{};
 bool additive_conflict{};
 bool settings{};
+bool native_requirements{};
 
 std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
     return rf::plugin_support::prepare(host, [](const auto& api) {
@@ -40,14 +44,17 @@ std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
         }
         auto rules_enabled = api.feature_enabled(api.context, "additive_mods") != 0;
         const auto settings_enabled = api.feature_enabled(api.context, "mod_settings") != 0;
+        const bool requirements_enabled = api.feature_enabled(api.context,RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE) != 0;
         bool shared_xml_path = false;
-        if (rules_enabled) {
+        if (rules_enabled || requirements_enabled) {
             HMODULE host_module{};
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                reinterpret_cast<LPCWSTR>(api.submit_hook), &host_module);
+            rf::additive_mods::bind_native_feature_query(host_module ? reinterpret_cast<RoNFixesQueryFeatureV1Fn>(
+                GetProcAddress(host_module,RONFIXES_QUERY_FEATURE_V1_EXPORT)) : nullptr);
             const auto subscribe = host_module ? reinterpret_cast<RONModBaseSubscribeXmlPathV1Fn>(
                 GetProcAddress(host_module, RONMODBASE_SUBSCRIBE_XML_PATH_V1_EXPORT)) : nullptr;
-            if (subscribe) {
+            if (rules_enabled && subscribe) {
                 const auto result = subscribe(rf::additive_mods::rules_path);
                 shared_xml_path = result == RONMODBASE_HOOK_GROUP_OK;
                 additive_conflict = result == RONMODBASE_HOOK_GROUP_CONFLICT;
@@ -55,15 +62,16 @@ std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
                 rules_enabled = shared_xml_path;
             }
         }
-        if (rules_enabled || settings_enabled) {
+        if (rules_enabled || settings_enabled || requirements_enabled) {
             const auto check = rf::additive_mods::check(rf::inspect_binary(api.game_exe));
             if (check.status != rf::Status::ok) return static_cast<std::uint32_t>(check.status);
             const auto plan = rf::additive_mods::hooks(rules_enabled,
-                settings_enabled ? std::filesystem::path(api.profile) : std::filesystem::path{}, shared_xml_path);
+                settings_enabled ? std::filesystem::path(api.profile) : std::filesystem::path{}, shared_xml_path, requirements_enabled);
             const auto result = rf::plugin_support::submit(api, GetModuleHandleW(nullptr),
-                rules_enabled ? "additive_mods" : "mod_settings", plan);
+                requirements_enabled ? RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE : rules_enabled ? "additive_mods" : "mod_settings", plan);
             if (result != rf::plugin_support::success) return result;
             additive_rules = rules_enabled;
+            native_requirements = requirements_enabled;
             settings = settings_enabled;
         }
         return rf::plugin_support::success;
@@ -71,8 +79,15 @@ std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
 }
 
 std::uint32_t __stdcall start(const RoNFixesPluginHostV1* host) noexcept {
-    if (!observation) return rf::plugin_support::success;
     try {
+        std::vector<rf::mods::NativeGameplayPlugin> declarations;
+        if (host && host->networked_plugin) {
+            RoNFixesNetworkedPluginV1 entry{};
+            for (std::uint32_t index = 0; host->networked_plugin(host->context,index,&entry); ++index)
+                declarations.push_back({entry.id,entry.version,entry.path,entry.configuration ? entry.configuration : ""});
+        }
+        rf::additive_mods::bind_native_features(rf::mods::effective_native_features(declarations),host && host->networked_plugin);
+        if (!observation) return rf::plugin_support::success;
         rf::mods::initialize_mod_observation(std::filesystem::path(host->game_exe).parent_path());
         if (host->artifact_mapping) {
             try {
@@ -93,6 +108,7 @@ std::uint32_t __stdcall start(const RoNFixesPluginHostV1* host) noexcept {
 
 std::uint32_t __stdcall status(const char* id) noexcept {
     const std::string_view name(id);
+    if (name == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE) return native_requirements ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "mod_observation") return observation ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "mod_settings") return settings ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "additive_mods")
@@ -109,6 +125,7 @@ void __stdcall abort_preparation() noexcept {
     additive_rules = false;
     additive_conflict = false;
     settings = false;
+    native_requirements = false;
 }
 
 constexpr RoNFixesPluginV1 plugin{
@@ -135,7 +152,7 @@ extern "C" void __stdcall RoNModBasePluginBindGameplayInputV1(rf::mods::ObserveG
 extern "C" std::uint32_t __stdcall RoNFixesGetPluginNetworkModeV1(const char* id) {
     // Additive rules also change how partial packages are classified and
     // suppressed outside Solo. The Workshop editor and observation are local.
-    return std::string_view(id) == "additive_mods" ? RF_NETWORK_REQUIRED : RF_NETWORK_LOCAL;
+    return (std::string_view(id) == "additive_mods" || std::string_view(id) == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE) ? RF_NETWORK_REQUIRED : RF_NETWORK_LOCAL;
 }
 
 extern "C" std::uint32_t __stdcall RoNFixesPluginReadModEventV1(std::uint64_t after, RoNFixesModEventV1* event,

@@ -2,6 +2,7 @@
 #include "module.hpp"
 #include "native_lobby.hpp"
 #include "core/platform.hpp"
+#include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/native_strings.hpp"
 #include "mods/game_language.hpp"
 #include "mods/lobby_fingerprint.hpp"
@@ -147,10 +148,15 @@ void append_field(std::string& text, std::string_view value) {
     text.append(value);
 }
 
-LocalContent load_content(const fs::path& game, const fs::path& profile, std::vector<mods::NativeGameplayPlugin> natives) {
+LocalContent load_content(const fs::path& game, const fs::path& profile, std::vector<mods::NativeGameplayPlugin> natives,
+    std::string executable_sha256) {
     LocalContent content;
     mods::GameplayInventoryDetails details;
-    content.gameplay = mods::inspect_gameplay_inventory(game, profile, mods::steam_workshop_roots(game), natives, &details);
+    content.gameplay = mods::inspect_gameplay_inventory(game, profile, mods::steam_workshop_roots(game), natives, &details, executable_sha256);
+    content.details.push_back({"engine:large_address_aware", hash_text(
+        executable_sha256 == ee2024_laa_hash ? "large_address_aware" : "stock")});
+    runtime_event("MPFINGERPRINT engine=" + std::string(executable_sha256 == ee2024_laa_hash ? "large_address_aware" : "stock") +
+        " SHA256=" + executable_sha256);
     for (auto& plugin : details.natives) {
         content.details.push_back({"plugin:" + plugin.id, std::move(plugin.contract_sha256)});
         runtime_event("MPFINGERPRINT local DLL " + plugin.id + " " + plugin.version + " SHA256=" + plugin.file_sha256);
@@ -257,6 +263,8 @@ struct NativeRoster {
     std::map<std::string, bool> players; // Value indicates an observer.
     std::string local;
     std::string owner;
+    std::uint32_t owner_player{};
+    bool local_owner{};
 };
 
 NativeRoster network_roster(std::uint32_t rise, std::uint32_t net, bool require_full = false) {
@@ -280,6 +288,8 @@ NativeRoster network_roster(std::uint32_t rise, std::uint32_t net, bool require_
         if (!roster.players.emplace(std::move(id), observer).second) return {};
     }
     if (roster.local.empty() || roster.owner.empty()) return {};
+    if (!roster.players.at(roster.owner)) roster.owner_player = owner;
+    roster.local_owner = !roster.players.at(roster.owner) && local == owner;
     return roster;
 }
 
@@ -300,6 +310,24 @@ std::vector<std::string> native_humans(std::uint32_t rise, NativeRoster roster) 
     if (std::ranges::any_of(roster.players, [](const auto& member) { return !member.second; })) return {};
     return humans;
 }
+
+std::int32_t confirmed_host_seat(std::uint32_t rise, const NativeRoster& roster) noexcept {
+    const auto connection = read<std::uint32_t>(rise + 0x80622c);
+    if (!connection || !roster.owner_player) return -1;
+
+    // SetupWin copies each server player ID into the same indexed GameInfo slot.
+    // Freeze the admitted ID's seat before Game::run can dispatch migrations or drops.
+    std::int32_t match = -1;
+    try {
+        for (std::int32_t seat = 0; seat < 8; ++seat) {
+            const auto row = connection + static_cast<std::uint32_t>(seat) * 0x3b;
+            if (read<std::uint8_t>(row + 0x34) || player_id(row) != roster.owner) continue;
+            if (match >= 0) return -1;
+            match = seat;
+        }
+    } catch (...) { return -1; }
+    return match;
+}
 enum class AutomaticPath { quickmatch, legacy, countdown };
 struct AutomaticAttempt {
     exchange::StartWindow window;
@@ -314,6 +342,15 @@ struct AutomaticAttempt {
 struct MatchedStart {
     std::string simulation;
     std::string manifest;
+    std::uint32_t owner_player{};
+    std::int32_t owner_seat{-1};
+    bool local_owner{};
+};
+
+struct BoundHost {
+    std::uintptr_t game{};
+    std::uint32_t player{};
+    HostAuthorityGrant grant;
 };
 
 struct State {
@@ -337,6 +374,7 @@ struct State {
     ReadReplayOffer read_replay_offer{};
     agreement::ReplayStartPermit replay_start;
     agreement::ReplaySimulationScope replay_simulation;
+    BoundHost host;
     Lobby last_lobby{};
     std::string last_id;
     std::uint64_t round{}, next_read{}, next_post{};
@@ -419,7 +457,7 @@ struct State {
                     ActiveContent result;
                     result.digest = mods::active_packages_fingerprint(packages, &result.details, &loader);
                     return result;
-                }, active_packages.active, mods::ActiveXmlLoader{game, active_package_language, available});
+                }, active_packages.active, mods::ActiveXmlLoader{game, active_package_language, available, content->gameplay.native_features, true, additive_enabled});
         }
         if (!active_package_content) notice = active_package_inspection.valid() ? Notice::waiting : Notice::local_error;
         return active_package_content.has_value();
@@ -928,8 +966,9 @@ struct State {
         else if (missing_established) decision = exchange::Status::unconfirmed;
         else if (can_agree) decision = agreed.status;
         else if (!canonical.empty()) decision = exchange::Status::pending;
-        if (matched_start && decision == exchange::Status::matched)
-            *matched_start = {simulation, std::string(manifest)};
+        if (matched_start && native_roster && decision == exchange::Status::matched)
+            *matched_start = {simulation, std::string(manifest), native_roster->owner_player,
+                confirmed_host_seat(rise, *native_roster), native_roster->local_owner};
         if (!required && last_agreement != decision) {
             last_agreement = decision;
             runtime_event("MPFINGERPRINT agreement=" + std::string(status_name(decision)));
@@ -1288,6 +1327,7 @@ void after_network_game(safetyhook::Context&) noexcept {
     if (!active || active->thread.load(std::memory_order_relaxed) != GetCurrentThreadId()) return;
     active->replay_start.reset();
     active->replay_simulation.reset();
+    active->host = {};
 }
 
 void before_network_game(safetyhook::Context& context) noexcept {
@@ -1297,6 +1337,7 @@ void before_network_game(safetyhook::Context& context) noexcept {
     if (active->thread.load(std::memory_order_relaxed) == thread) {
         active->replay_start.reset();
         active->replay_simulation.reset();
+        active->host = {};
     }
     bool managed = false;
     try {
@@ -1312,6 +1353,7 @@ void before_network_game(safetyhook::Context& context) noexcept {
         if (status == exchange::Status::matched) {
             active->replay_start.grant(match.manifest);
             active->replay_simulation.bind(context.esi, thread, std::move(match.simulation));
+            active->host = {context.esi, match.owner_player, {match.owner_seat, match.local_owner}};
             runtime_event("MPFINGERPRINT network_entry=matched");
             return;
         }
@@ -1367,7 +1409,7 @@ void Binding::start(const RoNFixesPluginHostV1& host) {
     if (!host.networked_plugin) throw std::runtime_error("Native compatibility inventory unavailable");
     for (std::uint32_t index = 0; host.networked_plugin(host.context, index, &entry); ++index)
         natives.push_back({entry.id, entry.version, entry.path, entry.configuration ? entry.configuration : ""});
-    state_->inspection = std::async(std::launch::async, load_content, state_->game, fs::path(host.profile), std::move(natives));
+    state_->inspection = std::async(std::launch::async, load_content, state_->game, fs::path(host.profile), std::move(natives), inspect_binary(host.game_exe).sha256);
 }
 
 void Binding::bind_replay_lobby(ReadReplayOffer provider) {
@@ -1385,6 +1427,23 @@ std::string_view Binding::replay_simulation(std::uintptr_t game) const noexcept 
     const auto thread = GetCurrentThreadId();
     if (state_->thread.load(std::memory_order_relaxed) != thread) return {};
     return state_->replay_simulation.read(game, thread);
+}
+
+bool Binding::read_host_authority(std::uintptr_t game, HostAuthority& role) const noexcept {
+    if (!game || state_->thread.load(std::memory_order_relaxed) != GetCurrentThreadId() ||
+        state_->host.game != game) return false;
+    auto& host = state_->host;
+    const auto system = read<std::uint32_t>(state_->rise + 0xa335c8);
+    const auto is_native_system = system && read<std::uint32_t>(system) == state_->net + 0x7637c;
+    const bool playing_multiplayer = read<std::int32_t>(game + 0x558) &&
+        (read<std::uint8_t>(game + 0x820) & 4);
+    const bool retained_owner = host.player && is_native_system && playing_multiplayer &&
+        read<std::uint32_t>(system + 0x2c) == host.player && read<std::uint32_t>(system + 0x28) == host.player;
+    const auto seat = host.grant.seat;
+    const bool matches_slot = command_outbox::playing_owner(game, seat) >= 0 &&
+        read<std::uint32_t>(game + 0xc0 + seat * 0x8c) == host.player;
+    role = host.grant.observe(retained_owner, matches_slot);
+    return true;
 }
 
 std::vector<HookRequest> Binding::start_hooks() const {

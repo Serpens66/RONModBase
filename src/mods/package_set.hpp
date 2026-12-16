@@ -60,6 +60,9 @@ struct ActiveXmlLoader {
     std::filesystem::path game_root;
     std::string language;
     bool available{};
+    std::vector<std::string> native_features;
+    bool native_features_available{};
+    bool additive_rules{true};
 };
 std::string active_packages_fingerprint(std::span<const ActivePackage> packages,
                                         std::vector<PackageFingerprintItem>* items = nullptr,

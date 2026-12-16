@@ -51,7 +51,7 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/game/ee2024/selection_order_capture.cpp src/game/ee2024/selection_orders.cpp
   src/game/ee2024/selection_build_capture.cpp
   src/game/ee2024/selection_orders_service.cpp src/game/ee2024/selection_spell.cpp
-  src/game/ee2024/host_commands.cpp src/game/ee2024/command_feedback.cpp
+  src/game/ee2024/host_commands.cpp src/game/ee2024/command_feedback.cpp src/game/ee2024/group_append.cpp
   src/game/ee2024/command_framing.cpp src/game/ee2024/random_ranges.cpp
   src/game/ee2024/replay_recording.cpp src/game/ee2024/replay_header.cpp
   src/game/ee2024/replay_selection.cpp
@@ -71,6 +71,7 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/game/ee2024/border_cache.cpp
   src/game/ee2024/border_cleanup.cpp
   src/game/ee2024/border_geometry.cpp
+  src/game/ee2024/territory_border.cpp
   src/game/ee2024/mountain_point_indices.cpp
   src/fixes/additive_mods/rules.cpp
   src/fixes/additive_mods/xml_combination.cpp
@@ -153,6 +154,7 @@ add_library(ronmodbase_workshop STATIC
   src/mods/workshop_discovery.cpp src/mods/workshop_packages.cpp)
 target_link_libraries(ronmodbase_workshop PUBLIC RONModBase::SDK)
 add_executable(RONModBaseLauncher
+  src/launcher/laa_executable.cpp
   src/launcher/main.cpp src/launcher/workshop.cpp src/launcher/manager.cpp
   src/launcher/manager_ui.cpp src/launcher/manager.rc src/launcher/updates.cpp)
 target_compile_definitions(RONModBaseLauncher PRIVATE RONMODBASE_RELEASE_VERSION="${PROJECT_VERSION}")
@@ -168,6 +170,9 @@ set(RONMODBASE_PYTHON "" CACHE FILEPATH "Optional Python interpreter for launche
 option(RONMODBASE_INSTALL_SYMBOLS "Install debugging PDBs" OFF)
 
 if(BUILD_TESTING)
+  add_executable(LaaExecutableTests tests/laa_executable_tests.cpp src/launcher/laa_executable.cpp)
+  target_link_libraries(LaaExecutableTests PRIVATE RONModBase::SDK)
+  add_test(NAME launcher_laa_executable COMMAND LaaExecutableTests)
   add_executable(TooltipValuesTests tests/tooltip_values_tests.cpp)
   target_link_libraries(TooltipValuesTests PRIVATE RONModBase::SDK)
   add_test(NAME tooltip_values COMMAND TooltipValuesTests)
@@ -338,9 +343,12 @@ if(BUILD_TESTING)
   set_target_properties(RoNFixesFixturePlugin PROPERTIES OUTPUT_NAME fixture_plugin)
   add_executable(WorkshopPlanTests tests/workshop_plan_tests.cpp)
   target_link_libraries(WorkshopPlanTests PRIVATE RONModBase::SDK)
-  add_dependencies(WorkshopPlanTests RoNFixesFixturePlugin)
+  add_library(RoNFixesFixtureGrowthSettings SHARED tests/fixture_growth_settings.c)
+  target_include_directories(RoNFixesFixtureGrowthSettings PRIVATE include)
+  set_target_properties(RoNFixesFixtureGrowthSettings PROPERTIES OUTPUT_NAME fixture_growth_settings)
+  add_dependencies(WorkshopPlanTests RoNFixesFixturePlugin RoNFixesFixtureGrowthSettings)
   add_test(NAME workshop_bootstrap_plan COMMAND WorkshopPlanTests "$<TARGET_FILE:RoNFixesFixturePlugin>"
-    "$<TARGET_FILE:ModSettingsExample>")
+    "$<TARGET_FILE:ModSettingsExample>" "$<TARGET_FILE:RoNFixesFixtureGrowthSettings>")
   foreach(owner IN ITEMS 1 2)
     if(owner EQUAL 1)
       set(owner_id fixture_group_a)
@@ -354,7 +362,12 @@ if(BUILD_TESTING)
   add_executable(HookGroupTests tests/hook_group_tests.cpp)
   target_link_libraries(HookGroupTests PRIVATE RONModBase::SDK)
   add_dependencies(HookGroupTests fixture_group_a fixture_group_b)
-  add_test(NAME plugin_hook_groups COMMAND HookGroupTests "$<TARGET_FILE_DIR:fixture_group_a>")
+  if(RONMODBASE_GAME_DIR)
+    add_test(NAME plugin_hook_groups COMMAND HookGroupTests "$<TARGET_FILE_DIR:fixture_group_a>"
+      "${RONMODBASE_GAME_DIR}/riseofnations.exe")
+  else()
+    add_test(NAME plugin_hook_groups COMMAND HookGroupTests "$<TARGET_FILE_DIR:fixture_group_a>")
+  endif()
   set_tests_properties(plugin_hook_groups PROPERTIES TIMEOUT 40)
   add_library(RoNFixesFixtureHookPlugin SHARED tests/fixture_plugin.c)
   target_include_directories(RoNFixesFixtureHookPlugin PRIVATE include)

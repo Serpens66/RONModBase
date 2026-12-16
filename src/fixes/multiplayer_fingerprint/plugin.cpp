@@ -7,6 +7,7 @@
 #pragma comment(linker, "/EXPORT:RoNModBasePluginBindReplayLobbyV1=_RoNModBasePluginBindReplayLobbyV1@4")
 #pragma comment(linker, "/EXPORT:RoNModBasePluginConsumeReplayLobbyV1=_RoNModBasePluginConsumeReplayLobbyV1@8")
 #pragma comment(linker, "/EXPORT:RoNModBasePluginReadReplaySimulationV1=_RoNModBasePluginReadReplaySimulationV1@12")
+#pragma comment(linker, "/EXPORT:RoNModBasePluginReadHostAuthorityV1=_RoNModBasePluginReadHostAuthorityV1@8")
 
 namespace {
 namespace support = rf::plugin_support;
@@ -80,4 +81,9 @@ extern "C" std::uint32_t __stdcall RoNModBasePluginReadReplaySimulationV1(std::u
     if (digest.size() != size) return 0;
     std::memcpy(output, digest.data(), size);
     return 1;
+}
+
+extern "C" std::uint32_t __stdcall RoNModBasePluginReadHostAuthorityV1(std::uintptr_t game,
+    rf::multiplayer_fingerprint::HostAuthority* role) noexcept {
+    return binding && role && binding->read_host_authority(game, *role) ? 1u : 0u;
 }

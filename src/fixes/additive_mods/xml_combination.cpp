@@ -1,4 +1,5 @@
 #include "xml_combination.hpp"
+#include "rules.hpp"
 #include "generic_xml_patch.hpp"
 #include "mods/tooltip_xml.hpp"
 #include "xml_nodes.hpp"
@@ -478,6 +479,14 @@ XmlCombination merge_xml_combination(const path& game_root, std::span<const path
             files[relative][index].full = file;
     }
     XmlCombination result;
+    for (const auto& package : package_dirs) {
+        const auto metadata = package / L"ronfixes-info.xml";
+        if (!std::filesystem::is_regular_file(metadata)) continue;
+        const auto source = load_mod_metadata(metadata);
+        result.native_features.insert(result.native_features.end(),source.native_features.begin(),source.native_features.end());
+    }
+    std::ranges::sort(result.native_features);
+    result.native_features.erase(std::unique(result.native_features.begin(),result.native_features.end()),result.native_features.end());
     for (const auto& [relative, sources] : files)
         merge_file(relative, game_root / relative, sources, choices, result);
     return result;

@@ -44,7 +44,7 @@ class NativePlugins {
     std::uint32_t try_queue_xml_path(void* image, bool exact, bool textures = false);
     std::uint32_t register_command(void* image, replay_playback::CurrentSession session,
         const host_commands::Registration& command, RONModBaseReplayCommandConflictV1* conflict,
-        std::vector<HookRequest> additional_plans = {});
+        std::vector<HookRequest> additional_plans = {}, RONModBaseHookConflictV1* hook_conflict = nullptr);
 public:
     NativePlugins(const std::filesystem::path& game, const std::filesystem::path& profile,
                   const std::filesystem::path& builtins, const std::filesystem::path& log,
@@ -136,6 +136,8 @@ public:
     std::uint32_t request_weighted_region_choice(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_territory_border_opacity(void* image, std::uint32_t opacity,
                                                   RONModBaseTerritoryBorderOpacityClaimV1* claim);
+    std::uint32_t request_territory_border_width(void* image, float multiplier,
+                                               RONModBaseTerritoryBorderWidthClaimV1* claim);
     std::uint32_t request_wide_border_cleanup(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_wide_border_cache(void* image, RONModBaseHookConflictV1* conflict);
     std::uint32_t request_wide_border_morph(void* image, RONModBaseHookConflictV1* conflict);
@@ -149,6 +151,8 @@ public:
     std::uint32_t request_minimap_zoom(void* image, std::uint32_t maximum_zoom, RONModBaseMinimapZoomClaimV1* claim);
     std::uint32_t register_map_target_input(void* image, const RONModBaseMapTargetListenerV1* listener,
         RONModBaseHookConflictV1* conflict);
+    std::uint32_t register_map_target_input_v2(void* image, const RONModBaseMapTargetListenerV2* listener,
+        RONModBaseHookConflictV1* conflict);
     std::uint32_t register_minimap_control(void* image, const RONModBaseMinimapControlV1* control,
         RONModBaseHookConflictV1* conflict, bool floating = false);
     std::uint32_t register_minimap_marker_observer(void* image, const RONModBaseMinimapMarkerObserverV1* observer,
@@ -157,6 +161,10 @@ public:
         RONModBaseHookConflictV1* conflict);
     std::uint32_t request_minimap_blip_budget(void* image, std::uint32_t vertices, RONModBaseMinimapBlipBudgetClaimV1* claim);
     std::uint32_t request_forwarded_order_feedback(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_sent_group_cache(void* image, RONModBaseHookConflictV1* conflict);
+    std::uint32_t request_host_virtual_address_space(void* image, replay_playback::CurrentSession session,
+        RONModBaseHookConflictV1* conflict);
+    bool has_host_virtual_address_space() const noexcept;
     std::uint32_t request_selection_overflow(void* image, std::uint32_t maximum_extra, RONModBaseSelectionOverflowClaimV1* claim);
     std::uint32_t register_native_group_order_capture(void* image, const RONModBaseNativeGroupCaptureListenerV1* listener,
         RONModBaseHookConflictV1* conflict);

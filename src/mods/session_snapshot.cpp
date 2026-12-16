@@ -1,5 +1,6 @@
 #include "session_snapshot.hpp"
 #include "core/platform.hpp"
+#include "core/features.hpp"
 
 #include <algorithm>
 #include <charconv>
@@ -212,6 +213,12 @@ void write_package(std::string& text, const Package& package) {
             dependency.minimum ? dependency.minimum->text() : std::string_view{},
             dependency.maximum ? dependency.maximum->text() : std::string_view{}});
     }
+    require(meta.native_features.size() <= max_list_entries,"Too many native requirements in snapshot");
+    std::set<std::string_view> native;
+    for (const auto& feature : meta.native_features) {
+        require(valid_feature_id(feature) && native.insert(feature).second,"Invalid native requirement in snapshot");
+        write_row(text,"native-feature",{feature});
+    }
     for (const auto& run : meta.description) {
         const auto flags = (run.bold ? 1 : 0) | (run.italic ? 2 : 0) | (run.heading ? 4 : 0);
         write_row(text, "description", {std::to_string(flags), rf::utf8(run.text)});
@@ -255,6 +262,13 @@ Package read_package(Rows& rows) {
         if (!dependency[1].empty()) requirement.minimum = parse_mod_version(dependency[1]);
         if (!dependency[2].empty()) requirement.maximum = parse_mod_version(dependency[2]);
         meta.dependencies.push_back(std::move(requirement));
+    }
+    std::set<std::string> native;
+    while (rows.next_is("native-feature")) {
+        require(meta.native_features.size() < max_list_entries,"Too many native requirements in snapshot");
+        auto feature = rows.expect("native-feature",1).front();
+        require(valid_feature_id(feature) && native.insert(feature).second,"Invalid native requirement in snapshot");
+        meta.native_features.push_back(std::move(feature));
     }
     while (rows.next_is("description")) {
         require(meta.description.size() < max_list_entries, "Too many description entries in snapshot");

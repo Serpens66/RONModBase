@@ -3,11 +3,13 @@
 #include "game/ee2024/replay_recording.hpp"
 #include "game/ee2024/selection_orders_service.hpp"
 #include "game/ee2024/command_feedback.hpp"
+#include "game/ee2024/group_append.hpp"
 #include "game/ee2024/local_colored_pings.hpp"
 #include "game/ee2024/selection_named_spells.hpp"
 #include "platform.hpp"
 #include "workshop_plan.hpp"
 #include "mods/mod_settings.hpp"
+#include "mods/installed_packages.hpp"
 #include "mods/mod_settings_paths.hpp"
 #include <RoNFixes/hook_groups.h>
 #include <RoNFixes/settings.h>
@@ -87,6 +89,7 @@
 #include "fixes/additive_mods/rules.hpp"
 #include <psapi.h>
 #include <atomic>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -98,6 +101,10 @@
 
 namespace rf {
 namespace {
+
+// Revise when shared simulation SDK implementations change gameplay semantics.
+constexpr std::string_view simulation_sdk_contract = "engine:simulation_sdk=2\n";
+
 HookRequest copy_hook(const RoNFixesHookV1& hook, std::string_view owner) {
     if (hook.size != sizeof(hook) || !hook.image || !hook.name || !*hook.name ||
         !hook.expected || hook.expected_size < 5 ||
@@ -301,6 +308,7 @@ struct NativePlugins::State {
             std::uint32_t length;
         };
         std::vector<NamedState> named_simulation_states;
+        bool host_virtual_address_space{};
         HMODULE library{};
         const RoNFixesPluginV1* descriptor{};
         const RONModBaseSettingsEditorV1* settings_editor{};
@@ -370,8 +378,13 @@ struct NativePlugins::State {
     std::string_view gather_edge_owner;
     SimulationStateDispatch simulation_state;
     bool simulation_state_queued{};
+    bool native_data_requirements_queued{};
+    bool native_data_requirements_requested{};
+    bool host_virtual_address_space_queued{};
     bool object_lifetimes_queued{};
     bool command_turn_queued{};
+    bool group_append_queued{};
+    bool command_append_queued{};
     bool command_decoder_queued{};
     bool command_feedback_queued{};
     bool command_capture_queued{};
@@ -450,6 +463,8 @@ struct NativePlugins::State {
     RONModBaseArmyMusteringClaimV1 army_mustering{};
     std::uint32_t integer_random_mapping{};
     std::optional<std::uint8_t> territory_border_opacity;
+    std::optional<float> territory_border_width;
+    std::string_view territory_border_width_owner;
     std::string_view territory_border_owner;
     bool wide_border_cleanup{};
     bool wide_border_geometry{};
@@ -483,6 +498,7 @@ struct NativePlugins::State {
     bool minimap_floating_controls{};
     map_target_input::Dispatch map_targets;
     void* map_targets_image{};
+    bool map_targets_native_queued{};
     bool fast_mountain_placement{};
     TerrainTransitionBudget terrain_transition;
     world_generation::Dispatch world_generation;
@@ -508,8 +524,21 @@ struct NativePlugins::State {
     ~State() {
         // Trampolines and their output slots are owned by still-loaded plugins.
         while (!images.empty()) images.pop_back();
+        if (group_append_queued || command_append_queued) group_append::unbind();
         for (auto it = plugins.rbegin(); it != plugins.rend(); ++it)
             if ((*it)->prepared && (*it)->descriptor->abort) (*it)->descriptor->abort();
+    }
+
+    void mark_group_append_queued(void* image) noexcept {
+        if (group_append_queued) return;
+        group_append::bind(reinterpret_cast<std::uintptr_t>(image));
+        group_append_queued = true;
+    }
+
+    void mark_command_append_queued(void* image) noexcept {
+        if (command_append_queued) return;
+        group_append::bind_command(reinterpret_cast<std::uintptr_t>(image));
+        command_append_queued = true;
     }
 
     Image& image_for(void* base) {
@@ -709,7 +738,10 @@ struct NativePlugins::State {
     }
 
     static std::uint32_t __stdcall feature_enabled(void* context, const char* id) noexcept {
-        const auto* config = static_cast<Loaded*>(context)->owner.config;
+        const auto& plugin = *static_cast<Loaded*>(context);
+        if (id && plugin.id == "mod_content" && std::string_view(id) == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE)
+            return plugin.owner.native_data_requirements_requested;
+        const auto* config = plugin.owner.config;
         return config && id && config->enabled(id) ? 1u : 0u;
     }
 
@@ -726,6 +758,8 @@ struct NativePlugins::State {
         if (plugin.packaged) {
             for (const auto id : features)
                 if (fix_plugin(id) == plugin.id) register_mode(id);
+            if (plugin.id == "mod_content" && native_data_requirements_requested)
+                register_mode(RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE);
         } else if (const auto ids = plugin.descriptor->features) {
             for (auto next = ids; *next; ++next) register_mode(*next);
         }
@@ -813,6 +847,7 @@ struct NativePlugins::State {
             }
             plugin.configuration.append(xml_paths.fingerprint(plugin.id));
             if (plugin.object_lifetimes) plugin.configuration.append("engine:object_lifetimes=v1/optional\n");
+            if (plugin.host_virtual_address_space) plugin.configuration.append("engine:host_virtual_address_space=v1\n");
             if (plugin.city_capture_policy) plugin.configuration.append("engine:city_capture_policy\n");
             if (plugin.assimilation_upgrade_policy) plugin.configuration.append("engine:assimilation_upgrade_policy\n");
             if (plugin.construction_policy) plugin.configuration.append("engine:construction_check_policy\n");
@@ -986,6 +1021,8 @@ struct NativePlugins::State {
             }
             plugin.networked = plugin.descriptor->network_mode == RF_NETWORK_REQUIRED ||
                 !plugin.configuration.empty();
+            // Classification comes first: this marker must not promote local-only consumers.
+            if (plugin.networked) plugin.configuration.append(simulation_sdk_contract);
         }
         // Compare with a canonical ID order, independent of discovery and profile settings.
         std::string_view previous;
@@ -1068,7 +1105,7 @@ std::uint32_t NativePlugins::register_simulation_command(void* image, replay_pla
 
 std::uint32_t NativePlugins::register_command(void* image, replay_playback::CurrentSession session,
     const host_commands::Registration& command, RONModBaseReplayCommandConflictV1* conflict,
-    std::vector<HookRequest> additional_plans) {
+    std::vector<HookRequest> additional_plans, RONModBaseHookConflictV1* hook_conflict) {
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end()) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
     auto& owner = state_->replay_command_owners[command.kind];
@@ -1097,6 +1134,7 @@ std::uint32_t NativePlugins::register_command(void* image, replay_playback::Curr
         if (result != RONMODBASE_HOOK_GROUP_OK) {
             if (result != RONMODBASE_HOOK_GROUP_CONFLICT) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
             if (conflict) std::string_view(blocked.owner.owner).copy(conflict->owner, sizeof(conflict->owner) - 1);
+            if (hook_conflict) *hook_conflict = blocked;
             return RONMODBASE_REPLAY_COMMAND_CONFLICT;
         }
         state_->mark_replay_queued(first_live, image);
@@ -1112,6 +1150,9 @@ std::uint32_t NativePlugins::claim_simulation_command_sender(void* image, std::u
     RONModBaseSimulationCommandSenderV1* sender, RONModBaseReplayCommandConflictV1* conflict) {
     if (!sender || !kind || kind > UINT8_MAX || !version || version > UINT8_MAX)
         return RONMODBASE_REPLAY_COMMAND_INVALID_ARGUMENT;
+    const auto& address_space_command = host_commands::host_virtual_address_space_command();
+    if (state_->host_virtual_address_space_queued && kind == address_space_command.kind &&
+        version == address_space_command.version) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end()) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
     const auto owner = state_->replay_command_owners[kind];
@@ -1128,7 +1169,9 @@ std::uint32_t NativePlugins::claim_simulation_command_sender(void* image, std::u
         const auto base = reinterpret_cast<std::uintptr_t>(image);
         auto plans = state_->lifetime_plans(base);
         if (!state_->command_turn_queued)
-            std::ranges::move(selection_orders_service::outbox_plans(base), std::back_inserter(plans));
+            std::ranges::move(selection_orders_service::outbox_plans(
+                base, !state_->group_append_queued, !state_->command_append_queued),
+                std::back_inserter(plans));
         RONModBaseHookConflictV1 blocked{};
         const auto accepted = try_queue_shared_group(image, plans, &blocked);
         if (accepted == RONMODBASE_HOOK_GROUP_CONFLICT) {
@@ -1137,6 +1180,8 @@ std::uint32_t NativePlugins::claim_simulation_command_sender(void* image, std::u
         }
         if (accepted != RONMODBASE_HOOK_GROUP_OK) return RONMODBASE_REPLAY_COMMAND_UNAVAILABLE;
         state_->enable_lifetimes();
+        state_->mark_group_append_queued(image);
+        state_->mark_command_append_queued(image);
         state_->command_turn_queued = true;
     }
     (*current)->object_lifetimes = true;
@@ -1147,6 +1192,57 @@ std::uint32_t NativePlugins::claim_simulation_command_sender(void* image, std::u
 
 void NativePlugins::refresh_network_inventory(const FeatureSnapshot& snapshot) {
     state_->update_network_inventory(&snapshot);
+}
+
+bool NativePlugins::has_host_virtual_address_space() const noexcept {
+    return state_->host_virtual_address_space_queued;
+}
+
+std::uint32_t NativePlugins::request_host_virtual_address_space(void* image, replay_playback::CurrentSession session,
+    RONModBaseHookConflictV1* conflict) {
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (state_->host_virtual_address_space_queued) {
+        (*current)->host_virtual_address_space = true;
+        return RONMODBASE_HOOK_GROUP_OK;
+    }
+
+    const auto& command = host_commands::host_virtual_address_space_command();
+    if (const auto* owner = state_->replay_command_owners[command.kind]) {
+        if (conflict) owner->id.copy(conflict->owner.owner, sizeof(conflict->owner.owner) - 1);
+        return RONMODBASE_HOOK_GROUP_CONFLICT;
+    }
+
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    auto plans = state_->lifetime_plans(base);
+    if (!state_->simulation_frame_queued) plans.push_back(SimulationDispatch::plan());
+    if (!state_->command_turn_queued)
+        std::ranges::move(selection_orders_service::outbox_plans(
+            base, !state_->group_append_queued, !state_->command_append_queued),
+            std::back_inserter(plans));
+    const host_commands::Registration registration{static_cast<std::uint8_t>(command.kind),
+        static_cast<std::uint8_t>(command.version), nullptr, nullptr, {}, false, command, false};
+    state_->simulation_state.subscribe("ronmodbase.host_virtual_address_space", host_commands::host_virtual_address_space_checkpoint(),
+        SimulationStateDispatch::CheckpointRequirement::required_for_recovery);
+    std::uint32_t result;
+    try { result = register_command(image, session, registration, nullptr, std::move(plans), conflict); }
+    catch (...) {
+        state_->simulation_state.remove_last();
+        throw;
+    }
+    if (result != RONMODBASE_REPLAY_COMMAND_OK) {
+        state_->simulation_state.remove_last();
+        return result == RONMODBASE_REPLAY_COMMAND_CONFLICT ? RONMODBASE_HOOK_GROUP_CONFLICT :
+            RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    }
+    state_->enable_lifetimes();
+    state_->mark_group_append_queued(image);
+    state_->mark_command_append_queued(image);
+    state_->command_turn_queued = true;
+    state_->simulation_frame_queued = true;
+    state_->host_virtual_address_space_queued = true;
+    (*current)->host_virtual_address_space = true;
+    return RONMODBASE_HOOK_GROUP_OK;
 }
 
 std::span<const host_commands::Registration> NativePlugins::replay_commands() const noexcept {
@@ -1956,6 +2052,7 @@ std::uint32_t NativePlugins::request_ai_gather_point_filter(void* image, std::in
     const bool already_blocked = std::ranges::binary_search(blocked, building_type);
     local.reserve(local.size() + 1);
     if (!already_blocked) blocked.reserve(blocked.size() + 1);
+    ai_gather_points::prepare_diagnostic_type(building_type);
     if (!state_->ai_gather_point_filter_queued) {
         auto plan = ai_gather_points::plan();
         const auto result = try_queue_shared_group(image, std::span(&plan, 1), conflict);
@@ -2492,6 +2589,40 @@ std::uint32_t NativePlugins::request_territory_border_opacity(void* image, std::
     return RONMODBASE_HOOK_GROUP_CONFLICT;
 }
 
+std::uint32_t NativePlugins::request_territory_border_width(void* image, float multiplier,
+    RONModBaseTerritoryBorderWidthClaimV1* claim) {
+    if (claim) *claim = {};
+    if (!(multiplier > 0) || !std::isfinite(multiplier)) return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+
+    auto& accepted = state_->territory_border_width;
+    auto& owner = state_->territory_border_width_owner;
+    if (!accepted) {
+        auto plans = territory_border::width_plans(reinterpret_cast<std::uintptr_t>(image), multiplier != 1.0f);
+        RONModBaseHookConflictV1 conflict{};
+        const auto result = try_queue_shared_group(image, plans, &conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) {
+            if (claim && result == RONMODBASE_HOOK_GROUP_CONFLICT) {
+                claim->hook_conflict = conflict;
+                std::string_view(conflict.owner.owner).copy(claim->owner, sizeof(claim->owner) - 1);
+            }
+            return result;
+        }
+        accepted = multiplier;
+        owner = (*current)->id;
+    }
+    if (claim) {
+        claim->multiplier = *accepted;
+        owner.copy(claim->owner, sizeof(claim->owner) - 1);
+    }
+    if (*accepted == multiplier) return RONMODBASE_HOOK_GROUP_OK;
+    try { runtime_event(std::format("{} requested territory border width {}; {} owns width {}",
+                                    (*current)->id, multiplier, owner, *accepted)); }
+    catch (...) {}
+    return RONMODBASE_HOOK_GROUP_CONFLICT;
+}
+
 std::uint32_t NativePlugins::request_wide_border_cleanup(void* image, RONModBaseHookConflictV1* conflict) {
     if (!preparing_plugin()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     if (state_->wide_border_cleanup) return RONMODBASE_HOOK_GROUP_OK;
@@ -2649,6 +2780,43 @@ std::uint32_t NativePlugins::register_map_target_input(void* image, const RONMod
         if (result == RONMODBASE_HOOK_GROUP_OK) state_->map_targets_image = image;
         else state_->map_targets.remove_last();
         return result;
+    } catch (...) {
+        state_->map_targets.remove_last();
+        throw;
+    }
+}
+
+std::uint32_t NativePlugins::register_map_target_input_v2(void* image, const RONModBaseMapTargetListenerV2* listener,
+    RONModBaseHookConflictV1* conflict) {
+    if (conflict) *conflict = {};
+    if (!listener || listener->size != sizeof(*listener) || !listener->arm || !listener->target)
+        return RONMODBASE_HOOK_GROUP_REFUSED;
+    const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
+    if (current == state_->plugins.end()) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    state_->map_targets.add(*listener);
+    try {
+        if (!state_->map_targets_native_queued) {
+            const auto base = reinterpret_cast<std::uintptr_t>(image);
+            auto plans = state_->lifetime_plans(base);
+            if (!state_->map_targets_image)
+                std::ranges::move(map_target_input::Dispatch::plans(base), std::back_inserter(plans));
+            plans.push_back(map_target_input::Dispatch::native_target_guard());
+            if (!state_->group_append_queued) plans.push_back(group_append::plan());
+            if (!state_->command_append_queued) plans.push_back(group_append::command_plan());
+            const auto result = try_queue_shared_group(image, plans, conflict);
+            if (result != RONMODBASE_HOOK_GROUP_OK) {
+                state_->map_targets.remove_last();
+                return result;
+            }
+            state_->map_targets_image = image;
+            state_->map_targets_native_queued = true;
+            state_->enable_lifetimes();
+            state_->mark_group_append_queued(image);
+            state_->mark_command_append_queued(image);
+        }
+        // The lifetime observer contributes to the simulation checksum even for a local listener.
+        (*current)->object_lifetimes = true;
+        return RONMODBASE_HOOK_GROUP_OK;
     } catch (...) {
         state_->map_targets.remove_last();
         throw;
@@ -2820,11 +2988,14 @@ std::uint32_t NativePlugins::request_selection_overflow(void* image, std::uint32
     auto& effective = state_->selection_overflow;
     if (!effective) {
         auto plans = selection_orders_service::plans(reinterpret_cast<std::uintptr_t>(image), maximum_extra,
-            !state_->command_turn_queued, !state_->command_capture_queued);
+            !state_->command_turn_queued, !state_->command_capture_queued, !state_->group_append_queued,
+            !state_->command_append_queued);
         const auto result = try_queue_shared_group(image, plans, claim ? &claim->hook_conflict : nullptr);
         if (result != RONMODBASE_HOOK_GROUP_OK) return result;
         effective = maximum_extra;
         state_->selection_overflow_owner = (*current)->id;
+        state_->mark_group_append_queued(image);
+        state_->mark_command_append_queued(image);
         state_->command_turn_queued = true;
         state_->command_capture_queued = true;
     }
@@ -2842,7 +3013,9 @@ std::uint32_t NativePlugins::reserve_native_group_order_hooks(void* image, bool 
     const auto base = reinterpret_cast<std::uintptr_t>(image);
     auto hooks = state_->lifetime_plans(base);
     if (!state_->command_turn_queued)
-        std::ranges::move(selection_orders_service::outbox_plans(base), std::back_inserter(hooks));
+        std::ranges::move(selection_orders_service::outbox_plans(
+            base, !state_->group_append_queued, !state_->command_append_queued),
+            std::back_inserter(hooks));
     if (capture && !state_->command_capture_queued)
         std::ranges::move(selection_orders_service::capture_plans(base), std::back_inserter(hooks));
     if (!hooks.empty()) {
@@ -2850,6 +3023,8 @@ std::uint32_t NativePlugins::reserve_native_group_order_hooks(void* image, bool 
         if (status != RONMODBASE_HOOK_GROUP_OK) return status;
     }
     state_->enable_lifetimes();
+    state_->mark_group_append_queued(image);
+    state_->mark_command_append_queued(image);
     state_->command_turn_queued = true;
     state_->command_capture_queued |= capture;
     return RONMODBASE_HOOK_GROUP_OK;
@@ -3768,6 +3943,19 @@ std::uint32_t NativePlugins::request_solo_checksum_shortcut(void* image, RONModB
     return result;
 }
 
+std::uint32_t NativePlugins::request_sent_group_cache(void* image, RONModBaseHookConflictV1* conflict) {
+    if (std::ranges::none_of(state_->plugins, [](const auto& plugin) { return plugin->submitting; }))
+        return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+    if (!state_->group_append_queued) {
+        auto plan = group_append::plan();
+        const auto result = try_queue_shared_group(image, std::span(&plan, 1), conflict);
+        if (result != RONMODBASE_HOOK_GROUP_OK) return result;
+        state_->mark_group_append_queued(image);
+    }
+    group_append::restore_sent_cache_on_failure();
+    return RONMODBASE_HOOK_GROUP_OK;
+}
+
 std::uint32_t NativePlugins::subscribe_command_packages(void* image,
     const RONModBaseCommandPackageSubscriberV1& subscription, RONModBaseHookConflictV1* conflict) {
     if (subscription.size != sizeof(subscription) || (!subscription.before && !subscription.after) ||
@@ -3952,7 +4140,24 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
                             const WorkshopPlan* workshop) {
     state_->config = &config;
     state_->preparing_features = &snapshot;
+    if (!fixture) {
+        const auto game = std::filesystem::path(state_->game).parent_path();
+        if (mods::has_installed_native_requirements(std::array{game / L"mods"}, mods::steam_workshop_roots(game))) {
+            // The metadata-only guard remains available when the combiner itself is off.
+            state_->native_data_requirements_requested = true;
+            if (!state_->simulation_state_queued) {
+                auto plans = state_->simulation_state.plans(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
+                if (try_queue_shared_group(GetModuleHandleW(nullptr),plans) != RONMODBASE_HOOK_GROUP_OK)
+                    throw std::runtime_error("Data package native requirements need the shared save/load preflight; an earlier hook owner prevented it.");
+                state_->simulation_state_queued = true;
+            }
+            state_->simulation_state.enable_native_requirements();
+            state_->native_data_requirements_queued = true;
+            log.write("Data package native requirements use the shared save/load preflight");
+        }
+    }
     std::set<std::string_view> packaged;
+    if (state_->native_data_requirements_requested) packaged.insert("mod_content");
     if (!fixture) {
         for (auto feature : features)
             if (config.enabled(feature)) packaged.insert(fix_plugin(feature));
@@ -4009,7 +4214,7 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         auto& plugin = *entry;
         if (plugin.packaged) continue;
         const auto register_feature = [&](std::string_view id) {
-            if (!valid_feature_id(id) || id == replay_archive_feature || id == simulation_commands_feature || std::ranges::find(features, id) != features.end() ||
+            if (!valid_feature_id(id) || id == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE || id == replay_archive_feature || id == simulation_commands_feature || std::ranges::find(features, id) != features.end() ||
                 !state_->feature_owners.try_emplace(id, &plugin).second)
                 throw std::runtime_error(plugin.id + ": invalid or duplicate feature " + std::string(id));
         };
@@ -4152,6 +4357,13 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         }
         log.write("Plugin prepared: " + plugin.id);
     }
+    if (state_->native_data_requirements_queued) {
+        const auto guard = std::ranges::find_if(state_->plugins,[](const auto& plugin) { return plugin->packaged && plugin->id == "mod_content"; });
+        if (guard == state_->plugins.end() || !(*guard)->descriptor->feature_status ||
+            (*guard)->descriptor->feature_status(RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE) != RF_FEATURE_ACTIVE)
+            throw std::runtime_error("Data package native requirements need the accepted metadata-only start guard.");
+        snapshot.set(RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE,RF_FEATURE_ACTIVE);
+    }
 
     std::ranges::sort(state_->replay_commands, {}, [](const auto& command) {
         return static_cast<unsigned>(command.kind) * 256 + command.version;
@@ -4179,6 +4391,7 @@ void NativePlugins::start(Log& log, bool replay_recording_ready) {
     air_garrison_roster::fallback_type = state_->air_garrison_aircraft;
     garrison_rules::image = state_->garrison_image;
     unit_exit_placement::placement = state_->unit_exit_placement;
+    territory_border::width_multiplier = state_->territory_border_width.value_or(1.0f);
     if (state_->placement_sources) state_->placement_checks.attach();
     if (state_->city_capture_queued) state_->city_capture.attach();
     if (state_->assimilation_upgrade_image)
@@ -4282,6 +4495,10 @@ void NativePlugins::start(Log& log, bool replay_recording_ready) {
     if (std::ranges::none_of(state_->images, [](const auto& target) {
             return target.base == GetModuleHandleW(nullptr);
         })) log.write("READY hooks=0");
+    const auto content = std::ranges::find_if(state_->plugins,[](const auto& plugin) { return plugin->packaged && plugin->id == "mod_content"; });
+    const bool additive = content != state_->plugins.end() && (*content)->descriptor->feature_status &&
+        (*content)->descriptor->feature_status("additive_mods") == RF_FEATURE_ACTIVE;
+    state_->simulation_state.bind_native_features(mods::effective_native_features(gameplay_plugins()),additive);
 }
 
 std::vector<mods::NativeGameplayPlugin> NativePlugins::gameplay_plugins() const {

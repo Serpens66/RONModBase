@@ -576,6 +576,17 @@ int wmain(int argc, wchar_t** argv) try {
     const auto saved = save_xml_combination(assets / L"mods", L"transport", selected);
     check(read(saved / art) == first_bytes && read(saved / L"info.xml").contains("art\\transport.bh3"),
           "Saved asset or native package manifest differs");
+    const auto guarded = assets / L"guarded";
+    write(guarded / combination_asset_manifest,descriptor);
+    write(guarded / art,first_bytes);
+    write(guarded / L"ronfixes-info.xml","<ROOT format=\"2\"><INFO id=\"test.guard\" name=\"Guard\" description=\"Native requirement fixture\" version=\"1.0.0\" networkMode=\"1\"/>"
+        "<NATIVE_FEATURES><FEATURE id=\"new_worlds_object_capacity\"/></NATIVE_FEATURES></ROOT>");
+    const auto with_guard = merge_xml_combination(stock,std::array{guarded,second});
+    check(with_guard.native_features == std::vector<std::string>{"new_worlds_object_capacity"},"Combination lost a source requirement");
+    const auto guarded_output = save_xml_combination(assets / L"mods",L"guarded",with_guard);
+    check(load_mod_metadata(guarded_output / L"ronfixes-info.xml").native_features == with_guard.native_features &&
+        merge_xml_combination(stock,std::array{guarded_output}).native_features == with_guard.native_features,
+        "Materialized/recombined complete packages must retain native prerequisites");
     const auto combined_again = merge_xml_combination(stock, std::array{saved});
     check(combined_again.files == selected.files, "Saved asset declaration could not be combined again");
     check(!valid_combination_asset_path(L"art/../outside.tga") &&

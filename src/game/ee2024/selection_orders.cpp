@@ -5,16 +5,23 @@
 #include "selection_unit_kind.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <bitset>
 #include <cstring>
 #include <utility>
 
 namespace rf::selection_orders {
+
+RONModBaseSelectionOverflowDiagnosticsV1& diagnostics() noexcept {
+    thread_local RONModBaseSelectionOverflowDiagnosticsV1 snapshot{};
+    return snapshot;
+}
 namespace {
 
 constexpr std::uintptr_t objects_rva = 0x80618c;
 constexpr std::uintptr_t units_rva = 0x80aeb0;
 constexpr std::uintptr_t groups_rva = 0xa8d434;
+constexpr std::uintptr_t building_range_end_rva = 0x8ab304;
 using command_outbox::stamp_rva;
 using command_outbox::package_rva;
 using command_outbox::group_size;
@@ -244,6 +251,22 @@ RONModBaseNativeOrderIdentityV1 current_identity(const object_lifetimes::State& 
 
 }
 
+std::uintptr_t primary_group(std::uintptr_t image, int seat) noexcept {
+    return array_item(image + groups_rva, seat, group_size);
+}
+
+std::optional<TargetPosition> target_position(std::uintptr_t image, const object_lifetimes::State& lifetimes,
+    int owner, int slot) noexcept {
+    if (owner < 0 || owner >= 8 || slot < 0 || slot >= read<int>(image + building_range_end_rva)) return {};
+    const auto object = active_object(image, owner, slot);
+    if (!object) return {};
+    const auto identity = current_identity(lifetimes, object, owner, slot);
+    const auto coordinate = [object](std::size_t offset) {
+        return std::bit_cast<std::int32_t>(read<std::uint32_t>(object + offset) ^ 0x63637u);
+    };
+    return TargetPosition{identity, coordinate(0x10), coordinate(0x14)};
+}
+
 std::optional<GroupOrderCapture> capture_planned_order(std::uintptr_t image, std::uintptr_t package,
     std::uintptr_t group, const command_outbox::LocalSession& session, const object_lifetimes::State& lifetimes,
     std::span<const std::uint8_t> payload, std::span<const Recipient> overflow,
@@ -351,25 +374,42 @@ Queue::Epoch Queue::current_epoch(std::uintptr_t image, std::uint64_t generation
 std::optional<Queue::Pending> Queue::prepare_append(std::uintptr_t image, std::uintptr_t package,
     std::uintptr_t group, std::span<const std::uint8_t> payload, std::span<const Recipient> overflow,
     std::uint64_t world_generation, TargetLookup lookup_target) const noexcept {
+    if (overflow.empty()) return std::nullopt;
+    auto& trace = diagnostics();
+    auto& stage = trace.prepare;
+    stage = {++trace.prepare_calls, world_generation, world_generation, 0, 0, -1, -1};
+    stage.offered = static_cast<std::uint32_t>(overflow.size());
+    stage.queue_depth = static_cast<std::uint32_t>(queue_.size());
+    if (!payload.empty()) stage.opcode = payload.front();
+    const auto refuse = [&](std::uint32_t reason) -> std::optional<Pending> {
+        stage.reason = reason;
+        return std::nullopt;
+    };
     const auto layout = payload_layout(payload);
-    if (draining_ || !layout.size || layout.size != payload.size() || overflow.empty() ||
-        !group || package != image + package_rva)
-        return std::nullopt;
+    if (draining_) return refuse(RONMODBASE_OVERFLOW_DIAG_BUSY);
+    if (!layout.size || layout.size != payload.size()) return refuse(RONMODBASE_OVERFLOW_DIAG_PAYLOAD);
+    if (!group || package != image + package_rva) return refuse(RONMODBASE_OVERFLOW_DIAG_ISSUER);
     const auto epoch = current_epoch(image, world_generation);
-    if (!epoch.game || (queue_.size() == maximum_jobs && queue_.front().epoch_ == epoch) ||
-        group != array_item(image + groups_rva, epoch.seat, group_size) ||
+    if (!epoch.game) return refuse(RONMODBASE_OVERFLOW_DIAG_SESSION);
+    stage.frame = read<std::int32_t>(epoch.game + 0x550);
+    if (queue_.size() == maximum_jobs && queue_.front().epoch_ == epoch)
+        return refuse(RONMODBASE_OVERFLOW_DIAG_QUEUE_FULL);
+    if (group != array_item(image + groups_rva, epoch.seat, group_size) ||
         read<std::uint8_t>(group + 0x4a) != epoch.owner)
-        return std::nullopt;
+        return refuse(RONMODBASE_OVERFLOW_DIAG_GROUP);
+
     const auto stock_count = read<int>(group + 0x0c);
     const auto package_count = read<std::int16_t>(package + count_offset);
     const auto length = static_cast<std::int16_t>(payload.size());
-    if (stock_count <= 0 || stock_count > static_cast<int>(native_group_count) ||
-        package_count < 3 || package_count + length > data_capacity)
-        return std::nullopt;
+    stage.package_size = package_count;
+    if (stock_count <= 0 || stock_count > static_cast<int>(native_group_count))
+        return refuse(RONMODBASE_OVERFLOW_DIAG_GROUP);
+    if (package_count < 3 || package_count + length > data_capacity)
+        return refuse(RONMODBASE_OVERFLOW_DIAG_PACKAGE_SIZE);
 
     const auto payload_address = reinterpret_cast<std::uintptr_t>(payload.data());
     if (!repeatable(image, layout, payload_address))
-        return std::nullopt;
+        return refuse(RONMODBASE_OVERFLOW_DIAG_PAYLOAD);
 
     Pending pending;
     const auto target_count = layout.targets == TargetFields::trade_endpoints ? 2u :
@@ -383,17 +423,18 @@ std::optional<Queue::Pending> Queue::prepare_append(std::uintptr_t image, std::u
         if (i == 1 && (index < 0 || owner < 0))
             continue;
         if (!lookup_target || index < 0 || owner < 0)
-            return std::nullopt;
+            return refuse(RONMODBASE_OVERFLOW_DIAG_TARGET);
         const auto target = lookup_target(owner, index);
         if (!target || !target->object || target->index != index || target->owner != owner ||
             target->world_generation != epoch.generation)
-            return std::nullopt;
+            return refuse(RONMODBASE_OVERFLOW_DIAG_TARGET);
         pending.targets_[pending.target_count_++] = *target;
     }
     pending.epoch_ = epoch;
     pending.image_ = image;
     pending.package_ = package;
     pending.revision_ = revision_;
+    pending.diagnostic_order_ = stage.order;
     pending.stamp_ = read<std::uint32_t>(image + stamp_rva);
     pending.package_stamp_ = read<std::uint32_t>(package);
     pending.size_ = package_count;
@@ -417,45 +458,85 @@ std::optional<Queue::Pending> Queue::prepare_append(std::uintptr_t image, std::u
         pending.recipients_.reserve(std::min(maximum_recipients, overflow.size()));
         for (const auto& member : overflow) {
             if (member.owner != epoch.owner || member.world_generation != epoch.generation ||
-                !member.object || member.index < 0 || member.index >= static_cast<int>(slot_count) ||
-                seen.test(member.index) || (military_only && !military(image, member.owner, member.index)))
+                !member.object || member.index < 0 || member.index >= static_cast<int>(slot_count)) {
+                ++stage.identity_filtered;
                 continue;
+            }
+            if (seen.test(member.index)) {
+                ++stage.duplicate_filtered;
+                continue;
+            }
+            if (military_only && !military(image, member.owner, member.index)) {
+                ++stage.military_filtered;
+                continue;
+            }
             pending.recipients_.push_back(member);
             seen.set(member.index);
             if (pending.recipients_.size() == maximum_recipients)
                 break;
         }
     } catch (...) {
-        return std::nullopt;
+        return refuse(RONMODBASE_OVERFLOW_DIAG_ALLOCATION);
     }
+    stage.selected = static_cast<std::uint32_t>(pending.recipients_.size());
     if (pending.recipients_.empty())
-        return std::nullopt;
+        return refuse(RONMODBASE_OVERFLOW_DIAG_FILTERED);
+    stage.reason = RONMODBASE_OVERFLOW_DIAG_PREPARED;
     return std::optional<Pending>{std::move(pending)};
 }
 
 void Queue::commit_append(Pending&& pending, bool native_accepted, std::uint64_t world_generation) noexcept {
+    auto& trace = diagnostics();
+    ++trace.commit_calls;
+    auto& stage = trace.commit;
+    stage = {pending.diagnostic_order_, world_generation, pending.epoch_.generation, 0, 0, -1, -1};
+    stage.opcode = pending.payload_[0];
+    stage.offered = static_cast<std::uint32_t>(pending.recipients_.size());
+    stage.queue_depth = static_cast<std::uint32_t>(queue_.size());
     const auto image = std::exchange(pending.image_, 0);
-    if (draining_ || !native_accepted || !image || pending.recipients_.empty() ||
-        pending.revision_ != revision_ ||
-        pending.epoch_ != current_epoch(image, world_generation) ||
-        pending.stamp_ != read<std::uint32_t>(image + stamp_rva) ||
-        pending.package_stamp_ != read<std::uint32_t>(pending.package_))
+    if (draining_) {
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_BUSY;
         return;
+    }
+    if (!native_accepted) {
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_NATIVE_REFUSED;
+        return;
+    }
+    if (!image || pending.recipients_.empty() || pending.revision_ != revision_ ||
+        pending.epoch_ != current_epoch(image, world_generation)) {
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_SESSION;
+        return;
+    }
+    stage.frame = read<std::int32_t>(pending.epoch_.game + 0x550);
+    if (pending.stamp_ != read<std::uint32_t>(image + stamp_rva) ||
+        pending.package_stamp_ != read<std::uint32_t>(pending.package_)) {
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_STAMP;
+        return;
+    }
     const auto size = read<std::int16_t>(pending.package_ + count_offset);
     const auto expected = pending.size_ + pending.length_;
+    stage.package_size = size;
     if (size < expected || size > expected + 2 || size > data_capacity ||
         std::memcmp(reinterpret_cast<const void*>(pending.package_ + data_offset + pending.size_),
-                    pending.payload_.data(), pending.length_) != 0)
+                    pending.payload_.data(), pending.length_) != 0) {
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_COMMIT_BYTES;
         return;
+    }
     if (!queue_.empty() && queue_.front().epoch_ != pending.epoch_)
         queue_.clear();
-    if (queue_.size() == maximum_jobs)
+    if (queue_.size() == maximum_jobs) {
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_QUEUE_FULL;
         return;
+    }
     pending.image_ = image;
     try {
         queue_.push_back(std::move(pending));
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_QUEUED;
+        stage.selected = stage.offered;
+        stage.queue_depth = static_cast<std::uint32_t>(queue_.size());
     } catch (...) {
         // The original native append already succeeded. Leave it intact.
+        stage.reason = RONMODBASE_OVERFLOW_DIAG_ALLOCATION;
     }
     pending.image_ = 0;
 }
@@ -581,27 +662,48 @@ void Queue::finish_build_package(std::uintptr_t image, std::uintptr_t package,
     });
 }
 
-DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, IsLive is_live) noexcept {
+DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, IsLive is_live,
+                         DrainWindow window) noexcept {
+    auto& trace = diagnostics();
+    if (window == DrainWindow::before_turn) ++trace.before_calls;
+    else ++trace.after_calls;
     if (draining_ || queue_.empty())
         return DrainResult::idle;
+
+    const auto& front = queue_.front();
+    RONModBaseSelectionOverflowStageV1 stage{front.diagnostic_order_, world_generation,
+        front.epoch_.generation, 0, 0, -1, -1};
+    stage.opcode = front.payload_[0];
+    stage.offered = static_cast<std::uint32_t>(front.recipients_.size() - front.next_);
+    const auto finish = [&](DrainResult result, std::uint32_t reason) {
+        stage.reason = reason;
+        stage.queue_depth = static_cast<std::uint32_t>(queue_.size());
+        auto& current = window == DrainWindow::before_turn ? trace.before_turn : trace.after_turn;
+        current = stage;
+        if (result == DrainResult::appended || result == DrainResult::discarded) trace.drain_terminal = stage;
+        return result;
+    };
     const auto epoch = current_epoch(image, world_generation);
-    if (!epoch.game || queue_.front().epoch_ != epoch || queue_.front().image_ != image) {
+    if (!epoch.game || front.epoch_ != epoch || front.image_ != image) {
         reset();
-        return DrainResult::discarded;
+        return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_SESSION);
     }
     const auto package = image + package_rva;
     const auto frame = read<std::uint32_t>(epoch.game + 0x550);
-    if (!is_live || read<std::int16_t>(package + count_offset) != 0 ||
-        (last_drain_epoch_ == epoch && last_drain_frame_ == frame))
-        return DrainResult::waiting;
+    stage.frame = static_cast<std::int32_t>(frame);
+    if (!is_live) return finish(DrainResult::waiting, RONMODBASE_OVERFLOW_DIAG_ISSUER);
+    stage.package_size = read<std::int16_t>(package + count_offset);
+    if (stage.package_size != 0) return finish(DrainResult::waiting, RONMODBASE_OVERFLOW_DIAG_PACKAGE_BUSY);
+    if (last_drain_epoch_ == epoch && last_drain_frame_ == frame)
+        return finish(DrainResult::waiting, RONMODBASE_OVERFLOW_DIAG_FRAME_USED);
 
-    if (queue_.front().build_phase_ == BuildPhase::unsealed) {
+    if (front.build_phase_ == BuildPhase::unsealed) {
         // This package was cleared without reaching a normal seal.
         queue_.pop_front();
-        return DrainResult::discarded;
+        return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_BUILD_UNSEALED);
     }
-    if (queue_.front().build_phase_ != BuildPhase::none)
-        return DrainResult::waiting;
+    if (front.build_phase_ != BuildPhase::none)
+        return finish(DrainResult::waiting, RONMODBASE_OVERFLOW_DIAG_BUILD_WAITING);
 
     struct DrainScope {
         bool& active;
@@ -611,9 +713,9 @@ DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, I
     const DrainScope scope{draining_};
     const auto revision = revision_;
     if (!command_outbox::check_accept_issue(image))
-        return DrainResult::waiting;
+        return finish(DrainResult::waiting, RONMODBASE_OVERFLOW_DIAG_NATIVE_REFUSED);
     if (revision != revision_ || epoch != current_epoch(image, world_generation))
-        return DrainResult::discarded;
+        return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_SESSION);
 
     last_drain_epoch_ = epoch;
     last_drain_frame_ = frame;
@@ -621,26 +723,29 @@ DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, I
     if (order.payload_[0] == spell_opcode &&
         !independent_spell(image, reinterpret_cast<std::uintptr_t>(order.payload_.data()))) {
         queue_.pop_front();
-        return DrainResult::discarded;
+        return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_PAYLOAD);
     }
     for (std::size_t i = 0; i < order.target_count_; ++i) {
         const auto target = order.targets_[i];
         const auto valid = is_live(target);
         if (revision != revision_)
-            return DrainResult::discarded;
+            return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_SESSION);
         if (!valid) {
             queue_.pop_front();
-            return DrainResult::discarded;
+            return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_TARGET);
         }
     }
     const auto tail = std::span<const Recipient>(order.recipients_).subspan(order.next_);
     const auto batch = pack_group_prefix(image, tail, [&](const auto& member) -> std::optional<Recipient> {
-        return is_live(member) && eligible(image, member) ? std::optional(member) : std::nullopt;
+        if (is_live(member) && eligible(image, member)) return member;
+        ++stage.identity_filtered;
+        return {};
     }, [&] { return revision == revision_; });
-    if (!batch) return DrainResult::discarded;
+    if (!batch) return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_SESSION);
+    stage.selected = static_cast<std::uint32_t>(batch->count);
     if (!batch->count) {
         queue_.pop_front();
-        return DrainResult::discarded;
+        return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_NO_BATCH);
     }
 
     const auto cursor = order.next_ + batch->consumed;
@@ -652,21 +757,23 @@ DrainResult Queue::drain(std::uintptr_t image, std::uint64_t world_generation, I
             return revision == revision_ && epoch == current_epoch(image, world_generation);
         });
     if (result == AppendResult::waiting)
-        return DrainResult::waiting;
+        return finish(DrainResult::waiting, RONMODBASE_OVERFLOW_DIAG_APPEND_WAITING);
     if (result == AppendResult::closed || result == AppendResult::appended_before_close) {
         if (revision == revision_)
             reset();
-        return result == AppendResult::appended_before_close ? DrainResult::appended : DrainResult::discarded;
+        if (result == AppendResult::appended_before_close)
+            return finish(DrainResult::appended, RONMODBASE_OVERFLOW_DIAG_APPENDED_BEFORE_CLOSE);
+        return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_APPEND_CLOSED);
     }
     if (result == AppendResult::rejected) {
         queue_.pop_front();
-        return DrainResult::discarded;
+        return finish(DrainResult::discarded, RONMODBASE_OVERFLOW_DIAG_APPEND_REFUSED);
     }
     if (cursor == order.recipients_.size())
         queue_.pop_front();
     else
         order.next_ = cursor;
-    return DrainResult::appended;
+    return finish(DrainResult::appended, RONMODBASE_OVERFLOW_DIAG_APPENDED);
 }
 
 void Queue::reset() noexcept {

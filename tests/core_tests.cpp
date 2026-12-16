@@ -53,7 +53,7 @@ static void verify_object_capacity_claims() {
     check(claims.request("third", {16000,3000}, &result, true, reserve) == RONMODBASE_HOOK_GROUP_CONFLICT &&
         reserves == 2 && result.effective.units_per_player == 15000 && std::strcmp(result.owner,"first") == 0 &&
         !result.hook_conflict.owner.rva, "A different profile loses without disabling independent groups");
-    check(claims.fingerprint() == "engine:object_capacity=v1/15000/3000\n",
+    check(claims.fingerprint() == "engine:object_capacity=v2/15000/3000\n",
         "Fingerprint the effective unit and building counts with a versioned contract");
     check(claims.request("fourth", profile, nullptr, true, reserve) == RONMODBASE_HOOK_GROUP_OK && reserves == 2,
         "Claims do not require a report buffer");
@@ -86,6 +86,23 @@ int wmain(int argc,wchar_t** argv) {
         check(!rf::is_ee2024(identity),"Unknown host rejected");
         rf::BuildIdentity known{rf::ee2024_hash,rf::ee2024_guid,1,IMAGE_FILE_MACHINE_I386};
         check(rf::is_ee2024(known),"Known complete identity");
+        auto laa = known;
+        laa.sha256 = rf::ee2024_laa_hash;
+        check(rf::is_ee2024(laa) && laa.sha256 != known.sha256, "Exact LAA identity accepted without normalizing its raw hash");
+        for (auto which : {0, 1, 2}) {
+            auto bad = laa;
+            if (which == 0) bad.sha256[0] = '0';
+            if (which == 1) bad.guid[0] = '0';
+            if (which == 2) bad.age = 2;
+            check(!rf::is_ee2024(bad), "LAA hash/GUID/age mismatch rejected");
+        }
+        check(!rf::parse_config("").large_address_aware &&
+            rf::parse_config("[launcher]\nlarge_address_aware=true\n").large_address_aware,
+            "LAA is explicit and off by default");
+        rejects([] { rf::parse_config("[launcher]\nlarge_address_aware=true\nlarge_address_aware=false\n"); },
+            "Duplicate launcher mode rejected");
+        rejects([] { rf::parse_config("[launcher]\nlarge_address_aware=maybe\n"); }, "Invalid launcher mode rejected");
+        rejects([] { rf::parse_config("[launcher]\nother=true\n"); }, "Unknown launcher option rejected");
         for(auto which:{0,1,2}) { auto bad=known; if(which==0) bad.sha256[0]='0'; if(which==1) bad.guid[0]='0'; if(which==2) bad.age=2; check(!rf::is_ee2024(bad),"Hash/GUID/age mismatch rejected"); }
         rejects([&]{rf::inspect_pe(std::span(own).first(20));},"Truncated PE rejected");
         auto corrupted=own; corrupted[0]=0; rejects([&]{rf::inspect_pe(corrupted);},"Malformed header rejected");

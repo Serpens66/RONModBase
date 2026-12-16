@@ -60,6 +60,43 @@ typedef uint32_t (__stdcall *RONModBaseRequestUnitSlotRoomV1Fn)(RONModBaseHookCo
 #define RONMODBASE_REQUEST_AIR_GARRISON_ROSTER_V1_EXPORT "RoNModBaseRequestAirGarrisonRosterV1"
 #define RONMODBASE_REQUEST_GARRISON_RULE_V1_EXPORT "RoNModBaseRequestGarrisonRuleV1"
 #define RONMODBASE_REQUEST_UNIT_EXIT_PLACEMENT_V1_EXPORT "RoNModBaseRequestUnitExitPlacementV1"
+#define RONMODBASE_READ_UNIT_EXIT_PLACEMENT_DIAGNOSTICS_V1_EXPORT "RoNModBaseReadUnitExitPlacementDiagnosticsV1"
+
+enum RONModBaseUnitExitDiagnosticFlags {
+    RONMODBASE_UNIT_EXIT_HAS_FAILURE = 1,
+    RONMODBASE_UNIT_EXIT_HAS_GRID = 2,
+    RONMODBASE_UNIT_EXIT_HAS_UNIT = 4
+};
+enum RONModBaseUnitExitHolderKind {
+    RONMODBASE_UNIT_EXIT_HOLDER_UNAVAILABLE = 0,
+    RONMODBASE_UNIT_EXIT_HOLDER_NONE = 1,
+    RONMODBASE_UNIT_EXIT_HOLDER_UNIT = 2,
+    RONMODBASE_UNIT_EXIT_HOLDER_BUILDING = 3
+};
+typedef struct RONModBaseUnitExitPlacementDiagnosticsV1 {
+    uint64_t native_failures; /* Failed final native searches, not lost units. */
+    uint64_t fallback_successes;
+    uint32_t flags;
+    int32_t origin_cell_x, origin_cell_y, movement;
+    uint32_t blocked_cells, building_cells, water_cells, sampled_cells;
+    int32_t ring; /* -1 absent; second land pass encodes 100 + radius. */
+    int32_t unit_owner, unit_slot;
+    uint32_t unit_uid;
+    int32_t unit_type;
+    uint32_t holder_kind;
+    int32_t building_type;
+    uint32_t reserved;
+} RONModBaseUnitExitPlacementDiagnosticsV1;
+
+/* Copies the calling thread's process-lifetime counters while the fallback
+   rule is active. Query in a simulation frame callback to observe that thread.
+   Last values are cleared for every failure; flags identify valid grid/unit
+   data. Counts in the clipped 13x13 window may overlap. No native pointers,
+   loss inference, checkpoint state or later object lifetime is provided.
+   Returns 1 on success; returns 0 without writing for invalid size/null or
+   an unavailable rule. Local diagnostics do not affect multiplayer content. */
+typedef uint32_t (__stdcall *RONModBaseReadUnitExitPlacementDiagnosticsV1Fn)(
+    RONModBaseUnitExitPlacementDiagnosticsV1* diagnostics, uint32_t size);
 #define RONMODBASE_REQUEST_UNIT_SOFT_COLLISION_V1_EXPORT "RoNModBaseRequestUnitSoftCollisionV1"
 #define RONMODBASE_REQUEST_COMMERCE_RATE_CEILING_V1_EXPORT "RoNModBaseRequestCommerceRateCeilingV1"
 #define RONMODBASE_REQUEST_AI_SPY_PRODUCTION_RATIO_V1_EXPORT "RoNModBaseRequestAiSpyProductionRatioV1"
@@ -71,6 +108,7 @@ typedef uint32_t (__stdcall *RONModBaseRequestUnitSlotRoomV1Fn)(RONModBaseHookCo
 #define RONMODBASE_REQUEST_AI_TRAINING_LIMIT_V1_EXPORT "RoNModBaseRequestAiTrainingLimitV1"
 #define RONMODBASE_REQUEST_AI_AIRCRAFT_ORDER_FILTER_V1_EXPORT "RoNModBaseRequestAiAircraftOrderFilterV1"
 #define RONMODBASE_REQUEST_AI_GATHER_POINT_FILTER_V1_EXPORT "RoNModBaseRequestAiGatherPointFilterV1"
+#define RONMODBASE_READ_AI_GATHER_POINT_DIAGNOSTICS_V1_EXPORT "RoNModBaseReadAiGatherPointDiagnosticsV1"
 #define RONMODBASE_REQUEST_AUTONOMOUS_TARGETING_V1_EXPORT "RoNModBaseRequestAutonomousTargetingV1"
 #define RONMODBASE_REQUEST_ARMY_FLANKING_V1_EXPORT "RoNModBaseRequestArmyFlankingV1"
 #define RONMODBASE_REQUEST_ARMY_TARGETING_V1_EXPORT "RoNModBaseRequestArmyTargetingV1"
@@ -244,6 +282,19 @@ typedef uint32_t (__stdcall *RONModBaseRequestAiAircraftOrderFilterV1Fn)(
    Accepted type IDs enter the multiplayer agreement. */
 typedef uint32_t (__stdcall *RONModBaseRequestAiGatherPointFilterV1Fn)(
     int32_t building_type, RONModBaseHookConflictV1* conflict);
+
+/* Local process-lifetime totals for the active shared filter, by owner and exact
+   building type. Equal claims count each physical block once. Not reset by new
+   worlds/save/load; not synchronized or checkpointed. Call after host startup.
+   Returns 1 on success; 0 for inactive/unregistered types or invalid arguments,
+   leaving output untouched. output_size must exactly match the V1 structure. */
+typedef struct RONModBaseAiGatherPointDiagnosticsV1 {
+    uint64_t blocked;
+} RONModBaseAiGatherPointDiagnosticsV1;
+
+typedef uint32_t (__stdcall *RONModBaseReadAiGatherPointDiagnosticsV1Fn)(
+    int32_t owner, int32_t building_type, RONModBaseAiGatherPointDiagnosticsV1* output,
+    uint32_t output_size);
 
 enum RONModBaseAutonomousTargetingRuleV1 {
     RONMODBASE_AUTONOMOUS_TARGETING_SUPPRESS_AI_FIXED_WING = 1

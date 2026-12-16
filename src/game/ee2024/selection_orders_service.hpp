@@ -33,10 +33,11 @@ private:
 
 // Game-thread service. The host must accept and publish this native group atomically.
 std::vector<HookRequest> plans(std::uintptr_t base, unsigned maximum_extra, bool reserve_turn_sites = true,
-    bool reserve_capture_sites = true);
+    bool reserve_capture_sites = true, bool reserve_group_append = true, bool reserve_command_append = true);
 std::vector<HookRequest> capture_plans(std::uintptr_t base);
 // Reserve the native calls and shared send guards once for all outbox consumers.
-std::vector<HookRequest> outbox_plans(std::uintptr_t base);
+std::vector<HookRequest> outbox_plans(std::uintptr_t base, bool reserve_group_append = true,
+    bool reserve_command_append = true);
 std::array<HookRequest, 2> turn_plans(std::uintptr_t base);
 
 }

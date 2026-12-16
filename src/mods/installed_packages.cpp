@@ -100,6 +100,20 @@ void add_root(std::vector<fs::path>& roots, fs::path root) {
 }
 }
 
+bool has_installed_native_requirements(std::span<const fs::path> mods_roots, std::span<const fs::path> workshop_roots) {
+    Discovery found;
+    for (const auto& root : mods_roots)
+        for (const auto& entry : folders(root)) found.package(entry);
+    for (const auto& root : workshop_roots)
+        for (const auto& item : folders(root))
+            if (workshop_folder(item) && !found.package(item))
+                for (const auto& child : folders(item)) found.package(child);
+    for (const auto& [id,copies] : found.packages)
+        for (const auto& package : copies)
+            if (!package.metadata.native_features.empty()) return true;
+    return false;
+}
+
 PackageSet inspect_installed_packages(std::span<const fs::path> mods_roots,
                                       std::span<const fs::path> workshop_roots) {
     Discovery found;
