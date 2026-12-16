@@ -3123,7 +3123,7 @@ __declspec(naked) std::uint32_t invoke_record_package(std::uintptr_t, void*, voi
     }
 }
 
-std::vector<std::uint8_t> replay_selection_prefix(bool picked, bool local_game, bool named_setup) {
+std::vector<std::uint8_t> replay_selection_prefix(const rf::replay_header::Selection& selection) {
     std::vector<std::uint8_t> bytes{0x16, 0x42};
     const auto append = [&](const auto& value) {
         const auto offset = bytes.size();
@@ -3146,14 +3146,25 @@ std::vector<std::uint8_t> replay_selection_prefix(bool picked, bool local_game, 
             string(L"Fixture seat");
         }
     }
-    append(picked ? std::uint64_t{10987654321} : std::uint64_t{});
-    string(named_setup ? L"Fixture Script" : picked ? L"Fixture Script.bhs" : L"");
-    string(picked ? L"Fixture World.scx" : L"");
-    string(picked ? L"Workshop path" : L"");
-    const auto selected_game = local_game && (picked || named_setup);
-    append(selected_game ? rf::replay_header::PackageSelection::local_id : std::uint64_t{});
-    string(selected_game ? L"Fixture Local Game Mod" : L"");
+    append(selection.scenario.id);
+    string(selection.scenario_script);
+    string(selection.scenario_path);
+    string(selection.scenario.directory);
+    append(selection.game.id);
+    string(selection.game.directory);
     return bytes;
+}
+
+std::vector<std::uint8_t> replay_selection_prefix(bool picked, bool local_game, bool named_setup) {
+    rf::replay_header::Selection selection{};
+    selection.scenario_script = named_setup ? L"Fixture Script" : picked ? L"Fixture Script.bhs" : L"";
+    if (picked) {
+        selection.scenario_path = L"Fixture World.scx";
+        selection.scenario = {10987654321, L"Workshop path"};
+    }
+    if (local_game && (picked || named_setup))
+        selection.game = {rf::replay_header::PackageSelection::local_id, L"Fixture Local Game Mod"};
+    return replay_selection_prefix(selection);
 }
 
 void verify_replay_header_selection() {
@@ -3934,7 +3945,8 @@ __declspec(naked) void read_replay_preference_probe() {
 
 std::wstring setup_script_resolved_path;
 std::wstring setup_script_assigned_path;
-constexpr std::wstring_view setup_script_relative_path = LR"(scenario\scripts\Fixture Script.bhs)";
+constexpr std::wstring_view loose_setup_script_path = LR"(scenario\scripts\Fixture Script.bhs)";
+std::wstring_view setup_script_relative_path = loose_setup_script_path;
 constexpr std::array<std::uint8_t, 4> startup_script_bytes{'b', 'h', 's', '\n'};
 unsigned setup_script_compiles{};
 bool setup_script_consumes_input{};
@@ -4049,6 +4061,14 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
             std::filesystem::remove(path / L"mods", error);
             std::filesystem::remove(path / L"packet-fixture.rcx", error);
             std::filesystem::remove(path / L"packet-archive.ronreplay", error);
+            const auto scripts = path / L"scenario" / L"scripts";
+            std::filesystem::remove(scripts / L"No_Nukes" / L"no_nukes.bhs", error);
+            std::filesystem::remove(scripts / L"Auto_Pause" / L"auto_pause.bhs", error);
+            std::filesystem::remove(scripts / L"Auto_Pause" / L"other.bhs", error);
+            std::filesystem::remove(scripts / L"No_Nukes", error);
+            std::filesystem::remove(scripts / L"Auto_Pause", error);
+            std::filesystem::remove(scripts, error);
+            std::filesystem::remove(path / L"scenario", error);
             std::filesystem::remove(path, error);
         }
     } scratch;
@@ -4299,14 +4319,8 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
     std::filesystem::create_directories(script.parent_path());
     std::ofstream(script, std::ios::binary).write(reinterpret_cast<const char*>(startup_script_bytes.data()),
                                                 startup_script_bytes.size());
-    const auto loose_prefix = replay_selection_prefix(false, true, true);
-    auto loose_recording = loose_prefix;
-    const auto semaphore_header = loose_recording.size() + 404;
-    loose_recording.resize(semaphore_header + 8 + 32 + 4 + 4);
-    store(loose_recording.data(), semaphore_header, std::uint32_t{256});
-    store(loose_recording.data(), semaphore_header + 4, std::uint32_t{32});
-    const auto loose_source = scratch.path / L"packet-fixture.rcx";
-    const auto loose_archive = scratch.path / L"packet-archive.ronreplay";
+    const auto setup_source = scratch.path / L"packet-fixture.rcx";
+    const auto setup_archive = scratch.path / L"packet-archive.ronreplay";
     const rf::replay_playback::PackageEnvironment loose_environment{
         scratch.path / L"riseofnations.exe", false, false, std::make_shared<rf::mods::GameplayInventory>()};
     local_package[0x151] = 1;
@@ -4314,22 +4328,31 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
     const auto loose_simulation = rf::replay_playback::current_gameplay_fingerprint(base, loose_environment);
     const auto loose_selected = rf::multiplayer_fingerprint::replay_packages_fingerprint(
         {rf::mods::ActivePackage{local_root, 0}, {}}, {scratch.path, "en", false});
-    const auto write_loose_archive = [&](std::string script_digest, bool alternate = false, bool saved = false) {
-        auto bytes = loose_recording;
+    const auto write_setup_archive = [&](std::vector<std::uint8_t> bytes, std::string_view simulation,
+                                         std::string_view selections, std::string script_digest,
+                                         bool alternate = false, bool saved = false) {
+        const auto semaphore_header = bytes.size() + 404;
+        bytes.resize(semaphore_header + 8 + 32 + 4 + 4);
+        store(bytes.data(), semaphore_header, std::uint32_t{256});
+        store(bytes.data(), semaphore_header + 4, std::uint32_t{32});
         if (alternate) bytes[semaphore_header + 10] = 2;
         if (saved) {
             store(bytes.data(), bytes.size() - 4, std::uint32_t{1});
             bytes.push_back('s');
             bytes.push_back(0);
         }
-        std::ofstream(loose_source, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        const rf::Handle out(CreateFileW(loose_archive.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+        std::ofstream(setup_source, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        const rf::Handle out(CreateFileW(setup_archive.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                          FILE_ATTRIBUTE_NORMAL, nullptr));
         require(static_cast<bool>(out), "Could not create the setup script replay fixture");
         const std::array inputs{archive::ObservedInput{RF_MOD_BHS_READ, startup_script_bytes.size(), 0,
                                                        std::move(script_digest)}};
-        archive::write(loose_source, out.get(), {fixture_executable, loose_simulation, loose_selected, inputs}, schema,
+        archive::write(setup_source, out.get(), {fixture_executable, simulation, selections, inputs}, schema,
                        {rf::command_framing::Encoding::plaintext, rf::command_framing::Padding::none, 0});
+    };
+    const auto write_loose_archive = [&](std::string digest, bool alternate = false, bool saved = false) {
+        write_setup_archive(replay_selection_prefix(false, true, true), loose_simulation, loose_selected,
+                            std::move(digest), alternate, saved);
     };
     write_loose_archive(rf::sha256(startup_script_bytes));
     constexpr unsigned native_script_flags = 0x8c21b0;
@@ -4368,7 +4391,7 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
     rf::replay_playback::enable_setup_script_restore(true);
     store(game.data(), 0x500, FixtureString(L"fixture script"));
     game[0x820] = 0x10;
-    requested_replay = loose_archive;
+    requested_replay = setup_archive;
     const FixtureString original_script(LR"(\Fixture Script.bhs)");
     require(check_startup_script_cache(startup_script_cache_gate, nullptr, &original_script, 0) == 0 &&
             check_startup_script_cache(startup_script_cache_gate, nullptr, &original_script, -1) == 1,
@@ -4423,6 +4446,102 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
                 "Unverified bytes, alternate starts and saves must leave the native setup activation alone");
         invoke_replay_close(file);
     }
+
+    local_package[0x151] = 0;
+    const auto unselected_simulation = rf::replay_playback::current_gameplay_fingerprint(base, loose_environment);
+    const auto unselected_digest = rf::multiplayer_fingerprint::replay_packages_fingerprint(
+        {}, {scratch.path, "en", false});
+    const auto script_digest = rf::sha256(startup_script_bytes);
+    const auto write_builtin_archive = [&](const rf::replay_header::Selection& selection, bool alternate = false,
+                                           bool saved = false) {
+        write_setup_archive(replay_selection_prefix(selection), unselected_simulation, unselected_digest,
+                            script_digest, alternate, saved);
+    };
+    const auto write_fixture_script = [](const std::filesystem::path& path) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(startup_script_bytes.data()),
+                                                  startup_script_bytes.size());
+    };
+    rf::replay_header::Selection builtin{};
+    const auto compiles_before_builtin = setup_script_compiles;
+    for (const auto& [name, relative, bare_name] : std::array{
+            std::tuple{L"no_nukes", LR"(scenario\scripts\No_Nukes\no_nukes.bhs)", LR"(\no_nukes.bhs)"},
+            std::tuple{L"auto_pause", LR"(scenario\scripts\Auto_Pause\auto_pause.bhs)", LR"(\auto_pause.bhs)"}}) {
+        setup_script_relative_path = relative;
+        const auto builtin_file = scratch.path / relative;
+        write_fixture_script(builtin_file);
+        builtin.scenario_script = name;
+        store(game.data(), 0x500, FixtureString(name));
+        write_builtin_archive(builtin);
+        setup_script_resolved_path = builtin_file.native();
+        setup_script_assigned_path.clear();
+        const FixtureString original_basename(bare_name);
+        require(invoke_replay_header(record_game.data()) == 1 && native_gate(1) == 1 &&
+                invoke_setup_script_compiler(image + 0x1ad83a, &original_basename) == 0 && *flags == 0x80 &&
+                setup_script_assigned_path == relative && original_basename.view() == bare_name,
+                "A fresh replay must resolve and compile the exact native built-in at its nested category path");
+        invoke_replay_close(file);
+        require(!*flags, "Closing a built-in replay must release its native setup flag");
+    }
+    require(setup_script_compiles == compiles_before_builtin + 2, "Each audited native built-in must compile once");
+
+    const auto refuses_builtin_setup = [&](bool admits_archive, const char* message) {
+        require(invoke_replay_header(record_game.data()) == static_cast<int>(admits_archive) &&
+                native_gate(1) == 0 && !*flags && setup_script_compiles == compiles_before_builtin + 2, message);
+        if (admits_archive) invoke_replay_close(file);
+    };
+    auto invalid_selection = builtin;
+    invalid_selection.scenario_script = L"other";
+    store(game.data(), 0x500, FixtureString(L"other"));
+    write_fixture_script(scratch.path / LR"(scenario\scripts\Auto_Pause\other.bhs)");
+    write_builtin_archive(invalid_selection);
+    refuses_builtin_setup(true, "A different script name is not a native built-in even with matching bytes");
+    store(game.data(), 0x500, FixtureString(L"auto_pause"));
+
+    invalid_selection = builtin;
+    invalid_selection.game.id = 42;
+    write_builtin_archive(invalid_selection);
+    refuses_builtin_setup(false, "An archived but unresolvable game package must not fall through to a built-in");
+    invalid_selection = builtin;
+    invalid_selection.scenario.id = 42;
+    write_builtin_archive(invalid_selection);
+    refuses_builtin_setup(false, "An archived but unresolvable scenario package must not fall through to a built-in");
+    invalid_selection = builtin;
+    invalid_selection.game.directory = L"unexpected";
+    write_builtin_archive(invalid_selection);
+    refuses_builtin_setup(true, "A game directory without a package ID must not select a built-in");
+    invalid_selection = builtin;
+    invalid_selection.scenario.directory = L"unexpected";
+    write_builtin_archive(invalid_selection);
+    refuses_builtin_setup(true, "A recorded scenario directory must not select a built-in");
+    invalid_selection = builtin;
+    invalid_selection.scenario_path = L"unexpected.scx";
+    write_builtin_archive(invalid_selection);
+    refuses_builtin_setup(true, "A recorded scenario path must not select a built-in");
+
+    bool unbound_input_refused{};
+    try { write_setup_archive(replay_selection_prefix(builtin), unselected_simulation, {}, script_digest); }
+    catch (const std::invalid_argument&) { unbound_input_refused = true; }
+    require(unbound_input_refused, "The writer must reject observed inputs without a verified selection digest");
+    write_setup_archive(replay_selection_prefix(builtin), unselected_simulation, unselected_digest, std::string(64, '0'));
+    refuses_builtin_setup(true, "A built-in with different BHS bytes must not activate");
+    write_builtin_archive(builtin, true);
+    refuses_builtin_setup(true, "An alternate start must not restore a built-in");
+    write_builtin_archive(builtin, false, true);
+    refuses_builtin_setup(true, "A save start must not restore a built-in");
+
+    write_builtin_archive(builtin);
+    const FixtureString builtin_basename(LR"(\auto_pause.bhs)");
+    setup_script_resolved_path = script.native();
+    require(invoke_replay_header(record_game.data()) == 1 && native_gate(1) == 1 &&
+            invoke_setup_script_compiler(image + 0x1ad83a, &builtin_basename) == 1 && !*flags &&
+            setup_script_compiles == compiles_before_builtin + 2,
+            "Native resolution to another physical file with the same bytes must not compile a pinned built-in");
+    invoke_replay_close(file);
+    std::filesystem::remove(scratch.path / setup_script_relative_path);
+    refuses_builtin_setup(true, "A missing built-in must not activate and fall through to another file");
+    setup_script_relative_path = loose_setup_script_path;
+
     require(manager.remove("verified replay setup script") && manager.remove("setup replay fixture continuations"),
             "Restore both original setup script sites");
     *flags = previous_flags;

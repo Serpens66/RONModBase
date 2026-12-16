@@ -253,6 +253,7 @@ struct SoloEvidence {
 struct PinnedSetupScript {
     std::wstring name;
     std::filesystem::path path;
+    std::filesystem::path compiler_path;
     Handle file;
 };
 
@@ -279,9 +280,16 @@ bool same_text(std::wstring_view first, std::wstring_view second) noexcept {
 constexpr std::uint32_t max_setup_script_size = 16 * 1024 * 1024;
 constexpr wchar_t setup_script_directory[] = L"scenario\\scripts";
 
+std::filesystem::path builtin_setup_script_path(std::wstring_view name) {
+    // EE 2024's native built-in script list stores the basename in the replay header.
+    if (same_text(name, L"no_nukes")) return LR"(scenario\scripts\No_Nukes\no_nukes.bhs)";
+    if (same_text(name, L"auto_pause")) return LR"(scenario\scripts\Auto_Pause\auto_pause.bhs)";
+    return {};
+}
+
 std::optional<PinnedSetupScript> pin_setup_script(const replay_header::Selection& selection,
-    const replay_header::WorldStart& start, const mods::ActivePackage& game_package,
-    const replay_archive::ObservedInput& expected, SetupScriptTrace& trace) {
+    const replay_header::WorldStart& start, const std::filesystem::path& root,
+    const replay_archive::ObservedInput& expected, SetupScriptTrace& trace, std::filesystem::path compiler_path = {}) {
     const auto& name = selection.scenario_script;
     trace.status = "header constraints refused";
     if (start.starts_from_save || start.alternate_start || selection.scenario.id ||
@@ -290,11 +298,14 @@ std::optional<PinnedSetupScript> pin_setup_script(const replay_header::Selection
         name.back() == L' ' || !expected.size || expected.size > max_setup_script_size)
         return std::nullopt;
 
-    auto file_name = std::filesystem::path(name);
-    if (!same_text(file_name.extension().native(), L".bhs")) file_name += L".bhs";
+    if (compiler_path.empty()) {
+        auto file_name = std::filesystem::path(name);
+        if (!same_text(file_name.extension().native(), L".bhs")) file_name += L".bhs";
+        compiler_path = std::filesystem::path(setup_script_directory) / file_name;
+    }
     std::error_code error;
-    auto path = std::filesystem::absolute(game_package.root / setup_script_directory / file_name, error);
-    trace.status = "package path unavailable";
+    auto path = std::filesystem::absolute(root / compiler_path, error);
+    trace.status = "setup root path unavailable";
     if (error) return std::nullopt;
     path = path.lexically_normal();
     Handle file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -313,7 +324,7 @@ std::optional<PinnedSetupScript> pin_setup_script(const replay_header::Selection
     trace.status = "setup file hash differs";
     if (file_handle_sha256(file.get()) != expected.sha256) return std::nullopt;
     trace.status = "setup file pinned";
-    return PinnedSetupScript{name, std::move(path), std::move(file)};
+    return PinnedSetupScript{name, std::move(path), std::move(compiler_path), std::move(file)};
 }
 
 class StagedFile {
@@ -501,7 +512,7 @@ public:
 
         // The fresh replay header has no live scenario_dir. Restore the search category for its exact pinned basename.
         trace.status = "could not restore the relative setup script path";
-        const auto relative = std::filesystem::path(setup_script_directory) / file;
+        const auto& relative = setup_script_->compiler_path;
         using AssignWide = NativeString* (__thiscall *)(NativeString*, const wchar_t*);
         reinterpret_cast<AssignWide>(image + wide_string_assign_rva)(&restored, relative.c_str());
         return same_text(string_view(restored), relative.native()) ? &restored : nullptr;
@@ -831,9 +842,19 @@ struct SoloAdmission {
             if (self.native_start) {
                 setup_trace.status = "verified game package unavailable";
                 if (projected.selected.game && !projected.selected.scenario && !expected_packages.empty()) {
-                    if (auto script = pin_setup_script(*selection, *self.native_start, *projected.selected.game,
+                    if (auto script = pin_setup_script(*selection, *self.native_start, projected.selected.game->root,
                                                       inputs.front(), setup_trace))
                         self.stage->admit_setup_script(std::move(*script));
+                } else if (!projected.selected.game && !projected.selected.scenario && !expected_packages.empty() &&
+                           !selection->game.id && selection->game.directory.empty() && !selection->scenario.id &&
+                           selection->scenario.directory.empty() && selection->scenario_path.empty()) {
+                    setup_trace.status = "verified built-in setup script unavailable";
+                    auto relative = builtin_setup_script_path(selection->scenario_script);
+                    if (!relative.empty()) {
+                        if (auto script = pin_setup_script(*selection, *self.native_start, package_environment.game_exe.parent_path(),
+                                                          inputs.front(), setup_trace, std::move(relative)))
+                            self.stage->admit_setup_script(std::move(*script));
+                    }
                 }
             }
         }
