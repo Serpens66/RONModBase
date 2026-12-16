@@ -64,22 +64,27 @@ inline bool jumps_to(const std::uint8_t* source, const void* destination) noexce
     return reinterpret_cast<std::uintptr_t>(source + 5) + displacement == reinterpret_cast<std::uintptr_t>(destination);
 }
 
+// These x86 prologues have six position-independent bytes. SafetyHook
+// appends a continuation jump, then the relay from the patched entry.
+inline bool matches_inline_hook(const std::uint8_t* entry, std::span<const std::uint8_t> expected,
+                                void* original, const void* replacement) noexcept {
+    constexpr std::size_t displaced = 6;
+    if (!original || expected.size() < displaced) return false;
+    auto* trampoline = static_cast<std::uint8_t*>(original);
+    auto* relay = trampoline + displaced + 5;
+    return entry[5] == 0x90 && jumps_to(entry, relay) &&
+        std::memcmp(entry + displaced, expected.data() + displaced, expected.size() - displaced) == 0 &&
+        std::memcmp(trampoline, expected.data(), displaced) == 0 &&
+        jumps_to(trampoline + displaced, entry + displaced) && jumps_to(relay, replacement);
+}
+
 inline void* trusted_entry(std::uintptr_t base, std::uint32_t rva, std::span<const std::uint8_t> expected,
                            void* original, const void* replacement) noexcept {
     auto* entry = reinterpret_cast<std::uint8_t*>(base + rva);
     if (std::memcmp(entry, expected.data(), expected.size()) == 0) return entry;
     if (!original || base != image) return nullptr;
 
-    // Both x86 prologues have six position-independent bytes. SafetyHook
-    // appends a continuation jump, then the relay from the patched entry.
-    constexpr std::size_t displaced = 6;
-    auto* trampoline = static_cast<std::uint8_t*>(original);
-    auto* relay = trampoline + displaced + 5;
-    if (entry[5] != 0x90 || !jumps_to(entry, relay) ||
-        std::memcmp(entry + displaced, expected.data() + displaced, expected.size() - displaced) != 0 ||
-        std::memcmp(trampoline, expected.data(), displaced) != 0 ||
-        !jumps_to(trampoline + displaced, entry + displaced) || !jumps_to(relay, replacement)) return nullptr;
-    return original;
+    return matches_inline_hook(entry, expected, original, replacement) ? original : nullptr;
 }
 
 inline Patrol trusted_patrol(std::uintptr_t base) noexcept {

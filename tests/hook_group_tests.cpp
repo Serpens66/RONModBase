@@ -89,9 +89,9 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
         const std::string_view primary = prefer_second ? "fixture_group_b" : "fixture_group_a";
         const std::string_view secondary = prefer_second ? "fixture_group_a" : "fixture_group_b";
         require(gameplay.size() == 2 && gameplay[0].id == primary && gameplay[1].id == secondary &&
-            gameplay[0].configuration == std::string(primary) + "_shared\nengine:simulation_sdk=2\n" +
+            gameplay[0].configuration == std::string(primary) + "_shared\nengine:simulation_sdk=3\n" +
                 (prefer_second ? "load-order:1\n" : "") &&
-            gameplay[1].configuration == std::string("engine:simulation_sdk=2\n") +
+            gameplay[1].configuration == std::string("engine:simulation_sdk=3\n") +
                 (prefer_second ? "load-order:2\n" : ""),
             "Host's copied gameplay inventory differs from the compatibility callback");
         plugins.refresh_network_inventory(snapshot);
@@ -196,7 +196,7 @@ void exercise_map_target_inventory(const std::filesystem::path& directory, const
         if (native && !blocked) {
             require(gameplay.size() == 2 && gameplay[0].id == "fixture_group_a" && gameplay[1].id == "fixture_group_b" &&
                 std::ranges::all_of(gameplay, [](const auto& entry) {
-                    return entry.configuration == "engine:object_lifetimes=v1/optional\nengine:simulation_sdk=2\n";
+                    return entry.configuration == "engine:object_lifetimes=v1/optional\nengine:simulation_sdk=3\n";
                 }), "Initial and shared V2 claims must both carry the lifetime capability");
         } else {
             require(gameplay.empty(), "V1 and conflicting V2 requests must remain local");

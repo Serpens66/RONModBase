@@ -10075,6 +10075,19 @@ void __stdcall check_simulation_garrison(const RONModBaseSimulationFrameV1*) {
         RONMODBASE_READ_GARRISON_SQUAD_UNAVAILABLE && count == 0 && members[1].object_uid == 60,
         "A missing subordinate cannot appear in a later reservation snapshot");
     write(fixture.second.data(), 0x28, std::int16_t{3});
+    // Disturb only the private mapped fixture. A refused check must leave the entire squad available.
+    for (const auto offset : {0x233f56, 0x246d56, 0x21d7d5}) {
+        auto* byte = fixture.image + offset;
+        DWORD previous{}, discarded{};
+        require(VirtualProtect(byte, 1, PAGE_EXECUTE_WRITECOPY, &previous), "Prepare mapped garrison probe");
+        *byte ^= 1;
+        const auto result = move(&soldier, &source, &destination, &count);
+        *byte ^= 1;
+        require(VirtualProtect(byte, 1, previous, &discarded) && FlushInstructionCache(GetCurrentProcess(), byte, 1),
+            "Restore the mapped garrison entry");
+        require(result == RONMODBASE_MOVE_GARRISON_UNAVAILABLE && !count,
+            "An unverified garrison entry must preserve a pending transfer");
+    }
     require(move(&soldier, &source, &destination, &count) == RONMODBASE_MOVE_GARRISON_MOVED && count == 2,
         "Move the entire squad in one commit at the exact weighted limit");
     require(read(4, 1, 200, occupants.data(), 2, &count) == RONMODBASE_READ_GARRISON_OK &&
@@ -11627,6 +11640,7 @@ void __fastcall inspect_airbase_strafe(void* unit, void*, int a, int b, int c, i
 void verify_airbase_garrison(rf::HookManager& manager, std::uint8_t* executable) {
     using namespace rf::garrison_rules;
     const auto base = reinterpret_cast<std::uintptr_t>(executable);
+    require(trusted_eligibility(base), "Accept the unchanged garrison entry");
     const auto plans = std::array{eligibility_plan(), ejection_plan(base)};
     const rf::HookRequest guard{"earlier exit owner", plans[1].rva, plans[1].expected, rf::HookKind::guard};
     manager.install("earlier exit owner", std::span(&guard, 1));
@@ -11642,6 +11656,7 @@ void verify_airbase_garrison(rf::HookManager& manager, std::uint8_t* executable)
     manager.install_additional("airbase garrison", plans);
     require(manager.count() == 3 && manager.recheck() == 0, "Garrison eligibility and ejection must be installed intact");
     image = base;
+    require(trusted_eligibility(base), "Accept the installed garrison adapter and its trampoline");
 
     std::array<std::byte, 0x300> type{};
     std::array<std::byte, 0x34> unit{};

@@ -94,7 +94,7 @@ void exercise_managed_settings(const std::filesystem::path& dll, rf::Log& log) {
         const auto gameplay = plugins.gameplay_plugins();
         if (enabled)
             require(gameplay.size() == 1 && gameplay.front().configuration ==
-                "settings_example_shared\nsetting:startup_value=23\nengine:simulation_sdk=2\n",
+                "settings_example_shared\nsetting:startup_value=23\nengine:simulation_sdk=3\n",
                 "The effective shared feature carries its typed value and shared simulation SDK revision");
         else
             require(gameplay.empty(), "Neither a shared setting nor the SDK revision may promote a local plugin with its feature off");
@@ -159,7 +159,7 @@ void exercise_growth_memory_fingerprint(const std::filesystem::path& dll, rf::Lo
         const auto gameplay = plugins.gameplay_plugins();
         if (enabled) {
             require(gameplay.size() == 1 && gameplay.front().configuration ==
-                std::string(feature_id) + "\nsetting:memory_mb=" + threshold + "\nengine:simulation_sdk=2\n",
+                std::string(feature_id) + "\nsetting:memory_mb=" + threshold + "\nengine:simulation_sdk=3\n",
                 "Active growth must carry the effective memory threshold in its required inventory");
         } else {
             require(gameplay.empty(), "Inactive growth and its memory setting cannot promote a local plugin");

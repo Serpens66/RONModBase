@@ -103,7 +103,7 @@ namespace rf {
 namespace {
 
 // Revise when shared simulation SDK implementations change gameplay semantics.
-constexpr std::string_view simulation_sdk_contract = "engine:simulation_sdk=2\n";
+constexpr std::string_view simulation_sdk_contract = "engine:simulation_sdk=3\n";
 
 HookRequest copy_hook(const RoNFixesHookV1& hook, std::string_view owner) {
     if (hook.size != sizeof(hook) || !hook.image || !hook.name || !*hook.name ||

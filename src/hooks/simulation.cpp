@@ -1,5 +1,6 @@
 #include "hooks/simulation.hpp"
 #include "game/ee2024/aircraft_orders.hpp"
+#include "game/ee2024/garrison_rules.hpp"
 #include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/gather_edge_refresh.hpp"
 #include "game/ee2024/order_cursor_guard.hpp"
@@ -664,8 +665,15 @@ std::uint32_t SimulationDispatch::read_building_garrison_room(std::int32_t owner
         return RONMODBASE_READ_GARRISON_UNAVAILABLE;
     if (!walk_garrison(view, owner, slot, [](const auto&) {})) return RONMODBASE_READ_GARRISON_INVALID_CHAIN;
 
-    const auto capacity = reinterpret_cast<NativeGarrisonQuery>(view.image + 0x233f50)(type, owner);
-    const auto occupied = reinterpret_cast<NativeGarrisonQuery>(view.image + 0x246d50)(view.container, 0);
+    constexpr std::uint8_t limit_entry[]{0x55,0x8b,0xec,0x56,0x57,0x8b,0xf9};
+    constexpr std::uint8_t count_entry[]{0x55,0x8b,0xec,0x51,0x57,0x8b,0xf9};
+    const auto limit = view.image + 0x233f50;
+    const auto count = view.image + 0x246d50;
+    if (std::memcmp(reinterpret_cast<const void*>(limit), limit_entry, sizeof limit_entry) ||
+        std::memcmp(reinterpret_cast<const void*>(count), count_entry, sizeof count_entry))
+        return RONMODBASE_READ_GARRISON_UNAVAILABLE;
+    const auto capacity = reinterpret_cast<NativeGarrisonQuery>(limit)(type, owner);
+    const auto occupied = reinterpret_cast<NativeGarrisonQuery>(count)(view.container, 0);
     if (capacity < 0 || occupied < 0) return RONMODBASE_READ_GARRISON_UNAVAILABLE;
     *room = {static_cast<std::uint32_t>(capacity), static_cast<std::uint32_t>(occupied),
              static_cast<std::uint32_t>(std::max(0, capacity - occupied))};
@@ -710,7 +718,8 @@ std::uint32_t check_garrison_admission(const RONModBaseGarrisonObjectV1* candida
     const auto target_type = field<int>(building_type, 4);
     const auto buildtypes = unit_list(reinterpret_cast<const void*>(view.image + 0x80aa90));
     if (!pointer_entry(object_entry(buildtypes, target_type))) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
-    if (!reinterpret_cast<NativeGarrisonQuery>(view.image + 0x21d7d0)(type, target_type))
+    if (!garrison_rules::trusted_eligibility(view.image)) return RONMODBASE_CHECK_GARRISON_UNAVAILABLE;
+    if (!reinterpret_cast<NativeGarrisonQuery>(view.image + garrison_rules::eligibility_rva)(type, target_type))
         return RONMODBASE_CHECK_GARRISON_UNIT_TYPE;
 
     bool already_inside{};
@@ -2987,6 +2996,8 @@ std::uint32_t SimulationDispatch::move_ground_garrison_squad(const RONModBaseGar
 
     std::uint32_t cost{};
     const auto admission = check_garrison_admission(captain, destination, &cost, true);
+    // Nothing moved yet. Preserve the caller's pending transfer for a retry.
+    if (admission == RONMODBASE_CHECK_GARRISON_UNAVAILABLE) return RONMODBASE_MOVE_GARRISON_UNAVAILABLE;
     if (admission == RONMODBASE_CHECK_GARRISON_NO_ROOM) return RONMODBASE_MOVE_GARRISON_NO_ROOM;
     if (admission != RONMODBASE_CHECK_GARRISON_OK) return RONMODBASE_MOVE_GARRISON_DESTINATION_REFUSED;
     const auto* unit_vtable = field<const void*>(squad.front().data, 0);

@@ -12,7 +12,7 @@ A call through a live function entry accepts the detours at that entry. A consum
 
 ## Shared simulation SDK revision
 
-Every native plugin already classified as network-relevant carries `engine:simulation_sdk=2` in its effective configuration. The shared multiplayer and replay inventory fingerprints this implementation revision alongside the consumer DLL, features and settings. The marker is added after classification, so local-only plugins stay local. It does not change the C ABI or identify every host build. Revise this central marker when shared simulation SDK implementation changes alter gameplay semantics; all players still need the same supported host build.
+Every native plugin already classified as network-relevant carries `engine:simulation_sdk=3` in its effective configuration. The shared multiplayer and replay inventory fingerprints this implementation revision alongside the consumer DLL, features and settings. The marker is added after classification, so local-only plugins stay local. It does not change the C ABI or identify every host build. Revise this central marker when shared simulation SDK implementation changes alter gameplay semantics; all players still need the same supported host build.
 
 ## Build-specific evidence
 
@@ -136,7 +136,7 @@ Use `RoNModBaseRequestEmbarkRetryV1` from the same header to request a cooldown 
 
 ## Building garrison types
 
-[Request a garrison rule](../include/RoNFixes/shared_fixes.h) during preparation for an exact building type and movement domain. Equal requests share one reservation. A different behavior returns the accepted owner, and an overlapping native reservation reports its owner. An allowance for ground or sea units at an Airbase also reserves its aircraft-only exit order. The original owner, capacity and command checks still apply. The effective rule enters the multiplayer agreement.
+[Request a garrison rule](../include/RoNFixes/shared_fixes.h) during preparation for an exact building type and movement domain. Equal requests share one reservation. A different behavior returns the accepted owner, and an overlapping native reservation reports its owner. An allowance for ground or sea units at an Airbase also reserves its aircraft-only exit order. The original owner, capacity and command checks still apply. The effective rule enters the multiplayer agreement. The simulation SDK checks the live capacity and occupancy entries and accepts the stock eligibility entry only without a registered rule. With a rule it verifies the installed host adapter, relay and trampoline. An unavailable admission check leaves a transfer pending with zero records moved. Revision 3 changes the gameplay fingerprint for all required native plugins, including replay playback.
 
 ## Territory border width
 
@@ -438,7 +438,7 @@ Schließe vor der Wahl einer Stelle den featurebezogenen Vanilla-Audit ab. Erfas
 
 ## Gemeinsame SDK-Simulationsrevision
 
-Jedes bereits als netzwerkrelevant eingestufte native Plugin erhält `engine:simulation_sdk=2` in seiner wirksamen Konfiguration. Der gemeinsame Mehrspieler- und Replay-Fingerabdruck berücksichtigt diese Implementierungsrevision neben Verbraucher-DLL, Features und Einstellungen. Der Marker wird erst nach der Einstufung ergänzt; rein lokale Plugins bleiben lokal. Er ändert weder die C-ABI noch identifiziert er jeden Hostbuild. Ändert sich die Gameplay-Semantik gemeinsam genutzter SDK-Implementierungen, ist diese zentrale Revision anzupassen. Alle Spieler benötigen weiterhin denselben unterstützten Hostbuild.
+Jedes bereits als netzwerkrelevant eingestufte native Plugin erhält `engine:simulation_sdk=3` in seiner wirksamen Konfiguration. Der gemeinsame Mehrspieler- und Replay-Fingerabdruck berücksichtigt diese Implementierungsrevision neben Verbraucher-DLL, Features und Einstellungen. Der Marker wird erst nach der Einstufung ergänzt; rein lokale Plugins bleiben lokal. Er ändert weder die C-ABI noch identifiziert er jeden Hostbuild. Ändert sich die Gameplay-Semantik gemeinsam genutzter SDK-Implementierungen, ist diese zentrale Revision anzupassen. Alle Spieler benötigen weiterhin denselben unterstützten Hostbuild. Revision 3 prüft bei Garnisonsabfragen Kapazität, Belegung und die Typfreigabe einschließlich des eigenen Hooks. Ist die Prüfung nicht möglich, meldet der Transfer vor jeder Änderung UNAVAILABLE. Ältere Replay-Archive mit netzwerkrelevanten Plugins der Revision 2 scheitern am Abgleich.
 
 ## Installation und Integrität
 

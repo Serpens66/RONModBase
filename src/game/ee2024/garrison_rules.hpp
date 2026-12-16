@@ -62,8 +62,20 @@ inline void __fastcall airbase_exit(void* unit, void*, int target, int target_ow
     if (order) order(unit, target, target_owner, home, home_owner, force, queue, mode);
 }
 
+inline constexpr std::uint32_t eligibility_rva = 0x21d7d0;
+inline constexpr std::array<std::uint8_t, 6> eligibility_entry{0x55,0x8b,0xec,0x57,0x8b,0xf9};
+
+inline bool trusted_eligibility(std::uintptr_t base) noexcept {
+    const auto* entry = reinterpret_cast<const std::uint8_t*>(base + eligibility_rva);
+    if (!image && !original && rules.empty())
+        return std::memcmp(entry, eligibility_entry.data(), eligibility_entry.size()) == 0;
+    // Calling a restored stock entry would silently bypass the active rules.
+    return image == base && aircraft_orders::matches_inline_hook(entry, eligibility_entry, original,
+        reinterpret_cast<const void*>(can_garrison));
+}
+
 inline HookRequest eligibility_plan() {
-    return {"garrison_eligibility", 0x21d7d0, {0x55,0x8b,0xec,0x57,0x8b,0xf9}, HookKind::inline_hook,
+    return {"garrison_eligibility", eligibility_rva, {eligibility_entry.begin(), eligibility_entry.end()}, HookKind::inline_hook,
             reinterpret_cast<void*>(can_garrison), &original, "garrison_rules", "ronmodbase"};
 }
 
