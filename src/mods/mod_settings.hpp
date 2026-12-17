@@ -58,6 +58,7 @@ struct Binding {
 };
 
 using Values = std::map<std::string, std::string, std::less<>>;
+using DraftValues = std::map<std::pair<std::string, std::string>, Values>;
 
 struct Manifest {
     std::string id;

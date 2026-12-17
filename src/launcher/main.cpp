@@ -405,6 +405,15 @@ int wmain(int argc,wchar_t** argv) {
                 choose_mods = true;
                 continue;
             }
+            if (managed_profile && result.exit==8008 && result.restart_command.empty() && !rf::manager::pending_share.empty()) {
+                workshop={};
+                managed_failure.clear();
+                command.clear();
+                restarted=false;
+                choose_mods=true;
+                continue;
+            }
+            rf::manager::pending_share.clear();
             if (result.restart_command.empty()) return static_cast<int>(result.exit);
             // CreateProcessW receives the exact native line and explicit
             // application path, including the original WinMain argument tail.

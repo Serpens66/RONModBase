@@ -1,0 +1,378 @@
+// Included from manager.cpp in rf::manager. A profile stores intentions, never trust.
+namespace {
+using GameSelection=Model::Snapshot;
+bool valid_profile_name(std::wstring_view name) {
+    return !name.empty() && name.size()<=64 && !iswspace(name.front()) && !iswspace(name.back()) &&
+        std::ranges::none_of(name,[](wchar_t c){ return c<32; });
+}
+
+auto trust_key(const Row& row) { return std::tuple(row.package.id,row.source,row.package.digest); }
+
+bool authorize(Model& model,Row& row,HWND owner) {
+    const bool version_changed=model.choices.at(row.package.id).digest!=row.package.digest;
+    if ((version_changed || !row.approved) && !model.consent.contains(trust_key(row))) {
+        if (!confirm_trust(owner,row,model.german)) return false;
+        model.consent.insert(trust_key(row));
+    }
+    model.choices.at(row.package.id).digest=row.package.digest;
+    return true;
+}
+
+fs::path game_folder(const Model& m) { return m.state / feature_preferences(m).stem(); }
+fs::path game_file(const Model& m,const std::wstring& name) {
+    return game_folder(m)/(path_key(name)+".cfg");
+}
+
+std::string encode_profile(const GameSelection& p) {
+    std::ostringstream s;
+    s<<"game-v1 "<<utf8(p.name)<<"\r\n";
+    if (p.laa) s<<"laa "<<*p.laa<<"\r\n";
+    for (const auto& [id,choice]:p.selection)
+        s<<"mod "<<id<<' '<<choice.source<<' '<<choice.digest<<"\r\n";
+    for (const auto& [key,group]:p.switches)
+        for (const auto& [id,on]:group)
+            s<<"option "<<key.first<<' '<<key.second<<' '<<id<<' '<<on<<"\r\n";
+    for (const auto& [id,decision]:p.decisions) s<<"mode "<<id<<' '<<decision<<"\r\n";
+    for (const auto& [key,values]:p.values)
+        for (const auto& [id,value]:values)
+            s<<"value "<<key.first<<' '<<key.second<<' '<<id<<' '<<std::quoted(value)<<"\r\n";
+    return s.str();
+}
+
+GameSelection decode_profile(const fs::path& file) {
+    const auto require=[](bool valid){ if (!valid) throw std::runtime_error("Invalid game profile"); };
+    require(fs::file_size(file)<=4*1024*1024);
+    std::ifstream input(file);
+    std::string line;
+    require(std::getline(input,line) && line.starts_with("game-v1 "));
+    GameSelection p;
+    p.name=wide(line.substr(8));
+    require(valid_profile_name(p.name));
+    while (std::getline(input,line)) {
+        std::istringstream s(line);
+        std::string type,a,b,c,d,tail;
+        bool flag{};
+        require(bool(s>>type>>a));
+        if (type=="laa") {
+            require(!p.laa && (a=="0" || a=="1"));
+            p.laa=a=="1";
+        } else if (type=="mode") {
+            require(s>>b && valid_feature_id(a) && valid_feature_id(b) && p.decisions.emplace(a,b).second);
+        } else if (type=="value") {
+            require(s>>b>>c>>std::quoted(d) && valid_feature_id(a) && b.size()<=80 &&
+                additive_mods::valid_mod_id(b) && valid_feature_id(c) && p.values[{a,b}].emplace(c,d).second);
+        } else {
+            require(s>>b>>c && a.size()<=80 && additive_mods::valid_mod_id(a) && valid_source(b));
+            if (type=="mod") require(digest(c) && p.selection.emplace(a,Selection{b,c}).second);
+            else require(type=="option" && s>>flag && valid_feature_id(c) && p.switches[{a,b}].emplace(c,flag).second);
+        }
+        require(!(s>>tail));
+    }
+    require(input.eof());
+    return p;
+}
+
+void check_new_name(const Model& m,const std::wstring& name) {
+    if (!valid_profile_name(name) || path_key(name)==path_key(L"Standard") ||
+        path_key(name)==path_key(m.active_profile) || fs::exists(game_file(m,name)))
+        throw std::runtime_error((m.german ?
+            "Bitte einen neuen Profilnamen mit 1 bis 64 Zeichen eingeben." :
+            "Enter a unique profile name with 1 to 64 characters."));
+}
+
+// Only installed manifests supply filesystem paths. Never trust a profile's plugin ID as a path.
+using Manifests=std::map<std::pair<std::string,std::string>,mod_settings::Manifest>;
+Manifests known_settings(const Model& m) {
+    Manifests result;
+    auto add=[&](const auto& plugin,const fs::path& path) {
+        try {
+            auto manifest=mod_settings::load_manifest(path);
+            if (manifest.plugin==plugin) {
+                const auto key=std::pair(plugin,manifest.id);
+                result.emplace(key,std::move(manifest));
+            }
+        } catch (const std::exception& e) { m.log.write("Profile skipped invalid manifest: "+std::string(e.what())); }
+    };
+    for (const auto& row:m.rows)
+        for (const auto& [plugin,path]:row.package.native_settings) add(plugin,path);
+    for (const auto& [plugin,on]:m.config.plugins) {
+        const auto path=mod_settings::native_manifest(m.profile,plugin);
+        if (fs::is_regular_file(path)) add(plugin,path);
+    }
+    return result;
+}
+
+// Roll back writes in reverse order if any subsequent preset or selection cannot be saved.
+struct ProfileTransaction {
+    std::vector<std::pair<fs::path,std::optional<std::string>>> backups;
+    void remember(const fs::path& file) {
+        std::optional<std::string> bytes;
+        if (fs::exists(file)) {
+            const auto length=fs::file_size(file);
+            if (length>4*1024*1024) throw std::runtime_error("Settings file too large");
+            std::ifstream input(file,std::ios::binary);
+            bytes.emplace(static_cast<size_t>(length),'\0');
+            if (!input.read(bytes->data(),static_cast<std::streamsize>(length)))
+                throw std::runtime_error("Cannot back up settings");
+        }
+        backups.emplace_back(file,std::move(bytes));
+    }
+    void rollback() {
+        bool ok=true;
+        for (auto it=backups.rbegin();it!=backups.rend();++it) {
+            try {
+                if (it->second) atomic_preferences(it->first,*it->second);
+                else if (fs::is_regular_file(it->first)) fs::remove(it->first);
+            } catch (...) { ok=false; }
+        }
+        if (!ok) throw std::runtime_error("Could not restore all settings. Check file permissions before playing.");
+    }
+};
+}
+
+Model::Snapshot Model::snapshot() const {
+    return {active_profile,choices,feature_overrides,mode_choices,large_address_aware_override,values,consent};
+}
+
+void Model::begin_preview() {
+    for (const auto& [key,manifest]:known_settings(*this)) {
+        try { values[key]=mod_settings::load_preset(manifest,mod_settings::preset_directory(profile,key.first)); }
+        catch (const std::exception& e) { log.write("Cannot load preset: "+std::string(e.what())); }
+    }
+    remember_baseline();
+    saved=snapshot();
+    previous.reset();
+}
+
+void Model::restore(const Snapshot& p) {
+    automatic_changes=0;
+    active_profile=p.name;
+    choices=p.selection;
+    feature_overrides=p.switches;
+    mode_choices=p.decisions;
+    large_address_aware_override=p.laa;
+    large_address_aware=p.laa.value_or(config.large_address_aware);
+    values=p.values;
+    consent=p.consent;
+    // Loading or undoing a profile must not lose blockers when the selected mod is absent.
+    std::erase_if(rows,[](const Row& row){return row.missing;});
+    for (const auto& [id,choice]:choices) {
+        if (no_workshop && choice.source.starts_with("workshop:")) continue;
+        if (std::ranges::any_of(rows,[&](const Row& row) {
+                return row.package.id==id && row.source==choice.source;
+            })) continue;
+        workshop::Package package;
+        package.id=id;
+        rows.push_back(Row{std::move(package),choice.source,wide(id),{},{},true,true});
+    }
+    validate();
+}
+
+void Model::discard() {
+    if (saved) restore(*saved);
+    previous.reset();
+}
+
+void Model::undo() {
+    if (previous) restore(*previous);
+    previous.reset();
+}
+
+void Model::finish_values() {
+    if (editing==values) return;
+    previous=snapshot();
+    automatic_changes=0;
+    values.swap(editing);
+    validate();
+}
+
+void Model::remember_baseline() {
+    baseline.clear();
+    const auto capture=[&](const Row& row) {
+        auto& current=baseline[{row.package.id,row.source}];
+        for (const auto& [id,f]:row.features) current[id]=row.selected && f.effective;
+    };
+    capture(base);
+    for (const auto& row:rows) capture(row);
+}
+
+bool Model::changed(const Row& row,std::string_view id) const {
+    if (!saved) return false;
+    const auto it=row.features.find(id);
+    if (it==row.features.end()) return false;
+    const auto old=saved->switches.find({row.package.id,row.source});
+    const auto before=old!=saved->switches.end() && old->second.contains(id) ?
+        old->second.find(id)->second : it->second.inherited;
+    const auto start=baseline.find({row.package.id,row.source});
+    return before!=it->second.requested || (start!=baseline.end() && start->second.contains(id) &&
+        start->second.find(id)->second!=(row.selected && it->second.effective));
+}
+
+std::wstring Model::changes() const {
+    std::wstring text;
+    if (!saved) return text;
+    const auto append=[&](const std::wstring& name,bool on) {
+        text+=name+(on?t(L"   On\r\n",L"   An\r\n"):t(L"   Off\r\n",L"   Aus\r\n"));
+    };
+    if (saved->name!=active_profile) text+=t(L"Profile: ",L"Profil: ")+active_profile+L"\r\n";
+    if (saved->laa!=large_address_aware_override) append(L"LAA",large_address_aware);
+    const auto describe=[&](const Row& row) {
+        const auto old=saved->selection.find(row.package.id);
+        const bool selected=old!=saved->selection.end() && old->second.source==row.source;
+        if (&row!=&base && row.selected!=selected) append(row.name,row.selected);
+        for (const auto& [id,f]:row.features) if (changed(row,id))
+            append(row.name+L" / "+f.name,row.selected ? f.effective : f.requested);
+    };
+    describe(base);
+    for (const auto& r:rows) describe(r);
+    for (const auto& [key,mode]:mode_choices)
+        if (!saved->decisions.contains(key) || saved->decisions.at(key)!=mode)
+            text+=mode_name(*this,mode)+L"\r\n";
+    for (const auto& [key,group]:values)
+        for (const auto& [id,value]:group)
+            if (!saved->values.contains(key) || !saved->values.at(key).contains(id) || saved->values.at(key).at(id)!=value)
+                text+=wide(id+" = "+value)+L"\r\n";
+    if (text.empty() && dirty()) text=t(L"Updated preferences\r\n",L"Neue Auswahl\r\n");
+    return text;
+}
+
+std::size_t Model::change_count() const { return std::ranges::count(changes(),L'\n'); }
+
+std::vector<std::wstring> Model::profiles() const {
+    std::vector<std::wstring> names{L"Standard"};
+    if (fs::exists(game_folder(*this))) {
+        for (const auto& file:fs::directory_iterator(game_folder(*this))) {
+            if (file.path().extension()!=L".cfg") continue;
+            try {
+                const auto p=decode_profile(file.path());
+                if (p.name!=L"Standard" && file.path()==game_file(*this,p.name)) names.push_back(p.name);
+            } catch (const std::exception& e) { log.write("Skipping profile: "+std::string(e.what())); }
+        }
+    }
+    if (std::ranges::find(names,active_profile)==names.end()) names.push_back(active_profile);
+    std::sort(names.begin()+1,names.end());
+    return names;
+}
+
+void Model::new_profile(const std::wstring& name) {
+    check_new_name(*this,name);
+    Snapshot p;
+    p.name=name;
+    for (const auto& [key,manifest]:known_settings(*this)) p.values[key]=mod_settings::resolve(manifest);
+    previous=snapshot();
+    restore(p);
+}
+
+void Model::load_profile(const std::wstring& name,HWND owner) {
+    if (active_profile==name) return;
+    auto p=decode_profile(game_file(*this,name));
+    if (name!=p.name) throw std::runtime_error("Incorrect profile name");
+    // A mod update may remove options or narrow ranges. Keep every still-valid value,
+    // including settings for disabled mods, and leave the stored profile untouched until Apply.
+    std::size_t removed{},reset{};
+    for (const auto& [key,manifest]:known_settings(*this)) {
+        auto& existing=p.values[key];
+        auto normalized=mod_settings::resolve(manifest);
+        for (const auto& [id,value]:existing) {
+            const auto option=std::ranges::find(manifest.options,id,&mod_settings::Option::id);
+            if (option==manifest.options.end()) {
+                ++removed;
+                continue;
+            }
+            try { normalized.at(id)=mod_settings::canonical_value(*option,value); }
+            catch (const std::runtime_error&) { ++reset; }
+        }
+        existing.swap(normalized);
+    }
+    auto draft=*this;
+    draft.restore(p);
+    for (auto& row:draft.rows)
+        if (row.selected && row.can_enable() && !authorize(draft,row,owner)) return;
+    if (removed || reset) {
+        const auto warning=std::wstring(t(L"Some settings in this profile no longer match the installed mods.",
+            L"Einige Einstellungen im Profil passen nicht mehr zu den installierten Mods."))+
+            t(L"\nRemoved options ignored: ",L"\nEntfernte Optionen ignoriert: ")+std::to_wstring(removed)+
+            t(L"\nInvalid values reset to defaults: ",L"\nUng\u00fcltige Werte zur\u00fcckgesetzt: ")+std::to_wstring(reset)+
+            t(L"\nYou can review these changes before applying them.",L"\nDu kannst die \u00c4nderungen vor dem Übernehmen pr\u00fcfen.");
+        log.write(utf8(warning));
+        if (owner) MessageBoxW(owner,warning.c_str(),L"RONModBase",MB_OK|MB_ICONINFORMATION);
+    }
+    previous=snapshot();
+    restore(draft.snapshot());
+}
+
+bool Model::apply(HWND) {
+    if (!dirty()) return true;
+    const auto pending=snapshot();
+    ProfileTransaction tx;
+    const auto write=[&](const Snapshot& snapshot) {
+        const auto file=game_file(*this,snapshot.name);
+        const auto bytes=encode_profile(snapshot);
+        if (bytes.size()>4*1024*1024) throw std::runtime_error("Game profile is too large");
+        tx.remember(file);
+        atomic_preferences(file,bytes);
+    };
+    try {
+        if (saved->name!=active_profile) write(*saved);
+        write(pending);
+        for (const auto& [key,manifest]:known_settings(*this)) {
+            if (!values.contains(key) || (saved->values.contains(key) && values.at(key)==saved->values.at(key))) continue;
+            const auto directory=mod_settings::preset_directory(profile,key.first);
+            tx.remember(directory/("package-"+manifest.id+".ini"));
+            mod_settings::save_preset(manifest,directory,values.at(key));
+        }
+        tx.remember(feature_preferences(*this));
+        save_feature_preferences();
+        auto staging=*this;
+        staging.saved.reset();
+        tx.remember(state/L"Launcher.ini");
+        staging.save();
+        for (const auto& row:rows) {
+            if (!row.selected || !consent.contains(trust_key(row))) continue;
+            const auto root=approval_state(*this,row);
+            const auto file=(row.package.local?"local-"+row.package.id:row.package.item_id)+".txt";
+            tx.remember(root/L"approvals"/file);
+            workshop::approve(row.package,root);
+        }
+    } catch (...) {
+        tx.rollback();
+        throw;
+    }
+    for (auto& row:rows)
+        if (row.selected && consent.contains(trust_key(row))) row.approved=true;
+    automatic_changes=0;
+    consent.clear();
+    remember_baseline();
+    saved=snapshot();
+    previous.reset();
+    validate();
+    return true;
+}
+
+bool Model::save_as(HWND owner,const std::wstring& name) {
+    check_new_name(*this,name);
+    const auto original=active_profile;
+    active_profile=name;
+    try {
+        if (apply(owner)) return true;
+    } catch (...) { active_profile=original; throw; }
+    active_profile=original;
+    return false;
+}
+
+void Model::rename_profile(const std::wstring& name) {
+    if (active_profile==L"Standard" || dirty()) throw std::runtime_error("Cannot rename this profile");
+    const auto old=game_file(*this,active_profile);
+    if (save_as(nullptr,name)) fs::remove(old);
+}
+
+bool Model::trusted(const Row& row) const {
+    return row.approved || consent.contains(trust_key(row));
+}
+
+void Model::delete_profile(HWND owner) {
+    if (active_profile==L"Standard" || dirty()) throw std::runtime_error("Cannot delete this profile");
+    const auto old=game_file(*this,active_profile);
+    load_profile(L"Standard",owner);
+    if (active_profile==L"Standard" && apply(nullptr)) fs::remove(old);
+}

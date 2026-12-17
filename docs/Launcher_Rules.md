@@ -2,14 +2,15 @@
 
 ## Für Spieler
 
-Die linke Seite der Anzeige „Gewünscht → Geplant“ ist deine Einstellung. Die rechte Seite zeigt, was beim nächsten Start gelten soll. Die Suche findet auch technische IDs. Der Statusfilter zeigt unter anderem Abweichungen. Die Detailansicht erklärt Anforderungen, Gruppen und Ausschlüsse. Ein Sprung zu einer Voraussetzung kann den aktuellen Filter zurücksetzen.
+Lies zuerst die [Anleitung zur Spielauswahl](Portable_Release.md#deine-spielauswahl). Der Schalter zeigt den wirksamen Zustand beim nächsten Start. Unter **Technische Details** stehen auch der gespeicherte Wunsch, die Vorgabe und die Kennung. Die Suche findet technische IDs.
 
-* Vor dem Übernehmen zeigt der Launcher die betroffenen Schalter und zusätzliche native Pakete mit Quelle und Prüfsumme gemeinsam an. Abbrechen verwirft den Vorschlag. Bei mehreren möglichen Quellen oder alternativen Funktionen triffst du die Auswahl selbst.
+* Markiere mit **Strg+Klick** einzelne Zeilen, mit **Umschalt+Klick** einen Bereich oder per Klick auf die Überschrift eine Kategorie. Nur **Einschalten** und **Ausschalten** in der Auswahlleiste schalten die markierten Funktionen gemeinsam um. Zusätzliche Voraussetzungen erscheinen in der Vorschau. Klicke unten auf die Zahl der Änderungen für die vollständige Liste. Bei neuen oder geänderten nativen Paketen prüfst du die Quelle und kannst die Prüfsumme einblenden.
+* Unter **Auswahl → Alle Spielfunktionen** markierst du alle normalen Schalter. **Einschalten** behält bereits gewählte Alternativen einschließlich des ausdrücklich gewählten Originalverhaltens bei. Klicke über der Liste auf die Zahl der noch offenen Entscheidungen und wähle jeweils eine Möglichkeit.
 * Gleiche Modi sind kombinierbar. Bei unterschiedlichen Modi wählst du einen aus. Beispielsweise bietet RoNFixes Zoom 3 und RoNNewWorlds Zoom 2 an. Die Auswahl gilt für die Kombination aus Funktion, angeforderten Anbietern, Quellen, Versionen und Modi. Kommt ein weiterer Anbieter hinzu, braucht diese Kombination eine eigene Entscheidung.
-* Bei CBP Alpha 11 als Zufallsverfahren bleiben die nur mit New Worlds Mixed nutzbaren Funktionen ausgesetzt. Die gespeicherten Wünsche bleiben erhalten. Im Modusmenü kannst du die Entscheidung ändern und die Auswirkungen vorab sehen.
+* Bei CBP Alpha 11 als Zufallsverfahren bleiben die nur mit New Worlds Mixed nutzbaren Funktionen ausgesetzt. Die gespeicherten Wünsche bleiben erhalten. Direkt in der Liste kannst du die Entscheidung ändern und die Auswirkungen vorab sehen.
 * Nicht erfüllte Pflichtanforderungen, doppelte IDs, unverträgliche Pakete, ungelöste Entscheidungen und Abhängigkeitszyklen sperren den Start. Für die tatsächliche Ladefolge gelten zuerst die Abhängigkeiten. Entferne alte Abschnitte `[plugin_priority]` aus INI-Profilen.
 * Während der Partie zeigt das Launcherfenster die Rückmeldung des Hosts. Ein noch ausstehendes Grafikmodul hat einen eigenen Status. Fehlende spielrelevante Funktionen verhindern die Freigabe. Lokale Abweichungen erscheinen als Warnung. Fehler beim Laden des Hosts, unlesbare Pakete oder ein ungültiger Startplan können schon vor der Einzelprüfung zum Abbruch führen. Im Launcher ist der letzte Bericht aus `logs/last-start.txt` neben dem verwendeten Profil abrufbar.
-* „Update prüfen“ und „Alle Updates prüfen“ starten die Abfrage manuell. Für GitHub wird die neueste stabile Veröffentlichung mit der installierten Version verglichen. Du entscheidest selbst über den Download. Die Steam-Aktualisierung von Workshop-Abos bleibt unabhängig.
+* „Ausgewählte Mod prüfen“ und „Alle Updates prüfen“ starten die Abfrage manuell. Für GitHub wird die neueste stabile Veröffentlichung mit der installierten Version verglichen. Du entscheidest selbst über den Download. Die Steam-Aktualisierung von Workshop-Abos bleibt unabhängig.
 
 ## Native Pakete im Format 4
 

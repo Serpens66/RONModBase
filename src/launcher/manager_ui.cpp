@@ -1,5 +1,9 @@
 #include "manager_ui.hpp"
 
+#ifdef _MSC_VER
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+#endif
+
 #include "manager_resource.h"
 #include "updates.hpp"
 #include "mods/mod_settings_dialog.hpp"
@@ -11,6 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <set>
+#include <windowsx.h>
 
 namespace rf::manager {
 namespace {
@@ -43,43 +49,47 @@ struct Layout {
             auto& box = controls[GetDlgCtrlID(child)];
             // GetWindowRect only sees a closed combo's edit area, not the drop-down.
             const auto id = GetDlgCtrlID(child);
-            if (id == IDC_MOD_STATUS || id == IDC_MOD_SOURCE || id == IDC_FEATURE_STATUS)
+            if (id == IDC_PROFILE || id == IDC_FEATURE_STATUS)
                 SendMessageW(child, CB_GETDROPPEDCONTROLRECT, 0, reinterpret_cast<LPARAM>(&box));
             else
                 GetWindowRect(child, &box);
             MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&box), 2);
         }
     }
-    void resize(HWND window) const {
+    void resize(HWND window,bool details_only=false) const {
         RECT bounds{};
         GetClientRect(window, &bounds);
         const auto dx = bounds.right - client.cx, dy = bounds.bottom - client.cy;
         const auto left = dx / 3, split = dy * 2 / 3;
         for (const auto& [id, box] : controls) {
+            if (details_only && id!=IDC_FEATURE_DETAILS) continue;
             auto x = box.left, y = box.top, w = box.right - x, h = box.bottom - y;
             switch (id) {
             case IDC_REPORT_BODY: w += dx; h += dy; break;
-            case IDC_NOTICE: w += dx; break;
-            case IDC_LANGUAGE_LABEL: case IDC_LANGUAGE:
-            case IDC_REFRESH_MODS: case IDC_REPORT: x += dx; break;
+            case IDC_NOTICE: case IDC_UNDO: case IDC_CHANGES: y += dy; break;
+            case IDC_OPTIONS: case IDC_RESOLVE: case IDC_FEATURE_STATUS: case IDC_MARK_MENU: x += dx; break;
+            case IDC_PROFILE_LABEL: case IDC_PROFILE: case IDC_PROFILES: break;
             case IDC_MOD_TITLE: case IDC_MOD_SEARCH: w += left; break;
-            case IDC_MOD_STATUS: w += left / 2; break;
-            case IDC_MOD_SOURCE: x += left / 2; w += left - left / 2; break;
+            case IDC_ADD_MOD: case IDC_REFRESH_MODS: x += left; break;
             case IDC_MOD_LIST: w += left; h += split; break;
-            case IDC_ENABLE_MOD: w += left / 2; y += split; break;
-            case IDC_DISABLE_MOD: x += left / 2; w += left - left / 2; y += split; break;
             case IDC_MOD_DETAILS: w += left; y += split; h += dy - split; break;
-            case IDC_CHECK_UPDATE: case IDC_OPEN_RELEASE: w += left / 2; y += dy; break;
-            case IDC_CHECK_ALL: case IDC_DOWNLOAD_FIXES: x += left / 2; w += left - left / 2; y += dy; break;
             case IDC_FEATURE_TITLE: case IDC_FEATURE_SEARCH: x += left; w += dx - left; break;
-            case IDC_FEATURE_STATUS: x += dx; break;
             case IDC_FEATURE_TREE: x += left; w += dx - left; h += split; break;
-            case IDC_FEATURE_DETAILS: x += left; w += dx - left; y += split; h += dy - split; break;
-            case IDC_EDIT_MOD_SETTINGS: case IDC_FEATURE_TOGGLE: x += left; w += (dx - left) / 3; y += dy; break;
-            case IDC_REQUIREMENT: case IDC_FEATURE_BULK: x += left + (dx - left) / 3; w += (dx - left) / 3; y += dy; break;
-            case IDC_CHOOSE_MODE: case IDC_FEATURE_RESET: x += left + 2 * ((dx - left) / 3); w += dx - left - 2 * ((dx - left) / 3); y += dy; break;
+            case IDC_FEATURE_DETAILS: {
+                x += left; w += dx-left; y += split; h += dy-split;
+                if (GetWindowLongPtrW(GetDlgItem(window,IDC_MARK_ON),GWL_STYLE)&WS_VISIBLE) {
+                    const auto bar=controls.at(IDC_MARK_ON).bottom-controls.at(IDC_FEATURE_TREE).bottom;
+                    y+=bar; h-=bar;
+                }
+                if (GetWindowLongPtrW(GetDlgItem(window,IDC_REQUIREMENT),GWL_STYLE)&WS_VISIBLE)
+                    h-=box.bottom-controls.at(IDC_REQUIREMENT).top;
+                break;
+            }
+            case IDC_REQUIREMENT: x += left; w += dx-left; y += dy; break;
+            case IDC_MARK_COUNT: x += left; w += dx-left; y += split; break;
+            case IDC_MARK_ON: case IDC_MARK_OFF: case IDC_MARK_MORE: case IDC_MARK_CLEAR:
+                x += dx; y += split; break;
             case IDC_SEPARATOR: w += dx; y += dy; break;
-            case IDC_BASE_ONLY: case IDC_LARGE_ADDRESS_AWARE: case IDC_QUICK_START: y += dy; break;
             default: x += dx; y += dy; break;
             }
             MoveWindow(GetDlgItem(window, id), x, y, w, h, TRUE);
@@ -93,6 +103,9 @@ struct Layout {
 struct Leaf {
     std::string id;
     std::size_t value{};
+    std::string cap, mode;
+    bool option{};
+    std::wstring caption, explanation;
 };
 
 struct ManagerDialog {
@@ -103,11 +116,26 @@ struct ManagerDialog {
     Layout layout;
     std::vector<Leaf> leaves;
     bool filling{};
+    std::set<std::string> marks;
+    std::string mark_owner, anchor;
+    bool all_problems{};
+    int previous_filter{};
+    std::wstring previous_search;
+    std::string previous_top,previous_focus;
+    bool restoring_view{};
+    std::map<HTREEITEM,std::string> tree_keys;
+    std::set<HTREEITEM> problems;
+    std::set<std::string> collapsed;
+    HFONT bold{}, small{};
+    int filter{}, source{};
+    HWND tips{};
+    std::vector<std::wstring> names;
+    ~ManagerDialog() { if (bold) DeleteObject(bold); if (small) DeleteObject(small); }
 };
 
 struct ReportDialog {
     Layout layout;
-    bool german, confirm;
+    bool german, changes;
     const std::wstring& text;
 };
 
@@ -117,16 +145,14 @@ INT_PTR CALLBACK report_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         data = reinterpret_cast<ReportDialog*>(lparam);
         SetWindowLongPtrW(window, DWLP_USER, lparam);
         data->layout.capture(window);
-        SetWindowTextW(window, data->confirm ?
+        SetWindowTextW(window, data->changes ?
             (data->german ? L"Änderungen prüfen" : L"Review changes") :
             (data->german ? L"Letzter Startbericht" : L"Last launch report"));
-        SetDlgItemTextW(window, IDOK, data->confirm ?
-            (data->german ? L"Übernehmen" : L"Apply") : (data->german ? L"Schließen" : L"Close"));
-        SetDlgItemTextW(window, IDCANCEL, data->german ? L"Abbrechen" : L"Cancel");
-        if (!data->confirm) ShowWindow(GetDlgItem(window, IDCANCEL), SW_HIDE);
+        SetDlgItemTextW(window, IDOK, data->german ? L"Schließen" : L"Close");
+        ShowWindow(GetDlgItem(window, IDCANCEL), SW_HIDE);
         SetDlgItemTextW(window, IDC_REPORT_BODY, data->text.empty() ?
             (data->german ? L"Noch kein Startbericht vorhanden." : L"No launch report yet.") : data->text.c_str());
-        SetFocus(GetDlgItem(window, data->confirm ? IDCANCEL : IDC_REPORT_BODY));
+        SetFocus(GetDlgItem(window, IDC_REPORT_BODY));
         SendDlgItemMessageW(window, IDC_REPORT_BODY, EM_SETSEL, 0, 0);
         return FALSE;
     }
@@ -151,7 +177,15 @@ void open_folder(HWND dialog, const Model& model, const std::filesystem::path& p
 }
 
 void label(HWND window, int id, const wchar_t* text) {
-    SetDlgItemTextW(window, id, text);
+    // Repeated selection notifications must not reset a scrolled description.
+    const auto item=GetDlgItem(window,id);
+    if (!item) return;
+    if (id==IDC_FEATURE_DETAILS || id==IDC_MOD_DETAILS) {
+        std::wstring old(GetWindowTextLengthW(item)+1,L'\0');
+        old.resize(GetWindowTextW(item,old.data(),static_cast<int>(old.size())));
+        if (old==text) return;
+    }
+    SetWindowTextW(item,text);
 }
 
 int selected(HWND window) {
@@ -199,201 +233,9 @@ bool attention(const FeaturePreview& feature) {
     return !feature.reason.empty() || switch_selected(feature) != feature.effective;
 }
 
-const Leaf* selection(HWND window, const ManagerDialog& dialog) {
-    const auto tree = GetDlgItem(window, IDC_FEATURE_TREE);
-    TVITEMW item{};
-    item.mask = TVIF_PARAM;
-    item.hItem = TreeView_GetSelection(tree);
-    if (!item.hItem || !TreeView_GetItem(tree, &item) || item.lParam <= 0 ||
-        static_cast<std::size_t>(item.lParam) > dialog.leaves.size()) return nullptr;
-    return &dialog.leaves[item.lParam - 1];
-}
-
-bool editable(const Model& model, const Row& row) {
-    return &row == &model.base || row.can_enable();
-}
-
-std::wstring source_label(const Model& model, const Row& row) {
-    if (row.source.starts_with("workshop:")) {
-        const auto item = row.source.substr(9);
-        return item.empty() ? L"Steam Workshop" : L"Steam Workshop #" + wide(item);
-    }
-    return model.t(L"Local ZIP", L"Lokales ZIP");
-}
-
-struct Destination {
-    int index;
-    std::string id;
-    std::wstring name;
-    bool values{};
-};
-
-std::vector<Destination> related(const Model& model, const Row& row, const Leaf* leaf) {
-    std::vector<Destination> result;
-    const auto add = [&](const std::string& package, const std::string& id, const wchar_t* kind) {
-        for (int i = 0; i <= static_cast<int>(model.rows.size()); ++i) {
-            const auto& target = *row_at(model, i);
-            if (target.package.id != package) continue;
-            const auto value = id.find('@') != std::string::npos;
-            std::wstring name = target.name;
-            if (value) {
-                if (target.values.empty()) continue;
-                name += L" / " + wide(id);
-            } else if (!id.empty()) {
-                const auto feature = target.features.find(id);
-                if (feature == target.features.end()) continue;
-                name += L" / " + title(model, id, feature->second);
-            }
-            if (i > 0) name += L"  (" + source_label(model, target) + L")";
-            result.push_back({i, id, kind + std::wstring(L"   ") + name, value});
-        }
-    };
-    if (leaf && !leaf->id.empty()) {
-        const auto rule = row.package.rules.find(leaf->id);
-        if (rule != row.package.rules.end()) {
-            const auto links = [&](const auto& groups, const wchar_t* kind) {
-                for (const auto& group : groups)
-                    for (const auto& alternative : workshop::parts(group, '+')) {
-                        const auto key = workshop::qualify(row.package.id, alternative);
-                        const auto separator = key.rfind('.');
-                        add(key.substr(0, separator), key.substr(separator + 1), kind);
-                    }
-            };
-            links(rule->second.needs, model.t(L"Requires", L"Benötigt"));
-            links(rule->second.includes, model.t(L"Includes", L"Enthält"));
-            links(rule->second.conflicts, model.t(L"Conflicts with", L"Konflikt mit"));
-        }
-        if (const auto requirement = row.package.prerequisites.find(leaf->id); requirement != row.package.prerequisites.end())
-            for (const auto& option : model.rows)
-                for (const auto& [id, claim] : option.package.claims)
-                    if (claim.capability == requirement->second.capability && claim.mode == requirement->second.mode)
-                        add(option.package.id, id, model.t(L"Requires", L"Benötigt"));
-    }
-    for (const auto& package : row.package.requires_ids) add(package, {}, model.t(L"Requires", L"Benötigt"));
-    for (const auto& package : row.package.conflicts) add(package, {}, model.t(L"Conflicts with", L"Konflikt mit"));
-    return result;
-}
-
-void feature_details(HWND window, const ManagerDialog& dialog) {
-    auto& model = dialog.model;
-    const auto row = row_at(model, selected(window));
-    const auto leaf = selection(window, dialog);
-    EnableWindow(GetDlgItem(window, IDC_REQUIREMENT), row && !related(model, *row, leaf).empty());
-    const auto toggle = GetDlgItem(window, IDC_FEATURE_TOGGLE);
-    EnableWindow(toggle, FALSE);
-    label(window, IDC_FEATURE_TOGGLE, model.t(L"Toggle switch", L"Umschalten"));
-    std::wstring text;
-    if (row && leaf && !leaf->id.empty()) {
-        const auto& feature = row->features.at(leaf->id);
-        text = title(model, leaf->id, feature) + L"    " +
-            (feature.networked ? model.t(L"Must match in multiplayer", L"Im Mehrspieler abzugleichen") :
-                model.t(L"Local", L"Lokal"));
-        text += model.t(L"\r\nRequested ", L"\r\nGewünscht ");
-        text += state_text(model, feature.requested);
-        text += model.t(L"    Planned ", L"    Geplant ");
-        text += state_text(model, feature.effective);
-        text += model.t(L"    Default ", L"    Vorgabe ");
-        text += state_text(model, feature.inherited);
-        if (feature.bundled) text += model.t(L"\r\nEnabled by a group.", L"\r\nÜber eine Gruppe aktiviert.");
-        if (!row->selected) text += model.t(L"\r\nThis mod is disabled.", L"\r\nDiese Mod ist deaktiviert.");
-        if (!feature.reason.empty()) text += L"\r\n" + feature.reason;
-        if (!feature.description.empty()) text += L"\r\n" + feature.description;
-        if (!feature.details.empty()) text += L"\r\n" + feature.details;
-        text += L"\r\n" + wide(leaf->id);
-        label(window, IDC_FEATURE_TOGGLE, switch_selected(feature) ? model.t(L"Turn off", L"Ausschalten") :
-            model.t(L"Turn on", L"Einschalten"));
-        EnableWindow(toggle, editable(model, *row) && row->package.fixes.contains(leaf->id));
-    } else if (row && leaf) {
-        const auto& [name, value] = row->values.at(leaf->value);
-        text = name + L"\r\n" + value;
-        label(window, IDC_FEATURE_TOGGLE, model.t(L"Edit values", L"Werte bearbeiten"));
-        EnableWindow(toggle, IsWindowEnabled(GetDlgItem(window, IDC_EDIT_MOD_SETTINGS)));
-    } else if (row) {
-        text = dialog.leaves.empty() ? model.t(L"No matching settings.", L"Keine passenden Einstellungen.") :
-            model.t(L"Select an entry. Use Space to edit it.", L"Wähle einen Eintrag. Mit der Leertaste kannst du ihn ändern.");
-    }
-    label(window, IDC_FEATURE_DETAILS, text.c_str());
-}
-
-HTREEITEM add_item(HWND tree, HTREEITEM parent, const std::wstring& text, std::size_t index) {
-    TVINSERTSTRUCTW item{};
-    item.hParent = parent;
-    item.hInsertAfter = TVI_LAST;
-    item.item.mask = TVIF_TEXT | TVIF_PARAM | TVIF_STATE;
-    item.item.pszText = const_cast<wchar_t*>(text.c_str());
-    item.item.lParam = static_cast<LPARAM>(index);
-    item.item.stateMask = TVIS_BOLD;
-    item.item.state = index ? 0 : TVIS_BOLD;
-    return TreeView_InsertItem(tree, &item);
-}
-
-struct Redraw {
-    HWND window;
-    explicit Redraw(HWND target) : window(target) { SendMessageW(window, WM_SETREDRAW, FALSE, 0); }
-    ~Redraw() {
-        SendMessageW(window, WM_SETREDRAW, TRUE, 0);
-        RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
-    }
-};
-
-void fill_tree(HWND window, ManagerDialog& dialog, std::string_view keep = {}) {
-    const auto tree = GetDlgItem(window, IDC_FEATURE_TREE);
-    const auto& model = dialog.model;
-    const auto row = row_at(model, selected(window));
-    const auto needle = query(window, IDC_FEATURE_SEARCH);
-    const auto filter = SendDlgItemMessageW(window, IDC_FEATURE_STATUS, CB_GETCURSEL, 0, 0);
-    using Entry = std::pair<std::wstring, Leaf>;
-    std::map<std::wstring, std::vector<Entry>> groups;
-    if (row) {
-        for (const auto& [id, feature] : row->features) {
-            if ((filter == 1 && !switch_selected(feature)) || (filter == 2 && switch_selected(feature)) ||
-                (filter == 3 && !attention(feature)) || (filter == 4 && feature.networked) ||
-                (filter == 5 && !feature.networked) || filter == 6) continue;
-            const auto group = feature.category.empty() ? model.t(L"Startup switches", L"Startschalter") : feature.category;
-            const auto name = title(model, id, feature);
-            if (!matches(name, needle) && !matches(wide(id), needle) && !matches(group, needle) &&
-                !matches(feature.description, needle) && !matches(feature.reason, needle) && !matches(feature.details, needle)) continue;
-            std::wstring text = attention(feature) ? L"!  " : L"";
-            text += feature.bundled ? model.t(L"Group", L"Gruppe") : state_text(model, feature.requested);
-            text += L" → ";
-            text += state_text(model, feature.effective);
-            text += feature.networked ? L"  ·  MP   " : model.t(L"  ·  Local   ", L"  ·  Lokal   ");
-            groups[group].emplace_back(text + name, Leaf{id});
-        }
-        if (filter == 0 || filter == 6) {
-            const auto group = model.t(L"Startup values", L"Startwerte");
-            for (std::size_t i = 0; i < row->values.size(); ++i) {
-                const auto& [name, value] = row->values[i];
-                if (matches(name, needle) || matches(value, needle) || matches(group, needle))
-                    groups[group].emplace_back(name + L"    " + value, Leaf{{}, i});
-            }
-        }
-    }
-    struct Rebuild {
-        bool& active;
-        explicit Rebuild(bool& flag) : active(flag) { active = true; }
-        ~Rebuild() { active = false; }
-    } rebuilding(dialog.filling);
-    const Redraw redraw(tree);
-    TreeView_DeleteAllItems(tree);
-    dialog.leaves.clear();
-    HTREEITEM target{};
-    for (const auto& [group, entries] : groups) {
-        const auto branch = add_item(tree, TVI_ROOT, group + L"  (" + std::to_wstring(entries.size()) + L")", 0);
-        for (const auto& [text, leaf] : entries) {
-            dialog.leaves.push_back(leaf);
-            const auto item = add_item(tree, branch, text, dialog.leaves.size());
-            if (!target || (!keep.empty() && leaf.id == keep)) target = item;
-        }
-        TreeView_Expand(tree, branch, TVE_EXPAND);
-    }
-    if (target) {
-        TreeView_SelectItem(tree, target);
-        TreeView_EnsureVisible(tree, target);
-        if (keep.empty()) TreeView_SelectSetFirstVisible(tree, TreeView_GetRoot(tree));
-    }
-    feature_details(window, dialog);
-}
+void fill(HWND, ManagerDialog&, int, std::string keep = {});
+void refresh_footer(HWND, ManagerDialog&);
+#include "manager_list.hpp"
 
 Check check_key(const Row* row) {
     if (!row) return {std::string(base_repo), RONMODBASE_RELEASE_VERSION};
@@ -413,7 +255,7 @@ std::wstring page(const ManagerDialog& dialog, const Row* row) {
     return updates::homepage(row->package.homepage);
 }
 
-void details(HWND window, const ManagerDialog& dialog) {
+void details(HWND window, ManagerDialog& dialog) {
     auto& model = dialog.model;
     const auto index = selected(window);
     const auto row = row_at(model, index);
@@ -433,10 +275,7 @@ void details(HWND window, const ManagerDialog& dialog) {
         text = L"RONModBase " + wide(RONMODBASE_RELEASE_VERSION);
         if (!row->problem.empty()) text += L"\r\n" + row->problem;
         if (!model.message.empty()) text += L"\r\n" + model.message + L"\r\n" + model.log_path.wstring();
-        for (const auto& [capability, mode] : model.modes)
-            if (mode.providers.size() > 1)
-                text += L"\r\n" + capability_name(model, capability) + L" — " +
-                    (mode.selected.empty() ? model.t(L"choose a mode", L"Modus auswählen") : mode_name(model,mode.selected));
+        text+=model.t(L"\r\nProvides the launcher, mod settings and multiplayer checks.",L"\r\nStellt den Launcher, die Mod-Einstellungen und den Mehrspielerabgleich bereit.");
     } else {
         text = model.t(L"No matching mods.", L"Keine passenden Mods.");
     }
@@ -446,42 +285,28 @@ void details(HWND window, const ManagerDialog& dialog) {
             text += L"\r\n" + result->second.text;
     }
     label(window, IDC_MOD_DETAILS, text.c_str());
-    const bool confirm = package && row->selected && row->can_enable() &&
-        (!row->approved || model.choices.at(row->package.id).digest != row->package.digest);
-    label(window, IDC_ENABLE_MOD, confirm ? model.t(L"Confirm version", L"Version bestätigen") :
-        model.t(L"Enable", L"Aktivieren"));
-    EnableWindow(GetDlgItem(window, IDC_ENABLE_MOD), package && row->can_enable() && (!row->selected || confirm));
-    EnableWindow(GetDlgItem(window, IDC_DISABLE_MOD), package && row->selected);
-    const bool switches = row && editable(model, *row) && !row->package.fixes.empty();
-    EnableWindow(GetDlgItem(window, IDC_FEATURE_BULK), switches);
-    EnableWindow(GetDlgItem(window, IDC_FEATURE_RESET), switches);
-    EnableWindow(GetDlgItem(window, IDC_EDIT_MOD_SETTINGS), row &&
-        (package ? row->can_enable() && !row->package.native_settings.empty() : !dialog.native_plugins.empty()));
-    EnableWindow(GetDlgItem(window, IDC_CHOOSE_MODE), std::ranges::any_of(model.modes, [](const auto& entry) {
-        return entry.second.providers.size() > 1;
-    }));
-    EnableWindow(GetDlgItem(window, IDC_CHECK_UPDATE), row && !dialog.job && !key.first.empty());
-    EnableWindow(GetDlgItem(window, IDC_CHECK_ALL), !dialog.job);
-    EnableWindow(GetDlgItem(window, IDC_OPEN_RELEASE), row && !page(dialog, package).empty());
+    EnableWindow(GetDlgItem(window, IDC_MARK_MENU),row && editable(model,*row) && !row->package.fixes.empty());
+    refresh_footer(window, dialog);
     EnableWindow(GetDlgItem(window, IDOK), model.ready());
     label(window, IDC_NOTICE, dialog.job ? model.t(L"Checking for updates...", L"Suche nach Updates ...") :
-        !model.message.empty() ? model.t(L"Last start failed. Select RONModBase for details.", L"Start fehlgeschlagen. Wähle RONModBase für Details.") :
-        !model.ready() ? model.t(L"Resolve the marked issues before playing.", L"Klär vor dem Spielen die markierten Probleme.") :
+        !model.message.empty() ? model.t(L"Select RONModBase for details.", L"Wähle RONModBase für weitere Hinweise.") :
+        !model.ready() ? model.t(L"Resolve the highlighted choices before playing.", L"Kläre die markierten Punkte vor dem Spielen.") :
         model.t(L"Ready to play. Changes apply to the next start.", L"Spielbereit. Änderungen gelten beim nächsten Start."));
+
 }
 
-void fill(HWND window, ManagerDialog& dialog, int index, std::string keep = {}) {
+void fill(HWND window, ManagerDialog& dialog, int index, std::string keep) {
     const auto& model = dialog.model;
     const auto list = GetDlgItem(window, IDC_MOD_LIST);
     const auto needle = query(window, IDC_MOD_SEARCH);
-    const auto filter = SendDlgItemMessageW(window, IDC_MOD_STATUS, CB_GETCURSEL, 0, 0);
-    const auto source = SendDlgItemMessageW(window, IDC_MOD_SOURCE, CB_GETCURSEL, 0, 0);
+    const auto filter = dialog.filter;
+    const auto source = dialog.source;
+    const auto top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
+    const auto previous = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    const auto same = selected(window) == index;
     const Redraw redraw(list);
     SendMessageW(list, LB_RESETCONTENT, 0, 0);
-    int target = 0;
-    int longest = 0;
-    const auto dc = GetDC(list);
-    const auto previous = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(list, WM_GETFONT, 0, 0)));
+    int target = -1;
     for (int i = 0; i <= static_cast<int>(model.rows.size()); ++i) {
         const auto& row = *row_at(model, i);
         const auto base = i == 0;
@@ -504,14 +329,11 @@ void fill(HWND window, ManagerDialog& dialog, int index, std::string keep = {}) 
         if (item < 0) continue;
         SendMessageW(list, LB_SETITEMDATA, item, i);
         if (i == index) target = static_cast<int>(item);
-        SIZE size{};
-        if (GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size))
-            longest = std::max(longest, static_cast<int>(size.cx));
     }
-    SelectObject(dc, previous);
-    ReleaseDC(list, dc);
-    SendMessageW(list, LB_SETHORIZONTALEXTENT, longest + 12, 0);
+    if (target < 0) target = (std::max)(0, (std::min)(static_cast<int>(previous),
+        static_cast<int>(SendMessageW(list, LB_GETCOUNT, 0, 0))-1));
     SendMessageW(list, LB_SETCURSEL, target, 0);
+    if (same && previous >= 0) SendMessageW(list, LB_SETTOPINDEX, (std::max)(0, static_cast<int>(top+target-previous)), 0);
     details(window, dialog);
     fill_tree(window, dialog, selected(window) == index ? keep : std::string_view{});
 }
@@ -537,8 +359,7 @@ void navigate(HWND window, ManagerDialog& dialog, const Row& row) {
     }
     const auto& target = destinations[choice - 1];
     // The destination may be hidden by filters in either pane.
-    SendDlgItemMessageW(window, IDC_MOD_SOURCE, CB_SETCURSEL, 0, 0);
-    SendDlgItemMessageW(window, IDC_MOD_STATUS, CB_SETCURSEL, 0, 0);
+    dialog.filter = dialog.source = 0;
     SendDlgItemMessageW(window, IDC_FEATURE_STATUS, CB_SETCURSEL, target.values ? 6 : 0, 0);
     label(window, IDC_MOD_SEARCH, L"");
     label(window, IDC_FEATURE_SEARCH, L"");
@@ -548,8 +369,9 @@ void navigate(HWND window, ManagerDialog& dialog, const Row& row) {
 
 void edit_values(HWND window, ManagerDialog& dialog, const Row& row) {
     auto& model = dialog.model;
+    auto* draft=model.edit_values();
     if (&row == &model.base) {
-        mod_settings::edit_configured_native_settings(window, model.profile, dialog.native_plugins, model.german);
+        mod_settings::edit_configured_native_settings(window, model.profile, dialog.native_plugins, model.german, draft);
         return;
     }
     if (!row.can_enable()) return;
@@ -566,87 +388,17 @@ void edit_values(HWND window, ManagerDialog& dialog, const Row& row) {
         UINT_PTR command = 1;
         for (const auto& entry : manifests)
             if (!AppendMenuW(menu, MF_STRING, command++, wide(entry.first).c_str()))
-                throw std::runtime_error("Cannot add startup values to the settings menu");
+                throw std::runtime_error("Cannot add mod settings to the menu");
         RECT button{};
-        GetWindowRect(GetDlgItem(window, IDC_EDIT_MOD_SETTINGS), &button);
+        GetWindowRect(GetDlgItem(window, IDC_FEATURE_SEARCH), &button);
         const auto choice = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, button.left, button.bottom, 0, window, nullptr);
         if (choice <= 0 || static_cast<std::size_t>(choice) > manifests.size()) return;
         std::advance(manifest, choice - 1);
     }
-    mod_settings::edit_managed_native_settings(window, model.profile, manifest->second, manifest->first, model.german);
+    mod_settings::edit_managed_native_settings(window, model.profile, manifest->second, manifest->first, model.german, draft, row.name);
 }
 
-void edit_switches(HWND window, Model& model, const Row& row) {
-    std::vector<mod_settings::StartupSwitch> switches;
-    for (const auto& [id, feature] : row.features)
-        if (const auto found = row.package.fixes.find(id); found != row.package.fixes.end())
-            switches.push_back({id, title(model, id, feature), feature.reason.empty() ? feature.description : feature.reason,
-                                found->second, switch_selected(feature), feature.inherited});
-    if (switches.empty()) return;
-    if (const auto edited = mod_settings::edit_startup_switches(window, row.name, switches, model.german))
-        model.confirm_edit(window, row, edited->changes, edited->reset);
-}
-
-void choose_mode(HWND window, Model& model) {
-    const auto menu = CreatePopupMenu();
-    if (!menu) throw std::runtime_error("Cannot open the patch mode menu");
-    struct MenuOwner {
-        HMENU handle;
-        ~MenuOwner() { DestroyMenu(handle); }
-    } owner{menu};
-    std::vector<std::pair<std::string, std::string>> commands;
-    for (const auto& [capability, modes] : model.modes) {
-        if (modes.providers.size() < 2) continue;
-        if (!commands.empty()) AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        const auto title = capability_name(model, capability);
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.c_str());
-        for (const auto& [mode, providers] : modes.providers) {
-            auto text = mode_name(model,mode) + L" (";
-            for (std::size_t i = 0; i < providers.size(); ++i) {
-                if (i) text += L", ";
-                text += providers[i];
-            }
-            text += L")";
-            commands.emplace_back(capability, mode);
-            const auto checked = mode == modes.selected ? MF_CHECKED : MF_UNCHECKED;
-            if (!AppendMenuW(menu, MF_STRING | checked, commands.size(), text.c_str()))
-                throw std::runtime_error("Cannot add a patch mode to the menu");
-        }
-    }
-    if (commands.empty()) return;
-    RECT anchor{};
-    GetWindowRect(GetDlgItem(window, IDC_CHOOSE_MODE), &anchor);
-    const auto selection = static_cast<std::size_t>(TrackPopupMenu(
-        menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.left, anchor.bottom, 0, window, nullptr));
-    if (selection && selection <= commands.size()) {
-        const auto& [capability, mode] = commands[selection - 1];
-        if (model.modes.at(capability).selected == mode) return;
-        // Resolve against the same source/version-specific preference used by choose_mode.
-        auto draft = model;
-        draft.mode_choices[draft.mode_keys.at(capability)] = mode;
-        draft.validate();
-        auto summary = capability_name(model, capability) + L" → " + mode_name(model,mode);
-        const auto compare = [&](const Row& before, const Row& after) {
-            if (!after.selected) return;
-            std::wstring changes;
-            for (const auto& [id, feature] : after.features) {
-                const auto& original = before.features.at(id);
-                if (feature.effective == original.effective && feature.reason == original.reason) continue;
-                changes += L"\r\n" + title(model, id, feature) + L"    " + state_text(model, original.effective) +
-                    L" → " + state_text(model, feature.effective);
-                if (!feature.reason.empty()) changes += L"    " + feature.reason;
-            }
-            if (before.values != after.values)
-                for (const auto& [name, value] : after.values)
-                    changes += L"\r\n" + name + L"    " + value;
-            if (before.problem != after.problem && !after.problem.empty()) changes += L"\r\n" + after.problem;
-            if (!changes.empty()) summary += L"\r\n\r\n" + after.name + changes;
-        };
-        compare(model.base, draft.base);
-        for (std::size_t i = 0; i < draft.rows.size(); ++i) compare(model.rows[i], draft.rows[i]);
-        if (confirm_changes(window, summary, model.german)) model.choose_mode(capability, mode);
-    }
-}
+#include "manager_actions.hpp"
 
 void start_checks(HWND window, ManagerDialog& dialog, bool all) {
     if (dialog.job) return;
@@ -691,42 +443,25 @@ void start_checks(HWND window, ManagerDialog& dialog, bool all) {
 }
 
 void translate_manager(HWND window, const Model& model) {
-    label(window, IDC_LANGUAGE_LABEL, model.t(L"Language", L"Sprache"));
-    label(window, IDC_MOD_TITLE, model.t(L"&Find mods", L"&Mods suchen"));
-    label(window, IDC_FEATURE_TITLE, model.t(L"&Find settings    ·    Requested → planned    ·    MP = must match",
-        L"&Einstellungen suchen    ·    Gewünscht → geplant    ·    MP = abzugleichen"));
-    for (const int id : {IDC_MOD_SEARCH, IDC_FEATURE_SEARCH})
+    label(window, IDC_MOD_TITLE, model.t(L"My mods", L"Meine Mods"));
+    label(window, IDC_PROFILE_LABEL, model.t(L"Profile", L"Profil"));
+    label(window, IDC_PROFILES, model.t(L"Profiles ▾", L"Profile ▾"));
+    label(window,IDC_ADD_MOD,L"+");
+    label(window,IDC_REFRESH_MODS,L"↻");
+    label(window, IDC_OPTIONS, model.t(L"Options ▾", L"Optionen ▾"));
+    label(window, IDC_APPLY, model.t(L"Apply", L"Übernehmen"));
+    label(window, IDC_DISCARD, model.t(L"Discard", L"Verwerfen"));
+    label(window,IDC_UNDO,L"↶");
+    label(window,IDC_PLAY_MENU,L"▾");
+    for (const int id : {IDC_MOD_SEARCH, IDC_FEATURE_SEARCH}) {
         SendDlgItemMessageW(window, id, EM_SETLIMITTEXT, 256, 0);
-    choices(window, IDC_MOD_STATUS, {model.t(L"All states", L"Alle Zustände"),
-        model.t(L"Enabled", L"Aktiviert"), model.t(L"Disabled", L"Deaktiviert"), model.t(L"Issues", L"Probleme")});
-    choices(window, IDC_MOD_SOURCE, {model.t(L"All sources", L"Alle Quellen"),
-        model.t(L"Local packages", L"Lokale Pakete"), L"Steam Workshop", L"RONModBase"});
-    choices(window, IDC_FEATURE_STATUS, {model.t(L"All settings", L"Alle Einstellungen"),
-        model.t(L"Requested on", L"Gewünscht an"), model.t(L"Requested off", L"Gewünscht aus"),
-        model.t(L"Issues / suspended", L"Probleme / ausgesetzt"), model.t(L"Local", L"Lokal"),
-        model.t(L"Multiplayer", L"Mehrspieler"), model.t(L"Startup values", L"Startwerte")});
-    label(window, IDC_REPORT, model.t(L"Last &report", L"Letzter &Bericht"));
-    label(window, IDC_FEATURE_BULK, model.t(L"Edit switches…", L"Schalter bearbeiten…"));
-    label(window, IDC_FEATURE_RESET, model.t(L"Reset switches", L"Schalter zurücksetzen"));
+        const auto cue = id==IDC_MOD_SEARCH ? model.t(L"Find mods…", L"Mods suchen…") :
+            model.t(L"Find settings…", L"Einstellungen suchen…");
+        SendDlgItemMessageW(window, id, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(cue));
+    }
+    list_translate(window, model);
     label(window, IDOK, model.t(L"&Play", L"&Spielen"));
-    label(window, IDCANCEL, model.t(L"Close", L"Schließen"));
-    const bool legacy = std::ranges::any_of(model.config.plugins, [](const auto& entry) { return entry.second; });
-    label(window, IDC_BASE_ONLY, legacy ? model.t(L"Play once without listed mods", L"Einmal ohne gelistete Mods spielen") :
-        model.t(L"Play once without patch mods", L"Einmal ohne Patch-Mods spielen"));
-    label(window, IDC_LARGE_ADDRESS_AWARE, model.t(L"Larger address space (LAA)", L"Größerer Adressraum (LAA)"));
-    label(window, IDC_QUICK_START, model.t(L"Play directly next time", L"Künftig direkt spielen"));
-    label(window, IDC_DISABLE_MOD, model.t(L"Disable", L"Deaktivieren"));
-    label(window, IDC_EDIT_MOD_SETTINGS, model.t(L"Startup values…", L"Startwerte ändern…"));
-    label(window, IDC_CHOOSE_MODE, model.t(L"Choose mode…", L"Modus wählen…"));
-    label(window, IDC_REQUIREMENT, model.t(L"Dependencies…", L"Abhängigkeiten…"));
-    label(window, IDC_REFRESH_MODS, model.t(L"Refresh list", L"Liste aktualisieren"));
-    label(window, IDC_MOD_FOLDER, model.t(L"Mods folder", L"Mod-Ordner"));
-    label(window, IDC_SETTINGS_FOLDER, model.t(L"Settings folder", L"Einstellungsordner"));
-    label(window, IDC_DOWNLOAD_FIXES, model.t(L"Get RoNFixes", L"RoNFixes laden"));
-    label(window, IDC_CHECK_UPDATE, model.t(L"Check for update", L"Update prüfen"));
-    label(window, IDC_CHECK_ALL, model.t(L"Check all updates", L"Alle Updates prüfen"));
-    label(window, IDC_OPEN_RELEASE, model.t(L"Open release page", L"Downloadseite öffnen"));
-    label(window, IDC_OPEN_LOG, model.t(L"Open log", L"Log öffnen"));
+    InvalidateRect(window,nullptr,TRUE);
 }
 
 INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -740,11 +475,9 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     try {
         if (message == WM_INITDIALOG) {
             data->layout.capture(window);
-            choices(window, IDC_LANGUAGE, {L"Auto", L"English", L"Deutsch"});
-            SendDlgItemMessageW(window, IDC_LANGUAGE, CB_SETCURSEL, static_cast<WPARAM>(model.language), 0);
+            init_style(window,*data);
+            profile_choices(window,*data);
             translate_manager(window, model);
-            CheckDlgButton(window, IDC_QUICK_START, model.quick ? BST_CHECKED : BST_UNCHECKED);
-            CheckDlgButton(window, IDC_LARGE_ADDRESS_AWARE, model.large_address_aware ? BST_CHECKED : BST_UNCHECKED);
             const auto issue = std::ranges::find_if(model.rows, [](const Row& row) {
                 return row.selected && !row.problem.empty();
             });
@@ -761,28 +494,33 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             data->layout.resize(window);
             return TRUE;
         }
-        if (message == WM_NOTIFY && wparam == IDC_FEATURE_TREE && !data->filling) {
-            const auto& notification = *reinterpret_cast<const NMHDR*>(lparam);
-            if (notification.code == TVN_SELCHANGEDW || notification.code == TVN_SELCHANGEDA)
-                feature_details(window, *data);
-            if (notification.code == NM_DBLCLK) {
-                TVHITTESTINFO hit{};
-                const auto point = GetMessagePos();
-                hit.pt = {static_cast<short>(LOWORD(point)), static_cast<short>(HIWORD(point))};
-                ScreenToClient(notification.hwndFrom, &hit.pt);
-                TreeView_HitTest(notification.hwndFrom, &hit);
-                if (!(hit.flags & TVHT_ONITEMLABEL) || hit.hItem != TreeView_GetSelection(notification.hwndFrom))
-                    return FALSE;
-            }
-            if ((notification.code == TVN_KEYDOWN && reinterpret_cast<const NMTVKEYDOWN*>(lparam)->wVKey == VK_SPACE) ||
-                notification.code == NM_DBLCLK) {
-                if (selection(window, *data) && IsWindowEnabled(GetDlgItem(window, IDC_FEATURE_TOGGLE)))
-                    PostMessageW(window, WM_COMMAND, IDC_FEATURE_TOGGLE, 0);
-            }
-            return FALSE;
+        if (message == WM_DRAWITEM)
+            return paint_manager(*reinterpret_cast<DRAWITEMSTRUCT*>(lparam),*data);
+        if (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC) {
+            auto dc=reinterpret_cast<HDC>(wparam);
+            SetBkColor(dc,RGB(255,255,255));
+            SetTextColor(dc,RGB(24,51,75));
+            return reinterpret_cast<INT_PTR>(GetStockObject(WHITE_BRUSH));
         }
+        if (message==WM_NOTIFY && reinterpret_cast<NMHDR*>(lparam)->code==TTN_GETDISPINFOW) {
+            auto* tip=reinterpret_cast<NMTTDISPINFOW*>(lparam);
+            const auto id=GetDlgCtrlID(reinterpret_cast<HWND>(tip->hdr.idFrom));
+            const auto text=id==IDC_ADD_MOD?model.t(L"Add mods",L"Mods hinzufügen"):
+                id==IDC_REFRESH_MODS?model.t(L"Refresh list (F5)",L"Liste aktualisieren (F5)"):
+                id==IDC_MARK_CLEAR?model.t(L"Clear selection",L"Auswahl aufheben"):
+                id==IDC_PLAY_MENU?model.t(L"More launch options",L"Weitere Startoptionen"):
+                model.t(L"Undo last change (Ctrl+Z)",L"Letzte Änderung zurück (Strg+Z)");
+            tip->lpszText=const_cast<wchar_t*>(text);
+            return TRUE;
+        }
+        if (message==WM_CONTEXTMENU && reinterpret_cast<HWND>(wparam)==GetDlgItem(window,IDC_FEATURE_TREE)) {
+            if (IsWindowEnabled(GetDlgItem(window,IDC_MARK_MENU))) list_command(window,*data,IDC_MARK_MENU);
+            return TRUE;
+        }
+        if (message == WM_NOTIFY && wparam == IDC_FEATURE_TREE && !data->filling)
+            return list_notify(window,*data,*reinterpret_cast<const NMHDR*>(lparam));
         if (message == WM_CLOSE) {
-            EndDialog(window, static_cast<INT_PTR>(Action::cancel));
+            if (settle(window,model)) EndDialog(window, static_cast<INT_PTR>(Action::cancel));
             return TRUE;
         }
         if (message == WM_TIMER && wparam == update_timer && data->job) {
@@ -804,38 +542,65 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const auto index = selected(window);
         const auto row = row_at(model, index);
         const auto command = LOWORD(wparam);
+        if (list_command(window,*data,command)) return TRUE;
         switch (command) {
-        case IDC_LANGUAGE: {
-            if (HIWORD(wparam) != CBN_SELCHANGE) return TRUE;
-            const auto choice = SendDlgItemMessageW(window, IDC_LANGUAGE, CB_GETCURSEL, 0, 0);
-            const auto previous = model.language;
-            if (choice < 0 || choice > static_cast<int>(Model::Language::deutsch) ||
-                choice == static_cast<int>(previous)) return TRUE;
-            model.set_language(static_cast<Model::Language>(choice));
+        case IDC_OPTIONS: case IDC_PLAY_MENU: case IDC_ADD_MOD:
+            tools_menu(window,*data,command);
+            return TRUE;
+        case IDC_PROFILE: case IDC_PROFILES:
+            if (command==IDC_PROFILE && HIWORD(wparam)!=CBN_SELCHANGE) return TRUE;
+            leave_issues(window,*data);
+            profile_action(window,*data,command);
+            profile_choices(window,*data);
+            fill(window,*data,index);
+            return TRUE;
+        case IDC_APPLY: case IDC_UNDO: case IDC_DISCARD:
+            leave_issues(window,*data);
+            if (command==IDC_APPLY) model.apply(window);
+            else if (command==IDC_UNDO) model.undo();
+            else model.discard();
+            profile_choices(window,*data);
+            fill(window,*data,index);
+            return TRUE;
+        case IDC_RESOLVE:
+            resolve_issue(window,*data);
+            return TRUE;
+        case IDC_LANG_AUTO: case IDC_LANG_EN: case IDC_LANG_DE: {
+            const auto prior=model.language;
+            const auto language=command==IDC_LANG_AUTO?Model::Language::automatic:
+                command==IDC_LANG_EN?Model::Language::english:Model::Language::deutsch;
+            if (prior==language) return TRUE;
+            model.set_language(language);
             try { model.save(); }
-            catch (...) {
-                model.set_language(previous);
-                SendDlgItemMessageW(window, IDC_LANGUAGE, CB_SETCURSEL, static_cast<WPARAM>(previous), 0);
-                throw;
-            }
+            catch (...) { model.set_language(prior); throw; }
             model.validate();
+            data->results.clear();
             translate_manager(window, model);
             fill(window, *data, index);
             return TRUE;
         }
         case IDC_MOD_SEARCH:
-        case IDC_MOD_STATUS:
-        case IDC_MOD_SOURCE:
-            if (HIWORD(wparam) == (command == IDC_MOD_SEARCH ? EN_CHANGE : CBN_SELCHANGE))
-                fill(window, *data, index);
+            if (HIWORD(wparam)==EN_CHANGE) {
+                leave_issues(window,*data);
+                fill(window,*data,index);
+            }
             return TRUE;
         case IDC_FEATURE_SEARCH:
         case IDC_FEATURE_STATUS:
-            if (HIWORD(wparam) == (command == IDC_FEATURE_SEARCH ? EN_CHANGE : CBN_SELCHANGE))
-                fill_tree(window, *data);
+            if (!data->restoring_view && HIWORD(wparam)==(command==IDC_FEATURE_SEARCH?EN_CHANGE:CBN_SELCHANGE)) {
+                if (data->all_problems && command==IDC_FEATURE_SEARCH)
+                    SendDlgItemMessageW(window,IDC_FEATURE_STATUS,CB_SETCURSEL,0,0);
+                data->all_problems=false;
+                fill_tree(window,*data);
+            }
             return TRUE;
         case IDC_MOD_LIST:
-            if (HIWORD(wparam) == LBN_SELCHANGE) {
+            if (HIWORD(wparam)==LBN_DBLCLK && index>0 && row && (row->selected || row->can_enable())) {
+                leave_issues(window,*data);
+                model.toggle(index-1,window,row->selected);
+                fill(window,*data,index);
+            } else if (HIWORD(wparam) == LBN_SELCHANGE) {
+                leave_issues(window,*data);
                 details(window, *data);
                 fill_tree(window, *data);
             }
@@ -846,19 +611,18 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             else if (GetFocus() == GetDlgItem(window, IDC_MOD_SEARCH))
                 SetFocus(GetDlgItem(window, IDC_MOD_LIST));
             else if (GetFocus() == GetDlgItem(window, IDC_FEATURE_TREE)) {
-                if (IsWindowEnabled(GetDlgItem(window, IDC_FEATURE_TOGGLE)))
-                    PostMessageW(window, WM_COMMAND, IDC_FEATURE_TOGGLE, 0);
-            } else if (model.ready()) EndDialog(window, static_cast<INT_PTR>(Action::play));
+                list_space(window,*data);
+            } else if (model.ready() && (!model.dirty() || model.apply(window)) && model.ready())
+                EndDialog(window, static_cast<INT_PTR>(Action::play));
             return TRUE;
         case IDC_BASE_ONLY:
-            EndDialog(window, static_cast<INT_PTR>(Action::base_only));
+            if (settle(window,model)) EndDialog(window, static_cast<INT_PTR>(Action::base_only));
             return TRUE;
         case IDCANCEL:
-            EndDialog(window, static_cast<INT_PTR>(Action::cancel));
+            if (settle(window,model)) EndDialog(window, static_cast<INT_PTR>(Action::cancel));
             return TRUE;
         case IDC_ENABLE_MOD:
-        case IDC_DISABLE_MOD:
-            if (index > 0) model.toggle(index - 1, window, command == IDC_DISABLE_MOD);
+            if (index > 0) model.toggle(index - 1, window, false);
             fill(window, *data, index);
             return TRUE;
         case IDC_REFRESH_MODS: {
@@ -872,9 +636,10 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             fill(window, *data, index > 0 && found != model.rows.end() ? static_cast<int>(found - model.rows.begin()) + 1 : 0);
             return TRUE;
         }
+        case IDC_CHANGES:
         case IDC_REPORT: {
-            const auto text = model.last_report();
-            ReportDialog report{{}, model.german, false, text};
+            const auto text = command==IDC_CHANGES ? model.changes() : model.last_report();
+            ReportDialog report{{}, model.german, command==IDC_CHANGES, text};
             if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_REPORT), window,
                     report_proc, reinterpret_cast<LPARAM>(&report)) == -1)
                 throw std::runtime_error("Cannot open the launch report");
@@ -882,15 +647,23 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         }
         case IDC_FEATURE_TOGGLE:
         case IDC_FEATURE_RESET:
-        case IDC_FEATURE_BULK:
         case IDC_EDIT_MOD_SETTINGS: {
-            if (!row || !editable(model, *row) || !IsWindowEnabled(GetDlgItem(window, command))) return TRUE;
+            if (!row) return TRUE;
             const auto leaf = selection(window, *data);
+            if (command==IDC_FEATURE_TOGGLE && leaf && !leaf->cap.empty()) {
+                const auto option=*leaf;
+                if (option.option && model.select_variant(window,*row,option.cap,option.mode)) {
+                    if (!decisions(model)) leave_issues(window,*data);
+                    fill(window,*data,index);
+                }
+                return TRUE;
+            }
+            if (!editable(model,*row)) return TRUE;
             const auto id = leaf ? leaf->id : std::string{};
             if (command == IDC_FEATURE_RESET) model.confirm_edit(window, *row, {}, true);
-            else if (command == IDC_FEATURE_BULK) edit_switches(window, model, *row);
             else if (command == IDC_EDIT_MOD_SETTINGS || (leaf && id.empty())) {
                 edit_values(window, *data, *row);
+                model.finish_values();
                 model.validate();
             } else if (!id.empty() && row->package.fixes.contains(id)) {
                 model.confirm_edit(window, *row, {{id, !switch_selected(row->features.at(id))}}, false);
@@ -901,13 +674,6 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case IDC_REQUIREMENT:
             if (row) navigate(window, *data, *row);
             return TRUE;
-        case IDC_CHOOSE_MODE: {
-            const auto leaf = selection(window, *data);
-            const auto id = leaf ? leaf->id : std::string{};
-            choose_mode(window, model);
-            fill(window, *data, index, id);
-            return TRUE;
-        }
         case IDC_MOD_FOLDER: {
             const auto path = model.installation / L"patch-mods";
             open_folder(window, model, std::filesystem::is_directory(path) ? path : model.installation);
@@ -918,20 +684,16 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             open_folder(window, model, model.state);
             return TRUE;
         case IDC_LARGE_ADDRESS_AWARE: {
-            try { model.choose_large_address_aware(IsDlgButtonChecked(window, IDC_LARGE_ADDRESS_AWARE) == BST_CHECKED); }
-            catch (...) {
-                CheckDlgButton(window, IDC_LARGE_ADDRESS_AWARE, model.large_address_aware ? BST_CHECKED : BST_UNCHECKED);
-                throw;
-            }
+            model.choose_large_address_aware(!model.large_address_aware);
+            fill(window,*data,index);
             return TRUE;
         }
         case IDC_QUICK_START: {
             const bool previous = model.quick;
-            model.quick = IsDlgButtonChecked(window, IDC_QUICK_START) == BST_CHECKED;
+            model.quick = !model.quick;
             try { model.save(); }
             catch (...) {
                 model.quick = previous;
-                CheckDlgButton(window, IDC_QUICK_START, previous ? BST_CHECKED : BST_UNCHECKED);
                 throw;
             }
             return TRUE;
@@ -956,7 +718,12 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return FALSE;
         }
     } catch (const std::exception& error) {
+        model.log.write("Manager event " + std::to_string(message) + "/" + std::to_string(LOWORD(wparam)) +
+            " failed: " + error.what());
         const auto text = wide(error.what());
+        if (message==WM_COMMAND) {
+            try { profile_choices(window,*data); fill(window,*data,selected(window)); } catch (...) {}
+        }
         MessageBoxW(window, text.c_str(), L"RONModBase", MB_OK | MB_ICONERROR);
         return TRUE;
     }
@@ -1021,13 +788,10 @@ Action result(INT_PTR value) {
 }
 }
 
-bool confirm_changes(HWND owner, const std::wstring& text, bool german) {
-    if (text.empty()) return false;
-    ReportDialog report{{}, german, true, text};
-    const auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_REPORT), owner,
-        report_proc, reinterpret_cast<LPARAM>(&report));
-    if (result == -1) throw std::runtime_error("Cannot open the changes dialog");
-    return result == IDOK;
+bool confirm_trust(HWND owner,const Row& row,bool german) {
+    Prompt p{german,{},&row};
+    return DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_TRUST),owner,prompt_proc,
+        reinterpret_cast<LPARAM>(&p))==IDOK;
 }
 
 Action show_manager(Model& model) {

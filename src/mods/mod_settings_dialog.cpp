@@ -32,12 +32,13 @@ struct Editor {
     fs::path profile, game, source;
     std::string_view language;
     HWND viewport{};
-    int height{}, scroll{};
+    int height{}, scroll{}, wheel_delta{};
     std::vector<Item> items;
     std::vector<HWND> fields;
     std::wstring_view title;
     std::span<const StartupSwitch> switches;
     bool reset{};
+    DraftValues* draft{};
 };
 
 HWND add_control(HWND window, const wchar_t* kind, const wchar_t* caption, DWORD style,
@@ -83,10 +84,22 @@ void scroll_to(Editor& editor, int desired) {
     info.nPage = static_cast<UINT>(area.bottom);
     info.nPos = editor.scroll;
     SetScrollInfo(editor.viewport, SB_VERT, &info, TRUE);
+    // Copying clipped pixels between sibling controls leaves fragments behind.
+    // Move everything first, then repaint the viewport and nested edit controls.
+    constexpr UINT flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                           SWP_NOCOPYBITS | SWP_NOREDRAW;
+    auto batch = BeginDeferWindowPos(static_cast<int>(editor.items.size()));
     for (const auto& item : editor.items) {
-        SetWindowPos(item.window, nullptr, item.bounds.left, item.bounds.top - editor.scroll, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (!batch) break;
+        batch = DeferWindowPos(batch, item.window, nullptr, item.bounds.left,
+                               item.bounds.top - editor.scroll, 0, 0, flags);
     }
+    if (!batch || !EndDeferWindowPos(batch)) {
+        for (const auto& item : editor.items)
+            SetWindowPos(item.window, nullptr, item.bounds.left, item.bounds.top - editor.scroll, 0, 0, flags);
+    }
+    RedrawWindow(editor.viewport, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 LRESULT CALLBACK viewport_proc(HWND viewport, UINT message, WPARAM wparam, LPARAM lparam,
@@ -99,7 +112,10 @@ LRESULT CALLBACK viewport_proc(HWND viewport, UINT message, WPARAM wparam, LPARA
     if (message == WM_CTLCOLORSTATIC || message == WM_CTLCOLOREDIT || message == WM_CTLCOLORBTN)
         return SendMessageW(GetParent(viewport), message, wparam, lparam);
     if (message == WM_MOUSEWHEEL) {
-        scroll_to(editor, editor.scroll - GET_WHEEL_DELTA_WPARAM(wparam) / WHEEL_DELTA * 54);
+        editor.wheel_delta += GET_WHEEL_DELTA_WPARAM(wparam);
+        const auto steps = editor.wheel_delta / WHEEL_DELTA;
+        editor.wheel_delta %= WHEEL_DELTA;
+        if (steps) scroll_to(editor, editor.scroll - steps * 54);
         return 0;
     }
     if (message == WM_VSCROLL && !lparam) {
@@ -111,9 +127,11 @@ LRESULT CALLBACK viewport_proc(HWND viewport, UINT message, WPARAM wparam, LPARA
         case SB_LINEDOWN: target += 24; break;
         case SB_PAGEUP: target -= static_cast<int>(info.nPage); break;
         case SB_PAGEDOWN: target += static_cast<int>(info.nPage); break;
+        case SB_THUMBPOSITION:
         case SB_THUMBTRACK: target = info.nTrackPos; break;
         case SB_TOP: target = 0; break;
         case SB_BOTTOM: target = editor.height; break;
+        default: return 0;
         }
         scroll_to(editor, target);
         return 0;
@@ -150,15 +168,28 @@ void add_rows(Editor& editor, int width) {
     editor.fields.reserve(editor.manifest.options.size());
     std::wstring group;
     int y = 12;
+    const auto measure = [&](const std::wstring& caption, int available) {
+        RECT bounds{0, 0, available, 0};
+        const auto dc = GetDC(editor.viewport);
+        if (!dc) throw std::runtime_error("Could not measure mod settings label");
+        const auto old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        DrawTextW(dc, caption.c_str(), -1, &bounds, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+        SelectObject(dc, old);
+        ReleaseDC(editor.viewport, dc);
+        return static_cast<int>(bounds.bottom);
+    };
+    const int line = measure(L"Ag", width - 24);
+    const auto add_label = [&](const std::wstring& caption) {
+        const int height = std::max(line, measure(caption, width - 28)) + 2;
+        add_item(editor, L"STATIC", caption.c_str(), SS_LEFT | SS_NOPREFIX, 12, y, width - 24, height);
+        y += height + 4;
+    };
     for (std::size_t index = 0; index < editor.manifest.options.size(); ++index) {
         const auto& option = editor.manifest.options[index];
         const auto label = display_text(option, editor.language);
         if (label.group != group) {
             group = label.group;
-            if (!group.empty()) {
-                add_item(editor, L"STATIC", group.c_str(), SS_NOPREFIX, 12, y, width - 24, 22);
-                y += 26;
-            }
+            if (!group.empty()) add_label(group);
         }
         static_assert(static_cast<int>(Control::checkbox) == RMB_WIDGET_CHECKBOX &&
                       static_cast<int>(Control::text) == RMB_WIDGET_TEXT &&
@@ -168,36 +199,25 @@ void add_rows(Editor& editor, int width) {
         const auto title = label.name + (label.unit.empty() ? L"" : L" (" + label.unit + L")");
         const auto kind = option.kind == Kind::boolean ? RMB_SETTING_BOOLEAN :
                           option.kind == Kind::integer ? RMB_SETTING_INTEGER : RMB_SETTING_DECIMAL;
-        if (option.kind != Kind::boolean) {
-            add_item(editor, L"STATIC", title.c_str(), SS_LEFT | SS_NOPREFIX, 12, y, width - 24, 30);
-            y += 28;
-        }
+        int field_height = std::max({26, line + 12, GetSystemMetrics(SM_CYVSCROLL) * 2});
+        if (option.kind == Kind::boolean)
+            field_height = std::max(field_height, measure(title, width - 40 - GetSystemMetrics(SM_CXMENUCHECK)) + 8);
+        else
+            add_label(title);
         const RONModBaseSettingWidgetConfigV1 field{
             sizeof(field), static_cast<std::uint32_t>(option.control),
             {sizeof(field.constraint), static_cast<std::uint32_t>(kind), option.minimum, option.maximum, option.step},
             numeric_value(option, editor.values.at(option.id)), title.c_str(), editor.language == "en" ? L'.' : L','
         };
-        const RECT bounds{12, y, width - 12, y + 26};
+        const RECT bounds{12, y, width - 12, y + field_height};
         const auto widget = setting_widgets().create(editor.viewport, field_base + static_cast<std::uint32_t>(index),
                                                       &bounds, &field);
         if (!widget) throw std::runtime_error("Cannot create mod settings widget");
         editor.fields.push_back(widget);
         editor.items.push_back({widget, bounds});
-        y += 30;
-        add_item(editor, L"STATIC", range_text(editor, option).c_str(), 0, 12, y, width - 24, 20);
-        y += 22;
-        if (!label.help.empty()) {
-            RECT help_bounds{0, 0, width - 32, 0};
-            const auto dc = GetDC(editor.viewport);
-            if (!dc) throw std::runtime_error("Could not measure mod settings help");
-            const auto old = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-            DrawTextW(dc, label.help.c_str(), -1, &help_bounds, DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
-            SelectObject(dc, old);
-            ReleaseDC(editor.viewport, dc);
-            add_item(editor, L"STATIC", label.help.c_str(), SS_LEFT | SS_NOPREFIX,
-                     12, y, width - 24, help_bounds.bottom + 5);
-            y += help_bounds.bottom + 8;
-        }
+        y = bounds.bottom + 5;
+        add_label(range_text(editor, option));
+        if (!label.help.empty()) add_label(label.help);
         y += 12;
     }
     editor.height = y;
@@ -205,6 +225,10 @@ void add_rows(Editor& editor, int width) {
 }
 
 void save_values(const Editor& editor, const Values& values) {
+    if (editor.draft) {
+        (*editor.draft)[{editor.manifest.plugin, editor.manifest.id}] = values;
+        return;
+    }
     save_preset(editor.manifest, preset_directory(editor.profile, editor.manifest.plugin), values);
 }
 
@@ -226,6 +250,7 @@ void save_editor(HWND window, Editor& editor) {
     if (!editor.manifest.bindings.empty())
         name = deploy_configured_package(editor.game, editor.source, editor.manifest, values).filename().wstring();
     save_values(editor, values);
+    if (editor.draft) { EndDialog(window, IDOK); return; }
     const auto note = name.empty()
         ? std::wstring(text(editor.language, L"Gespeichert. Die Einstellungen gelten nach dem nächsten Spielstart.",
                             L"Saved. The settings take effect the next time the game starts.",
@@ -287,7 +312,9 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
                                            12, 12, width, area.bottom - 132, viewport_id, WS_EX_CONTROLPARENT);
             if (!SetWindowSubclass(editor->viewport, viewport_proc, 1, reinterpret_cast<DWORD_PTR>(editor)))
                 throw std::runtime_error("Could not initialize mod settings viewport");
-            add_rows(*editor, width - GetSystemMetrics(SM_CXVSCROLL));
+            RECT viewport_area{};
+            GetClientRect(editor->viewport, &viewport_area);
+            add_rows(*editor, viewport_area.right);
             size_editor(window, std::min<int>(area.bottom, std::max(120, editor->height + 4) + 132));
             GetClientRect(window, &area);
             SetWindowPos(editor->viewport, nullptr, 12, 12, width, area.bottom - 132,
@@ -310,8 +337,10 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
             EndDialog(window, IDCANCEL);
             return TRUE;
         }
-        if (message == WM_MOUSEWHEEL && editor->viewport)
-            return SendMessageW(editor->viewport, message, wparam, lparam);
+        if (message == WM_MOUSEWHEEL && editor->viewport) {
+            SendMessageW(editor->viewport, message, wparam, lparam);
+            return TRUE;
+        }
         if (message != WM_COMMAND) return FALSE;
         const int id = LOWORD(wparam);
         if (id == reset_id) {
@@ -426,15 +455,20 @@ INT_PTR run_editor(HWND owner, Editor& editor) {
 }
 
 void edit_manifest(HWND owner, const fs::path& game, const fs::path& profile, const fs::path& file,
-                   std::string_view plugin, bool allow_custom, std::string_view language) {
+                   std::string_view plugin, bool allow_custom, std::string_view language, DraftValues* draft = nullptr,
+                   std::wstring_view title = {}) {
     auto manifest = load_manifest(file);
     if (manifest.plugin != plugin) throw std::runtime_error("Settings manifest does not belong to this package");
     if (!plugin.empty() && (!manifest.bindings.empty() || std::ranges::any_of(manifest.options, [](const auto& option) {
             return option.scope != Scope::startup;
         })))
         throw std::runtime_error("Native plugin settings require startup scope and cannot bind game data");
-    auto values = load_preset(manifest, preset_directory(profile, manifest.plugin));
+    const auto key = std::pair(manifest.plugin, manifest.id);
+    auto values = draft && draft->contains(key) ? resolve(manifest, draft->at(key)) :
+        load_preset(manifest, preset_directory(profile, manifest.plugin));
     Editor editor{std::move(manifest), std::move(values), profile, game, file.parent_path(), language};
+    editor.title = title;
+    editor.draft = draft;
     if (allow_custom && edit_custom_native_settings(owner, editor.manifest, editor.values,
         [&](const Values& accepted) { save_values(editor, accepted); })) return;
     run_editor(owner, editor);
@@ -519,16 +553,16 @@ std::vector<std::string> configured_native_plugins(const fs::path& profile, cons
 }
 
 void edit_configured_native_settings(HWND owner, const fs::path& profile,
-    std::span<const std::string> plugins, bool german) {
+    std::span<const std::string> plugins, bool german, DraftValues* draft) {
     const auto language = german ? "de" : "en";
     if (const auto choice = choose_native_plugin(owner, plugins, language)) {
         const auto& plugin = plugins[*choice];
-        edit_manifest(owner, {}, profile, native_manifest(profile, plugin), plugin, false, language);
+        edit_manifest(owner, {}, profile, native_manifest(profile, plugin), plugin, false, language, draft);
     }
 }
 
 void edit_managed_native_settings(HWND owner, const fs::path& profile, const fs::path& manifest,
-    std::string_view plugin, bool german) {
-    edit_manifest(owner, {}, profile, manifest, plugin, false, german ? "de" : "en");
+    std::string_view plugin, bool german, DraftValues* draft, std::wstring_view title) {
+    edit_manifest(owner, {}, profile, manifest, plugin, false, german ? "de" : "en", draft, title);
 }
 }

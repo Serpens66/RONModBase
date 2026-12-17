@@ -2,6 +2,8 @@
 #include "module.hpp"
 #include "native_lobby.hpp"
 #include "core/platform.hpp"
+#include "core/lobby_share.hpp"
+#include "mods/lobby_profile_packet.hpp"
 #include "game/ee2024/command_outbox.hpp"
 #include "game/ee2024/native_strings.hpp"
 #include "mods/game_language.hpp"
@@ -27,6 +29,7 @@ namespace {
 namespace exchange = mods::lobby_fingerprint;
 namespace agreement = mods::lobby_start_agreement;
 namespace diagnostics = mods::lobby_mod_diagnostics;
+namespace profiles = mods::lobby_profile_packet;
 namespace fs = std::filesystem;
 using Lobby = void*;
 
@@ -394,8 +397,14 @@ struct State {
     std::vector<std::wstring> detail_lines, displayed_lines;
     bool named_conflicts{};
     std::vector<std::string> logged_conflicts;
+    sharing::Channel channel;
+    std::uint64_t setup_until{}, next_offer{};
+    std::string offer_signature;
 
     void reset(Lobby lobby) noexcept {
+        channel.clear();
+        next_offer = setup_until = 0;
+        offer_signature.clear();
         last_lobby = lobby;
         last_id.clear();
         exchange.reset();
@@ -447,9 +456,9 @@ struct State {
             active_packages = std::move(projection);
             active_package_content.reset();
             package_inspection_error.clear();
-            const auto host = GetModuleHandleW(L"RONModBase.dll");
-            const auto query = host ? reinterpret_cast<RoNFixesQueryFeatureV1Fn>(
-                GetProcAddress(host, RONFIXES_QUERY_FEATURE_V1_EXPORT)) : nullptr;
+            const auto host_module = GetModuleHandleW(L"RONModBase.dll");
+            const auto query = host_module ? reinterpret_cast<RoNFixesQueryFeatureV1Fn>(
+                GetProcAddress(host_module, RONFIXES_QUERY_FEATURE_V1_EXPORT)) : nullptr;
             constexpr std::string_view feature = "xml_patches";
             const bool available = query && query(feature.data(), static_cast<std::uint32_t>(feature.size())) == RF_FEATURE_ACTIVE;
             active_package_inspection = std::async(std::launch::async,
@@ -576,7 +585,8 @@ struct State {
             const auto length = strnlen_s(borrowed[i], 31);
             if (!length || length > 30) return false;
             const std::string_view key(borrowed[i], length);
-            if (!std::ranges::contains(detail_keys, key)) keys.emplace_back(key);
+            if (std::ranges::none_of(writes, [&](const auto& change) { return key == change.first; }))
+                keys.emplace_back(key);
         }
 
         // PlayFab shares the 30-key/4096-byte member quota with the game.
@@ -593,6 +603,55 @@ struct State {
             used_bytes += value->size();
         }
         return used_keys <= 26 && used_bytes <= 3584;
+    }
+
+    profiles::Chunks profile_chunks(Lobby lobby, const EntityName& owner) const {
+        profiles::Chunks chunks;
+        for (std::size_t i = 0; i < chunks.size(); ++i)
+            chunks[i] = property(lobby, owner.native(), profiles::keys[i], profiles::chunk_size).value_or("");
+        return chunks;
+    }
+
+    // Send the offer and any conflict details as one budgeted update. A smaller
+    // diagnostic packet explicitly flags omitted entries to the receiving peer.
+    void publish_offer(Lobby lobby, const EntityName& local, const std::string& scope, const std::string& binding,
+                       bool conflict, std::uint64_t now) {
+        const auto offers = channel.offers(scope);
+        const auto signature = binding + hash_text(offers.required + "." + offers.full) + (conflict ? "1" : "0");
+        if (signature == offer_signature && now < next_offer) return;
+        offer_signature = signature;
+        next_offer = now + 5000;
+        const auto previous = profile_chunks(lobby, local);
+        const auto inventory = conflict ? diagnostic_inventory() : diagnostics::Inventory{};
+        for (int mode = offers.full.empty() ? 1 : 2; mode >= 0; --mode) {
+            const auto payload = mode ? profiles::encode(scope + binding, offers.required,
+                mode == 2 ? std::string_view(offers.full) : std::string_view{}, hash_text) : profiles::Chunks{};
+            if (mode && payload.front().empty()) continue;
+            Writes offer_writes;
+            for (std::size_t i = 0; i < payload.size(); ++i) {
+                if (payload[i] == previous[i]) continue;
+                if (payload[i].empty()) offer_writes.emplace_back(profiles::keys[i], std::nullopt);
+                else offer_writes.emplace_back(profiles::keys[i], payload[i]);
+            }
+            for (auto limit = diagnostics::max_chunks; limit; --limit) {
+                auto writes = offer_writes;
+                if (conflict) {
+                    const auto chunks = diagnostics::encode(binding, inventory, limit);
+                    for (std::size_t i = 0; i < chunks.size(); ++i)
+                        if (property(lobby, local.native(), detail_keys[i], diagnostics::max_chunk_bytes) != chunks[i])
+                            writes.emplace_back(detail_keys[i], chunks[i]);
+                    remove_detail_properties(lobby, local, writes, chunks.size());
+                }
+                if (writes.empty()) return;
+                if (detail_properties_fit(lobby, local, writes)) {
+                    if (FAILED(send_properties(lobby, local, writes)))
+                        runtime_event("MPFINGERPRINT lobby profile update rejected");
+                    else runtime_event("MPFINGERPRINT lobby profile mode=" + std::to_string(mode));
+                    return;
+                }
+                if (!conflict) break;
+            }
+        }
     }
 
     void publish_details(Lobby lobby, const EntityName& local, std::string_view session,
@@ -805,6 +864,10 @@ struct State {
             if (now < next_read) return exchange::Status::unknown;
             next_read = now + 250;
         }
+        struct ClearAbsentOffer {
+            sharing::Channel* pending;
+            ~ClearAbsentOffer() { if (pending) pending->clear(); }
+        } offer_guard{required ? nullptr : &channel};
 
         const auto local = *reinterpret_cast<const Entity*>(self + 0x478);
         if (!local.id || !local.type) return exchange::Status::unknown;
@@ -1018,6 +1081,16 @@ struct State {
             if (result.desired_property) writes.emplace_back(exchange::property_key, *result.desired_property);
             if (agreed.propose) writes.emplace_back(agreement::proposal_key, *agreed.propose);
             if (agreed.vote) writes.emplace_back(agreement::vote_key, *agreed.vote);
+            // A former owner can stay in the same lobby. Withdraw its properties
+            // even though readers already require the current owner's record.
+            if (view.local != view.owner && (!offer_signature.empty() || now >= next_offer)) {
+                offer_signature.clear();
+                next_offer = now + 5000;
+                try {
+                    for (const auto key : profiles::keys)
+                        if (property(lobby, local, key, profiles::chunk_size)) writes.emplace_back(key, std::nullopt);
+                } catch (...) { runtime_event("MPFINGERPRINT profile cleanup unavailable"); }
+            }
             if (conflicting.empty() && (!writes.empty() || now >= next_details_cleanup)) {
                 // Optional properties share the member's quota. Release them
                 // together with the authoritative update when possible.
@@ -1027,6 +1100,28 @@ struct State {
                 catch (...) { runtime_event("MPFINGERPRINT diagnostic cleanup unavailable"); }
             }
             post(lobby, local_name, now, writes);
+            bool host_sharing = false;
+            try {
+                const auto owner_record = std::ranges::find(view.members, view.owner, &exchange::Member::id);
+                if (now < setup_until && owner_and_local_match && std::ranges::contains(canonical, view.local) &&
+                    connected.contains(view.owner) && owner_record != view.members.end()) {
+                    const auto scope = details_binding(view.lobby, view.owner);
+                    const bool current = installations.contains(view.owner) && owner_record->property &&
+                        exchange::has_current_record(result, view.owner);
+                    host_sharing = view.local == view.owner;
+                    if (host_sharing) {
+                        channel.update(true, scope, {}, {});
+                        if (writes.empty() && local_confirmed && current)
+                            publish_offer(lobby, local_name, scope, details_binding(installations.at(view.owner),
+                                *owner_record->property), !conflicting.empty(), now);
+                    } else if (current) {
+                        const auto binding = details_binding(installations.at(view.owner), *owner_record->property);
+                        const auto offer = profiles::decode(scope + binding, profile_chunks(lobby, owner_name), hash_text);
+                        channel.update(false, scope, offer.required, offer.full);
+                    } else channel.clear();
+                    offer_guard.pending = nullptr;
+                }
+            } catch (...) { runtime_event("MPFINGERPRINT lobby profile unavailable"); }
             try {
                 const auto local_member = std::ranges::find(view.members, view.local, &exchange::Member::id);
                 if (conflicting.empty()) return decision;
@@ -1036,7 +1131,7 @@ struct State {
                 const auto inventory = diagnostic_inventory();
                 report_conflicts(lobby, view, result, inventory, names, installations, conflicting);
                 // Do not queue optional diagnostic updates ahead of a handshake update.
-                if (can_publish) publish_details(lobby, local_name, *local_member->property, inventory, now);
+                if (can_publish && !host_sharing) publish_details(lobby, local_name, *local_member->property, inventory, now);
             } catch (const std::exception& error) {
                 runtime_event("MPFINGERPRINT optional diagnostics: " + std::string(error.what()));
             }
@@ -1224,6 +1319,7 @@ void retry_legacy(safetyhook::Context& context) noexcept {
     try {
         if (!active || !callback_thread(*active) || !current_setup(*active, context.esi)) return;
         if (active->game_lobby_service()) {
+            active->setup_until = GetTickCount64() + 1000;
             if (context.esi != active->notice_window) {
                 active->notice_window = context.esi;
                 active->displayed = Notice::none;
@@ -1335,6 +1431,8 @@ void before_network_game(safetyhook::Context& context) noexcept {
     if (!active || !active->net) return;
     const auto thread = GetCurrentThreadId();
     if (active->thread.load(std::memory_order_relaxed) == thread) {
+        active->setup_until = 0;
+        active->channel.match_started();
         active->replay_start.reset();
         active->replay_simulation.reset();
         active->host = {};

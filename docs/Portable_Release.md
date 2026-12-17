@@ -12,19 +12,36 @@ On Windows you can also double-click `RONModBaseLauncher.exe` in the complete pa
 
 ## Install, switch or remove a patch mod
 
-In the manager select **Mods folder**. Extract the [RoNFixes ZIP](https://github.com/Serpens66/RoNFixes/releases) there so that `patch-mods/serp.ronfixes/ronmodbase-mod.ini` exists. Refresh the list and enable RoNFixes. To remove it, disable it first, then move the `serp.ronfixes` folder out of `patch-mods` while the game is closed. For [native Workshop mods](Workshop.md), subscribe in Steam and enable the downloaded package in this same list. Manage ordinary XML and BHS Workshop content in the game.
+In the manager select **+ → Open mods folder**. Extract the [RoNFixes ZIP](https://github.com/Serpens66/RoNFixes/releases) there so that `patch-mods/serp.ronfixes/ronmodbase-mod.ini` exists. Refresh the list and enable RoNFixes. To remove it, disable it first, then move the `serp.ronfixes` folder out of `patch-mods` while the game is closed. For [native Workshop mods](Workshop.md), subscribe in Steam and enable the downloaded package in this same list. Manage ordinary XML and BHS Workshop content in the game.
+
+## Choose what to play
+
+1. Tick a mod you trust on the left. Use **+** to open the mods folder and **F5** to refresh the list.
+2. Click **ON** or **OFF** to change one switch. Use **Edit…** under **Mod settings** for numeric values. Technical details and links to related settings appear below the description.
+3. Click a category heading, **Ctrl+click** individual rows or **Shift+click** a range. **Ctrl+A** selects search matches. **Selection → All gameplay settings** selects the normal switches for this mod. Choose **Enable** or **Disable** on the selection bar. Hidden selections count too. **×** clears your selection. Diagnostics are available separately under **Advanced**.
+4. Click the decision count above the list and choose one option directly. For example, **Pathfinding** lets you keep the original behaviour or choose one of two extensions. Bulk enabling respects existing choices. For Great Lakes, choose the map data and keep individual maps selectable.
+5. Click the change count to review your choices. **Ctrl+Z** undoes the last step. **Discard** restores your saved choices. **Apply** saves and **Play** saves and starts the game when ready. The arrow next to Play lets you start once without patch mods.
+6. **Profiles → Save as…** saves the preview as a separate game profile with mods, switches, mod settings, LAA and variant choices. Select a different profile at the top and apply to switch. Language and quick start are shared. Manage ordinary data mods in the game.
+
+### Use the host’s lobby settings
+
+1. Start the game through RONModBase. In a regular multiplayer lobby the host automatically offers required launcher settings. Both players need a version with this feature and multiplayer verification enabled.
+2. **Lobby settings** shows differences. You can reopen it from the RONModBase live status window. For local options the host can choose **Share full profile in this lobby**. Everyone in the lobby can then see these settings. Guests can opt into **Include local settings**.
+3. Choose **Use after exiting and restart**. Note the lobby name, leave and exit the game normally within three minutes. Closing the transfer window or starting a match cancels the transfer. ModBase saves a separate profile such as **Multiplayer 1** and restarts if the selection is valid. Rejoin the same lobby manually. Your previous profile remains available in the launcher.
+
+Older mods without explicit multiplayer settings may require manual comparison. No files or trust approvals are shared. Install matching mods yourself and check the data mods enabled in the game. Required settings take priority when lobby space is limited. Multiplayer verification checks loaded content again after you rejoin.
 
 ## Language and settings
 
-At the top of the manager, next to **Last report**, open **Language** and choose **English**, **Deutsch** or **Auto**. The manager switches immediately and remembers your choice for this installation. Auto follows the system language and uses English when German is unavailable. The game language is independent.
+Open **Options → Sprache / Language** and choose **English**, **Deutsch** or **Auto**. The manager switches immediately and remembers your choice for this installation. Auto follows the system language and uses English when German is unavailable. The game language is independent.
 
 Starting with 0.3.1, the settings folder under `%LOCALAPPDATA%\RONModBase\Launcher` uses a 20-character ID per installation. The standard profile uses `Features.ini`. When upgrading from a version before 0.3.1, select your local mods and settings again and review their approvals. Old settings folders are left untouched.
 
 ## Quick start and updates
 
-Choose **Play directly next time** to start after a short countdown. Use **Manage mods** or press Esc during the countdown to open the full manager. The manager stores this preference in `Launcher.ini` in the user settings folder. **Settings folder** takes you there. To turn the countdown off in the file, set `quick_start=false` under `[launcher]`.
+Choose **Options → Play directly next time** to start after a short countdown. Use **Manage mods** or press Esc during the countdown to open the full manager. The manager stores this preference in `Launcher.ini` in the user settings folder. **Options → Settings folder** takes you there. To turn the countdown off in the file, set `quick_start=false` under `[launcher]`.
 
-Choose **Check all updates** to check GitHub releases for RONModBase and supported mods. You can also select a package and choose **Check for update**. Open the release page to get the ZIP. Close the game and the manager before updating. For a patch mod, replace its complete folder in `patch-mods`. For a RONModBase update, unpack the new base into the same folder and carry over your own fixes and other overrides from a backup of `RONModBase.ini`. The selection is stored separately from the release. You will be asked to approve changed mod files.
+Choose **Options → Updates and downloads → Check all updates** to check GitHub releases for RONModBase and supported mods. You can also select a package and choose **Check selected mod**. Open the release page to get the ZIP. Close the game and the manager before updating. For a patch mod, replace its complete folder in `patch-mods`. For a RONModBase update, unpack the new base into the same folder and carry over your own fixes and other overrides from a backup of `RONModBase.ini`. The selection is stored separately from the release. You will be asked to approve changed mod files.
 
 ## Use an older profile
 
@@ -46,19 +63,36 @@ Unter Windows kannst du im vollständigen Paket auch `RONModBaseLauncher.exe` do
 
 ## Patch-Mods installieren, wechseln oder entfernen
 
-Wähle im Manager **Mod-Ordner**. Entpacke das [RoNFixes-ZIP](https://github.com/Serpens66/RoNFixes/releases) dort, sodass `patch-mods/serp.ronfixes/ronmodbase-mod.ini` existiert. Aktualisiere die Liste und aktiviere RoNFixes. Zum Entfernen deaktiviere es zuerst. Verschiebe dann bei geschlossenem Spiel den Ordner `serp.ronfixes` aus `patch-mods`. [Native Workshop-Mods](Workshop.md#deutsch) abonnierst du über Steam und aktivierst das heruntergeladene Paket anschließend in derselben Liste. Gewöhnliche XML- und BHS-Workshop-Inhalte verwaltest du im Spiel.
+Wähle im Manager **+ → Mod-Ordner öffnen**. Entpacke das [RoNFixes-ZIP](https://github.com/Serpens66/RoNFixes/releases) dort, sodass `patch-mods/serp.ronfixes/ronmodbase-mod.ini` existiert. Aktualisiere die Liste und aktiviere RoNFixes. Zum Entfernen deaktiviere es zuerst. Verschiebe dann bei geschlossenem Spiel den Ordner `serp.ronfixes` aus `patch-mods`. [Native Workshop-Mods](Workshop.md#deutsch) abonnierst du über Steam und aktivierst das heruntergeladene Paket anschließend in derselben Liste. Gewöhnliche XML- und BHS-Workshop-Inhalte verwaltest du im Spiel.
+
+## Deine Spielauswahl
+
+1. Setze links den Haken bei einer Mod aus einer vertrauenswürdigen Quelle. Über **+** öffnest du den Mod-Ordner, mit **F5** aktualisierst du die Liste.
+2. Klicke rechts auf **AN** oder **AUS**, um einen einzelnen Schalter zu ändern. Zahlenwerte bearbeitest du unter **Mod-Einstellungen** mit **Ändern…**. Unter der Beschreibung findest du technische Details und gegebenenfalls Links zu verwandten Einstellungen.
+3. Klicke eine Kategorie an oder markiere Zeilen mit **Strg+Klick** und Bereiche mit **Umschalt+Klick**. **Strg+A** wählt die Suchtreffer. **Auswahl → Alle Spielfunktionen** markiert die normalen Schalter der Mod. Klicke in der eingeblendeten Leiste auf **Einschalten** oder **Ausschalten**. Ausgeblendete Markierungen zählen mit. **×** hebt die Auswahl auf. Die Diagnose findest du unter **Erweitert**.
+4. Bei einer offenen Entscheidung klicke oben auf **Entscheidung offen** und wähle direkt in der Liste eine Möglichkeit. Bei **Wegsuche** lässt sich beispielsweise das Originalverhalten beibehalten oder eine von zwei Erweiterungen wählen. Eine Sammelaktivierung behält getroffene Entscheidungen bei. Bei den „Großen Seen“ wählst du die Kartendaten und kannst die Karten weiterhin einzeln einstellen.
+5. Die Zahl der Änderungen öffnet die Vorschau. **Strg+Z** nimmt den letzten Schritt zurück. **Verwerfen** stellt die gespeicherte Auswahl wieder her. **Übernehmen** speichert. **Spielen** speichert und startet bei gültiger Auswahl. Der Pfeil daneben bietet einen einmaligen Start ohne Patch-Mods an.
+6. **Profile → Speichern unter…** sichert die Vorschau als eigenes Spielprofil mit Mods, Schaltern, Mod-Einstellungen, LAA und Varianten. Wechsle oben das Profil und bestätige mit **Übernehmen**. Sprache und Schnellstart gelten für alle Profile. Gewöhnliche Datenmods verwaltest du weiterhin im Spiel.
+
+### Einstellungen aus der Lobby übernehmen
+
+1. Starte das Spiel über RONModBase. In einer normalen Mehrspieler-Lobby bietet der Host die nötigen Launcher-Einstellungen automatisch an. Ihr braucht beide eine Version mit dieser Funktion und den eingeschalteten Mod-Abgleich.
+2. Bei Unterschieden zeigt **Lobby-Einstellungen** die Änderungen an. Du kannst das Fenster auch im Live-Status von RONModBase öffnen. Für lokale Einstellungen klickt der Host auf **Ganzes Profil in dieser Lobby teilen**. Dann können alle Teilnehmer der Lobby diese Einstellungen sehen. Der Gast wählt bei Bedarf **Lokale Einstellungen mit übernehmen**.
+3. Klicke auf **Nach Beenden übernehmen und neu starten**. Merke dir den Lobbynamen, verlasse die Lobby und beende das Spiel innerhalb von drei Minuten regulär. Schließt du das Übernahmefenster oder startest eine Partie, verfällt die Auswahl. ModBase legt ein eigenes Profil wie **Multiplayer 1** an und startet bei gültiger Auswahl neu. Tritt anschließend derselben Lobby wieder bei. Dein altes Profil findest du oben im Launcher.
+
+Bei älteren Mods ohne eindeutige Mehrspielerkennzeichnung musst du einzelne Werte eventuell manuell abgleichen. Es werden keine Mod-Dateien oder Vertrauensfreigaben übertragen. Installiere fehlende Versionen selbst und prüfe die im Spiel aktivierten Datenmods. Bei Platzmangel in der Lobby haben Pflichtwerte Vorrang. Der Mehrspielerabgleich prüft nach dem Beitritt erneut, ob die geladenen Inhalte zusammenpassen.
 
 ## Sprache und Einstellungen
 
-Oben im Manager neben **Letzter Bericht** findest du **Sprache**. Wähle **Deutsch**, **English** oder **Auto**. Der Manager wechselt sofort und merkt sich die Auswahl für diese Installation. Auto verwendet bei deutscher Systemsprache Deutsch, sonst Englisch. Die Spielsprache bleibt unabhängig davon.
+Öffne **Optionen → Sprache / Language**. Wähle **Deutsch**, **English** oder **Auto**. Der Manager wechselt sofort und merkt sich die Auswahl für diese Installation. Auto verwendet bei deutscher Systemsprache Deutsch, sonst Englisch. Die Spielsprache bleibt unabhängig davon.
 
 Ab 0.3.1 verwendet der Einstellungsordner unter `%LOCALAPPDATA%\RONModBase\Launcher` eine Kennung mit 20 Zeichen pro Installation. Das Standardprofil verwendet `Features.ini`. Wähle deine lokalen Mods und Einstellungen beim Update von einer Version vor 0.3.1 erneut und prüfe die Freigaben. Alte Einstellungsordner bleiben unberührt.
 
 ## Schnellstart und Updates
 
-Wähle **Künftig direkt spielen**, um nach einem kurzen Countdown zu starten. Während des Countdowns öffnest du den Manager über **Mods verwalten** oder mit Esc. Der Manager speichert diese Einstellung in `Launcher.ini` im persönlichen Einstellungsordner. **Einstellungsordner** führt dich dorthin. In der Datei schaltest du den Countdown mit `quick_start=false` unter `[launcher]` aus.
+Wähle **Optionen → Künftig direkt spielen**, um nach einem kurzen Countdown zu starten. Während des Countdowns öffnest du den Manager über **Mods verwalten** oder mit Esc. Der Manager speichert diese Einstellung in `Launcher.ini` im persönlichen Einstellungsordner. **Optionen → Einstellungsordner** führt dich dorthin. In der Datei schaltest du den Countdown mit `quick_start=false` unter `[launcher]` aus.
 
-Über **Alle Updates prüfen** prüfst du GitHub-Releases für RONModBase und unterstützte Mods. Für einen einzelnen Eintrag wähle **Update prüfen**. Auf der Release-Seite findest du das ZIP. Beende Spiel und Manager vor dem Aktualisieren. Ersetze bei einem Patch-Mod den gesamten Unterordner in `patch-mods`. Für ein Update von RONModBase entpacke die Basis in denselben Ordner und übernimm eigene Fix-Schalter und andere Anpassungen aus einer Sicherung deiner `RONModBase.ini`. Die Mod-Auswahl liegt getrennt von den Release-Dateien. Geänderte Mod-Dateien gibst du beim nächsten Start erneut frei.
+Über **Optionen → Updates und Downloads → Alle Updates prüfen** prüfst du GitHub-Releases für RONModBase und unterstützte Mods. Für einen einzelnen Eintrag wähle **Ausgewählte Mod prüfen**. Auf der Release-Seite findest du das ZIP. Beende Spiel und Manager vor dem Aktualisieren. Ersetze bei einem Patch-Mod den gesamten Unterordner in `patch-mods`. Für ein Update von RONModBase entpacke die Basis in denselben Ordner und übernimm eigene Fix-Schalter und andere Anpassungen aus einer Sicherung deiner `RONModBase.ini`. Die Mod-Auswahl liegt getrennt von den Release-Dateien. Geänderte Mod-Dateien gibst du beim nächsten Start erneut frei.
 
 ## Ein älteres Profil weiterverwenden
 

@@ -40,7 +40,8 @@ struct Difference {
 
 // These are advisory properties. They never participate in a start decision.
 // The caller binds them to the currently observed installation and session records.
-std::vector<std::string> encode(std::string_view binding, const Inventory& inventory);
+std::vector<std::string> encode(std::string_view binding, const Inventory& inventory,
+                                std::size_t limit = max_chunks);
 // Pass slots in property order. An omitted or empty required slot invalidates the packet.
 std::optional<Packet> decode(std::string_view binding, std::span<const std::string> chunks);
 std::vector<Difference> compare(const Inventory& local, const Packet& peer);

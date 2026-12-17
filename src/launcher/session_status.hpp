@@ -4,6 +4,7 @@
 #include "core/activation.hpp"
 #include "core/platform.hpp"
 #include "manager_ui.hpp"
+#include "lobby_panel.hpp"
 
 #include <format>
 #include <fstream>
@@ -12,6 +13,7 @@
 namespace rf::launcher {
 
 class SessionStatus {
+    LobbyPanel lobby_;
     Handle mapping_;
     std::unique_ptr<const activation::Channel, decltype(&UnmapViewOfFile)> channel_{nullptr, &UnmapViewOfFile};
     std::filesystem::path destination_;
@@ -27,9 +29,14 @@ class SessionStatus {
 
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM w, LPARAM l) {
         switch (message) {
+        case WM_COMMAND:
+            if (LOWORD(w)==2 && HIWORD(w)==BN_CLICKED) {
+                if (auto* panel=reinterpret_cast<LobbyPanel*>(GetWindowLongPtrW(window,GWLP_USERDATA))) panel->refresh(true);
+            }
+            return 0;
         case WM_SIZE:
             if (const auto text = GetDlgItem(window, 1))
-                MoveWindow(text, 0, 0, LOWORD(l), HIWORD(l), TRUE);
+                MoveWindow(text, 0, 36, LOWORD(l), std::max(0, HIWORD(l)-36), TRUE);
             return 0;
         case WM_SETFOCUS:
             if (const auto text = GetDlgItem(window, 1)) SetFocus(text);
@@ -63,7 +70,12 @@ class SessionStatus {
         SendMessageW(contents_, EM_SETLIMITTEXT, sizeof(channel_->text), 0);
         RECT client{};
         GetClientRect(window_, &client);
-        MoveWindow(contents_, 0, 0, client.right, client.bottom, TRUE);
+        SetWindowLongPtrW(window_,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&lobby_));
+        auto button=CreateWindowExW(0,L"BUTTON",german_?L"Lobby-Einstellungen…":L"Lobby settings…",
+            WS_CHILD|WS_VISIBLE|WS_TABSTOP,4,2,238,32,window_,reinterpret_cast<HMENU>(2),cls.hInstance,nullptr);
+        SendMessageW(button,WM_SETFONT,reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)),TRUE);
+        ShowWindow(button,manager::playing?SW_SHOW:SW_HIDE);
+        MoveWindow(contents_, 0, 36, client.right, client.bottom-36, TRUE);
     }
 
     void save(std::string_view state) const {
@@ -107,6 +119,7 @@ public:
 
     void connect(HANDLE process, DWORD pid, BootstrapRequest& request) {
         pid_ = pid;
+        lobby_.connect(pid);
         mapping_ = Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
             sizeof(activation::Channel), nullptr));
         if (mapping_) channel_.reset(static_cast<const activation::Channel*>(
@@ -142,15 +155,18 @@ public:
             if (code == WAIT_FAILED) return false;
             MSG message{};
             while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+                if (lobby_.keyboard(message)) continue;
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
             refresh();
+            lobby_.refresh();
         }
     }
 
     void finish(DWORD code) {
         if (!channel_) return;
+        lobby_.refresh();
         refresh();
         save(std::string(activation::end_label(code, stale_, german_)) + " / Exit " + std::to_string(code));
     }

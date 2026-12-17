@@ -8,6 +8,7 @@
 #include "fixes/additive_mods/rules.hpp"
 #include <algorithm>
 #include <fstream>
+#include <iomanip>
 #include <cwctype>
 #include <set>
 #include <sstream>
@@ -89,7 +90,7 @@ const wchar_t* Model::t(const wchar_t* english, const wchar_t* deutsch) const {
 
 std::wstring capability_name(const Model& model, std::string_view capability) {
     if (capability == "integer_random_mapping") return model.t(L"Random number rules", L"Zufallsregeln");
-    if (capability=="path_search_work") return model.t(L"Path search limits",L"Grenzen der Wegsuche");
+    if (capability=="path_search_work") return model.t(L"Pathfinding",L"Wegsuche");
     if (capability=="camera_zoom") return model.t(L"Camera zoom",L"Kamera-Zoom");
     if (capability=="great_lakes_data") return model.t(L"Great Lakes map files",L"Great-Lakes-Kartendaten");
     if (capability.starts_with("choice_")) return model.t(L"Exclusive options",L"Unvereinbare Optionen");
@@ -97,12 +98,19 @@ std::wstring capability_name(const Model& model, std::string_view capability) {
 }
 
 std::wstring mode_name(const Model& model, std::string_view mode) {
+    if (mode=="original") return model.t(L"Original behaviour",L"Originalverhalten");
     if (mode == "cbp_alpha11") return L"CBP Alpha 11";
     if (mode == "mixed_multiply_high") return L"New Worlds Mixed";
-    if (mode=="fixed_250") return model.t(L"Fixed 16,000 per search",L"Fest 16.000 je Suche");
-    if (mode=="quota_250_4") return model.t(L"4 grants per frame, then 3,200",L"4 Zuschläge pro Frame, danach 3.200");
-    if (mode=="level_2") return L"Zoom 2";
-    if (mode=="level_3") return L"Zoom 3";
+    if (mode=="fixed_250") return model.t(L"Longer searches for all routes",L"Längere Suche für alle Wege");
+    if (mode=="quota_250_4") return model.t(L"Limit lengthy route searches",L"Lange Wegsuchen begrenzen");
+    if (mode=="level_2") return model.t(L"Two extra zoom steps", L"Zwei weitere Zoomstufen");
+    if (mode=="level_3") return model.t(L"One extra zoom step", L"Eine weitere Zoomstufe");
+    if (mode=="stock") return model.t(L"Original map files", L"Originale Kartendateien");
+    if (mode=="z38") return model.t(L"New Worlds map files (z38)", L"New-Worlds-Kartendateien (z38)");
+    for (const auto& row:model.rows) {
+        const auto feature=row.features.find(mode);
+        if (feature!=row.features.end() && !feature->second.name.empty()) return feature->second.name;
+    }
     return wide(mode);
 }
 
@@ -123,6 +131,10 @@ bool Row::can_enable() const {
         std::ranges::any_of(package.plugins, [&](const auto& entry) { return entry.second || package.rules.contains(entry.first); });
 }
 
+#include "manager_profiles.hpp"
+#include "manager_share.hpp"
+#include "manager_alternatives.hpp"
+
 void Model::read() {
     const auto path = state / L"Launcher.ini";
     std::error_code error;
@@ -134,6 +146,7 @@ void Model::read() {
     bool quick_value = false;
     bool have_quick = false;
     auto preferred = Language::automatic;
+    std::wstring name=L"Standard";
     while (std::getline(input, line)) {
         if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
         const auto start = line.find_first_not_of(" \t\r");
@@ -159,6 +172,8 @@ void Model::read() {
             quick_value = value == "true";
         } else if (section == "[launcher]" && key == "language") {
             preferred = value == "en" ? Language::english : value == "de" ? Language::deutsch : Language::automatic;
+        } else if (section == "[launcher]" && key == "profile") {
+            if (valid_profile_name(wide(value))) name=wide(value);
         } else if (section == "[enabled]") {
             const auto comma = value.find(',');
             if (comma == value.npos || key.size() > 80 || !additive_mods::valid_mod_id(key) ||
@@ -170,6 +185,7 @@ void Model::read() {
     }
     if (!input.eof() || !have_quick) return;
     choices = std::move(parsed);
+    active_profile = name;
     quick = quick_value;
     set_language(preferred);
 }
@@ -178,8 +194,9 @@ void Model::save() const {
     std::ostringstream content;
     content << "[launcher]\r\nquick_start=" << (quick ? "true" : "false") << "\r\nlanguage="
             << (language == Language::english ? "en" : language == Language::deutsch ? "de" : "auto")
+            << "\r\nprofile=" << utf8(saved ? saved->name : active_profile)
             << "\r\n\r\n[enabled]\r\n";
-    for (const auto& [id, choice] : choices)
+    for (const auto& [id, choice] : (saved ? saved->selection : choices))
         content << id << '=' << choice.source << ',' << choice.digest << "\r\n";
     atomic_preferences(state / L"Launcher.ini", content.str());
 }
@@ -224,8 +241,8 @@ void Model::save_feature_preferences() const {
     content << "format=1\r\n";
     if (large_address_aware_override)
         content << "engine large_address_aware " << (*large_address_aware_override ? "true" : "false") << "\r\n";
-    for (const auto& [key, values] : feature_overrides)
-        for (const auto& [id, value] : values)
+    for (const auto& [key, options] : feature_overrides)
+        for (const auto& [id, value] : options)
             content << "feature " << key.first << ' ' << key.second << ' ' << id << ' ' <<
                 (value ? "true" : "false") << "\r\n";
     for (const auto& [capability, mode] : mode_choices)
@@ -235,14 +252,14 @@ void Model::save_feature_preferences() const {
 
 void Model::edit_features(const Row& row, const FeatureOverrides& changes, bool reset) {
     if (!reset && changes.empty()) return;
-    auto previous = feature_overrides;
+    auto old_overrides = feature_overrides;
     const auto key = std::pair(row.package.id, row.source);
     if (reset) feature_overrides.erase(key);
     for (const auto& [id, value] : changes)
         if (row.package.fixes.contains(id)) feature_overrides[key].insert_or_assign(id, value);
-    try { save_feature_preferences(); }
+    try { if (!saved) save_feature_preferences(); }
     catch (...) {
-        feature_overrides.swap(previous);
+        feature_overrides.swap(old_overrides);
         throw;
     }
     validate();
@@ -251,11 +268,13 @@ void Model::edit_features(const Row& row, const FeatureOverrides& changes, bool 
 void Model::choose_mode(std::string_view capability, std::string_view mode) {
     const auto active = modes.find(capability);
     if (active == modes.end() || !active->second.providers.contains(mode)) return;
-    auto previous = mode_choices;
+    automatic_changes=0;
+    if (saved) previous=snapshot();
+    auto old_modes = mode_choices;
     mode_choices.insert_or_assign(mode_keys.at(std::string(capability)), std::string(mode));
-    try { save_feature_preferences(); }
+    try { if (!saved) save_feature_preferences(); }
     catch (...) {
-        mode_choices.swap(previous);
+        mode_choices.swap(old_modes);
         throw;
     }
     validate();
@@ -367,7 +386,7 @@ void Model::validate() {
         else if (!row.can_enable())
             add_problem(row, t(L"This package enables no plugins.", L"Dieses Paket aktiviert keine Plugins."));
         if (!row.selected) continue;
-        if (!row.approved || choice->second.digest != row.package.digest)
+        if ((!row.approved && !consent.contains(trust_key(row))) || choice->second.digest != row.package.digest)
             add_problem(row, t(L"Confirm this version before playing.", L"Bestätige vor dem Spielen diese Version."));
         selected.emplace(row.package.id, &row);
         for (const auto& [option, value] : row.package.fixes) {
@@ -409,6 +428,8 @@ void Model::validate() {
 // Called after package ownership, selection and approval checks.
 void Model::resolve_rules() {
     plan = {};
+    alternatives.clear();
+    VariantCatalog catalog{*this};
     mode_keys.clear();
     base = {};
     base.name = L"RONModBase";
@@ -424,9 +445,9 @@ void Model::resolve_rules() {
         const auto inherited = config.enabled(id);
         const auto key = std::string(id);
         base.package.fixes.emplace(key,inherited);
-        const auto saved = feature_overrides.find({"base","local"});
-        const bool requested = saved!=feature_overrides.end() && saved->second.contains(key) ?
-            saved->second.at(key) : inherited;
+        const auto pref = feature_overrides.find({"base","local"});
+        const bool requested = pref!=feature_overrides.end() && pref->second.contains(key) ?
+            pref->second.at(key) : inherited;
         base.features.emplace(key,FeaturePreview{inherited,requested,requested,{}});
     }
     std::vector<Row*> all{&base};
@@ -437,6 +458,7 @@ void Model::resolve_rules() {
     const auto full = [](const Row& row,const std::string& id) { return row.package.id+"."+id; };
     for (auto* row : all) {
         row->values.clear();
+        row->invalid_values.clear();
         const auto& pkg = row->package;
         if (row->selected) packages[pkg.id]=row;
         for (auto& [id,f] : row->features) {
@@ -469,6 +491,7 @@ void Model::resolve_rules() {
             entry.required=f.networked || id=="multiplayer_fingerprint";
             entry.enabled=row->selected && f.requested;
             entry.label=utf8(row->name+L" / "+f.name);
+            catalog.add(*row,key,entry);
             if (!row->selected) { f.effective=false; continue; }
             owners[key]=row;
             plan.entries.emplace(key,std::move(entry));
@@ -485,12 +508,13 @@ void Model::resolve_rules() {
         }
         return result;
     };
-    const auto block=[&](const std::string& key,const std::wstring& reason,bool fatal) {
+    const auto block=[&](const std::string& key,const std::wstring& reason,bool fatal,bool report=true) {
         auto& f=preview(key);
         f.effective=false;
-        f.reason=reason;
+        if (!f.blocking) f.reason=reason;
+        f.blocking |= fatal;
         plan.entries.at(key).enabled=false;
-        if (fatal) add_problem(*owners.at(key), f.name+L" — "+reason);
+        if (fatal && report) add_problem(*owners.at(key), f.name+L" — "+reason);
     };
     for (auto& [id,row]:packages) {
         for (const auto& dep:row->package.requires_ids) dependencies[id].insert(dep);
@@ -552,26 +576,32 @@ void Model::resolve_rules() {
         token="m_"+sha256({reinterpret_cast<const std::uint8_t*>(identity.data()),identity.size()}).substr(0,48);
         if (mode.providers.size()==1) mode.selected=mode.providers.begin()->first;
         else if (mode_choices.contains(token) && mode.providers.contains(mode_choices.at(token))) mode.selected=mode_choices.at(token);
+        std::set<Row*> notified;
         for (const auto& [key,value]:list) {
             if (mode.selected==value) {
                 if (!cap.starts_with("choice_")) plan.entries.at(key).value+=cap+"="+value+" ";
                 continue;
             }
-            if (mode.selected.empty())
-                block(key,t(L"Choose a mode for ",L"Modus auswählen für ")+capability_name(*this,cap),true);
-            else block(key,t(L"Suspended. Selected mode: ",L"Ausgesetzt. Gewählter Modus: ")+mode_name(*this,mode.selected),false);
+            if (mode.selected.empty()) {
+                const auto instruction=capability_name(*this,cap)+t(L" — Choose one option.",L" — Wähle eine Möglichkeit.");
+                block(key,instruction,true,false);
+                if (auto* row=owners.at(key);notified.insert(row).second) add_problem(*row,instruction);
+            } else block(key,t(L"Suspended. Selected mode: ",L"Ausgesetzt. Gewählter Modus: ")+mode_name(*this,mode.selected),false);
         }
     }
+    catalog.finish();
     struct Value { Row* row; std::string id, feature, raw; std::wstring name, text; };
     std::vector<Value> settings;
+    std::set<Row*> over_limit;
     for (auto* row:all) for (const auto& [plugin,path]:row->package.native_settings) {
         try {
             const auto manifest=mod_settings::load_manifest(path);
-            const auto values=mod_settings::resolve(manifest,mod_settings::load_preset(manifest,
-                mod_settings::preset_directory(profile,plugin)));
+            const auto key=std::pair(plugin,manifest.id);
+            const auto resolved=this->values.contains(key) ? mod_settings::resolve(manifest,this->values.at(key)) :
+                mod_settings::load_preset(manifest,mod_settings::preset_directory(profile,plugin));
             for (const auto& option:manifest.options) {
                 const auto translated=mod_settings::display_text(option,german?"de":"en");
-                const auto& value=values.at(option.id);
+                const auto& value=resolved.at(option.id);
                 settings.push_back({row,plugin+"/"+option.id,option.required_feature,value,translated.name,
                     wide(value)+L" "+translated.unit});
                 if (row->selected) {
@@ -579,9 +609,11 @@ void Model::resolve_rules() {
                     plan.values[full(*row,plugin+"/"+option.id)]=std::to_string(mod_settings::numeric_value(option,value));
                 }
             }
-            if (plugin=="ron_new_worlds" && values.contains("units_per_player") && values.contains("buildings_per_player") &&
-                managed::number(values.at("units_per_player"))+managed::number(values.at("buildings_per_player"))>32000)
-                add_problem(*row,t(L"Units and buildings combined exceed 32,000.",L"Einheiten und Gebäude zusammen überschreiten 32.000."));
+            if (plugin=="ron_new_worlds" && resolved.contains("units_per_player") && resolved.contains("buildings_per_player") &&
+                managed::number(resolved.at("units_per_player"))+managed::number(resolved.at("buildings_per_player"))>32000) {
+                over_limit.insert(row);
+                add_problem(*row,t(L"Units and buildings combined exceed 32,000. Reduce these limits in Mod settings.",L"Einheiten und Gebäude zusammen überschreiten 32.000. Verringere die Werte in den Mod-Einstellungen."));
+            }
         } catch (const std::exception& ex) { add_problem(*row,wide(ex.what())); }
     }
     // Propagate suspensions without altering the player's preferences.
@@ -618,6 +650,8 @@ void Model::resolve_rules() {
     for (const auto& v:settings) {
         const auto key=full(*v.row,v.feature);
         const bool active=v.row->selected && (v.feature.empty() || (plan.entries.contains(key) && plan.entries.at(key).enabled));
+        if (over_limit.contains(v.row) && (v.id=="ron_new_worlds/units_per_player" || v.id=="ron_new_worlds/buildings_per_player"))
+            v.row->invalid_values.insert(v.row->values.size());
         v.row->values.emplace_back(v.name,v.text+(active?t(L" (planned)",L" (geplant)"):
             t(L" (inactive) ",L" (inaktiv) "))+(!active && !v.feature.empty()?describe(key):L""));
         if (active && !v.feature.empty()) plan.entries.at(key).value+=utf8(v.name+L"="+v.text)+ " ";
@@ -679,36 +713,55 @@ std::wstring Model::last_report() const {
     return wide(std::string(std::istreambuf_iterator<char>(input),{}));
 }
 
-bool Model::confirm_edit(HWND owner,const Row& row,const FeatureOverrides& changes,bool reset) {
+bool Model::confirm_edit(HWND owner,const Row& row,const FeatureOverrides& changes,bool reset,bool bulk) {
+    if (!saved) begin_preview();
     auto draft=*this;
     const auto key=std::pair(row.package.id,row.source);
-    if (reset) draft.feature_overrides.erase(key);
+    if (reset) {
+        draft.feature_overrides.erase(key);
+        for (const auto& [id,f]:row.features) for (const auto& [cap,value]:f.alternatives)
+            draft.mode_choices.erase(alternatives.at(cap).token);
+    }
     std::set<std::string> off;
     for (const auto& [id,on]:changes) if (row.features.contains(id)) {
+        if (bulk && on && std::ranges::any_of(row.features.at(id).alternatives,[&](const auto& pair) {
+            const auto& group=alternatives.at(pair.first);
+            if (group.pending || (group.shared && row.selected)) return false;
+            if (group.selected.empty()) return mode_choices.contains(group.token);
+            return group.selected!=pair.second;
+        })) continue;
         draft.feature_overrides[key][id]=on;
         if (!on) off.emplace(row.package.id+"."+id);
     }
     if (!row.selected) {
+        automatic_changes=0;
         // A second source can share a package ID with the active one. Its preferences are private.
         draft.validate();
-        const auto& pending=draft.rows.at(static_cast<std::size_t>(&row-rows.data()));
-        auto summary=row.name+L" ("+wide(row.source)+L")";
-        bool modified=false;
-        for (const auto& [id,f]:pending.features) if (f.requested!=row.features.at(id).requested) {
-            modified=true;
-            summary+=L"\r\n"+f.name+L" — "+(f.requested?t(L"On",L"An"):t(L"Off",L"Aus"));
-        }
-        if (reset) summary+=t(L"\r\nReset preferences",L"\r\nAuswahl zurücksetzen");
-        if ((!modified && !reset) || !confirm_changes(owner,summary,german)) return false;
-        draft.save_feature_preferences();
+        if (draft.feature_overrides==feature_overrides && draft.mode_choices==mode_choices) return false;
+        previous=snapshot();
         feature_overrides.swap(draft.feature_overrides);
+        mode_choices.swap(draft.mode_choices);
         validate();
         return true;
+    }
+    if (bulk) {
+        // A shared variant (e.g. z38) has several independent switches. Keep
+        // their requests, but carry the current decision to the expanded set.
+        draft.validate();
+        for (const auto& [id,on]:changes) if (on && row.features.contains(id)) {
+            for (const auto& [cap,value]:row.features.at(id).alternatives) {
+                const auto& group=alternatives.at(cap);
+                if (!group.shared || group.selected.empty() || !draft.modes.contains(cap)) continue;
+                const auto& active=draft.modes.at(cap);
+                if (active.providers.size()>1 && active.providers.contains(group.selected))
+                    draft.mode_choices[draft.mode_keys.at(cap)]=group.selected;
+            }
+        }
     }
     return commit_selection(owner,draft,row,std::move(off),reset,false);
 }
 
-bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std::string> off,bool reset,bool toggle_package) {
+bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std::string> off,bool,bool toggle_package) {
     std::set<std::string> removed;
     for (const auto& [id,choice]:choices)
         if (!draft.choices.contains(id)) removed.insert(id);
@@ -733,6 +786,9 @@ bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std
             if (candidate.selected && candidate.package.id==package) return &candidate;
         return nullptr;
     };
+    // Retain the direct choices so the preview can distinguish automatic additions.
+    const auto direct=draft.feature_overrides;
+    const auto direct_packages=draft.choices;
     // Find the transitive closure on a copy. Nothing reaches disk before confirmation.
     for (;;) {
         bool changed=false;
@@ -747,8 +803,8 @@ bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std
             } else for (const auto& id:deps) changed|=require_package(id);
         }
         if (changed) { draft.validate(); continue; }
-        for (const auto& previous:rows) if (removed.contains(previous.package.id))
-            for (const auto& [id,f]:previous.features) off.insert(previous.package.id+"."+id);
+        for (const auto& removed_row:rows) if (removed.contains(removed_row.package.id))
+            for (const auto& [id,f]:removed_row.features) off.insert(removed_row.package.id+"."+id);
         for (const auto& [ref,e]:draft.plan.entries) {
             auto* parent=locate(ref);
             if (!parent || (!parent->features.at(e.id).requested && !e.bundled)) continue;
@@ -764,16 +820,16 @@ bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std
             }
             if (off.contains(ref)) continue;
             for (const auto& need:e.needs) {
-                auto alternatives=workshop::parts(need,'+');
-                if (std::ranges::any_of(alternatives,[&](const auto& alt){
+                auto candidates=workshop::parts(need,'+');
+                if (std::ranges::any_of(candidates,[&](const auto& alt){
                     return !off.contains(alt) && managed::satisfied(draft.plan.entries,draft.plan.values,alt);
                 })) continue;
-                if (std::ranges::any_of(alternatives,[&](const auto& alt) {
+                if (std::ranges::any_of(candidates,[&](const auto& alt) {
                     return off.contains(alt) || removed.contains(alt.substr(0,alt.rfind('.')));
                 })) {
                     disable(); break;
                 }
-                if (alternatives.size()!=1) continue; // Only the player chooses between alternatives.
+                if (candidates.size()!=1) continue; // Only the player chooses between candidates.
                 changed|=require_package(need.substr(0,need.rfind('.')));
                 auto* provider=locate(need);
                 if (!provider || !draft.plan.entries.contains(need)) continue;
@@ -787,50 +843,33 @@ bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std
         if (!changed) break;
         draft.validate();
     }
-    std::wstring summary;
-    std::vector<Row*> approvals;
     for (auto& candidate:draft.rows) {
-        const auto& pkg=candidate.package;
         const auto& before=rows.at(static_cast<std::size_t>(&candidate-draft.rows.data()));
-        if (candidate.selected && (!before.selected || (toggle_package && &before==&row)) && candidate.can_enable()) {
-            approvals.push_back(&candidate);
-            summary+=t(L"\r\nEnable native code: ",L"\r\nNativen Code aktivieren: ")+candidate.name+
-                L" "+wide(pkg.version+" ("+candidate.source+")")+L"\r\nSHA-256: "+wide(pkg.digest)+L"\r\n";
-        } else if (before.selected && !candidate.selected)
-            summary+=t(L"\r\nDisable package: ",L"\r\nPaket deaktivieren: ")+candidate.name+L" "+wide(candidate.source);
+        if (candidate.selected && (!before.selected || (toggle_package && &before==&row)) &&
+            candidate.can_enable() && !authorize(draft,candidate,owner)) return false;
     }
-    for (const auto& [ref,e]:draft.plan.entries) {
-        const auto old=plan.entries.find(ref);
-        if (old==plan.entries.end() && !e.enabled && e.reason.empty()) continue;
-        const auto* target=locate(ref);
-        const auto& f=target->features.at(e.id);
-        const auto& previous=target==&draft.base?base.features.at(e.id):
-            rows.at(static_cast<std::size_t>(target-draft.rows.data())).features.at(e.id);
-        if (old!=plan.entries.end() && e.enabled==old->second.enabled && f.requested==previous.requested && f.reason==previous.reason) continue;
-        summary+=L"\r\n"+wide(e.label)+L" — "+(e.enabled?t(L"On",L"An"):t(L"Off",L"Aus"));
-        if (!f.reason.empty()) summary+=L" ("+f.reason+L")";
+    if (snapshot()==draft.snapshot()) return false;
+    previous=snapshot();
+    automatic_changes=0;
+    for (const auto& [key,group]:draft.feature_overrides) {
+        const auto before=direct.find(key);
+        for (const auto& [id,on]:group)
+            if (before==direct.end() || !before->second.contains(id) || before->second.at(id)!=on)
+                ++automatic_changes;
     }
-    if (summary.empty() && !reset) return false;
-    if (reset) summary=row.name+L" — "+t(L"Reset preferences",L"Auswahl zurücksetzen")+summary;
-    if (!confirm_changes(owner,summary,german)) return false;
-    for (auto* candidate:approvals) {
-        workshop::approve(candidate->package,approval_state(draft,*candidate));
-        candidate->approved=true;
-    }
-    draft.save_feature_preferences();
-    try { draft.save(); }
-    catch (...) { save_feature_preferences(); throw; }
+    for (const auto& [id,choice]:draft.choices) if (!direct_packages.contains(id)) ++automatic_changes;
+    for (const auto& [id,choice]:direct_packages) if (!draft.choices.contains(id)) ++automatic_changes;
     choices.swap(draft.choices);
+    consent.swap(draft.consent);
+    mode_choices.swap(draft.mode_choices);
     feature_overrides.swap(draft.feature_overrides);
-    for (auto* candidate:approvals)
-        rows.at(static_cast<std::size_t>(candidate-draft.rows.data())).approved=true;
-    std::erase_if(rows,[&](const auto& r){return r.missing && removed.contains(r.package.id);});
     validate();
     return true;
 }
 
 void Model::toggle(std::size_t index, HWND owner, bool disable) {
     const auto& row=rows.at(index);
+    if (!saved) begin_preview();
     auto draft=*this;
     if (disable && row.selected) draft.choices.erase(row.package.id);
     else {
@@ -842,12 +881,14 @@ void Model::toggle(std::size_t index, HWND owner, bool disable) {
 }
 
 void Model::choose_large_address_aware(bool enabled) {
-    const bool previous = large_address_aware;
+    automatic_changes=0;
+    if (saved) previous=snapshot();
+    const bool old_laa = large_address_aware;
     const auto previous_override = large_address_aware_override;
     large_address_aware = enabled;
     large_address_aware_override = enabled;
-    try { save_feature_preferences(); }
-    catch (...) { large_address_aware = previous; large_address_aware_override = previous_override; throw; }
+    try { if (!saved) save_feature_preferences(); }
+    catch (...) { large_address_aware = old_laa; large_address_aware_override = previous_override; throw; }
 }
 
 bool Model::ready() const {
@@ -904,8 +945,15 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
     model.read();
     model.read_feature_preferences();
     model.scan();
+    model.begin_preview();
     auto action = manager::Action::manage;
-    if (failure.empty() && model.quick && model.ready()) action = manager::show_countdown(model);
+    if (!manager::pending_share.empty()) {
+        auto packet=std::move(manager::pending_share);
+        manager::pending_share.clear();
+        try {
+            if (model.accept_host(packet,manager::pending_full)) action=manager::Action::play;
+        } catch (const std::exception& e) { model.message=manager::wide(e.what()); }
+    } else if (failure.empty() && model.quick && model.ready()) action = manager::show_countdown(model);
     for (;;) {
         if (action == manager::Action::manage) action = manager::show_manager(model);
         if (action == manager::Action::cancel) return false;
@@ -916,6 +964,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
             if (!base_only.ready()) { action=manager::Action::manage; continue; }
             WorkshopSession staged;
             base_only.stage(staged);
+            manager::playing=std::make_unique<manager::Model>(base_only);
             session=std::move(staged);
             large_address_aware=model.large_address_aware;
             SetEnvironmentVariableW(L"RONMODBASE_LANG", model.german ? L"de" : L"en");
@@ -924,6 +973,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
         try {
             WorkshopSession staged;
             model.stage(staged);
+            manager::playing=std::make_unique<manager::Model>(model);
             session = std::move(staged);
             large_address_aware = model.large_address_aware;
             SetEnvironmentVariableW(L"RONMODBASE_LANG", model.german ? L"de" : L"en");

@@ -4,13 +4,13 @@
 
 # RONModBase
 
-RONModBase is the mod host for **Rise of Nations: Extended Edition**, Steam build **14787288** (June 2024). It coordinates native plugins, validates hook plans and reports overlaps. Its standard profile restores the saved local mod state before the first menu loads, resolves separately selected local Solo scripts, preserves the active profile through Reload Assets and compares declared gameplay mods in PlayFab lobbies. Optional services include combining rule fragments and recording observed mod usage. [Compatibility and game build](docs/Game_Build_And_Local_Mods.md) · [Package format](docs/Mod_Packages.md).
+RONModBase is the mod host for **Rise of Nations: Extended Edition**, Steam build **14787288** (June 2024). It coordinates native plugins, validates hook plans and reports overlaps. Its standard profile restores the saved local mod state before the first menu loads, resolves separately selected local Solo scripts, preserves the active profile through Reload Assets and compares declared gameplay mods in PlayFab lobbies. The standard profile also enables the in-game settings editor, XML combinations and the Workshop check. Only diagnostics are off. Both XML combinations and the Workshop check must match across players. [Compatibility and game build](docs/Game_Build_And_Local_Mods.md) · [Package format](docs/Mod_Packages.md).
 
 ## Install and start
 
 1. Download the Windows ZIP or Linux Steam Proton archive from [RONModBase Releases](https://github.com/Serpens66/RONModBase/releases). Extract it into a writable folder outside the Steam game installation. You can also [build it from source](docs/Build_and_Packaging.md).
 2. Open Steam and sign in. Double-click **Start-RONModBase.cmd** on Windows or **Start-RONModBase** on Linux. Click **Play** in the Mod Manager. [Linux requirements and troubleshooting](docs/Linux_Steam_Proton.md).
-3. For optional [RoNFixes](https://github.com/Serpens66/RoNFixes/releases), use **Mods folder** in the manager. Extract the RoNFixes ZIP there, refresh the list and enable RoNFixes.
+3. For optional [RoNFixes](https://github.com/Serpens66/RoNFixes/releases), use **Add mods → Open mods folder** in the manager. Extract the RoNFixes ZIP there, refresh the list and enable RoNFixes.
 
 Steam's regular **Play** button starts the unmodified game. See the [portable guide](docs/Portable_Release.md) for quick start, updates, older profiles and logs.
 
@@ -38,13 +38,13 @@ The host and compatibility features originated in [RoNFixes](https://github.com/
 
 # RONModBase
 
-RONModBase ist die Mod-Basis für **Rise of Nations: Extended Edition**, Steam-Build **14787288** (Juni 2024). Sie koordiniert native Plugins, prüft Hook-Pläne und meldet Überschneidungen. Das Standardprofil übernimmt den gespeicherten Zustand lokaler Mods vor dem ersten Menü, findet separat ausgewählte lokale Solo-Skripte, behält beim Neuladen der Assets das Profil bei und gleicht deklarierte spielrelevante Mods in PlayFab-Lobbys ab. Optional kann die Basis Regelteilmods kombinieren und beobachtete Dateizugriffe protokollieren. [Kompatibilität und Spielbuild](docs/Game_Build_And_Local_Mods.md) · [Paketformat](docs/Mod_Packages.md#deutsch).
+RONModBase ist die Mod-Basis für **Rise of Nations: Extended Edition**, Steam-Build **14787288** (Juni 2024). Sie koordiniert native Plugins, prüft Hook-Pläne und meldet Überschneidungen. Das Standardprofil übernimmt den gespeicherten Zustand lokaler Mods vor dem ersten Menü, findet separat ausgewählte lokale Solo-Skripte, behält beim Neuladen der Assets das Profil bei und gleicht deklarierte spielrelevante Mods in PlayFab-Lobbys ab. Auch der Einstellungseditor im Spiel, XML-Kombinationen und die Workshop-Prüfung sind standardmäßig aktiv. Nur die Diagnose ist aus. XML-Kombinationen und Workshop-Prüfung müssen bei allen Mitspielern gleich eingestellt sein. [Kompatibilität und Spielbuild](docs/Game_Build_And_Local_Mods.md) · [Paketformat](docs/Mod_Packages.md#deutsch).
 
 ## Installieren und starten
 
 1. Lade das Windows-ZIP oder das Linux-Archiv für Steam und Proton aus den [RONModBase-Releases](https://github.com/Serpens66/RONModBase/releases) herunter. Entpacke es in einen beschreibbaren Ordner außerhalb der Steam-Spielinstallation. Du kannst RONModBase auch [aus dem Quellcode bauen](docs/Build_and_Packaging.md#deutsch).
 2. Öffne Steam und melde dich an. Doppelklicke unter Windows auf **Start-RONModBase.cmd** oder unter Linux auf **Start-RONModBase**. Klicke im Mod-Manager auf **Spielen**. [Linux-Voraussetzungen und Fehlerbehebung](docs/Linux_Steam_Proton.md#deutsch).
-3. Für [RoNFixes](https://github.com/Serpens66/RoNFixes/releases) klicke im Manager auf **Mod-Ordner**. Entpacke das RoNFixes-ZIP dort, aktualisiere die Liste und aktiviere RoNFixes.
+3. Für [RoNFixes](https://github.com/Serpens66/RoNFixes/releases) klicke im Manager auf **Mods hinzufügen → Mod-Ordner öffnen**. Entpacke das RoNFixes-ZIP dort, aktualisiere die Liste und aktiviere RoNFixes.
 
 Steams reguläre Schaltfläche **Spielen** startet das Originalspiel. Der [Leitfaden](docs/Portable_Release.md#deutsch) beschreibt den Schnellstart, Updates, ältere Profile und Protokolle.
 

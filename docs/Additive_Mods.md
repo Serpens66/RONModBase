@@ -4,7 +4,7 @@
 
 # Combine XML mods
 
-Set `additive_mods=true` in the `[fixes]` section of your RONModBase INI and start EE June 2024 (Steam build `14787288`) through the launcher. In the Workshop mod manager, use **Create combination** to choose and order enabled mods. You can mix complete XML files with explicit `*.patch.xml` fragments. Use **Reload Assets** to discover the generated local mod, then choose it under **Game Mods** in a Solo Quick Battle. A single supported fragment can also be chosen directly there.
+The standard profile enables `additive_mods=true`. All players must use the same setting. Start EE June 2024 (Steam build `14787288`) through the launcher. In the Workshop mod manager, use **Create combination** to choose and order enabled mods. You can mix complete XML files with explicit `*.patch.xml` fragments. Use **Reload Assets** to discover the generated local mod, then choose it under **Game Mods** in a Solo Quick Battle. A single supported fragment can also be chosen directly there.
 
 An ordinary XML file is a complete replacement. If two packages supply distinct complete files for the same path and language suffix, choose one file in the conflict dialog. Explicit `*.patch.xml` fragments combine independent changes. Choose one contribution when patches disagree on the same entry or overlap. A complete replacement competes with the combined patches for its file.
 
@@ -67,7 +67,7 @@ The module uses the shared EE-2024 executable identity and hook transaction. The
 
 # XML-Mods kombinieren
 
-`additive_mods=true` unter `[fixes]` in der RONModBase-INI setzen und EE Juni 2024 (Steam-Build `14787288`) über den Launcher starten. Im Workshop-Modmanager mit **Kombination erstellen** aktivierte Mods auswählen und sortieren. Vollständige XML-Dateien und explizite `*.patch.xml`-Fragmente können gemeinsam verwendet werden. Danach **Assets neu laden** und die Kombination in der Solo-Schnellschlacht unter **Spiele-Mods** auswählen. Einzelne Teilmods lassen sich dort ebenfalls direkt auswählen.
+Das Standardprofil enthält `additive_mods=true`. Alle Spieler müssen diese Option gleich einstellen. EE Juni 2024 (Steam-Build `14787288`) über den Launcher starten. Im Workshop-Modmanager mit **Kombination erstellen** aktivierte Mods auswählen und sortieren. Vollständige XML-Dateien und explizite `*.patch.xml`-Fragmente können gemeinsam verwendet werden. Danach **Assets neu laden** und die Kombination in der Solo-Schnellschlacht unter **Spiele-Mods** auswählen. Einzelne Teilmods lassen sich dort ebenfalls direkt auswählen.
 
 Eine normale XML-Datei ersetzt die entsprechende Spieldatei vollständig. Verschiedene vollständige Dateien für denselben Pfad und dasselbe Sprachsuffix erscheinen als Dateikonflikt. Explizite `*.patch.xml`-Fragmente werden additiv kombiniert. Treffen verschiedene Beiträge denselben Eintrag oder überlappen sich Änderungen, erscheint eine Konfliktzeile. Eine vollständige Datei konkurriert mit dem Ergebnis der Patches für diese Datei.
 

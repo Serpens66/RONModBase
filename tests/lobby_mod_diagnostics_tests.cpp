@@ -1,4 +1,6 @@
 #include "mods/lobby_mod_diagnostics.hpp"
+#include "mods/lobby_profile_packet.hpp"
+#include "core/platform.hpp"
 
 #include <algorithm>
 #include <iostream>
@@ -98,12 +100,36 @@ void chunk_binding() {
     check(!decode(binding, modified), "The content hash also rejects mixed updates bound to the same session");
 }
 
+void profiles() {
+    namespace packet = rf::mods::lobby_profile_packet;
+    const auto hash = [](std::string_view text) {
+        return rf::sha256(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    };
+    const std::string required(1150, 'r'), full(1700, 'F');
+    const auto chunks = packet::encode(binding, required, full, hash);
+    const auto offer = packet::decode(binding, chunks, hash);
+    check(offer.required == required && offer.full == full, "A complete host offer round trips");
+    check(packet::decode(other_binding, chunks, hash).required.empty(), "Retired host offers are rejected");
+    auto mixed = chunks;
+    mixed[1].clear();
+    check(packet::decode(binding, mixed, hash).required.empty(), "Partial profile cannot be imported");
+    mixed[1] = packet::encode(binding, required, {}, hash)[1];
+    check(packet::decode(binding, mixed, hash).required.empty(), "Mixed offers fail verification");
+    check(packet::encode(binding, required, full + "a", hash)[0].empty(), "Oversize payload rejected");
+    check(packet::encode(binding, "a.b", {}, hash)[0].empty(), "Profile contains unexpected delimiter");
+    const auto basic = packet::decode(binding, packet::encode(binding, required, {}, hash), hash);
+    check(basic.required == required && basic.full.empty(), "Mandatory-only offer");
+}
+
 void limits() {
     Inventory inventory{};
     for (unsigned i = 0; i < 200; ++i)
         inventory.installed.push_back({"required-mod-" + std::to_string(i), digest});
     const auto encoded = encode(binding, inventory);
     const auto packet = decode(binding, encoded);
+    const auto limited = encode(binding, inventory, 1);
+    const auto partial = decode(binding, limited);
+    check(limited.size() == 1 && partial && !partial->complete, "Reduced budget is explicit");
     check(encoded.size() == max_chunks && packet && !packet->complete &&
         packet->inventory.installed.size() < inventory.installed.size(),
         "Oversized inventories are transmitted as explicitly incomplete results");
@@ -124,6 +150,7 @@ int main() try {
     compare_changes();
     summarize_by_mod();
     chunk_binding();
+    profiles();
     limits();
     return 0;
 } catch (const std::exception& error) {

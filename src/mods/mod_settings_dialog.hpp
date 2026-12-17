@@ -1,4 +1,5 @@
 #pragma once
+#include "mod_settings.hpp"
 
 #include <filesystem>
 #include <map>
@@ -35,7 +36,8 @@ std::optional<StartupSwitchEdits> edit_startup_switches(HWND owner, std::wstring
     std::span<const StartupSwitch> switches, bool german);
 std::vector<std::string> configured_native_plugins(const std::filesystem::path& profile, const Config& config);
 void edit_configured_native_settings(HWND owner, const std::filesystem::path& profile,
-    std::span<const std::string> plugins, bool german);
+    std::span<const std::string> plugins, bool german, DraftValues* draft = nullptr);
 void edit_managed_native_settings(HWND owner, const std::filesystem::path& profile,
-    const std::filesystem::path& manifest, std::string_view plugin, bool german);
+    const std::filesystem::path& manifest, std::string_view plugin, bool german, DraftValues* draft = nullptr,
+    std::wstring_view title = {});
 }

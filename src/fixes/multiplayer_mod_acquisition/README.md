@@ -1,6 +1,6 @@
 # Multiplayer Workshop game mod acquisition
 
-Set `multiplayer_mod_acquisition=true` under `[fixes]` for EE June 2024, Steam build 14787288. The switch is off by default. When a requested Workshop package is unavailable, disabled, or is not registered as a dropdown game mod, RoNFixes sends the local launch down the game's existing mod failure path. The native download still completes both synchronization points. Setup clears the local Ready value if it was set and aborts local game preparation.
+Set `multiplayer_mod_acquisition=true` under `[fixes]` for EE June 2024, Steam build 14787288. The standard profile enables this switch. All players must use the same setting. When a requested Workshop package is unavailable, disabled, or is not registered as a dropdown game mod, RONModBase sends the local launch down the game's existing mod failure path. The native download still completes both synchronization points. Setup clears the local Ready value if it was set and aborts local game preparation.
 
 This targets the Workshop game mod chosen in the lobby's game mod list. A package that loads successfully can still have different file contents, and background overlays are resolved independently on each machine. For a comparison of explicitly supplied package selections and gameplay inputs, see [RoNFixesMods](../../../docs/Mod_Packages.md#inspect-compare-and-archive).
 

@@ -158,7 +158,7 @@ void mount(Widget& widget, const RONModBaseSettingWidgetConfigV1& config, int wi
                 label.push_back(ch);
             }
         }
-        widget.editor = add_control(widget.panel, L"BUTTON", label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX,
+        widget.editor = add_control(widget.panel, L"BUTTON", label.c_str(), WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
                                     0, 0, width, height, input_id);
     } else {
         const auto slider = config.widget == RMB_WIDGET_SLIDER || config.widget == RMB_WIDGET_SLIDER_NUMBER;
@@ -176,13 +176,14 @@ void mount(Widget& widget, const RONModBaseSettingWidgetConfigV1& config, int wi
             widget.display = add_control(widget.panel, L"STATIC", L"", SS_CENTER,
                                          x, 3, number_width, height - 3, -1);
         } else {
-            const auto spinner = config.widget != RMB_WIDGET_TEXT;
+            const auto spinner_width = config.widget == RMB_WIDGET_TEXT ? 0 :
+                std::min(number_width / 2, std::max(16, GetSystemMetrics(SM_CXVSCROLL)));
             widget.editor = add_control(widget.panel, L"EDIT", L"", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL,
-                                        x, 0, number_width - (spinner ? 16 : 0), height, input_id);
+                                        x, 0, number_width - spinner_width, height, input_id);
             SendMessageW(widget.editor, EM_SETLIMITTEXT, 128, 0);
-            if (spinner) {
+            if (spinner_width) {
                 const auto stepper = add_control(widget.panel, UPDOWN_CLASSW, L"", UDS_ARROWKEYS,
-                                                x + number_width - 16, 0, 16, height, stepper_id);
+                                                x + number_width - spinner_width, 0, spinner_width, height, stepper_id);
                 SendMessageW(stepper, UDM_SETBUDDY, reinterpret_cast<WPARAM>(widget.editor), 0);
                 SendMessageW(stepper, UDM_SETRANGE32, static_cast<WPARAM>(-1), 1);
             }

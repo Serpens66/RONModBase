@@ -9,8 +9,7 @@ int wmain(int argc, wchar_t** argv) {
         if (!config.plugins.empty() || config.fixes.size() != rf::features.size())
             throw std::runtime_error("Base profile must only select platform features");
         for (auto id : rf::features) {
-            const bool enabled = id == "game_restart" || id == "local_mod_startup" ||
-                id == "local_mod_scripts" || id == "mod_settings" || id == "multiplayer_fingerprint";
+            const bool enabled = id != "mod_observation";
             const auto expected = static_cast<std::uint32_t>(enabled ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_OFF);
             if (selected.status(id) != expected)
                 throw std::runtime_error("Unexpected standard status for " + std::string(id));

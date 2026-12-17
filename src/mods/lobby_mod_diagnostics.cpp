@@ -114,8 +114,8 @@ void compare_entries(std::vector<Difference>& result, const std::vector<Entry>& 
 }
 }
 
-std::vector<std::string> encode(std::string_view binding, const Inventory& inventory) {
-    if (!valid_digest(binding)) return {};
+std::vector<std::string> encode(std::string_view binding, const Inventory& inventory, std::size_t limit) {
+    if (!valid_digest(binding) || !limit || limit > max_chunks) return {};
     std::vector<std::string> chunks(1);
     bool complete = true;
 
@@ -136,7 +136,7 @@ std::vector<std::string> encode(std::string_view binding, const Inventory& inven
                 continue;
             }
             if (chunks.back().size() + record.size() > max_chunk_bytes - header_length) {
-                if (chunks.size() == max_chunks) {
+                if (chunks.size() == limit) {
                     complete = false;
                     continue;
                 }

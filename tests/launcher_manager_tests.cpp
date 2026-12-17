@@ -1,4 +1,5 @@
 #include "launcher/manager_ui.hpp"
+#include "launcher/lobby_panel.hpp"
 #include "core/launcher_language.hpp"
 #include <RoNFixes/plugins.h>
 
@@ -11,8 +12,7 @@
 
 namespace rf::manager {
 bool accept_changes{};
-std::wstring confirmation;
-bool confirm_changes(HWND,const std::wstring& text,bool) { confirmation=text; return accept_changes; }
+bool confirm_trust(HWND,const Row&,bool) { return accept_changes; }
 Action show_manager(Model&) { throw std::logic_error("Unexpected interactive manager"); }
 Action show_countdown(const Model&) { throw std::logic_error("Unexpected interactive countdown"); }
 }
@@ -109,19 +109,16 @@ void test_rule_edits(const fs::path& root, rf::Log& log) {
     add(lib, "alternative", "|base.mod_observation+service");
     model.rows = {app, lib};
     select_all(model);
-    const auto edit = [&](bool accept) {
-        rf::manager::confirmation.clear();
-        rf::manager::accept_changes = accept;
-        return model.confirm_edit(nullptr, model.rows.front(), {{"profile", true}}, false);
-    };
-    expect(!edit(false) && model.feature_overrides.empty() &&
-           rf::manager::confirmation.contains(L"member") &&
-           rf::manager::confirmation.contains(L"service") &&
-           !model.base.features.at("mod_observation").requested,
+    model.begin_preview();
+    const auto edit = [&] { return model.confirm_edit(nullptr, model.rows.front(), {{"profile", true}}, false); };
+    expect(edit() && model.changes().contains(L"member") && model.changes().contains(L"service"),
+           "Preview must include group members and dependencies");
+    model.discard();
+    expect(model.feature_overrides.empty() && !model.base.features.at("mod_observation").requested,
            "Cancel must discard all proposals including implicit dependencies");
     model.read_feature_preferences();
     expect(model.feature_overrides.empty(), "Cancelled changes were saved");
-    expect(edit(true) && model.ready() && model.base.features.at("mod_observation").effective &&
+    expect(edit() && model.ready() && model.base.features.at("mod_observation").effective &&
            model.rows[1].features.at("service").effective &&
            model.rows[0].features.at("member").bundled &&
            model.plan.order == rf::managed::Strings{"library_plugin", "client_plugin"},
@@ -140,6 +137,7 @@ void test_rule_edits(const fs::path& root, rf::Log& log) {
            !model.rows[0].features.at("member").effective &&
            model.rows[1].features.at("alternative").effective,
            "Removing a provider must disable dependent groups but retain satisfied alternatives");
+    expect(model.apply(nullptr),"Apply failed");
     Model restored{root, {}, {}, root, cfg, log, true, false};
     restored.profile = model.profile;
     restored.read_feature_preferences();
@@ -189,22 +187,102 @@ void test_rule_edits(const fs::path& root, rf::Log& log) {
     dependent.package.fixes["extra"]=true;
     transaction.rows={dependent,provider};
     transaction.validate();
-    rf::manager::accept_changes=false;
+    transaction.begin_preview();
     transaction.toggle(0,nullptr);
-    expect(transaction.choices.empty() && transaction.feature_overrides.empty() &&
-           rf::manager::confirmation.contains(L"example.support") &&
-           rf::manager::confirmation.contains(L"example.dependent") &&
-           rf::manager::confirmation.contains(L"service"),"Cancelled dependency proposal was incomplete or persisted");
+    expect(transaction.changes().contains(L"example.support") &&
+           transaction.changes().contains(L"example.dependent") &&
+           transaction.changes().contains(L"service"),"Dependency proposal was incomplete");
+    transaction.discard();
+    expect(transaction.choices.empty() && transaction.feature_overrides.empty(),"Discarded proposals persisted");
     select_all(transaction);
     transaction.rows[1].package.digest.assign(64,'b');
     transaction.validate();
     rf::manager::accept_changes=true;
     expect(transaction.confirm_edit(nullptr,transaction.rows[0],{{"extra",false}},false) &&
-           !rf::manager::confirmation.contains(L"SHA-256") && !transaction.ready(),
+           !transaction.changes().contains(L"SHA-256") && !transaction.ready(),
            "An unrelated edit must preserve the pending approval");
     transaction.toggle(1,nullptr,true);
     expect(transaction.choices.empty(),"Removing a package must remove mandatory dependents together");
     rf::manager::accept_changes = false;
+}
+
+void test_variants(const fs::path& root, rf::Log& log) {
+    rf::Config cfg;
+    cfg.fixes["multiplayer_fingerprint"]=true;
+    Model m{root, {}, {}, root, cfg, log, true, false};
+    m.profile=root/"variants.ini";
+    auto a=row("worlds","local","worlds_module");
+    auto b=row("fixes","local","fixes_module");
+    a.package.fixes={{"budget",false},{"quota",false},{"zoom",false},{"stock",false},{"small",false},{"big",false}};
+    a.package.claims={{"budget",{"path_search_work","fixed"}},{"quota",{"path_search_work","limited"}},
+        {"zoom",{"camera_zoom","two"}},{"stock",{"great_lakes_data","stock"}},
+        {"small",{"great_lakes_data","z38"}},{"big",{"great_lakes_data","z38"}}};
+    a.package.fixes.emplace("old_option",false);
+    a.package.fixes.emplace("new_option",false);
+    a.package.rules["old_option"].conflicts={"new_option"};
+    b.package.fixes={{"extra_zoom",false}};
+    b.package.claims={{"extra_zoom",{"camera_zoom","three"}}};
+    m.rows={a,b};
+    m.validate();
+    expect(!m.rows[0].features.at("quota").alternatives.empty(),"Inactive alternatives missing");
+    const auto inactive=m.rows[0].features.at("quota").alternatives.begin()->first;
+    expect(m.alternatives.at(inactive).members.size()==2 && !m.alternatives.at(inactive).pending,
+        "An inactive package must expose its choices before activation");
+    select_all(m);
+    m.begin_preview();
+    expect(m.select_variant(nullptr,m.rows[0],"choice_new_option_old_option","old_option") &&
+        m.rows[0].features.at("old_option").effective,"Pair exclusion missing before activation");
+    m.undo();
+    expect(!m.rows[0].features.at("old_option").effective,"Variant undo lost");
+    const rf::manager::FeatureOverrides both{{"budget",true},{"quota",true}};
+    expect(m.confirm_edit(nullptr,m.rows[0],both,false,true) && !m.ready() &&
+        m.alternatives.at("path_search_work").pending,"A new bulk choice must remain unresolved");
+    expect(m.rows[0].problem==L"Pathfinding — Choose one option.","Duplicate pathfinding instructions");
+    expect(m.select_variant(nullptr,m.base,"path_search_work","limited") && m.ready() &&
+        m.rows[0].features.at("quota").effective && !m.rows[0].features.at("budget").requested,
+        "Choosing a variant must resolve conflicts without changing the displayed mod");
+    m.confirm_edit(nullptr,m.rows[0],both,false,true);
+    expect(m.ready() && m.alternatives.at("path_search_work").selected=="limited","Bulk reset the variant");
+    expect(m.select_variant(nullptr,m.rows[0],"path_search_work",""),"Original was ignored");
+    m.confirm_edit(nullptr,m.rows[0],both,false,true);
+    expect(m.ready() && !m.rows[0].features.at("quota").requested &&
+        !m.rows[0].features.at("budget").requested,"Bulk did not preserve explicit original");
+    m.save_feature_preferences();
+    Model reopened{root, {}, {}, root, cfg, log, true, false};
+    reopened.profile=m.profile;
+    reopened.rows={a,b};
+    reopened.read_feature_preferences();
+    select_all(reopened);
+    reopened.confirm_edit(nullptr,reopened.rows[0],both,false,true);
+    expect(reopened.ready() && reopened.alternatives.at("path_search_work").selected.empty(),
+        "Explicit original was not preserved when reopening");
+    expect(m.select_variant(nullptr,m.rows[0],"camera_zoom","three") &&
+        m.rows[1].features.at("extra_zoom").effective,"Cross-package provider not enabled");
+    expect(m.select_variant(nullptr,m.rows[1],"camera_zoom","two") &&
+        !m.rows[1].features.at("extra_zoom").requested && m.rows[0].features.at("zoom").effective,
+        "Cross-package alternative left its competitor active");
+    auto shared=m;
+    shared.confirm_edit(nullptr,shared.rows[0],{{"stock",true}},false);
+    shared.confirm_edit(nullptr,shared.rows[0],{{"small",true},{"stock",true}},false,true);
+    expect(shared.ready() && shared.alternatives.at("great_lakes_data").selected=="stock" &&
+        shared.rows[0].features.at("small").requested && !shared.rows[0].features.at("small").effective,
+        "Bulk forgot the already selected shared variant");
+    shared.select_variant(nullptr,shared.rows[0],"great_lakes_data","z38");
+    shared.confirm_edit(nullptr,shared.rows[0],{{"big",true}},false,true);
+    expect(shared.ready() && shared.alternatives.at("great_lakes_data").selected=="z38" &&
+        shared.rows[0].features.at("small").effective && shared.rows[0].features.at("big").effective,
+        "A new shared provider lost the prior choice");
+    m.confirm_edit(nullptr,m.rows[0],{{"small",true},{"stock",true}},false,true);
+    expect(m.alternatives.at("great_lakes_data").shared && m.alternatives.at("great_lakes_data").pending &&
+        m.select_variant(nullptr,m.rows[0],"great_lakes_data","z38") && m.ready() &&
+        m.rows[0].features.at("small").effective && !m.rows[0].features.at("big").requested,
+        "A shared variant must preserve individual switches");
+    for(bool full:{false,true}) {
+        auto guest=m;
+        guest.select_variant(nullptr,guest.rows[1],"path_search_work","fixed");
+        guest.receive(m.share(full),full);
+        expect(guest.ready() && guest.share(full)==m.share(full),"Variant transfer inconsistent");
+    }
 }
 
 void test_modes(const fs::path& root, rf::Log& log) {
@@ -452,6 +530,27 @@ void test_release_packages(const fs::path& root, const fs::path& cbp, const fs::
             options.at("new_worlds_route_search_diagnostics_log").effective,
             "Path search choice must preserve the applicable diagnostics");
     }
+    for(bool full:{false,true}) {
+        auto guest=model;
+        const auto packet=search.share(full);
+        guest.receive(packet,full);
+        expect(guest.share(full)==packet && guest.ready(),"Release profile failed exchange");
+        expect(search.share(true).size()+search.share(false).size()<=2000,"Lobby profile exceeds budget");
+    }
+    {
+        auto host=model;
+        host.begin_preview();
+        auto guest=host;
+        const auto key=std::pair(std::string("ron_new_worlds"),std::string("ron-new-worlds.startup"));
+        guest.values.at(key).at("army_scale")="123";
+        guest.validate();
+        if (!host.rows[1].features.at("new_worlds_ai_land_army_growth").effective) {
+            guest.receive(host.share(false),false);
+            expect(guest.values.at(key).at("army_scale")=="123","Inactive preference leaked into mandatory transfer");
+        }
+        guest.receive(host.share(true),true);
+        expect(guest.values.at(key)==host.values.at(key),"Full profile missed startup settings");
+    }
     auto typed=model;
     typed.profile=root/"predicate.ini";
     typed.rows[0].package.rules.at("roncbpexe_random_mapping").needs.push_back(
@@ -461,7 +560,7 @@ void test_release_packages(const fs::path& root, const fs::path& cbp, const fs::
     rf::manager::accept_changes=true;
     typed.toggle(1,nullptr,true);
     expect(typed.ready() && !typed.rows[0].features.at("roncbpexe_random_mapping").requested &&
-           rf::manager::confirmation.contains(L"CBP"), "Removing a value provider must include the dependent setting");
+           typed.changes().contains(L"CBP"), "Removing a value provider must include the dependent setting");
     const auto& nw = model.rows[1];
     const auto& rfmod = model.rows[2];
     expect(model.ready() && model.plan.entries.size() == 256 && model.plan.presets.size() == 5 &&
@@ -547,6 +646,126 @@ void test_launcher_language_and_paths(const fs::path& root, rf::Config& config, 
     SetEnvironmentVariableW(L"RONMODBASE_LANG", nullptr);
 }
 
+void test_profiles(const fs::path& directory, rf::Config& config, rf::Log& log) {
+    const auto root=directory/"preview";
+    fs::create_directories(root);
+    Model m{root, {}, {}, root, config, log, true, false};
+    m.profile=root/"RONModBase.ini";
+    auto sample=row("sample","local","example");
+    sample.package.fixes["sample_switch"]=false;
+    sample.approved=false;
+    const auto file=root/"example.settings.xml";
+    std::ofstream(file)<<"<SETTINGS id=\"fixture.startup\" format=\"1\" plugin=\"example\">"
+        "<OPTION id=\"startup_value\" type=\"integer\" name=\"Threshold\" default=\"10\" "
+        "scope=\"startup\" min=\"1\" max=\"60\" step=\"1\"/>"
+        "</SETTINGS>";
+    sample.package.native_settings.emplace("example",file);
+    const auto option=std::pair(std::string("example"),std::string("fixture.startup"));
+    const auto preset=root/"settings"/"presets"/"native"/"example"/"package-fixture.startup.ini";
+    const auto change_value=[&](std::string value) {
+        m.edit_values()->at(option).at("startup_value")=std::move(value);
+        m.finish_values();
+    };
+    m.rows={sample};
+    m.validate();
+    m.begin_preview();
+    rf::manager::accept_changes=false;
+    m.toggle(0,nullptr);
+    expect(!m.dirty() && !m.rows.front().selected,"Declining trust enabled a package");
+    rf::manager::accept_changes=true;
+    m.toggle(0,nullptr);
+    expect(m.dirty() && m.trusted(m.rows.front()) && m.ready(),"Trust must be staged in memory");
+    expect(m.confirm_edit(nullptr,m.rows.front(),{{"sample_switch",true}},false) &&
+           m.changed(m.rows.front(),"sample_switch"),"Preview did not expose a switch edit");
+    m.quick=true;
+    m.save();
+    Model check{root, {}, {}, root, config, log, true, false};
+    check.read();
+    expect(check.quick && check.choices.empty() && !fs::exists(root/"Features.ini"),
+        "Saving global preferences leaked a draft");
+    m.undo();
+    expect(!m.rows.front().features.at("sample_switch").requested && m.rows.front().selected,
+           "Undo should revert one operation");
+    m.discard();
+    expect(!m.dirty() && !m.trusted(m.rows.front()) && !m.rows.front().selected,"Discard failed");
+    change_value("20");
+    expect(!fs::exists(preset),"Editing a startup value wrote to disk");
+    m.discard();
+    expect(m.values.at(option).at("startup_value")=="10","Discard lost original startup value");
+    change_value("30");
+    const auto initial=m.large_address_aware;
+    m.choose_large_address_aware(!initial);
+    expect(m.save_as(nullptr,L"Test / Multiplayer") && !m.dirty() && m.profiles().size()==2,"Save as failed");
+    expect(fs::exists(preset),"Applying a profile did not save its startup values");
+    m.rename_profile(L"Solo");
+    m.load_profile(L"Standard");
+    expect(m.values.at(option).at("startup_value")=="10","Standard inherited a later startup value");
+    m.undo();
+    expect(m.active_profile==L"Solo" && !m.dirty() && m.values.at(option).at("startup_value")=="30",
+           "Undo profile switch did not restore values");
+    m.load_profile(L"Standard");
+    expect(m.active_profile==L"Standard" && m.large_address_aware==initial && m.dirty(),"Profile preview failed");
+    check.read();
+    expect(check.active_profile==L"Solo","Profile load should not immediately save");
+    m.discard();
+    expect(m.active_profile==L"Solo" && m.large_address_aware!=initial,"Profile discard failed");
+    m.new_profile(L"Fresh");
+    expect(m.large_address_aware==initial && m.dirty(),"New profile did not start at defaults");
+    m.discard();
+    m.delete_profile();
+    expect(m.active_profile==L"Standard" && m.profiles().size()==1 && !m.dirty(),"Profile delete failed");
+    m.choose_large_address_aware(!initial);
+    change_value("40");
+    fs::remove(root/"Launcher.ini");
+    fs::create_directory(root/"Launcher.ini");
+    bool failed=false;
+    try { m.apply(nullptr); } catch (const std::exception&) { failed=true; }
+    expect(failed && m.dirty(),"Failed apply discarded pending edits");
+    check.profile=m.profile;
+    check.read_feature_preferences();
+    expect(check.large_address_aware==initial,"Failed apply leaked new LAA state");
+    const auto disk=rf::mod_settings::load_preset(rf::mod_settings::load_manifest(file),preset.parent_path());
+    expect(disk.at("startup_value")=="10","Failed apply leaked new startup value");
+    fs::remove(root/"Launcher.ini");
+    m.discard();
+    for (const auto& invalid : {std::wstring(L"STandARD"),std::wstring(L" leading"),std::wstring(65,L'x')}) {
+        bool rejected=false;
+        try { m.new_profile(invalid); } catch (const std::runtime_error&) { rejected=true; }
+        expect(rejected && !m.dirty(),"Invalid name changed the current profile");
+    }
+    // Simulate an older, trusted snapshot, then a different installed version of the same mod.
+    m.rows.front().approved=true;
+    m.toggle(0,nullptr);
+    change_value("50");
+    expect(m.save_as(nullptr,L"Earlier"),"Failed to create earlier profile");
+    m.load_profile(L"Standard");
+    expect(m.apply(nullptr),"Failed to restore Standard");
+    std::ofstream(file)<<"<SETTINGS id=\"fixture.startup\" format=\"1\" plugin=\"example\">"
+        "<OPTION id=\"startup_value\" type=\"integer\" name=\"Threshold\" default=\"8\" "
+        "scope=\"startup\" min=\"1\" max=\"15\" step=\"1\"/>"
+        "</SETTINGS>";
+    m.rows.front().package.digest.assign(64,'b');
+    rf::manager::accept_changes=false;
+    m.load_profile(L"Earlier");
+    expect(m.active_profile==L"Standard" && !m.dirty(),"Different mod version was silently trusted");
+    rf::manager::accept_changes=true;
+    m.load_profile(L"Earlier");
+    expect(m.active_profile==L"Earlier" && m.values.at(option).at("startup_value")=="8",
+           "Out-of-range value must use the updated default");
+    m.discard();
+    std::ofstream(file)<<"<SETTINGS id=\"fixture.startup\" format=\"1\" plugin=\"example\">"
+        "<OPTION id=\"replacement\" type=\"integer\" name=\"Threshold\" default=\"7\" "
+        "scope=\"startup\" min=\"1\" max=\"15\" step=\"1\"/>"
+        "</SETTINGS>";
+    m.rows.front().package.digest.assign(64,'a');
+    m.load_profile(L"Earlier");
+    expect(!m.values.at(option).contains("startup_value") && m.values.at(option).at("replacement")=="7",
+           "Removed option must not prevent compatible settings from being saved");
+    m.toggle(0,nullptr,true);
+    expect(m.apply(nullptr),"Could not save disabled mod after option removal");
+    rf::manager::accept_changes=false;
+}
+
 void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
     Model written{root, {}, {}, root, config, log, true, false};
     written.quick = true;
@@ -616,9 +835,165 @@ int wmain(int argc, wchar_t** argv) {
         rf::Log log(root.path / L"test.log");
         rf::Config config;
         Model model{root.path, {}, {}, root.path, config, log, true, false};
+        if (argc==2 && std::wstring_view(argv[1])==L"--lobby-panel") {
+            const auto prior=GetThreadDesktop(GetCurrentThreadId());
+            const auto name=L"RMB-LobbyPanel-"+std::to_wstring(GetCurrentProcessId());
+            auto desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
+            if (!desktop) return 77;
+            if (!SetThreadDesktop(desktop)) {CloseDesktop(desktop);return 77;}
+            {
+                config.fixes["multiplayer_fingerprint"]=true;
+                model.profile=root.path/"panel.ini";
+                model.validate();
+                model.begin_preview();
+                rf::manager::playing=std::make_unique<Model>(model);
+                rf::launcher::LobbyPanel panel;
+                panel.connect(GetCurrentProcessId());
+                rf::sharing::Channel game;
+                game.update(true,"lobby",{},{});
+                panel.refresh();
+                auto window=FindWindowW(L"RONModBase.Lobby.1",nullptr);
+                expect(window && IsWindowVisible(window),"Missing host panel");
+                SendDlgItemMessageW(window,12,BM_CLICK,0,0);
+                expect(!game.offers("lobby").full.empty(),"Host could not share full profile");
+                model.feature_overrides[{"base","local"}]["additive_mods"]=true;
+                model.validate();
+                game.update(false,"guest",model.share(false),model.share(true));
+                panel.refresh();
+                expect(IsWindowEnabled(GetDlgItem(window,12)),"Cannot accept host settings");
+                SendDlgItemMessageW(window,12,BM_CLICK,0,0);
+                expect(rf::manager::pending_share==model.share(false),"Unexpected default offer");
+                SendDlgItemMessageW(window,12,BM_CLICK,0,0);
+                expect(rf::manager::pending_share.empty(),"Cancel did not clear pending settings");
+                SendDlgItemMessageW(window,11,BM_CLICK,0,0);
+                SendDlgItemMessageW(window,12,BM_CLICK,0,0);
+                expect(rf::manager::pending_share==model.share(true),"Full import ignored");
+                game.match_started();
+                panel.refresh();
+                expect(rf::manager::pending_share.empty(),"New match retained a pending restart");
+                game.update(false,"guest",model.share(false),model.share(true));
+                panel.refresh();
+                SendDlgItemMessageW(window,11,BM_CLICK,0,0);
+                SendDlgItemMessageW(window,12,BM_CLICK,0,0);
+                game.update(false,"guest",model.share(false),{});
+                panel.refresh();
+                expect(rf::manager::pending_share.empty(),"Withdrawn offer remained queued");
+                game.clear();
+                panel.refresh();
+                expect(!IsWindowVisible(window),"Stale panel after leaving the lobby");
+            }
+            expect(SetThreadDesktop(prior) && CloseDesktop(desktop),"Lobby test desktop cleanup failed");
+            return 0;
+        }
         test_selection(model);
+        {
+            rf::Config cfg;
+            cfg.fixes["multiplayer_fingerprint"]=true;
+            Model host{root.path, {}, {}, root.path, cfg, log, true, false};
+            host.profile=root.path/"host.ini";
+            host.rows={row("example.mod","local","example_plugin")};
+            host.rows[0].package.fixes["shared_option"]=true;
+            select_all(host);
+            host.begin_preview();
+            auto guest=host;
+            guest.choices.clear();
+            guest.feature_overrides[{"base","local"}]["mod_settings"]=true;
+            guest.validate();
+            guest.receive(host.share(false),false);
+            expect(guest.base.features.at("mod_settings").requested && guest.rows.front().selected,
+                "Mandatory import lost a local preference or missed a package");
+            guest.receive(host.share(true),true);
+            expect(guest.share(true)==host.share(true),"Full lobby profile mismatch");
+            {
+                auto mixed=host;
+                mixed.rows[0].package.fixes["local_zoom"]=true;
+                mixed.rows[0].package.rules["local_zoom"].required=false;
+                mixed.validate();
+                auto empty=host;
+                empty.choices.clear();
+                empty.validate();
+                mixed.receive(empty.share(false),false);
+                expect(mixed.rows[0].selected && mixed.rows[0].features.at("local_zoom").effective &&
+                    !mixed.rows[0].features.at("shared_option").effective,
+                    "Removing shared features should preserve guest-only zoom");
+                expect(mixed.share(false)==empty.share(false),"Dormant shared features disclosed local package");
+            }
+            const auto directory=root.path/"restart";
+            fs::create_directories(directory);
+            Model fresh{directory,{},{},directory,cfg,log,true,false};
+            fresh.profile=directory/"RONModBase.ini";
+            fresh.rows=host.rows;
+            fresh.rows[0].approved=false;
+            fresh.validate();
+            fresh.begin_preview();
+            bool cancelled=false;
+            rf::manager::accept_changes=false;
+            try {fresh.accept_host(host.share(false),false);}
+            catch(const std::runtime_error&) {cancelled=true;}
+            expect(cancelled && !fresh.dirty() && !fs::exists(directory/"Launcher.ini"),"Transfer bypassed trust");
+            fresh.rows[0].approved=true;
+            rf::manager::playing=std::make_unique<Model>(fresh);
+            auto divergent=fresh;
+            rf::manager::playing->active_profile=L"Different preview";
+            expect(!divergent.accept_host(host.share(false),false) && divergent.dirty() &&
+                !fs::exists(directory/"Launcher.ini"),"Changed preview should return to manager");
+            rf::manager::playing->active_profile=fresh.active_profile;
+            expect(fresh.accept_host(host.share(false),false),"Restart profile not applied");
+            rf::manager::playing.reset();
+            Model reopened{directory,{},{},directory,cfg,log,true,false};
+            reopened.profile=fresh.profile;
+            reopened.rows=fresh.rows;
+            reopened.read();
+            reopened.read_feature_preferences();
+            reopened.validate();
+            reopened.begin_preview();
+            expect(reopened.active_profile==L"Multiplayer 1" && reopened.share(false)==host.share(false),
+                "Restart did not preserve the agreed settings");
+            reopened.load_profile(L"Standard");
+            expect(reopened.choices.empty(),"Import changed the previous profile");
+            {
+                auto source=host;
+                const auto file=directory/"preferences.xml";
+                std::ofstream(file)<<"<SETTINGS id=\"example.startup\" format=\"1\" plugin=\"example_plugin\">"
+                    "<OPTION id=\"private_value\" type=\"integer\" name=\"Threshold\" default=\"10\" "
+                    "scope=\"startup\" min=\"1\" max=\"60\" step=\"1\"/></SETTINGS>";
+                source.rows[0].package.native_settings.emplace("example_plugin",file);
+                source.validate();
+                source.begin_preview();
+                auto local=source;
+                const auto key=std::pair(std::string("example_plugin"),std::string("example.startup"));
+                local.values.at(key).at("private_value")="42";
+                local.validate();
+                expect(local.share(false)==source.share(false) && local.share(true)!=source.share(true),
+                    "Implicit setting leaked into public offer");
+                local.receive(source.share(false),false);
+                expect(local.values.at(key).at("private_value")=="42","Ambiguous setting was overwritten");
+            }
+            rf::sharing::Channel launcher, plugin;
+            launcher.start(GetCurrentProcessId(),{host.share(false),host.share(true)});
+            plugin.update(true,"session",{},{});
+            expect(plugin.offers("session").required==host.share(false) && plugin.offers("session").full.empty(),
+                "Default lobby visibility must be required-only");
+            launcher.allow("session",true);
+            expect(plugin.offers("session").full==host.share(true) && plugin.offers("other").full.empty(),
+                "Optional profile escaped the host lobby");
+            plugin.update(true,"other",{},{});
+            expect(plugin.offers("other").full.empty(),"New host must opt in separately");
+            plugin.update(false,"guest",host.share(false),{});
+            expect(launcher.view().required==host.share(false),"Guest did not receive proposal");
+            plugin.clear();
+            expect(launcher.view().scope.empty(),"Offer survived leaving the lobby");
+            const auto prior=guest.snapshot();
+            for(auto packet:{host.share(true)+"_",host.share(false),std::string("!!")}) {
+                bool failed=false;
+                try { guest.receive(packet,true); } catch(const std::exception&) {failed=true;}
+                expect(failed && prior==guest.snapshot(),"Invalid offer changed guest state");
+            }
+        }
         test_launcher_language_and_paths(root.path, config, log);
+        test_profiles(root.path, config, log);
         test_preferences(root.path, config, log);
+        test_variants(root.path, log);
         test_modes(root.path, log);
         test_rule_edits(root.path, log);
         if (argc >= 2) test_cbp_package(root.path, fs::absolute(argv[1]), log);
