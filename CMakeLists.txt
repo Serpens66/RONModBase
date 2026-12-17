@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(RONModBase VERSION 0.2.0 LANGUAGES C CXX)
+project(RONModBase VERSION 0.3.0 LANGUAGES C CXX)
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
   message(FATAL_ERROR "RONModBase requires MSVC targeting Win32; Linux runs the resulting PE32 package through Proton.")
 endif()
