@@ -1,4 +1,5 @@
 #include "manager_ui.hpp"
+#include "fixes/additive_mods/rules.hpp"
 
 #ifdef _MSC_VER
 #pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -34,71 +35,7 @@ struct UpdateJob {
     std::atomic_bool cancelled{};
 };
 
-// Keep the dialog resource's font-scaled measurements. Only the list and
-// detail panes take extra height, so editors and actions stay in tab order.
-struct Layout {
-    SIZE client{}, minimum{};
-    std::map<int, RECT> controls;
-    void capture(HWND window) {
-        RECT bounds{};
-        GetWindowRect(window, &bounds);
-        minimum = {bounds.right - bounds.left, bounds.bottom - bounds.top};
-        GetClientRect(window, &bounds);
-        client = {bounds.right, bounds.bottom};
-        for (auto child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-            auto& box = controls[GetDlgCtrlID(child)];
-            // GetWindowRect only sees a closed combo's edit area, not the drop-down.
-            const auto id = GetDlgCtrlID(child);
-            if (id == IDC_PROFILE || id == IDC_FEATURE_STATUS)
-                SendMessageW(child, CB_GETDROPPEDCONTROLRECT, 0, reinterpret_cast<LPARAM>(&box));
-            else
-                GetWindowRect(child, &box);
-            MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&box), 2);
-        }
-    }
-    void resize(HWND window,bool details_only=false) const {
-        RECT bounds{};
-        GetClientRect(window, &bounds);
-        const auto dx = bounds.right - client.cx, dy = bounds.bottom - client.cy;
-        const auto left = dx / 3, split = dy * 2 / 3;
-        for (const auto& [id, box] : controls) {
-            if (details_only && id!=IDC_FEATURE_DETAILS) continue;
-            auto x = box.left, y = box.top, w = box.right - x, h = box.bottom - y;
-            switch (id) {
-            case IDC_REPORT_BODY: w += dx; h += dy; break;
-            case IDC_NOTICE: case IDC_UNDO: case IDC_CHANGES: y += dy; break;
-            case IDC_OPTIONS: case IDC_RESOLVE: case IDC_FEATURE_STATUS: case IDC_MARK_MENU: x += dx; break;
-            case IDC_PROFILE_LABEL: case IDC_PROFILE: case IDC_PROFILES: break;
-            case IDC_MOD_TITLE: case IDC_MOD_SEARCH: w += left; break;
-            case IDC_ADD_MOD: case IDC_REFRESH_MODS: x += left; break;
-            case IDC_MOD_LIST: w += left; h += split; break;
-            case IDC_MOD_DETAILS: w += left; y += split; h += dy - split; break;
-            case IDC_FEATURE_TITLE: case IDC_FEATURE_SEARCH: x += left; w += dx - left; break;
-            case IDC_FEATURE_TREE: x += left; w += dx - left; h += split; break;
-            case IDC_FEATURE_DETAILS: {
-                x += left; w += dx-left; y += split; h += dy-split;
-                if (GetWindowLongPtrW(GetDlgItem(window,IDC_MARK_ON),GWL_STYLE)&WS_VISIBLE) {
-                    const auto bar=controls.at(IDC_MARK_ON).bottom-controls.at(IDC_FEATURE_TREE).bottom;
-                    y+=bar; h-=bar;
-                }
-                if (GetWindowLongPtrW(GetDlgItem(window,IDC_REQUIREMENT),GWL_STYLE)&WS_VISIBLE)
-                    h-=box.bottom-controls.at(IDC_REQUIREMENT).top;
-                break;
-            }
-            case IDC_REQUIREMENT: x += left; w += dx-left; y += dy; break;
-            case IDC_MARK_COUNT: x += left; w += dx-left; y += split; break;
-            case IDC_MARK_ON: case IDC_MARK_OFF: case IDC_MARK_MORE: case IDC_MARK_CLEAR:
-                x += dx; y += split; break;
-            case IDC_SEPARATOR: w += dx; y += dy; break;
-            default: x += dx; y += dy; break;
-            }
-            MoveWindow(GetDlgItem(window, id), x, y, w, h, TRUE);
-        }
-    }
-    void limit(LPARAM param) const {
-        if (minimum.cx) reinterpret_cast<MINMAXINFO*>(param)->ptMinTrackSize = {minimum.cx, minimum.cy};
-    }
-};
+#include "manager_layout.hpp"
 
 struct Leaf {
     std::string id;
@@ -106,6 +43,7 @@ struct Leaf {
     std::string cap, mode;
     bool option{};
     std::wstring caption, explanation;
+    bool context{};
 };
 
 struct ManagerDialog {
@@ -118,6 +56,8 @@ struct ManagerDialog {
     bool filling{};
     std::set<std::string> marks;
     std::string mark_owner, anchor;
+    std::string unfiltered_top, unfiltered_focus;
+    bool filtered{};
     bool all_problems{};
     int previous_filter{};
     std::wstring previous_search;
@@ -157,8 +97,7 @@ INT_PTR CALLBACK report_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         return FALSE;
     }
     if (!data) return FALSE;
-    if (message == WM_GETMINMAXINFO) data->layout.limit(lparam);
-    else if (message == WM_SIZE && wparam != SIZE_MINIMIZED) data->layout.resize(window);
+    if (data->layout.handle(window,message,wparam,lparam)) return TRUE;
     else if (message == WM_CLOSE || (message == WM_COMMAND && (LOWORD(wparam) == IDOK || LOWORD(wparam) == IDCANCEL)))
         EndDialog(window, message == WM_COMMAND ? LOWORD(wparam) : IDCANCEL);
     else return FALSE;
@@ -483,17 +422,11 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             });
             fill(window, *data, issue == model.rows.end() || !model.message.empty() || !model.base.problem.empty() ? 0 :
                 static_cast<int>(issue - model.rows.begin() + 1));
-            SetFocus(GetDlgItem(window, model.ready() ? IDOK : IDC_MOD_LIST));
+            const bool scrolling=(GetWindowLongPtrW(window,GWL_STYLE)&(WS_HSCROLL|WS_VSCROLL))!=0;
+            SetFocus(GetDlgItem(window, scrolling ? IDC_PROFILE : model.ready() ? IDOK : IDC_MOD_LIST));
             return FALSE;
         }
-        if (message == WM_GETMINMAXINFO) {
-            data->layout.limit(lparam);
-            return TRUE;
-        }
-        if (message == WM_SIZE && wparam != SIZE_MINIMIZED) {
-            data->layout.resize(window);
-            return TRUE;
-        }
+        if (data->layout.handle(window,message,wparam,lparam)) return TRUE;
         if (message == WM_DRAWITEM)
             return paint_manager(*reinterpret_cast<DRAWITEMSTRUCT*>(lparam),*data);
         if (message == WM_CTLCOLORDLG || message == WM_CTLCOLORSTATIC) {
@@ -650,6 +583,10 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         case IDC_EDIT_MOD_SETTINGS: {
             if (!row) return TRUE;
             const auto leaf = selection(window, *data);
+            if (command==IDC_FEATURE_TOGGLE && !leaf) {
+                toggle_category(window,*data,*row);
+                return TRUE;
+            }
             if (command==IDC_FEATURE_TOGGLE && leaf && !leaf->cap.empty()) {
                 const auto option=*leaf;
                 if (option.option && model.select_variant(window,*row,option.cap,option.mode)) {
@@ -666,7 +603,10 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 model.finish_values();
                 model.validate();
             } else if (!id.empty() && row->package.fixes.contains(id)) {
-                model.confirm_edit(window, *row, {{id, !switch_selected(row->features.at(id))}}, false);
+                const auto& feature=row->features.at(id);
+                if (!feature.includes.empty())
+                    model.group_edit(window,*row,id,check_state(model,*row,id)!=CheckState::on);
+                else model.confirm_edit(window, *row, {{id, !switch_selected(feature)}}, false);
             }
             fill(window, *data, index, id);
             return TRUE;
@@ -732,12 +672,14 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
 struct Countdown {
     const Model& model;
     ULONGLONG until{};
+    Layout layout;
 };
 
 INT_PTR CALLBACK countdown_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     if (message == WM_INITDIALOG) {
         const auto data = reinterpret_cast<Countdown*>(lparam);
         SetWindowLongPtrW(window, DWLP_USER, lparam);
+        data->layout.capture(window);
         label(window, IDOK, data->model.t(L"Play now", L"Jetzt spielen"));
         label(window, IDC_MANAGE, data->model.t(L"Manage mods", L"Mods verwalten"));
         label(window, IDC_NOTICE, data->model.t(L"Starting in 3 seconds...", L"Spiel startet in 3 Sekunden ..."));
@@ -751,6 +693,7 @@ INT_PTR CALLBACK countdown_proc(HWND window, UINT message, WPARAM wparam, LPARAM
     }
     const auto data = reinterpret_cast<Countdown*>(GetWindowLongPtrW(window, DWLP_USER));
     if (!data) return FALSE;
+    if (data->layout.handle(window,message,wparam,lparam)) return TRUE;
     if (message == WM_CLOSE) {
         EndDialog(window, static_cast<INT_PTR>(Action::cancel));
         return TRUE;

@@ -59,6 +59,10 @@ Jede Zeile in `[rules]` verwendet diese Spalten in fester Reihenfolge.
 | 9 | Unvereinbare Schalter, mit `;` getrennt. |
 | 10–11 | Hilfetext EN und DE. |
 
+Schreibe zuerst einen kurzen Satz für die Liste. Nach dem Punkt trennen zwei Leerzeichen die ausführliche Erklärung ab. Beschreibe dort, wann der Spieler die Änderung bemerkt und welche Grenzen gelten. Beide Teile erscheinen beim Auswählen der Zeile.
+
+**Gruppen und Voraussetzungen.** `includes` bildet die eingerückte Gruppe im Launcher. Ein Mitglied mit mehreren Eltern wird nur einmal im Baum gezählt. Seine Beschreibung verlinkt alle zugehörigen Gruppen. Das Abschalten eines einzelnen Mitglieds löst aktive übergeordnete Gruppen auf und behält die übrigen Funktionen als Einzelwünsche bei, soweit ihre Voraussetzungen erfüllt sind. Für notwendige Abhängigkeiten verwende `needs`. Die Anzeige berücksichtigt auch die Mehrspielerpflicht der enthaltenen Funktionen. Der Pflichtabgleich übernimmt deren wirksamen Zustand und aktiviert bei Bedarf eindeutige lokale Voraussetzungen aus den installierten Regeln.
+
 Leere Spalten am Ende ab Position 6 dürfen entfallen. Einfache IDs bezeichnen eigene Schalter. Andere Pakete referenzierst du über `paket.id.schalter`, Basisfunktionen über `base.schalter`. Für Startwerte gibt es `plugin/option@wert` und `plugin/option@minimum:maximum` mit inklusiven Grenzen in den ganzzahligen Einheiten des Einstellungsmanifests. Bei Dezimalwerten sind das Tausendstel. Werte werden im Editor für Startwerte festgelegt. Eine Bedingung auf einen Zahlenwert aktiviert den zugehörigen Schalter nicht selbst. Gib dessen ID bei Bedarf zusätzlich an.
 
 Jede Option in `[fixes]` braucht eine Regel. Eine eigenständig schaltbare DLL erhält eine Regel mit ihrer ID aus `[plugins]`. Für Container-DLLs mit eigenen Schaltern genügen die Regeln für diese Schalter. DLL- und Feature-IDs müssen eindeutig sein. `base` ist für den Host reserviert. `requires` und `conflicts` nehmen kommagetrennte Paket-IDs an. Eine Mindestversion setzt ebenfalls ein aktives Paket voraus. Für GitHub ist auch `OWNER/REPO` gültig.
@@ -74,5 +78,9 @@ Use the format 4 example above. Each rule has pipe-separated fields in this orde
 ~~~text
 category_en|category_de|name_en|name_de|required or local|needs|includes|claims|conflicts|help_en|help_de
 ~~~
+
+Start each help field with a short sentence for the list. Follow the period with two spaces, then explain when players will notice the change and any limitations. Selecting the row shows both parts.
+
+**Groups and requirements.** Use `includes` for switches grouped under a parent. A member has one position in the tree and links back to each parent. Disabling a member splits active parent groups into individual choices, preserving siblings whose requirements are met. Use `needs` for prerequisites. The launcher shows when a group affects shared settings. Required-only imports use the effective state of those settings and can enable unambiguous local prerequisites declared by installed mods.
 
 The first five fields are mandatory. Use semicolons for lists, plus for alternatives within a requirement, and `package.id.feature` for external references. Claims use `capability:mode`. Declare every fix and each individually selectable plugin. Keep IDs unique across packages. Report actual activation and network scope through the SDK. The player can review dependencies and native package approvals together before applying them.

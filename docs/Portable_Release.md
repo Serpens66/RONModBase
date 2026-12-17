@@ -16,9 +16,17 @@ In the manager select **+ → Open mods folder**. Extract the [RoNFixes ZIP](htt
 
 ## Choose what to play
 
+**Small screens.** The launcher adapts to the available space. Drag the window border to resize it. If the compact view still needs more room, scrollbars appear. Use Tab and Shift+Tab to move between controls. The view scrolls to follow the keyboard focus.
+
+**Categories and groups.** A category checkbox toggles all matching settings. During a search, it only affects matches. A dash means some settings are on. Click once to enable the remaining settings, then again to disable all. Enabling preserves your choice between alternatives. Use the arrow to collapse or expand the list.
+
+Indented settings belong to a group. The group checkbox always affects the entire group. For example, turn off just **AI air army cleanup** in the AI air raids group. The other twelve settings stay on and the group shows **Custom**. Required dependencies still apply. Click a setting to see which groups enable it and what it needs.
+
+**Multiplayer.** The description tells you whether a setting must match across players or can be chosen individually. Use **Shared settings** and **Personal settings** to filter the list. A group can include shared settings even when you can choose the group switch independently.
+
 1. Tick a mod you trust on the left. Use **+** to open the mods folder and **F5** to refresh the list.
-2. Click **ON** or **OFF** to change one switch. Use **Edit…** under **Mod settings** for numeric values. Technical details and links to related settings appear below the description.
-3. Click a category heading, **Ctrl+click** individual rows or **Shift+click** a range. **Ctrl+A** selects search matches. **Selection → All gameplay settings** selects the normal switches for this mod. Choose **Enable** or **Disable** on the selection bar. Hidden selections count too. **×** clears your selection. Diagnostics are available separately under **Advanced**.
+2. Click a setting’s checkbox or press **Space** to toggle it. A tick means enabled. Blue highlighting marks rows selected for a batch action. Use **Edit…** under **Mod settings** for numeric values. Technical details and links to related settings appear below the description.
+3. Select a category by its name, **Ctrl+click** individual rows or **Shift+click** a range. **Ctrl+A** selects search matches. **Selection → All gameplay settings** selects the normal switches for this mod. Choose **Enable** or **Disable** on the selection bar. Hidden selections count too. **×** clears your selection. Diagnostics are available separately under **Advanced**.
 4. Click the decision count above the list and choose one option directly. For example, **Pathfinding** lets you keep the original behaviour or choose one of two extensions. Bulk enabling respects existing choices. For Great Lakes, choose the map data and keep individual maps selectable.
 5. Click the change count to review your choices. **Ctrl+Z** undoes the last step. **Discard** restores your saved choices. **Apply** saves and **Play** saves and starts the game when ready. The arrow next to Play lets you start once without patch mods.
 6. **Profiles → Save as…** saves the preview as a separate game profile with mods, switches, mod settings, LAA and variant choices. Select a different profile at the top and apply to switch. Language and quick start are shared. Manage ordinary data mods in the game.
@@ -67,9 +75,17 @@ Wähle im Manager **+ → Mod-Ordner öffnen**. Entpacke das [RoNFixes-ZIP](http
 
 ## Deine Spielauswahl
 
+**Kleine Bildschirme.** Der Launcher passt sich dem verfügbaren Platz an. Ziehe am Fensterrand, um die Größe zu ändern. Wenn der Platz auch in der kompakten Ansicht knapp ist, erscheinen Scrollleisten. Mit Tab und Umschalt+Tab erreichst du die Bedienelemente in beide Richtungen. Der sichtbare Ausschnitt folgt automatisch.
+
+**Kategorien und Gruppen.** Mit dem Kästchen vor einer Kategorie schaltest du alle passenden Einstellungen um. Bei einer Suche betrifft das nur die Treffer. Ein Strich bedeutet, dass ein Teil aktiv ist. Der nächste Klick schaltet die übrigen Funktionen ein, ein weiterer alle aus. Bereits gewählte Varianten bleiben beim Einschalten erhalten. Mit dem Pfeil klappst du die Liste auf oder zu.
+
+Unter einem Gruppenschalter stehen seine Funktionen eingerückt. Das Gruppenkästchen betrifft immer die ganze Gruppe. Schalte zum Beispiel bei den KI-Luftangriffen nur **KI-Fliegerverbände bereinigen** aus. Die anderen zwölf Funktionen bleiben aktiv und die Gruppe zeigt **Individuell**. Zwingende Abhängigkeiten gelten weiterhin. Klicke auf eine Funktion, um zu sehen, welche Gruppen sie einschalten und was sie benötigt.
+
+**Mehrspieler.** Unter der Beschreibung steht, ob ihr die Einstellung gemeinsam abstimmen müsst oder einzeln wählen könnt. Die Filter **Gemeinsame Einstellungen** und **Persönliche Einstellungen** helfen bei der Vorbereitung. Eine Gruppe kann auch dann gemeinsame Einstellungen enthalten, wenn du den Gruppenschalter selbst frei wählen kannst.
+
 1. Setze links den Haken bei einer Mod aus einer vertrauenswürdigen Quelle. Über **+** öffnest du den Mod-Ordner, mit **F5** aktualisierst du die Liste.
-2. Klicke rechts auf **AN** oder **AUS**, um einen einzelnen Schalter zu ändern. Zahlenwerte bearbeitest du unter **Mod-Einstellungen** mit **Ändern…**. Unter der Beschreibung findest du technische Details und gegebenenfalls Links zu verwandten Einstellungen.
-3. Klicke eine Kategorie an oder markiere Zeilen mit **Strg+Klick** und Bereiche mit **Umschalt+Klick**. **Strg+A** wählt die Suchtreffer. **Auswahl → Alle Spielfunktionen** markiert die normalen Schalter der Mod. Klicke in der eingeblendeten Leiste auf **Einschalten** oder **Ausschalten**. Ausgeblendete Markierungen zählen mit. **×** hebt die Auswahl auf. Die Diagnose findest du unter **Erweitert**.
+2. Klicke auf das Kästchen neben einer Einstellung oder drücke die **Leertaste**, um sie umzuschalten. Der Haken zeigt die Aktivierung, die blaue Hinterlegung deine Auswahl. Zahlenwerte bearbeitest du unter **Mod-Einstellungen** mit **Ändern…**. Unter der Beschreibung findest du technische Details und gegebenenfalls Links zu verwandten Einstellungen.
+3. Klicke zum Markieren auf den Kategorienamen oder markiere Zeilen mit **Strg+Klick** und Bereiche mit **Umschalt+Klick**. **Strg+A** wählt die Suchtreffer. **Auswahl → Alle Spielfunktionen** markiert die normalen Schalter der Mod. Klicke in der eingeblendeten Leiste auf **Einschalten** oder **Ausschalten**. Ausgeblendete Markierungen zählen mit. **×** hebt die Auswahl auf. Die Diagnose findest du unter **Erweitert**.
 4. Bei einer offenen Entscheidung klicke oben auf **Entscheidung offen** und wähle direkt in der Liste eine Möglichkeit. Bei **Wegsuche** lässt sich beispielsweise das Originalverhalten beibehalten oder eine von zwei Erweiterungen wählen. Eine Sammelaktivierung behält getroffene Entscheidungen bei. Bei den „Großen Seen“ wählst du die Kartendaten und kannst die Karten weiterhin einzeln einstellen.
 5. Die Zahl der Änderungen öffnet die Vorschau. **Strg+Z** nimmt den letzten Schritt zurück. **Verwerfen** stellt die gespeicherte Auswahl wieder her. **Übernehmen** speichert. **Spielen** speichert und startet bei gültiger Auswahl. Der Pfeil daneben bietet einen einmaligen Start ohne Patch-Mods an.
 6. **Profile → Speichern unter…** sichert die Vorschau als eigenes Spielprofil mit Mods, Schaltern, Mod-Einstellungen, LAA und Varianten. Wechsle oben das Profil und bestätige mit **Übernehmen**. Sprache und Schnellstart gelten für alle Profile. Gewöhnliche Datenmods verwaltest du weiterhin im Spiel.

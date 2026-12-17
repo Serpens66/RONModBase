@@ -3,12 +3,14 @@ struct Prompt {
     bool german;
     std::wstring name;
     const Row* row{};
+    Layout layout;
 };
 INT_PTR CALLBACK prompt_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     auto p = reinterpret_cast<Prompt*>(GetWindowLongPtrW(w,DWLP_USER));
     if(msg==WM_INITDIALOG) {
         p=reinterpret_cast<Prompt*>(lp);
         SetWindowLongPtrW(w,DWLP_USER,lp);
+        p->layout.capture(w);
         const bool de=p->german;
         label(w,IDCANCEL,de?L"Abbrechen":L"Cancel");
         if(!p->row) {
@@ -31,6 +33,7 @@ INT_PTR CALLBACK prompt_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         return TRUE;
     }
     if(!p) return FALSE;
+    if(p->layout.handle(w,msg,wp,lp)) return TRUE;
     if(msg==WM_CLOSE) { EndDialog(w,IDCANCEL); return TRUE; }
     if(msg!=WM_COMMAND) return FALSE;
     if(LOWORD(wp)==IDC_TRUST_INFO) {
@@ -290,6 +293,7 @@ void refresh_footer(HWND w,ManagerDialog& d) {
     }
     label(w,IDC_RESOLVE,action.c_str());
     ShowWindow(GetDlgItem(w,IDC_RESOLVE),m.ready() && !d.all_problems?SW_HIDE:SW_SHOWNA);
+    d.layout.arrange(w,true);
 }
 
 void init_style(HWND w,ManagerDialog& d) {

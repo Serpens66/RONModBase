@@ -132,6 +132,7 @@ bool Row::can_enable() const {
 }
 
 #include "manager_profiles.hpp"
+#include "manager_groups.hpp"
 #include "manager_share.hpp"
 #include "manager_alternatives.hpp"
 
@@ -491,6 +492,7 @@ void Model::resolve_rules() {
             entry.required=f.networked || id=="multiplayer_fingerprint";
             entry.enabled=row->selected && f.requested;
             entry.label=utf8(row->name+L" / "+f.name);
+            f.includes=entry.includes;
             catalog.add(*row,key,entry);
             if (!row->selected) { f.effective=false; continue; }
             owners[key]=row;
@@ -525,6 +527,7 @@ void Model::resolve_rules() {
                 add_problem(*row,t(L"Requires ",L"Benötigt ")+wide(dep+" >= "+minimum));
         }
     }
+    index_groups(*this,all);
     // Expand profiles before comparing providers, including nested groups.
     bool changed=true;
     while (changed) {
@@ -590,7 +593,7 @@ void Model::resolve_rules() {
         }
     }
     catalog.finish();
-    struct Value { Row* row; std::string id, feature, raw; std::wstring name, text; };
+    struct Value { Row* row; std::string id, feature, raw; std::wstring name, text, help; std::optional<additive_mods::NetworkMode> network_mode; };
     std::vector<Value> settings;
     std::set<Row*> over_limit;
     for (auto* row:all) for (const auto& [plugin,path]:row->package.native_settings) {
@@ -603,7 +606,7 @@ void Model::resolve_rules() {
                 const auto translated=mod_settings::display_text(option,german?"de":"en");
                 const auto& value=resolved.at(option.id);
                 settings.push_back({row,plugin+"/"+option.id,option.required_feature,value,translated.name,
-                    wide(value)+L" "+translated.unit});
+                    wide(value)+L" "+translated.unit,translated.help,option.network_mode});
                 if (row->selected) {
                     plan.presets[plugin+"/"+option.id]=value;
                     plan.values[full(*row,plugin+"/"+option.id)]=std::to_string(mod_settings::numeric_value(option,value));
@@ -653,7 +656,7 @@ void Model::resolve_rules() {
         if (over_limit.contains(v.row) && (v.id=="ron_new_worlds/units_per_player" || v.id=="ron_new_worlds/buildings_per_player"))
             v.row->invalid_values.insert(v.row->values.size());
         v.row->values.emplace_back(v.name,v.text+(active?t(L" (planned)",L" (geplant)"):
-            t(L" (inactive) ",L" (inaktiv) "))+(!active && !v.feature.empty()?describe(key):L""));
+            t(L" (inactive) ",L" (inaktiv) "))+(!active && !v.feature.empty()?describe(key):L""),v.help,v.network_mode);
         if (active && !v.feature.empty()) plan.entries.at(key).value+=utf8(v.name+L"="+v.text)+ " ";
     }
     std::map<std::string,std::vector<std::string>> requirements;
@@ -713,6 +716,15 @@ std::wstring Model::last_report() const {
     return wide(std::string(std::istreambuf_iterator<char>(input),{}));
 }
 
+bool Model::bulk_protected(const Row& row,const std::string& id) const {
+    return std::ranges::any_of(row.features.at(id).alternatives,[&](const auto& pair) {
+        const auto& group=alternatives.at(pair.first);
+        if (group.pending || (group.shared && row.selected)) return false;
+        if (group.selected.empty()) return mode_choices.contains(group.token);
+        return group.selected!=pair.second;
+    });
+}
+
 bool Model::confirm_edit(HWND owner,const Row& row,const FeatureOverrides& changes,bool reset,bool bulk) {
     if (!saved) begin_preview();
     auto draft=*this;
@@ -724,16 +736,23 @@ bool Model::confirm_edit(HWND owner,const Row& row,const FeatureOverrides& chang
     }
     std::set<std::string> off;
     for (const auto& [id,on]:changes) if (row.features.contains(id)) {
-        if (bulk && on && std::ranges::any_of(row.features.at(id).alternatives,[&](const auto& pair) {
-            const auto& group=alternatives.at(pair.first);
-            if (group.pending || (group.shared && row.selected)) return false;
-            if (group.selected.empty()) return mode_choices.contains(group.token);
-            return group.selected!=pair.second;
-        })) continue;
+        if (bulk && on && bulk_protected(row,id)) continue;
         draft.feature_overrides[key][id]=on;
-        if (!on) off.emplace(row.package.id+"."+id);
+        if (!on) {
+            off.emplace(row.package.id+"."+id);
+            if (!reset && !row.features.at(id).includes.empty())
+                for (const auto& ref:descendants(*this,row,id)) {
+                    const auto* target=group_owner(*this,row,ref);
+                    const auto child=ref.substr(ref.rfind('.')+1);
+                    if (!target || !target->features.contains(child)) continue;
+                    if (target==&row && changes.contains(child) && changes.at(child)) continue;
+                    draft.feature_overrides[{target->package.id,target->source}][child]=false;
+                    off.insert(ref);
+                }
+        }
     }
     if (!row.selected) {
+        split_groups(*this,draft,row,off);
         automatic_changes=0;
         // A second source can share a package ID with the active one. Its preferences are private.
         draft.validate();
@@ -762,6 +781,7 @@ bool Model::confirm_edit(HWND owner,const Row& row,const FeatureOverrides& chang
 }
 
 bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std::string> off,bool,bool toggle_package) {
+    split_groups(*this,draft,row,off);
     std::set<std::string> removed;
     for (const auto& [id,choice]:choices)
         if (!draft.choices.contains(id)) removed.insert(id);
@@ -841,6 +861,7 @@ bool Model::commit_selection(HWND owner,Model& draft,const Row& row,std::set<std
             }
         }
         if (!changed) break;
+        split_groups(*this,draft,row,off);
         draft.validate();
     }
     for (auto& candidate:draft.rows) {

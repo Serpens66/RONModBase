@@ -109,7 +109,8 @@ void Model::receive(std::string_view packet,bool full) {
     check(laa<=1);
     if (large_address_aware!=bool(laa)) p.laa=bool(laa);
     if (full) p.selection.clear();
-    std::set<std::string> received;
+    std::set<std::string> received, off;
+    std::vector<std::string> enabled;
     const auto count=in.byte();
     for (unsigned i=0;i<=count;++i) {
         const auto id=in.field(),version=in.field(),hash=in.field();
@@ -134,6 +135,10 @@ void Model::receive(std::string_view packet,bool full) {
             if (!n) {bits=in.byte(); n=8;}
             const bool on=(bits&1)!=0;
             check(key!="multiplayer_fingerprint" || on);
+            if (!full) {
+                if (on) enabled.push_back(id+"."+key);
+                else off.emplace(id+"."+key);
+            }
             if (on!=f.requested) p.switches[{id,row.source}][key]=on;
             bits>>=1; --n;
         }
@@ -156,11 +161,20 @@ void Model::receive(std::string_view packet,bool full) {
             return !pair.second.networked && pair.second.requested;
         });
         if (!keep) p.selection.erase(row.package.id);
-        else for (const auto& [id,f]:row.features) if (f.networked && f.requested)
-            p.switches[{row.package.id,row.source}][id]=false;
+        else for (const auto& [id,f]:row.features) if (f.networked) {
+            off.emplace(row.package.id+"."+id);
+            if (f.requested) p.switches[{row.package.id,row.source}][id]=false;
+        }
     }
     auto draft=*this;
     draft.restore(p);
+    if (!full && !off.empty()) {
+        // A guest's local group switch must not re-enable a shared feature
+        // explicitly disabled by the host. Preserve its other local members.
+        auto adjusted=draft;
+        split_groups(draft,adjusted,draft.base,off);
+        p.switches=std::move(adjusted.feature_overrides);
+    }
     if (full) while (in.pos<in.bytes.size()) {
         const auto cap=in.field(),mode=in.field();
         check(draft.modes.contains(cap) && draft.modes.at(cap).providers.contains(mode));
@@ -168,6 +182,37 @@ void Model::receive(std::string_view packet,bool full) {
     }
     check(in.pos==in.bytes.size());
     draft.restore(p);
+    if (!full) {
+        // A shared feature may need a local service (e.g. AI growth needs mod
+        // observation). Infer only unambiguous requirements from installed rules.
+        // Never import a host's private preferences or choose alternative providers.
+        std::set<std::string> visited;
+        bool changed=false;
+        while (!enabled.empty()) {
+            auto key=std::move(enabled.back());
+            enabled.pop_back();
+            if (!visited.insert(key).second) continue;
+            const auto entry=draft.plan.entries.find(key);
+            if (entry==draft.plan.entries.end()) continue;
+            for (const auto& member:entry->second.includes)
+                if (!off.contains(member)) enabled.push_back(member);
+            for (const auto& need:entry->second.needs) {
+                if (need.find_first_of("+@")!=need.npos || off.contains(need)) continue;
+                const auto dep=draft.plan.entries.find(need);
+                if (dep==draft.plan.entries.end() || dep->second.required) continue;
+                const auto* owner=group_owner(draft,draft.base,need);
+                if (!owner) continue;
+                enabled.push_back(need);
+                const auto& id=dep->second.id;
+                const auto& local=owner->features.at(id);
+                if (!local.requested && !local.bundled) {
+                    p.switches[{owner->package.id,owner->source}][id]=true;
+                    changed=true;
+                }
+            }
+        }
+        if (changed) draft.restore(p);
+    }
     // Re-resolve locally so that bundled features and different defaults cannot
     // silently change the received selection.
     if (draft.share(full)!=packet)

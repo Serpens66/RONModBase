@@ -206,6 +206,51 @@ void test_rule_edits(const fs::path& root, rf::Log& log) {
     rf::manager::accept_changes = false;
 }
 
+void test_group_edits(const fs::path& root,rf::Log& log) {
+    rf::Config cfg;
+    cfg.fixes["multiplayer_fingerprint"]=true;
+    Model m{root,{}, {},root,cfg,log,true,false};
+    m.profile=root/"group-edits.ini";
+    auto app=row("group.app","local","app");
+    const auto add=[&](std::string id,std::string links) {
+        app.package.fixes.emplace(id,false);
+        app.package.rules.emplace(id,rf::workshop::parse_rule("AI||"+id+"||"+links));
+    };
+    add("preset","local||nested;mix;extra;support;client;private");
+    add("nested","required||mix");
+    add("mix","required");
+    add("extra","required");
+    add("support","required");
+    add("client","required|support");
+    add("private","local");
+    m.rows={app};
+    m.validate();
+    auto& r=m.rows.front();
+    expect(m.group_edit(nullptr,r,"preset",true) && m.group_counts(r,"preset").first==6 &&
+        r.features.at("mix").parents.size()==2,"Inactive nested preview failed");
+    expect(m.confirm_edit(nullptr,r,{{"mix",false}},false) && m.group_counts(r,"preset").first==4 &&
+        !r.features.at("nested").requested && r.features.at("private").requested,"Inactive split lost siblings");
+    m.discard();
+    select_all(m);
+    m.begin_preview();
+    expect(m.group_edit(nullptr,r,"preset",true) && m.ready() && m.group_counts(r,"preset").first==6,
+        "Nested group count includes a duplicate");
+    auto guest=m;
+    expect(m.confirm_edit(nullptr,r,{{"extra",false}},false) && m.ready() && !r.features.at("preset").requested &&
+        m.group_counts(r,"preset").first==5 && r.features.at("nested").effective,"Group split lost unrelated effects");
+    guest.receive(m.share(false),false);
+    expect(guest.ready() && !guest.rows.front().features.at("preset").requested &&
+        guest.rows.front().features.at("private").effective && guest.share(false)==m.share(false),
+        "Local group overrode mandatory transfer or lost local sibling");
+    m.undo();
+    expect(r.features.at("preset").effective && m.group_counts(r,"preset").first==6,"Undo did not restore group");
+    expect(m.confirm_edit(nullptr,r,{{"mix",false},{"support",false}},false,true) && m.ready() &&
+        !r.features.at("nested").effective && !r.features.at("client").effective &&
+        r.features.at("private").effective && r.features.at("extra").effective,"Bulk split ignored explicit dependencies");
+    expect(m.group_edit(nullptr,r,"preset",true) && m.group_counts(r,"preset").first==6 &&
+        m.group_edit(nullptr,r,"preset",false) && m.group_counts(r,"preset").first==0,"Group off left direct requests active");
+}
+
 void test_variants(const fs::path& root, rf::Log& log) {
     rf::Config cfg;
     cfg.fixes["multiplayer_fingerprint"]=true;
@@ -516,6 +561,50 @@ void test_release_packages(const fs::path& root, const fs::path& cbp, const fs::
         model.rows.push_back({*pkg, "local", rf::manager::wide(pkg->name), {}, {}, false, false, true});
     }
     select_all(model);
+    for (bool german : {true,false}) {
+        auto localized=model;
+        localized.german=german;
+        localized.validate();
+        const auto check_help=[&](const Row& owner) {
+            for (const auto& [id,feature]:owner.features) {
+                const auto& rule=owner.package.rules.at(id);
+                const auto& help=german && !rule.help_de.empty() ? rule.help_de : rule.help;
+                expect(feature.description==rf::manager::wide(help),"Wrong localized feature explanation");
+            }
+        };
+        check_help(localized.base);
+        for (const auto& owner:localized.rows) check_help(owner);
+        for (const auto& setting:localized.rows[1].values)
+            expect(!setting.help.empty(),"Numeric setting lost its explanation");
+    }
+    {
+        auto air=model;
+        const std::string group="new_worlds_ai_air_raids_profile";
+        expect(air.group_edit(nullptr,air.rows[1],group,true) && air.group_counts(air.rows[1],group).first==13,
+            "Expected all 13 unique air raid members");
+        auto fresh=model;
+        fresh.feature_overrides[{"base","local"}]["mod_observation"]=false;
+        fresh.validate();
+        fresh.begin_preview();
+        expect(!fresh.base.features.at("mod_observation").requested,"Need clean local diagnostics");
+        fresh.receive(air.share(false),false);
+        expect(fresh.ready() && fresh.base.features.at("mod_observation").effective &&
+               fresh.group_counts(fresh.rows[1],group).first==13 &&
+               fresh.changes().contains(fresh.base.features.at("mod_observation").name),
+               "Fresh mandatory import must show and enable the required local prerequisite");
+        auto partial=air;
+        expect(partial.confirm_edit(nullptr,partial.rows[1],{{"new_worlds_ai_bomber_recall",false}},false)
+            && partial.group_counts(partial.rows[1],group).first==12,"Expected twelve remaining air raid settings");
+        for (bool full:{false,true}) {
+            auto guest=air;
+            guest.receive(partial.share(full),full);
+            expect(guest.ready() && guest.group_counts(guest.rows[1],group).first==12 &&
+                !guest.rows[1].features.at(group).requested,"Local air raid group overrode host's partial choice");
+            guest.receive(air.share(full),full);
+            expect(guest.ready() && guest.group_counts(guest.rows[1],group).first==13 &&
+                guest.share(full)==air.share(full),"Unable to restore all air raid settings");
+        }
+    }
     auto search=model;
     search.profile=root/"search.ini";
     rf::manager::accept_changes=true;
@@ -831,6 +920,11 @@ void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        using rf::manager::player_help;
+        expect(player_help(L"Use 1.5 units.  Details.",true)==L"Use 1.5 units." &&
+               player_help(L"Übersicht.  Erklärung.")==L"Übersicht.\r\nErklärung." &&
+               player_help(L"Old text. More.",true)==L"Old text. More." &&
+               player_help(L"").empty(),"List summaries must preserve decimal points and legacy help");
         TestRoot root;
         rf::Log log(root.path / L"test.log");
         rf::Config config;
@@ -993,6 +1087,7 @@ int wmain(int argc, wchar_t** argv) {
         test_launcher_language_and_paths(root.path, config, log);
         test_profiles(root.path, config, log);
         test_preferences(root.path, config, log);
+        test_group_edits(root.path, log);
         test_variants(root.path, log);
         test_modes(root.path, log);
         test_rule_edits(root.path, log);

@@ -1826,7 +1826,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         if(initialized.load(std::memory_order_relaxed)) return static_cast<DWORD>(rf::Status::ok);
         rf::Log log(request.log_path);
         rf::configure_runtime_log(request.log_path);
-        log.write("RONModBase 0.3.2; "+rf::environment_description());
+        log.write("RONModBase 0.4.0; "+rf::environment_description());
         const std::filesystem::path path = rf::module_path();
         auto identity=rf::inspect_binary(path);
         log.write("Host="+rf::utf8(path.wstring())+" SHA256="+identity.sha256+" GUID="+identity.guid+" age="+std::to_string(identity.age));

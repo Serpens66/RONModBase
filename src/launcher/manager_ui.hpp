@@ -15,11 +15,27 @@ struct Selection {
 };
 using FeatureOverrides = std::map<std::string, bool, std::less<>>;
 
+// Two spaces after the opening sentence separate the list summary from the player guide.
+inline std::wstring player_help(std::wstring text, bool compact = false) {
+    const auto end = text.find(L".  ");
+    if (end != text.npos && end + 3 < text.size()) {
+        if (compact) text.resize(end + 1);
+        else text.replace(end + 1, 2, L"\r\n");
+    }
+    return text;
+}
+
+struct ValuePreview {
+    std::wstring name, value, help;
+    std::optional<additive_mods::NetworkMode> network_mode;
+};
+
 struct FeaturePreview {
     bool inherited{}, requested{}, effective{};
     std::wstring reason;
     std::wstring name, category, description, details;
     bool networked{}, bundled{}, blocking{};
+    std::vector<std::string> includes, parents;
     std::map<std::string,std::string,std::less<>> alternatives;
 };
 struct ModePreview {
@@ -36,7 +52,7 @@ struct Row {
     std::wstring name, note, problem;
     bool selected{}, missing{}, approved{};
     std::map<std::string, FeaturePreview, std::less<>> features;
-    std::vector<std::pair<std::wstring,std::wstring>> values;
+    std::vector<ValuePreview> values;
     std::set<std::size_t> invalid_values;
     bool can_enable() const;
 };
@@ -108,6 +124,9 @@ struct Model {
     mod_settings::DraftValues* edit_values() { editing=values; return &editing; }
     void finish_values();
     std::wstring last_report() const;
+    std::pair<std::size_t,std::size_t> group_counts(const Row&,std::string_view) const;
+    bool bulk_protected(const Row&,const std::string&) const;
+    bool group_edit(HWND,const Row&,std::string_view,bool);
     bool confirm_edit(HWND owner, const Row&, const FeatureOverrides&, bool reset, bool bulk=false);
     const wchar_t* t(const wchar_t* english, const wchar_t* deutsch) const;
     bool commit_selection(HWND, Model&, const Row&, std::set<std::string>, bool reset, bool toggle_package);
@@ -129,6 +148,18 @@ struct Model {
     bool accept_host(std::string_view packet,bool full);
     void stage(WorkshopSession& session) const;
 };
+
+// Disabled installations keep independent choices, even if a different
+// source with the same package ID is active.
+template<class M,class R>
+R* group_owner(M& model,R& origin,const std::string& ref) {
+    const auto id=ref.substr(0,ref.rfind('.'));
+    if (origin.package.id==id) return &origin;
+    if (!origin.selected) return nullptr;
+    if (id=="base") return &model.base;
+    for (auto& row:model.rows) if (row.selected && row.package.id==id) return &row;
+    return nullptr;
+}
 
 std::wstring wide(std::string_view text);
 std::wstring capability_name(const Model& model, std::string_view capability);
