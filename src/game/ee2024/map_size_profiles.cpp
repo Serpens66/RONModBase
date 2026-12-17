@@ -32,6 +32,8 @@ constexpr std::uintptr_t initialization_error = 0x18c70e;
 constexpr std::uintptr_t replay_half_reset = 0x186f81;
 constexpr std::uintptr_t replay_after_half_reset = 0x186f88;
 constexpr std::uintptr_t setup_vtable = 0x73ab44;
+constexpr std::uintptr_t setup_rules_vtable = 0x740628;
+constexpr std::uintptr_t setup_rules = 0x2a6c;
 constexpr std::uintptr_t setup_styles = 0x2180;
 constexpr std::uintptr_t setup_sizes = 0x2184;
 constexpr std::uintptr_t setup_mode = 0x2194;
@@ -261,6 +263,36 @@ const void* Dispatch::menu_label(std::uintptr_t setup, std::uintptr_t combo, uns
     return text.native[0] ? text.native.data() : nullptr;
 }
 
+void Dispatch::label_loading_size(safetyhook::Context& context) noexcept {
+    const auto* dispatch = active.load(std::memory_order_acquire);
+    if (!dispatch || !dispatch->recording_ready_ || !dispatch->labels_ready_) return;
+    const auto image = dispatch->image_;
+    // Game::list_rules also serves the objectives dialog. Only LoadingWin requests
+    // this preview, before Game::init has selected or allocated a fresh world.
+    if (context.ecx != context.ebp - 0x24 || read<std::uintptr_t>(context.ebp + 4) != image + 0x434222) return;
+    const auto game = read<std::uintptr_t>(image + game_rva);
+    if (!game || (read<std::uint8_t>(game + 0x820) & 0x10) ||
+        (read<std::uint8_t>(game + 0x821) & 0x18) || (read<std::uint8_t>(game + 0x822) & 0x8a)) return;
+    const auto style = read<std::uint8_t>(game + 0x25);
+    const auto slot = read<std::uint8_t>(game + 0x26);
+    if (style >= style_count || slot >= slot_count || !dispatch->profiles_[style][slot].raw_size) return;
+    const auto rows = read<std::uintptr_t>(image + sizes_rva + 0x10);
+    if (!rows || read<unsigned>(image + sizes_rva + 4) != slot_count ||
+        read<std::uintptr_t>(context.esp) != rows + 0x58u * slot) return;
+    const auto& text = dispatch->labels_[style][slot][(read<std::uint8_t>(game + 0x821) & 2) != 0];
+    if (text.native[0]) *reinterpret_cast<const void**>(context.esp) = text.native.data();
+}
+
+std::array<HookRequest, 2> Dispatch::loading_label_plans() {
+    constexpr char loading_feature[] = "map_size_loading_label";
+    return {{
+        {"loading_size_label", 0x1935f7, {0xe8,0xb4,0xb8,0x48,0}, HookKind::mid_hook,
+         reinterpret_cast<void*>(label_loading_size), nullptr, loading_feature, "ronmodbase"},
+        {"loading_rules_caller", 0x43421d, {0xe8,0xce,0xf0,0xd5,0xff}, HookKind::guard,
+         nullptr, nullptr, loading_feature, "ronmodbase"},
+    }};
+}
+
 void Dispatch::label_closed_size(safetyhook::Context& context) noexcept {
     const auto* dispatch = active.load(std::memory_order_acquire);
     if (!dispatch || !context.ebx || context.ecx != context.ebp - 0x4c) return;
@@ -274,7 +306,15 @@ void Dispatch::label_size_list(safetyhook::Context& context) noexcept {
     if (!dispatch || !context.esi || context.ecx != context.esi + combo_pulldown ||
         !context.edx || read<std::uintptr_t>(context.esp + 4) != context.edx + 0x24 ||
         read<unsigned>(context.esp) != read<unsigned>(context.edx + 0x18)) return;
-    const auto setup = read<std::uintptr_t>(context.esi + combo_parent);
+    if (read<unsigned>(context.esi + combo_id) != 0x32) return;
+    auto setup = read<std::uintptr_t>(context.esi + combo_parent);
+    // Closed-field redraw is forwarded by SetupWinRules. The list is built
+    // directly by its child combo, so resolve that one embedded parent here.
+    if (setup && read<std::uintptr_t>(setup) == dispatch->image_ + setup_rules_vtable) {
+        const auto parent = read<std::uintptr_t>(setup + combo_parent);
+        if (!parent || parent + setup_rules != setup) return;
+        setup = parent;
+    }
     if (const auto label = dispatch->menu_label(setup, context.esi, read<unsigned>(context.esp)))
         *reinterpret_cast<const void**>(context.esp + 4) = label;
 }

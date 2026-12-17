@@ -437,6 +437,20 @@ void test_release_packages(const fs::path& root, const fs::path& cbp, const fs::
         model.rows.push_back({*pkg, "local", rf::manager::wide(pkg->name), {}, {}, false, false, true});
     }
     select_all(model);
+    auto search=model;
+    search.profile=root/"search.ini";
+    rf::manager::accept_changes=true;
+    expect(search.confirm_edit(nullptr,search.rows[1],{{"new_worlds_path_search_budget",true},
+        {"new_worlds_path_search_quota",true},{"new_worlds_route_search_diagnostics_log",true}},false)
+        && !search.ready(), "Two path search policies need an explicit choice");
+    for (const auto fixed:{true,false}) {
+        search.choose_mode("path_search_work",fixed?"fixed_250":"quota_250_4");
+        const auto& options=search.rows[1].features;
+        expect(search.ready() && options.at("new_worlds_path_search_budget").effective==fixed &&
+            options.at("new_worlds_path_search_quota").effective!=fixed &&
+            options.at("new_worlds_route_search_diagnostics_log").effective,
+            "Path search choice must preserve the applicable diagnostics");
+    }
     auto typed=model;
     typed.profile=root/"predicate.ini";
     typed.rows[0].package.rules.at("roncbpexe_random_mapping").needs.push_back(

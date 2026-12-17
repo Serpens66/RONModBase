@@ -14,6 +14,15 @@ struct Channel {
     char text[1024 * 1024];
 };
 
+// EE 2024 also returns 8008 after a normal menu exit. Only the channel
+// determines freshness. A process exit code is a separate observation.
+inline const char* end_label(DWORD code, bool stale, bool german) noexcept {
+    if (stale) return german ? "Status veraltet" : "Status stale";
+    if (code != 0 && code != 8008)
+        return german ? "Unerwartetes Prozessende" : "Unexpected process exit";
+    return german ? "Sitzung beendet" : "Session ended";
+}
+
 struct Report {
     std::string text;
     DWORD warnings{}, blocked{};

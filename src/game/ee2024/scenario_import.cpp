@@ -110,27 +110,19 @@ bool supported(Bytes bytes) noexcept {
     return true;
 }
 
-void check_read(safetyhook::Context& context) noexcept {
-    auto* frame = reinterpret_cast<std::uint8_t*>(context.ebp);
-    const auto length = read<int>(frame - 0x68);
-    const auto* bytes = reinterpret_cast<const std::uint8_t*>(context.esi);
-    if (length > 0 && context.eax == static_cast<unsigned>(length) && bytes &&
-        supported({bytes, static_cast<std::size_t>(length)})) return;
+}
 
-    // A zero length leaves the native ChunkRead unopened. The importer
-    // closes its file and frees the buffer through the stock error path.
-    const int rejected = 0;
-    std::memcpy(frame - 0x68, &rejected, sizeof rejected);
+bool __stdcall check_read(const std::uint8_t* bytes, std::uint32_t count) noexcept {
+    if (bytes && count && supported({bytes, count})) return true;
     const PreserveThreadState preserve;
     runtime_event("Scenario import declined before opening terrain chunks: invalid stream or map dimensions");
-}
+    return false;
 }
 
-std::array<HookRequest, 2> plans(std::uintptr_t base) {
+std::array<HookRequest, 1> plans(std::uintptr_t base) {
     image = base;
+    // mod_observation owns the following mid-hook, including the native length slot.
     return {{
-        {"scenario import size and terrain check", read_result, {0xff,0x75,0x98,0x8d,0x4d,0xd8},
-         HookKind::mid_hook, reinterpret_cast<void*>(check_read), nullptr, feature, "ronmodbase"},
         {"scenario read result source", read_result - 5, {0xe8,0x2e,0x90,0x08,0},
          HookKind::guard, nullptr, nullptr, feature, "ronmodbase"},
     }};

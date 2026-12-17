@@ -265,10 +265,37 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
     logger.write("APPLICATION_RESTART="+std::to_string(child.info.dwProcessId));
     return {exit,std::wstring(restart->command_line, static_cast<std::size_t>(length))};
 }
+
+// Keep double-click discovery, payload verification and the Steam environment in
+// one place. The installed script returns here with explicit --game arguments.
+int start_interactive(const std::filesystem::path& root) {
+    const auto starter = root / L"Start-RONModBase.ps1";
+    if (!std::filesystem::is_regular_file(starter))
+        throw std::runtime_error("Start-RONModBase.ps1 is missing.");
+    wchar_t system[MAX_PATH]{};
+    const auto length = GetSystemDirectoryW(system, MAX_PATH);
+    require(length && length < MAX_PATH, "GetSystemDirectoryW");
+    const auto powershell = std::filesystem::path(system) / L"WindowsPowerShell\\v1.0\\powershell.exe";
+    auto command = rf::quote_argument(powershell.wstring()) +
+        L" -NoProfile -STA -ExecutionPolicy Bypass -File " + rf::quote_argument(starter.wstring()) + L" -DirectStart";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    require(CreateProcessW(powershell.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+                           nullptr, root.c_str(), &startup, &process), "Start Windows PowerShell");
+    rf::Handle handle(process.hProcess), thread(process.hThread);
+    require(WaitForSingleObject(handle.get(), INFINITE) == WAIT_OBJECT_0, "Wait for Windows starter");
+    DWORD result{};
+    require(GetExitCodeProcess(handle.get(), &result), "Read starter result");
+    // The starter has already shown the supported and detected Steam builds.
+    if (result == static_cast<DWORD>(rf::Status::unsupported_build)) return static_cast<int>(result);
+    if (result) throw std::runtime_error("Start-RONModBase.ps1 / Exit " + std::to_string(result));
+    return 0;
+}
 }
 int wmain(int argc,wchar_t** argv) {
     try {
         auto root=std::filesystem::path(rf::module_path()).parent_path();
+        if (argc == 1) return start_interactive(root);
         std::filesystem::path game,dll=root/L"RONModBase.dll",config=root/L"RONModBase.ini",log=root/L"logs"/L"RONModBase.log";
         std::vector<std::wstring> arguments;
         rf::WorkshopRequest workshop_request;
@@ -383,5 +410,18 @@ int wmain(int argc,wchar_t** argv) {
             command = std::move(result.restart_command);
             restarted = true;
         }
-    } catch(const std::exception& ex) { std::cerr<<"RONModBaseLauncher: "<<ex.what()<<"\n"; return 125; }
+    } catch (const std::exception& ex) {
+        std::cerr << "RONModBaseLauncher: " << ex.what() << "\n";
+        if (argc == 1) {
+            const bool german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+            const auto hint = german ?
+                L"RONModBase konnte nicht gestartet werden. Bitte die Meldung im Konsolenfenster beachten. "
+                L"Steam muss laufen und der komplette Paketordner inklusive Start-RONModBase.ps1 muss vorhanden sein." :
+                L"RONModBase could not start. Check the message in the console window. "
+                L"Steam must be running and the entire package including Start-RONModBase.ps1 must be present.";
+            const auto text = std::wstring(hint) + L"\r\n\r\n" + rf::manager::wide(ex.what());
+            MessageBoxW(nullptr, text.c_str(), L"RONModBase", MB_OK | MB_ICONERROR);
+        }
+        return 125;
+    }
 }

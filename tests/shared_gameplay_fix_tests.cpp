@@ -45,6 +45,7 @@
 #include "game/ee2024/world_generation.hpp"
 #include "game/ee2024/map_size_profiles.hpp"
 #include "game/ee2024/scenario_import.hpp"
+#include "fixes/mod_observation/module.hpp"
 #include "game/ee2024/world_ground.hpp"
 #include "game/ee2024/tree_data.hpp"
 #include "game/ee2024/tree_visuals.hpp"
@@ -5248,7 +5249,8 @@ __declspec(naked) int __cdecl invoke_scenario_import_probe(void*, const void*, u
     __asm {
         push ebp
         mov ebp, esp
-        sub esp, 0x68
+        sub esp, 0x158
+        mov dword ptr [ebp-0x150], 0
         push esi
         mov ecx, [ebp+0x10]
         mov [ebp-0x68], ecx
@@ -5271,7 +5273,13 @@ __declspec(naked) void complete_scenario_read_probe() {
 
 void verify_scenario_import_axes(rf::HookManager& manager, std::uint8_t* image) {
     const auto base = reinterpret_cast<std::uintptr_t>(image);
+    const rf::BuildIdentity identity{rf::ee2024_hash, rf::ee2024_guid, 1, IMAGE_FILE_MACHINE_I386};
+    const auto observation = rf::mod_observation::hooks(identity);
+    const auto site = std::ranges::find(observation, "mod_scenario_read", &rf::HookRequest::name);
+    require(site != observation.end(), "Missing shared scenario read hook");
     const auto plans = rf::scenario_import::plans(base);
+    rf::mod_observation::bind_scenario_guard(rf::scenario_import::check_read);
+    manager.install_additional("scenario observation", std::span(&*site, 1));
     manager.install_additional("scenario dimensions", plans);
     const auto continuation = layout_probe(image, 0x5b1628, 6, reinterpret_cast<std::uintptr_t>(complete_scenario_read_probe));
     manager.install_additional("scenario dimensions probe", std::span(&continuation, 1));
@@ -5344,8 +5352,9 @@ void verify_scenario_import_axes(rf::HookManager& manager, std::uint8_t* image) 
     check(make(0x58, 150, 90, 600, false), false);
     write(image, 0x8ab3ac, saved_table);
     write(image, 0x8ae5fc, saved_center);
-    require(manager.remove("scenario dimensions probe") && manager.remove("scenario dimensions"),
-            "Roll back the scenario axes guards");
+    require(manager.remove("scenario dimensions probe") && manager.remove("scenario dimensions") &&
+            manager.remove("scenario observation"), "Roll back the shared scenario import site and guard");
+    rf::mod_observation::bind_scenario_guard(nullptr);
 }
 
 void verify_save_layout_probe(rf::HookManager& manager, std::uint8_t* image) {
@@ -7615,6 +7624,37 @@ const wchar_t* __fastcall get_size_label_from_add_item(void*, void*, unsigned, c
     return r == 1 && g == 2 && b == 3 ? *native : L"changed native color";
 }
 
+// Supply a Game::list_rules frame, including its caller, and run the real
+// String assignment through the installed loading-screen mid-hook.
+__declspec(naked) const wchar_t* __cdecl copy_loading_size_label(const void*, const void*, const void*) {
+    __asm {
+        push dword ptr [esp + 4]
+        push ebp
+        mov ebp, esp
+        sub esp, 24h
+        lea ecx, [ebp - 24h]
+        xor eax, eax
+        mov [ecx], eax
+        mov [ecx + 4], eax
+        mov [ecx + 8], eax
+        mov [ecx + 0ch], eax
+        mov [ecx + 10h], eax
+        mov eax, [ebp + 14h]
+        push eax
+        jmp dword ptr [ebp + 10h]
+    }
+}
+
+__declspec(naked) void finish_loading_size_label() {
+    __asm {
+        mov eax, [eax]
+        mov esp, ebp
+        pop ebp
+        add esp, 4
+        ret
+    }
+}
+
 void verify_map_size_menu_labels(rf::HookManager& manager, std::uint8_t* image) {
     using namespace rf::map_size_profiles;
     const auto base = reinterpret_cast<std::uintptr_t>(image);
@@ -7628,6 +7668,8 @@ void verify_map_size_menu_labels(rf::HookManager& manager, std::uint8_t* image) 
         return rf::HookRequest{name, site, std::move(expected), rf::HookKind::bytes, nullptr, nullptr, {}, {}, std::move(bytes)};
     };
     const std::array tails{
+        jump("loading size label fixture return", 0x1935fc, {0x6a,0,0x6a,0,0x6a,0},
+             reinterpret_cast<std::uintptr_t>(finish_loading_size_label)),
         jump("closed size label fixture return", 0x1c4f8a, {0x8b,0x43,0x0c,0x83,0xf8,0x4b},
              reinterpret_cast<std::uintptr_t>(finish_closed_size_label)),
         jump("list size label fixture return", 0x127d40, {0x8b,0x86,0x80,0x02,0,0},
@@ -7637,7 +7679,9 @@ void verify_map_size_menu_labels(rf::HookManager& manager, std::uint8_t* image) 
     };
     manager.install_additional("size label fixture continuations", tails);
     manager.install_additional("size label fixture", plans);
-    std::array<std::uint32_t, 0x2198 / 4> setup{};
+    const auto loading_plans = Dispatch::loading_label_plans();
+    manager.install_additional("loading label fixture", loading_plans);
+    std::array<std::uint32_t, (0x2a6c + 0x78) / 4> setup{};
     std::array<std::uint32_t, 0x56c / 4> styles{}, sizes{}, modes{}, another_combo{};
     std::array<std::uint8_t, 0x824> game{};
     std::array<std::uint32_t, 0x38 / 4> entry{};
@@ -7698,6 +7742,17 @@ void verify_map_size_menu_labels(rf::HookManager& manager, std::uint8_t* image) 
     require(closed() == L"150x150" && opened(sizes.data()) == L"150x150" &&
             opened(another_combo.data()) == L"Big Huge",
             "The closed field and the opened list must label only the owned size combo");
+    auto* rules = setup.data() + 0x2a6c / 4;
+    rules[0] = base + 0x740628;
+    rules[0x74 / 4] = address(setup);
+    std::array<std::uint32_t, 0x78 / 4> unrelated{};
+    unrelated[0] = rules[0];
+    unrelated[0x74 / 4] = address(setup);
+    sizes[0x74 / 4] = address(unrelated);
+    require(opened(sizes.data()) == L"Big Huge", "Do not follow an unrelated rules window");
+    sizes[0x74 / 4] = another_combo[0x74 / 4] = reinterpret_cast<std::uintptr_t>(rules);
+    require(opened(sizes.data()) == L"150x150" && opened(another_combo.data()) == L"Big Huge",
+            "The embedded SetupWinRules must forward only the registered size combo");
     game[0x821] = 2;
     require(closed() == L"76x76" && opened(sizes.data()) == L"76x76", "The label must reflect a halved profile");
     game[0x821] = 0;
@@ -7726,8 +7781,38 @@ void verify_map_size_menu_labels(rf::HookManager& manager, std::uint8_t* image) 
     sizes[0x568 / 4] = entry[0x18 / 4] = 2;
     require(closed() == L"Giant 200x200" && opened(sizes.data()) == L"Giant 200x200",
             "Medium uses its original z38 caption on both UI paths");
+    std::array<std::uint32_t, 7 * 0x58 / 4> rows{};
+    auto* medium = rows.data() + 2 * 0x58 / 4;
+    reinterpret_cast<Construct>(base + 0x61edd0)(medium, L"Small (2-3 players)");
+    auto& native_rows = *reinterpret_cast<std::uintptr_t*>(image + 0xa7fca8);
+    auto& native_count = *reinterpret_cast<unsigned*>(image + 0xa7fc9c);
+    const auto previous_rows = std::exchange(native_rows, address(rows));
+    const auto previous_count = std::exchange(native_count, 7u);
+    const auto loading = [&](unsigned caller = 0x434222) {
+        return std::wstring_view(copy_loading_size_label(image + caller, image + 0x1935f7, medium));
+    };
+    game[0x25] = 14;
+    game[0x26] = 2;
+    constexpr auto stock = L"Small (2-3 players)";
+    require(loading() == L"Giant 200x200" && loading(0x3bf0a6) == stock,
+            "Only the loading screen may replace the stock rule text");
     game[0x821] = 2;
-    require(closed() == L"100x100" && opened(sizes.data()) == L"100x100", "Half of Medium uses a 100-tile axis");
+    require(closed() == L"100x100" && opened(sizes.data()) == L"100x100" && loading() == L"100x100",
+            "Half of Medium uses a 100-tile axis");
+    game[0x821] = 0x10;
+    require(loading() == stock, "Scenario loading must retain its stock category");
+    game[0x821] = 0;
+    game[0x820] = 0x10;
+    require(loading() == stock, "Do not infer a replay size from the current profile");
+    game[0x820] = 0;
+    game[0x25] = 13;
+    require(loading() == stock, "Unclaimed styles keep the stock loading label");
+    game[0x25] = 14;
+    game[0x26] = 1;
+    require(loading() == stock && std::wstring_view(reinterpret_cast<const wchar_t*>(medium[0])) == stock,
+            "A mismatched category pointer must be ignored and the original row must stay unchanged");
+    native_rows = previous_rows;
+    native_count = previous_count;
     for (const auto& size : wide_sizes) {
         sizes[0x568 / 4] = entry[0x18 / 4] = size.slot;
         game[0x821] = 0;
@@ -7751,8 +7836,9 @@ void verify_map_size_menu_labels(rf::HookManager& manager, std::uint8_t* image) 
             std::wstring_view(reinterpret_cast<const wchar_t*>(entry[0x24 / 4])) == L"Big Huge",
             "Another size and the persisted native entry must keep their original name");
     native_game = previous_game;
-    require(manager.recheck() == 0 && manager.remove("size label fixture") &&
-            manager.remove("size label fixture continuations"), "Restore both native size display calls");
+    require(manager.recheck() == 0 && manager.remove("loading label fixture") &&
+            manager.remove("size label fixture") && manager.remove("size label fixture continuations"),
+            "Restore all native size display calls");
 }
 
 void verify_world_publication(rf::HookManager& manager, std::uint8_t* image) {

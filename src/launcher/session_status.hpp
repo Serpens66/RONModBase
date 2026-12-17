@@ -151,8 +151,7 @@ public:
     void finish(DWORD code) {
         if (!channel_) return;
         refresh();
-        save((code || stale_ ? (german_ ? "Status veraltet" : "Status stale") :
-            (german_ ? "Sitzung beendet" : "Session ended")) + std::string(" / Exit ") + std::to_string(code));
+        save(std::string(activation::end_label(code, stale_, german_)) + " / Exit " + std::to_string(code));
     }
 };
 }

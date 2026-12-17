@@ -132,6 +132,7 @@ public:
     static void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept;
     static std::array<HookRequest, 8> plans(std::uintptr_t base);
     static std::array<HookRequest, 2> menu_plans();
+    static std::array<HookRequest, 2> loading_label_plans();
     static std::array<HookRequest, 4> random_selector_plans(std::uintptr_t base);
     static bool permits_replay(std::uintptr_t base, ReplayStart replay) noexcept;
     static bool permits_saved_map(std::uintptr_t base, const void* game, unsigned width, unsigned height) noexcept;
@@ -141,6 +142,7 @@ public:
 private:
     static void select(safetyhook::Context& context) noexcept;
     static void preserve_replay_half(safetyhook::Context& context) noexcept;
+    static void label_loading_size(safetyhook::Context& context) noexcept;
     static void label_closed_size(safetyhook::Context& context) noexcept;
     static void label_size_list(safetyhook::Context& context) noexcept;
     const void* menu_label(std::uintptr_t setup, std::uintptr_t combo, unsigned slot) const noexcept;

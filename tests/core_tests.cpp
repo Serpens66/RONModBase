@@ -20,6 +20,11 @@ static DWORD WINAPI replacement() { return 99; }
 static void mid(safetyhook::Context& context) { context.eax=41; }
 static void verify_activation_status() {
     using namespace rf::activation;
+    check(std::string_view(end_label(8008,false,true))=="Sitzung beendet" &&
+          std::string_view(end_label(0,false,false))=="Session ended" &&
+          std::string_view(end_label(8008,true,false))=="Status stale" &&
+          std::string_view(end_label(0xffffffff,false,false))=="Unexpected process exit",
+          "Process termination and report freshness must be independent");
     rf::Config plan;
     plan.planned_labels = {{"camera","Zoom"}, {"sim","Population"}, {"bundle", "Turns"},
         {"new_worlds_renderer_profile_guard","Renderer"}, {"disabled","RNG"}};

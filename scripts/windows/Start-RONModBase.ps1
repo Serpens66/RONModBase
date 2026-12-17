@@ -6,10 +6,12 @@ param(
     [switch]$NoWorkshop,
     [switch]$WorkshopStatus,
     [string]$WorkshopApprove,
-    [string]$WorkshopRevoke
+    [string]$WorkshopRevoke,
+    [switch]$DirectStart
 )
 
 $ErrorActionPreference = 'Stop'
+$german = [Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'de'
 $appId = '287450'
 $buildId = '14787288'
 $gameHash = '30478A44B577CB11EBCBBBF53D3E93BA02FD2AACF3BDEFA6552C9B6449625079'
@@ -107,7 +109,7 @@ function Find-SteamGame {
                 if ($library -and [IO.Path]::IsPathRooted($library)) { [void]$libraries.Add($library) }
             }
         } catch {
-            Write-Warning "Could not read Steam library list at $foldersFile. $($_.Exception.Message)"
+            if (!$DirectStart) { Write-Warning "Could not read the Steam library list." }
         }
     }
 
@@ -131,12 +133,23 @@ function Find-SteamGame {
                 return $exe
             }
         } catch {
-            Write-Warning "Could not check the Steam installation at $manifestPath. $($_.Exception.Message)"
+            if (!$DirectStart) { Write-Warning "Could not verify a Steam installation." }
         }
     }
 
-    $builds = if ($found.Count) { ($found | Sort-Object -Unique) -join ', ' } else { 'none' }
-    throw "No verified Rise of Nations installation found for Steam AppID $appId, build $buildId. Detected build IDs: $builds. To check a separate game copy, pass -Game with its full EXE path."
+    $builds = @($found | Where-Object { $_ -match '^[0-9]+$' } | Sort-Object -Unique) -join ', '
+    if (!$builds) { $builds = if ($german) { 'keine' } else { 'none' } }
+    $message = if ($german) {
+        "Keine kompatible Installation gefunden.`n`nRONModBase unterst$([char]0xfc)tzt Rise of Nations: Extended Edition vom Juni 2024 (Steam-Build $buildId).`nErkannte Steam-Builds: $builds."
+    } else {
+        "No compatible installation found.`n`nRONModBase supports Rise of Nations: Extended Edition from June 2024 (Steam build $buildId).`nDetected Steam builds: $builds."
+    }
+    if ($DirectStart -and !$CheckOnly) {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][Windows.Forms.MessageBox]::Show($message, 'RONModBase', 'OK', 'Warning')
+        exit 11 # rf::Status::unsupported_build. Avoid a second, generic startup error.
+    }
+    throw $message
 }
 
 try {

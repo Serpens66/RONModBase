@@ -73,7 +73,7 @@ struct Model {
 
 std::wstring wide(std::string_view text);
 std::wstring capability_name(const Model& model, std::string_view capability);
-std::wstring mode_name(std::string_view mode);
+std::wstring mode_name(const Model& model, std::string_view mode);
 std::wstring feature_name(const Model& model, std::string_view feature);
 enum class Action { cancel, play, manage, base_only };
 bool confirm_changes(HWND owner,const std::wstring& text,bool german);

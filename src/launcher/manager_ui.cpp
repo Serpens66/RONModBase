@@ -433,7 +433,7 @@ void details(HWND window, const ManagerDialog& dialog) {
         for (const auto& [capability, mode] : model.modes)
             if (mode.providers.size() > 1)
                 text += L"\r\n" + capability_name(model, capability) + L" — " +
-                    (mode.selected.empty() ? model.t(L"choose a mode", L"Modus auswählen") : mode_name(mode.selected));
+                    (mode.selected.empty() ? model.t(L"choose a mode", L"Modus auswählen") : mode_name(model,mode.selected));
     } else {
         text = model.t(L"No matching mods.", L"Keine passenden Mods.");
     }
@@ -598,7 +598,7 @@ void choose_mode(HWND window, Model& model) {
         const auto title = capability_name(model, capability);
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, title.c_str());
         for (const auto& [mode, providers] : modes.providers) {
-            auto text = mode_name(mode) + L" (";
+            auto text = mode_name(model,mode) + L" (";
             for (std::size_t i = 0; i < providers.size(); ++i) {
                 if (i) text += L", ";
                 text += providers[i];
@@ -622,7 +622,7 @@ void choose_mode(HWND window, Model& model) {
         auto draft = model;
         draft.mode_choices[draft.mode_keys.at(capability)] = mode;
         draft.validate();
-        auto summary = capability_name(model, capability) + L" → " + mode_name(mode);
+        auto summary = capability_name(model, capability) + L" → " + mode_name(model,mode);
         const auto compare = [&](const Row& before, const Row& after) {
             if (!after.selected) return;
             std::wstring changes;

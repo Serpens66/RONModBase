@@ -8,6 +8,8 @@
 2. Open Steam and sign in. Double-click **Start-RONModBase.cmd** on Windows or **Start-RONModBase** on Linux. RONModBase verifies the June 2024 game build (Steam build 14787288). [Linux requirements](Linux_Steam_Proton.md).
 3. Choose **Play** in the Mod Manager. Steam's regular **Play** button starts the game without RONModBase.
 
+On Windows you can also double-click `RONModBaseLauncher.exe` in the complete package. With no arguments it uses the same PowerShell starter as the CMD file. The starter checks Steam for Rise of Nations: Extended Edition from June 2024 (build 14787288). If no compatible installation is found, the message lists the detected Steam builds. The starter does not change the Steam branch.
+
 ## Install, switch or remove a patch mod
 
 In the manager select **Open patch mods folder**. Extract the [RoNFixes ZIP](https://github.com/Serpens66/RoNFixes/releases) there so that `patch-mods/serp.ronfixes/ronmodbase-mod.ini` exists. Refresh the list and enable RoNFixes. To remove it, disable it first, then move the `serp.ronfixes` folder out of `patch-mods` while the game is closed. For [native Workshop mods](Workshop.md), subscribe in Steam and enable the downloaded package in this same list. Manage ordinary XML and BHS Workshop content in the game.
@@ -33,6 +35,8 @@ Use `-Game` on Windows to point to a separate matching game executable. Windows 
 1. Lade auf der Seite der [RONModBase-Releases](https://github.com/Serpens66/RONModBase/releases) das Windows-ZIP oder das Linux-Archiv für Steam und Proton herunter. Entpacke es in einen beschreibbaren Ordner außerhalb der Steam-Spielinstallation.
 2. Öffne Steam und melde dich an. Doppelklicke unter Windows auf **Start-RONModBase.cmd** oder unter Linux auf **Start-RONModBase**. RONModBase prüft den Spielbuild von Juni 2024 (Steam-Build 14787288). [Linux-Voraussetzungen](Linux_Steam_Proton.md#deutsch).
 3. Klicke im Mod-Manager auf **Spielen**. Steams reguläre Schaltfläche **Spielen** startet das Spiel ohne RONModBase.
+
+Unter Windows kannst du im vollständigen Paket auch `RONModBaseLauncher.exe` doppelklicken. Ohne Argumente verwendet die EXE denselben PowerShell-Starter wie die CMD-Datei. Der Starter prüft, ob Rise of Nations: Extended Edition vom Juni 2024 (Build 14787288) in Steam installiert ist. Falls keine passende Installation vorliegt, nennt die Meldung die erkannten Steam-Builds. Der Steam-Branch bleibt unverändert.
 
 ## Patch-Mods installieren, wechseln oder entfernen
 

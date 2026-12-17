@@ -1311,7 +1311,8 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
     const auto current = std::ranges::find_if(state_->plugins, [](const auto& plugin) { return plugin->submitting; });
     if (current == state_->plugins.end() || !state_->config || !state_->config->enabled("mod_observation") ||
         !find_export("mod_content", mods::bind_replay_artifact_export) ||
-        !find_export("mod_content", mods::bind_gameplay_input_export)) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
+        !find_export("mod_content", mods::bind_gameplay_input_export) ||
+        !find_export("mod_content", mods::bind_scenario_guard_export)) return RONMODBASE_HOOK_GROUP_UNAVAILABLE;
     for (const auto& profile : profiles) {
         const auto side = map_size_profiles::maximum_side(profile);
         if (!side) return RONMODBASE_HOOK_GROUP_REFUSED;
@@ -1369,6 +1370,11 @@ std::uint32_t NativePlugins::claim_map_size_profiles(void* image, replay_playbac
         try {
             auto presentation = map_size_profiles::Dispatch::menu_plans();
             state_->map_size_labels = try_queue_shared_group(image, presentation) == RONMODBASE_HOOK_GROUP_OK;
+            // Keep the setup labels and the size claim even if a separate loading UI owns this call.
+            if (state_->map_size_labels) {
+                auto loading = map_size_profiles::Dispatch::loading_label_plans();
+                try_queue_shared_group(image, loading);
+            }
         } catch (const std::exception& error) {
             runtime_event(error.what());
         }
@@ -4472,6 +4478,13 @@ void NativePlugins::start(Log& log, bool replay_recording_ready) {
             state_->map_size_claims.profiles(), replay_recording_ready, state_->map_size_labels,
             state_->map_size_claims.menu_labels()))
         throw std::logic_error("Invalid map size registry");
+    if (has_map_size_profiles()) {
+        // Both provider preparation orders converge here, before any hook is activated.
+        const auto bind = reinterpret_cast<mods::BindScenarioGuard>(
+            find_export("mod_content", mods::bind_scenario_guard_export));
+        if (!bind || !bind(scenario_import::check_read))
+            throw std::runtime_error("Map size profiles require active scenario observation");
+    }
     if (state_->terrain_transition_limit) state_->terrain_transition.attach(*state_->terrain_transition_limit);
     if (state_->world_generator_image)
         state_->world_generation.attach(reinterpret_cast<std::uintptr_t>(state_->world_generator_image),

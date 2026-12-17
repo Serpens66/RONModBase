@@ -1,5 +1,6 @@
 #include "mods/runtime_observation.hpp"
 #include "fixes/mod_observation/module.hpp"
+#include "game/ee2024/scenario_import.hpp"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -64,12 +65,38 @@ void verify_gameplay_read_hooks() {
     read_scenario(chunk);
     chunk.eax = 2;
     read_scenario(chunk);
-    rf::mod_observation::bind_gameplay_input(nullptr);
+    const auto length = [&] {
+        std::int32_t value{};
+        std::memcpy(&value, frame.data() + frame.size() - 0x68, sizeof value);
+        return value;
+    };
+    require(length() == request, "Observation alone must leave the native length unchanged");
     require(next_input == 4 && consumed[0].source == RF_MOD_BHS_READ && consumed[0].bytes == disk &&
             !consumed[1].had_buffer && consumed[1].count == 0 &&
             consumed[2].source == RF_MOD_SCENARIO_READ && consumed[2].bytes == scenario &&
             !consumed[3].had_buffer && consumed[3].count == 0,
             "The shared observer lost the consumed bytes or accepted a partial read");
+
+    const auto guards = rf::scenario_import::plans(0);
+    for (const auto& guard : guards) for (const auto& hook : plans)
+        require(!rf::ranges_overlap(guard.rva, guard.expected.size(), hook.rva, hook.expected.size()),
+                "Map-size claims must coexist with their observation prerequisite");
+    next_input = 0;
+    rf::mod_observation::bind_scenario_guard(rf::scenario_import::check_read);
+    chunk.eax = request;
+    read_scenario(chunk);
+    require(length() == 0 && next_input == 1 && consumed[0].bytes == scenario,
+            "The observer must see the complete read even if the terrain guard rejects its contents");
+    std::memcpy(frame.data() + frame.size() - 0x68, &request, sizeof request);
+    chunk.eax = 2;
+    read_scenario(chunk);
+    require(length() == 0 && next_input == 2 && !consumed[1].had_buffer && !consumed[1].count,
+            "Partial input must reach neither the terrain parser nor the native reader");
+    rf::mod_observation::bind_scenario_guard(nullptr);
+    rf::mod_observation::bind_gameplay_input(nullptr);
+    std::memcpy(frame.data() + frame.size() - 0x68, &request, sizeof request);
+    read_scenario(chunk);
+    require(length() == request, "Removing the map-size guard must restore observation-only behavior");
 }
 }
 

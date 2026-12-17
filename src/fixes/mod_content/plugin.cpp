@@ -17,6 +17,8 @@
 
 #pragma comment(linker, "/EXPORT:RoNModBasePluginBindGameplayInputV1=_RoNModBasePluginBindGameplayInputV1@4")
 
+#pragma comment(linker, "/EXPORT:RoNModBasePluginBindScenarioGuardV1=_RoNModBasePluginBindScenarioGuardV1@4")
+
 namespace rf::additive_mods {
 ModuleCheck check(const BuildIdentity& identity);
 std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& settings_profile, bool shared_xml_path, bool metadata_guard);
@@ -118,6 +120,7 @@ std::uint32_t __stdcall status(const char* id) noexcept {
 
 void __stdcall abort_preparation() noexcept {
     rf::mod_observation::bind_replay_artifact(nullptr, nullptr);
+    rf::mod_observation::bind_scenario_guard(nullptr);
     rf::mod_observation::bind_gameplay_input(nullptr);
     rf::mods::unbind_artifact_outbox();
     rf::mods::abort_mod_observation();
@@ -143,6 +146,12 @@ extern "C" void __stdcall RoNModBasePluginBindContextDispatchV1(rf::ContextBegin
 extern "C" void __stdcall RoNModBasePluginBindReplayArtifactV1(rf::mods::WantsReplayArtifact wants,
                                                                rf::mods::ReplayArtifactFinished finished) noexcept {
     if (observation) rf::mod_observation::bind_replay_artifact(wants, finished);
+}
+
+extern "C" bool __stdcall RoNModBasePluginBindScenarioGuardV1(rf::mods::ScenarioGuard guard) noexcept {
+    if (!observation) return false;
+    rf::mod_observation::bind_scenario_guard(guard);
+    return true;
 }
 
 extern "C" void __stdcall RoNModBasePluginBindGameplayInputV1(rf::mods::ObserveGameplayInput observe) noexcept {

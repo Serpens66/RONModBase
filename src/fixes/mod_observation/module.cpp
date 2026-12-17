@@ -16,6 +16,7 @@ constexpr std::uint32_t bhs_read = 0x5bbfe0;
 constexpr std::uint32_t tga_decoded = 0x112d3f;
 constexpr std::uint32_t scenario_read = 0x5b1622;
 std::atomic<mods::ObserveGameplayInput> observe_gameplay_input;
+std::atomic<mods::ScenarioGuard> scenario_guard;
 
 // Read by the game's own string routines at both source paths. An owned
 // string's first pointer addresses StringGuts; its first field is the text.
@@ -81,15 +82,23 @@ void record_tga(safetyhook::Context& context) noexcept {
 void record_scenario(safetyhook::Context& context) noexcept {
     // CloudFile::read has just returned; the requested chunk length is in
     // the frame. Use File::name, which reflects its own final path resolution.
-    const auto length = *reinterpret_cast<const std::int32_t*>(context.ebp - 0x68);
-    if (length <= 0 || context.eax != static_cast<std::uint32_t>(length)) {
-        record_gameplay_read(RF_MOD_SCENARIO_READ, {}, nullptr, 0);
-        return;
-    }
-    const auto path = native_filename(*reinterpret_cast<const NativeString*>(context.ebp - 0x150));
+    auto& length = *reinterpret_cast<std::int32_t*>(context.ebp - 0x68);
     // ESI is the allocation passed both to CloudFile::read and ChunkRead::init.
-    record_gameplay_read(RF_MOD_SCENARIO_READ, path, reinterpret_cast<const std::uint8_t*>(context.esi), context.eax);
+    const bool complete = length > 0 && context.eax == static_cast<std::uint32_t>(length) && context.esi;
+    const auto* bytes = complete ? reinterpret_cast<const std::uint8_t*>(context.esi) : nullptr;
+    const auto count = complete ? context.eax : 0u;
+    const auto path = complete ? native_filename(*reinterpret_cast<const NativeString*>(context.ebp - 0x150))
+                               : std::wstring_view{};
+    record_gameplay_read(RF_MOD_SCENARIO_READ, path, bytes, count);
+    // Observe the actual read first. Zero leaves ChunkRead unopened and lets
+    // the native importer close the file and release its own allocation.
+    if (const auto guard = scenario_guard.load(std::memory_order_acquire); guard && !guard(bytes, count))
+        length = 0;
 }
+}
+
+void bind_scenario_guard(mods::ScenarioGuard guard) noexcept {
+    scenario_guard.store(guard, std::memory_order_release);
 }
 
 void bind_gameplay_input(mods::ObserveGameplayInput observe) noexcept {

@@ -86,15 +86,18 @@ const wchar_t* Model::t(const wchar_t* english, const wchar_t* deutsch) const {
 
 std::wstring capability_name(const Model& model, std::string_view capability) {
     if (capability == "integer_random_mapping") return model.t(L"Random number rules", L"Zufallsregeln");
+    if (capability=="path_search_work") return model.t(L"Path search limits",L"Grenzen der Wegsuche");
     if (capability=="camera_zoom") return model.t(L"Camera zoom",L"Kamera-Zoom");
     if (capability=="great_lakes_data") return model.t(L"Great Lakes map files",L"Great-Lakes-Kartendaten");
     if (capability.starts_with("choice_")) return model.t(L"Exclusive options",L"Unvereinbare Optionen");
     return wide(capability);
 }
 
-std::wstring mode_name(std::string_view mode) {
+std::wstring mode_name(const Model& model, std::string_view mode) {
     if (mode == "cbp_alpha11") return L"CBP Alpha 11";
     if (mode == "mixed_multiply_high") return L"New Worlds Mixed";
+    if (mode=="fixed_250") return model.t(L"Fixed 16,000 per search",L"Fest 16.000 je Suche");
+    if (mode=="quota_250_4") return model.t(L"4 grants per frame, then 3,200",L"4 Zuschläge pro Frame, danach 3.200");
     if (mode=="level_2") return L"Zoom 2";
     if (mode=="level_3") return L"Zoom 3";
     return wide(mode);
@@ -515,7 +518,7 @@ void Model::resolve_rules() {
         for (const auto& other:e.conflicts) f.details+=t(L"Excludes: ",L"Schließt aus: ")+describe(other)+L"\r\n";
         for (const auto& claim:e.claims) {
             const auto pair=workshop::parts(claim,':');
-            f.details+=capability_name(*this,pair[0])+L" — "+mode_name(pair[1])+L"\r\n";
+            f.details+=capability_name(*this,pair[0])+L" — "+mode_name(*this,pair[1])+L"\r\n";
             if (e.enabled) providers[pair[0]].emplace_back(key,pair[1]);
         }
     }
@@ -547,7 +550,7 @@ void Model::resolve_rules() {
             }
             if (mode.selected.empty())
                 block(key,t(L"Choose a mode for ",L"Modus auswählen für ")+capability_name(*this,cap),true);
-            else block(key,t(L"Suspended. Selected mode: ",L"Ausgesetzt. Gewählter Modus: ")+mode_name(mode.selected),false);
+            else block(key,t(L"Suspended. Selected mode: ",L"Ausgesetzt. Gewählter Modus: ")+mode_name(*this,mode.selected),false);
         }
     }
     struct Value { Row* row; std::string id, feature, raw; std::wstring name, text; };
@@ -588,7 +591,7 @@ void Model::resolve_rules() {
             if (const auto p=pkg.prerequisites.find(e.id);p!=pkg.prerequisites.end()) {
                 auto mode=modes.find(p->second.capability);
                 if (mode==modes.end() || mode->second.selected!=p->second.mode) {
-                    block(key,t(L"Suspended. Requires ",L"Ausgesetzt. Benötigt ")+mode_name(p->second.mode),false);
+                    block(key,t(L"Suspended. Requires ",L"Ausgesetzt. Benötigt ")+mode_name(*this,p->second.mode),false);
                     changed=true;
                     continue;
                 }
