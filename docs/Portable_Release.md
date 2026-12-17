@@ -14,6 +14,12 @@ On Windows you can also double-click `RONModBaseLauncher.exe` in the complete pa
 
 In the manager select **Open patch mods folder**. Extract the [RoNFixes ZIP](https://github.com/Serpens66/RoNFixes/releases) there so that `patch-mods/serp.ronfixes/ronmodbase-mod.ini` exists. Refresh the list and enable RoNFixes. To remove it, disable it first, then move the `serp.ronfixes` folder out of `patch-mods` while the game is closed. For [native Workshop mods](Workshop.md), subscribe in Steam and enable the downloaded package in this same list. Manage ordinary XML and BHS Workshop content in the game.
 
+## Language and settings
+
+The Windows launcher follows the Windows display language. The Linux starter uses the message locale. Both support German and otherwise default to English. To choose English for one launch, run `Start-RONModBase.cmd -Language en` on Windows or `RONMODBASE_LANG=en ./Start-RONModBase` on Linux. Use `de` for German. The manager and launch report follow this choice. The game has its own language setting.
+
+Starting with 0.3.1, the settings folder under `%LOCALAPPDATA%\RONModBase\Launcher` uses a 20-character ID per installation. The standard profile uses `Features.ini`. After updating, select your local mods and settings again and review their approvals. Old settings folders are left untouched.
+
 ## Quick start and updates
 
 Choose **Play directly next time** to start after a short countdown. Use **Manage mods** or press Esc during the countdown to open the full manager. The manager stores this preference in `Launcher.ini` in the user settings folder. **Open settings folder** takes you there. To turn the countdown off in the file, set `quick_start=false` under `[launcher]`.
@@ -41,6 +47,12 @@ Unter Windows kannst du im vollständigen Paket auch `RONModBaseLauncher.exe` do
 ## Patch-Mods installieren, wechseln oder entfernen
 
 Wähle im Manager **Patch-Mods-Ordner öffnen**. Entpacke das [RoNFixes-ZIP](https://github.com/Serpens66/RoNFixes/releases) dort, sodass `patch-mods/serp.ronfixes/ronmodbase-mod.ini` existiert. Aktualisiere die Liste und aktiviere RoNFixes. Zum Entfernen deaktiviere es zuerst. Verschiebe dann bei geschlossenem Spiel den Ordner `serp.ronfixes` aus `patch-mods`. [Native Workshop-Mods](Workshop.md#deutsch) abonnierst du über Steam und aktivierst das heruntergeladene Paket anschließend in derselben Liste. Gewöhnliche XML- und BHS-Workshop-Inhalte verwaltest du im Spiel.
+
+## Sprache und Einstellungen
+
+Der Windows-Starter folgt der Windows-Anzeigesprache, der Linux-Starter der Sprache für Systemmeldungen. Beide verwenden Deutsch oder andernfalls Englisch. Für einen Start auf Englisch verwende unter Windows `Start-RONModBase.cmd -Language en`, unter Linux `RONMODBASE_LANG=en ./Start-RONModBase`. Mit `de` wählst du Deutsch. Die Auswahl gilt auch für den Manager und den Startbericht. Die Sprache des Spiels bleibt unabhängig davon.
+
+Ab 0.3.1 verwendet der Einstellungsordner unter `%LOCALAPPDATA%\RONModBase\Launcher` eine Kennung mit 20 Zeichen pro Installation. Das Standardprofil verwendet `Features.ini`. Wähle deine lokalen Mods und Einstellungen nach dem Update erneut und prüfe die Freigaben. Alte Einstellungsordner bleiben unberührt.
 
 ## Schnellstart und Updates
 

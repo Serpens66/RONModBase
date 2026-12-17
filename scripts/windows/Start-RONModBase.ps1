@@ -7,11 +7,17 @@ param(
     [switch]$WorkshopStatus,
     [string]$WorkshopApprove,
     [string]$WorkshopRevoke,
-    [switch]$DirectStart
+    [switch]$DirectStart,
+    [ValidateSet("en","de")][string]$Language
 )
 
 $ErrorActionPreference = 'Stop'
-$german = [Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'de'
+$preferredLanguage = if ($Language) { $Language } else { $env:RONMODBASE_LANG }
+$german = if ($preferredLanguage -in 'en','de') {
+    $preferredLanguage -eq 'de'
+} else {
+    [Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'de'
+}
 $appId = '287450'
 $buildId = '14787288'
 $gameHash = '30478A44B577CB11EBCBBBF53D3E93BA02FD2AACF3BDEFA6552C9B6449625079'
@@ -233,14 +239,17 @@ try {
     $logPath = Join-Path $logDirectory ("RONModBase-{0}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
     Write-Host "RONModBase log: $logPath"
     # Steam's App ID context is inherited by the launcher and game.
+    $previousLanguage = $env:RONMODBASE_LANG
     $previousAppId = $env:SteamAppId
     $previousGameId = $env:SteamGameId
     try {
+        if ($Language) { $env:RONMODBASE_LANG = $Language }
         $env:SteamAppId = $appId
         $env:SteamGameId = $appId
         & $launcher --game $gamePath --dll $dll --config $config --log $logPath @workshopArguments
         $code = $LASTEXITCODE
     } finally {
+        if ($Language) { $env:RONMODBASE_LANG = $previousLanguage }
         $env:SteamAppId = $previousAppId
         $env:SteamGameId = $previousGameId
     }

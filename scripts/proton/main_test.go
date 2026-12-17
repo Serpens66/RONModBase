@@ -105,7 +105,11 @@ func TestMissingTools(t *testing.T) {
 }
 
 func TestReleaseManifest(t *testing.T) {
-	root := t.TempDir()
+	// Match the resolved executable directory used by run, including Windows 8.3 temp paths.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	manifest := filepath.Join(root, "manifest.json")
 	var fileEntries []string
 	for _, name := range []string{launcher, dll} {
@@ -305,5 +309,44 @@ func TestManagerCancellationRequiresLauncherEvidence(t *testing.T) {
 	fixture(t, log, "MOD_MANAGER_CANCELLED\r\n")
 	if !reportedLauncherMarker(0, log, "MOD_MANAGER_CANCELLED") || reportedLauncherMarker(125, log, "MOD_MANAGER_CANCELLED") {
 		t.Fatal("launcher cancellation must exit successfully")
+	}
+}
+
+func TestStarterLanguage(t *testing.T) {
+	for _, test := range []struct {
+		override, all, messages, lang string
+		german                        bool
+	}{
+		{"", "", "", "", false},
+		{"", "", "", "de_DE.UTF-8", true},
+		{"", "", "", "fr_FR.UTF-8", false},
+		{"", "", "de-AT", "en_US", true},
+		{"", "C", "de_DE", "de_DE", false},
+		{"en", "de_DE", "", "", false},
+		{"de", "en_US", "", "", true},
+		{"auto", "", "", "de", true},
+	} {
+		t.Setenv("RONMODBASE_LANG", test.override)
+		t.Setenv("LC_ALL", test.all)
+		t.Setenv("LC_MESSAGES", test.messages)
+		t.Setenv("LANG", test.lang)
+		err := missingTool("123", "Proton", true)
+		expected := "Proton is missing"
+		if test.german {
+			expected = "Proton fehlt"
+		}
+		if err == nil || !strings.HasPrefix(err.Error(), expected) {
+			t.Errorf("language selection %+v: %v", test, err)
+		}
+	}
+
+	const override = "RONMODBASE_LANG=en"
+	if !slices.Contains(launchEnv(launchPlan{}, "game", []string{override}), override) {
+		t.Fatal("Proton must inherit the explicit language selection")
+	}
+	for _, entry := range launchEnv(launchPlan{}, "game", []string{"LANG=de_DE"}) {
+		if strings.HasPrefix(entry, "RONMODBASE_LANG=") {
+			t.Fatal("automatic language selection must not override Proton")
+		}
 	}
 }

@@ -45,7 +45,7 @@ func readVDF(path string) (kv, error) {
 	var parse func(bool, int) (kv, error)
 	parse = func(nested bool, depth int) (kv, error) {
 		if depth > 64 {
-			return nil, fmt.Errorf("Steam-Datei zu tief verschachtelt: %s", path)
+			return nil, fmt.Errorf(localized("Steam file nested too deeply: %s", "Steam-Datei zu tief verschachtelt: %s"), path)
 		}
 		values := make(kv)
 		for {
@@ -54,7 +54,7 @@ func readVDF(path string) (kv, error) {
 				if nested == (token == '}') {
 					return values, nil
 				}
-				return nil, fmt.Errorf("ungültige Steam-Datei: %s", path)
+				return nil, fmt.Errorf(localized("Invalid Steam file: %s", "ungültige Steam-Datei: %s"), path)
 			}
 			key := strings.ToLower(tokenText())
 			switch scan.Scan() {
@@ -67,7 +67,7 @@ func readVDF(path string) (kv, error) {
 			case scanner.String, scanner.Ident, scanner.Int:
 				values[key] = tokenText()
 			default:
-				return nil, fmt.Errorf("ungültiger Steam-Eintrag %q in %s", key, path)
+				return nil, fmt.Errorf(localized("Invalid Steam entry %q in %s", "ungültiger Steam-Eintrag %q in %s"), key, path)
 			}
 		}
 	}
@@ -132,12 +132,12 @@ func verifiedGame(apps []steamApp) (string, error) {
 			continue
 		}
 		if game != "" && game != path {
-			return "", fmt.Errorf("mehrere Steam-Installationen von Rise of Nations mit Build %s", buildID)
+			return "", fmt.Errorf(localized("Found multiple Steam installations of Rise of Nations build %s", "mehrere Steam-Installationen von Rise of Nations mit Build %s"), buildID)
 		}
 		game = path
 	}
 	if game == "" {
-		return "", fmt.Errorf("Steam-Spiel %s mit unveränderter EXE aus Build %s fehlt", appID, buildID)
+		return "", fmt.Errorf(localized("Steam game %s with the original executable for build %s was not found", "Steam-Spiel %s mit unveränderter EXE aus Build %s fehlt"), appID, buildID)
 	}
 	return game, nil
 }

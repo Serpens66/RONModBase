@@ -1,4 +1,5 @@
 #include "manager_ui.hpp"
+#include "core/launcher_language.hpp"
 #include "mods/base_rules.hpp"
 #include "mods/mod_settings.hpp"
 #include "mods/mod_settings_paths.hpp"
@@ -26,12 +27,11 @@ bool valid_source(std::string_view source) {
         source.size() <= 29 && std::ranges::all_of(source.substr(9), [](char c) { return c >= '0' && c <= '9'; }));
 }
 
-fs::path install_state(const fs::path& installation) {
-    auto key = fs::canonical(installation).wstring();
+// This is a path namespace only. Package approvals still compare full SHA-256 digests.
+std::string path_key(std::wstring key) {
     CharLowerBuffW(key.data(), static_cast<DWORD>(key.size()));
     const auto bytes = utf8(key);
-    return workshop_state().parent_path() / L"Launcher" /
-        sha256({reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+    return sha256({reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()}).substr(0, 20);
 }
 
 fs::path approval_state(const Model& model, const Row& row) {
@@ -43,12 +43,11 @@ void add_problem(Row& row, std::wstring_view message) {
     row.problem += message;
 }
 fs::path feature_preferences(const Model& model) {
-    auto profile = fs::absolute(model.profile.empty() ? model.installation / L"RONModBase.ini" :
-                                model.profile).lexically_normal().wstring();
-    CharLowerBuffW(profile.data(), static_cast<DWORD>(profile.size()));
-    const auto path = utf8(profile);
-    return model.state / (L"Features-" + wide(sha256({
-        reinterpret_cast<const std::uint8_t*>(path.data()), path.size()})) + L".ini");
+    const auto standard = fs::absolute(model.installation / L"RONModBase.ini").lexically_normal();
+    const auto profile = model.profile.empty() ? standard : fs::absolute(model.profile).lexically_normal();
+    if (CompareStringOrdinal(standard.c_str(), -1, profile.c_str(), -1, TRUE) == CSTR_EQUAL)
+        return model.state / L"Features.ini";
+    return model.state / ("Features-" + path_key(profile.wstring()) + ".ini");
 }
 
 void atomic_preferences(const fs::path& path, const std::string& bytes) {
@@ -69,6 +68,10 @@ void atomic_preferences(const fs::path& path, const std::string& bytes) {
     }
 }
 
+}
+
+fs::path install_state(const fs::path& installation) {
+    return workshop_state().parent_path() / L"Launcher" / path_key(fs::canonical(installation).wstring());
 }
 
 std::wstring wide(std::string_view text) {
@@ -886,7 +889,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
             throw std::runtime_error("RONModBase is already running for this installation");
         guard = std::move(lock);
     }
-    const bool german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+    const bool german = rf::launcher_german();
     manager::Model model{installation, game, log_path, state, config, log, no_workshop, german};
     model.large_address_aware = large_address_aware;
     model.message = failure;

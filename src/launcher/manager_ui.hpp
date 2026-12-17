@@ -6,6 +6,7 @@
 #include <optional>
 
 namespace rf::manager {
+std::filesystem::path install_state(const std::filesystem::path& installation);
 struct Selection {
     std::string source, digest;
 };

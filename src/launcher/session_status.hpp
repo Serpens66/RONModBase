@@ -1,5 +1,6 @@
 #pragma once
 #include "core/api.hpp"
+#include "core/launcher_language.hpp"
 #include "core/activation.hpp"
 #include "core/platform.hpp"
 #include "manager_ui.hpp"
@@ -21,7 +22,7 @@ class SessionStatus {
     activation::Report report_;
     bool stale_{};
     HWND window_{}, contents_{};
-    const bool german_ = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+    const bool german_ = rf::launcher_german();
     static constexpr wchar_t class_name[] = L"RONModBase.SessionStatus.1";
 
     static LRESULT CALLBACK dispatch(HWND window, UINT message, WPARAM w, LPARAM l) {

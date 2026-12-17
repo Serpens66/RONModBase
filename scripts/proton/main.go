@@ -32,6 +32,29 @@ const (
 	bootstrapProton = "4628710"
 )
 
+func useGerman() bool {
+	switch strings.ToLower(os.Getenv("RONMODBASE_LANG")) {
+	case "de":
+		return true
+	case "en":
+		return false
+	}
+	// Match Linux message locale precedence without changing the environment inherited by Proton.
+	for _, key := range []string{"LC_ALL", "LC_MESSAGES", "LANG"} {
+		if locale := strings.ToLower(os.Getenv(key)); locale != "" {
+			return locale == "de" || (len(locale) > 2 && locale[:2] == "de" && strings.ContainsRune("_-.@", rune(locale[2])))
+		}
+	}
+	return false
+}
+
+func localized(english, german string) string {
+	if useGerman() {
+		return german
+	}
+	return english
+}
+
 type launchPlan struct {
 	packageDir, steam, game, state, profile string
 	tools                                   toolPair
@@ -57,14 +80,14 @@ func workshopFlags(flags *flag.FlagSet, checkOnly bool) ([]string, error) {
 			}
 		case "workshop-approve", "workshop-revoke":
 			if value == "" {
-				err = fmt.Errorf("-%s benötigt eine Workshop-Auswahl", option.Name)
+				err = fmt.Errorf(localized("-%s requires a Workshop selection", "-%s benötigt eine Workshop-Auswahl"), option.Name)
 			}
 			args = append(args, "--"+option.Name, value)
 			modes++
 		}
 	})
 	if modes > 1 || (checkOnly && modes != 0) {
-		return nil, errors.New("einen Workshop-Modus wählen und getrennt von -check-only ausführen")
+		return nil, errors.New(localized("Select one Workshop mode and run it separately from -check-only", "einen Workshop-Modus wählen und getrennt von -check-only ausführen"))
 	}
 	return args, err
 }
@@ -130,22 +153,22 @@ func verifyPackage(path string) error {
 		return err
 	}
 	if manifest.GameHash != gameSHA256 {
-		return fmt.Errorf("das Paket muss Steam-Build %s erwarten", buildID)
+		return fmt.Errorf(localized("The package must target Steam build %s", "das Paket muss Steam-Build %s erwarten"), buildID)
 	}
 	seen := make(map[string]bool)
 	for _, entry := range manifest.Files {
 		if !fs.ValidPath(entry.Name) || entry.Name == "." || strings.ContainsAny(entry.Name, `:\`) || seen[entry.Name] {
-			return fmt.Errorf("ungültiger Paketpfad %q", entry.Name)
+			return fmt.Errorf(localized("Invalid package path %q", "ungültiger Paketpfad %q"), entry.Name)
 		}
 		file, err := filepath.EvalSymlinks(filepath.Join(path, filepath.FromSlash(entry.Name)))
 		if err != nil || !containsPath(path, file) || !matchesHash(file, entry.Hash) {
-			return fmt.Errorf("Paketdatei entspricht dem Manifest nicht: %s", entry.Name)
+			return fmt.Errorf(localized("Package file does not match the manifest: %s", "Paketdatei entspricht dem Manifest nicht: %s"), entry.Name)
 		}
 		seen[entry.Name] = true
 	}
 	for _, name := range []string{launcher, dll} {
 		if !seen[name] {
-			return fmt.Errorf("Paketdatei fehlt im Manifest: %s", name)
+			return fmt.Errorf(localized("Package manifest is missing %s", "Paketdatei fehlt im Manifest: %s"), name)
 		}
 	}
 	return nil
@@ -155,12 +178,12 @@ var profileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*\.ini$`)
 
 func resolveProfile(directory, name string) (string, error) {
 	if !profileName.MatchString(name) {
-		return "", errors.New("ein INI-Dateiname aus dem RONModBase-Ordner ist erforderlich")
+		return "", errors.New(localized("Specify an INI filename from the RONModBase folder", "ein INI-Dateiname aus dem RONModBase-Ordner ist erforderlich"))
 	}
 	path := filepath.Join(directory, name)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return "", fmt.Errorf("Profil nicht gefunden: %s", path)
+		return "", fmt.Errorf(localized("Profile not found: %s", "Profil nicht gefunden: %s"), path)
 	}
 	return path, nil
 }
@@ -180,7 +203,7 @@ func findSteam(home string) (string, error) {
 			return root, nil
 		}
 	}
-	return "", errors.New("keine native Steam-Installation gefunden. Flatpak und Snap werden derzeit nicht unterstützt")
+	return "", errors.New(localized("No native Steam installation found. Flatpak and Snap are currently unsupported", "keine native Steam-Installation gefunden. Flatpak und Snap werden derzeit nicht unterstützt"))
 }
 
 func canonical(path string) (string, error) {
@@ -270,7 +293,7 @@ func walkGame(source, destination string) error {
 			return err
 		}
 		if !entry.IsDir() && !entry.Type().IsRegular() {
-			return fmt.Errorf("Dateityp im RoN-Spielordner nicht unterstützt: %s", path)
+			return fmt.Errorf(localized("Unsupported file type in the game folder: %s", "Dateityp im RoN-Spielordner nicht unterstützt: %s"), path)
 		}
 		if destination == "" {
 			return nil
@@ -299,15 +322,15 @@ func gameCopy(plan launchPlan, verify func(string) bool) (string, error) {
 		}
 		defer os.RemoveAll(stage)
 		clone := filepath.Join(stage, "game")
-		fmt.Println("RONModBase legt eine eigene Kopie der Steam-Spielinstallation an.")
+		fmt.Println(localized("RONModBase is creating a separate copy of the Steam game installation.", "RONModBase legt eine eigene Kopie der Steam-Spielinstallation an."))
 		if err := walkGame(plan.game, clone); err != nil {
 			return "", err
 		}
 		if !verify(clone) || !verify(plan.game) {
-			return "", errors.New("die Spiel-EXE hat sich beim Kopieren geändert")
+			return "", errors.New(localized("The game executable changed while it was being copied", "die Spiel-EXE hat sich beim Kopieren geändert"))
 		}
 		if _, err := os.Lstat(filepath.Join(clone, marker)); !errors.Is(err, os.ErrNotExist) {
-			return "", errors.New("Steam-Spiel enthält bereits den internen Identitätsmarker")
+			return "", errors.New(localized("The Steam game already contains the internal identity marker", "Steam-Spiel enthält bereits den internen Identitätsmarker"))
 		}
 		if err := os.WriteFile(filepath.Join(clone, marker), []byte(source), 0o600); err != nil {
 			return "", err
@@ -327,7 +350,7 @@ func gameCopy(plan launchPlan, verify func(string) bool) (string, error) {
 	identity, identityErr := os.ReadFile(filepath.Join(target, marker))
 	steamID, steamIDErr := os.ReadFile(filepath.Join(target, steamIDFile))
 	if identityErr != nil || steamIDErr != nil || string(identity) != source || strings.TrimSpace(string(steamID)) != appID || !verify(target) {
-		return "", errors.New("die vorhandene RONModBase-Spielkopie entspricht nicht dieser Steam-Installation")
+		return "", errors.New(localized("The existing RONModBase game copy does not match this Steam installation", "die vorhandene RONModBase-Spielkopie entspricht nicht dieser Steam-Installation"))
 	}
 	return target, nil
 }
@@ -367,12 +390,12 @@ func openSteamURI(uri string) error {
 func missingTool(app, name string, checkOnly bool) error {
 	uri := "steam://install/" + app
 	if checkOnly {
-		return fmt.Errorf("%s fehlt. Steam-Installation: %s", name, uri)
+		return fmt.Errorf(localized("%s is missing. Steam installation link: %s", "%s fehlt. Steam-Installation: %s"), name, uri)
 	}
 	if err := openSteamURI(uri); err != nil {
-		return fmt.Errorf("%s fehlt. In Steam %s öffnen und danach RONModBase erneut starten", name, uri)
+		return fmt.Errorf(localized("%s is missing. Open %s in Steam, then restart RONModBase", "%s fehlt. In Steam %s öffnen und danach RONModBase erneut starten"), name, uri)
 	}
-	return fmt.Errorf("%s fehlt. Bitte die Installation in Steam abschließen und RONModBase erneut starten", name)
+	return fmt.Errorf(localized("%s is missing. Finish installing it in Steam, then restart RONModBase", "%s fehlt. Bitte die Installation in Steam abschließen und RONModBase erneut starten"), name)
 }
 
 func notify(failure error) {
@@ -382,7 +405,7 @@ func notify(failure error) {
 	if err == nil && filepath.IsAbs(cache) {
 		dir := filepath.Join(cache, "ronmodbase")
 		if os.MkdirAll(dir, 0o700) == nil {
-			if file, err := os.CreateTemp(dir, "Startfehler-*.txt"); err == nil {
+			if file, err := os.CreateTemp(dir, localized("Startup-error-*.txt", "Startfehler-*.txt")); err == nil {
 				_, _ = file.WriteString(time.Now().Format(time.RFC3339) + "\n\n" + text)
 				_ = file.Close()
 				log = file.Name()
@@ -390,7 +413,7 @@ func notify(failure error) {
 		}
 	}
 	if log != "" {
-		text += "\nStartprotokoll: " + log
+		text += localized("\nStartup log: ", "\nStartprotokoll: ") + log
 	}
 	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		return
@@ -408,22 +431,22 @@ func notify(failure error) {
 }
 
 func run() error {
-	checkOnly := flag.Bool("check-only", false, "Paket, Spiel und installierte Steam-Tools prüfen")
-	profile := flag.String("profile", config, "INI-Profil aus dem RONModBase-Ordner")
-	flag.Bool("no-workshop", false, "Spiel ohne native Workshop-Zusatzpakete starten")
-	flag.Bool("workshop-status", false, "Workshop-Pakete und Freigabe anzeigen")
-	flag.String("workshop-approve", "", "Workshop-Inhalt über ITEM=SHA256 freigeben")
-	flag.String("workshop-revoke", "", "Workshop-Freigabe über ITEM widerrufen")
+	checkOnly := flag.Bool("check-only", false, localized("Check the package, game and installed Steam tools", "Paket, Spiel und installierte Steam-Tools prüfen"))
+	profile := flag.String("profile", config, localized("INI profile from the RONModBase folder", "INI-Profil aus dem RONModBase-Ordner"))
+	flag.Bool("no-workshop", false, localized("Start the game without native Workshop add-ons", "Spiel ohne native Workshop-Zusatzpakete starten"))
+	flag.Bool("workshop-status", false, localized("Show Workshop packages and their approval status", "Workshop-Pakete und Freigabe anzeigen"))
+	flag.String("workshop-approve", "", localized("Approve Workshop content using ITEM=SHA256", "Workshop-Inhalt über ITEM=SHA256 freigeben"))
+	flag.String("workshop-revoke", "", localized("Revoke Workshop approval using ITEM", "Workshop-Freigabe über ITEM widerrufen"))
 	flag.Parse()
 	workshopArgs, err := workshopFlags(flag.CommandLine, *checkOnly)
 	if err != nil {
 		return err
 	}
 	if runtime.GOOS != "linux" || os.Getenv("SNAP") != "" {
-		return errors.New("dieser Starter ist für x86-64-Linux mit nativem Steam vorgesehen")
+		return errors.New(localized("This starter requires x86-64 Linux with native Steam", "dieser Starter ist für x86-64-Linux mit nativem Steam vorgesehen"))
 	}
 	if _, err := os.Stat("/.flatpak-info"); err == nil {
-		return errors.New("dieser Starter benötigt natives Steam außerhalb von Flatpak")
+		return errors.New(localized("This starter requires native Steam outside Flatpak", "dieser Starter benötigt natives Steam außerhalb von Flatpak"))
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -445,7 +468,7 @@ func run() error {
 		}
 	})
 	if plan.workshopManagement() && len(flag.Args()) != 0 {
-		return errors.New("Workshop-Befehle akzeptieren keine Spielargumente")
+		return errors.New(localized("Workshop commands do not accept game arguments", "Workshop-Befehle akzeptieren keine Spielargumente"))
 	}
 	if err := verifyPackage(plan.packageDir); err != nil {
 		return err
@@ -469,7 +492,7 @@ func run() error {
 		if missingRuntime != "" {
 			return missingTool(missingRuntime, "Steam Linux Runtime "+missingRuntime, *checkOnly)
 		}
-		return missingTool(bootstrapProton, "Ein verwendbares Steam-Proton", *checkOnly)
+		return missingTool(bootstrapProton, localized("A compatible version of Steam Proton", "Ein verwendbares Steam-Proton"), *checkOnly)
 	}
 	plan.tools = tools
 	if plan.state, err = canonical(stateRoot(home)); err != nil {
@@ -485,16 +508,16 @@ func run() error {
 			return err
 		}
 		if containsPath(plan.state, path) || containsPath(path, plan.state) {
-			return errors.New("RONModBase-Datenverzeichnis muss getrennt von Steam, Spiel und Paket liegen")
+			return errors.New(localized("Keep the RONModBase data directory separate from Steam, the game and the package", "RONModBase-Datenverzeichnis muss getrennt von Steam, Spiel und Paket liegen"))
 		}
 	}
 	for _, path := range []string{plan.state, plan.packageDir, plan.tools.proton, plan.tools.runtime} {
 		if strings.Contains(path, ":") {
-			return errors.New("Proton-Dateipfade mit Doppelpunkt werden nicht unterstützt")
+			return errors.New(localized("Proton file paths containing a colon are unsupported", "Proton-Dateipfade mit Doppelpunkt werden nicht unterstützt"))
 		}
 	}
 	if *checkOnly {
-		fmt.Printf("Steam-Build %s, Paket und Steam-Tools geprüft.\nSpiel: %s\nProton: %s\nRuntime: %s\nRONModBase-Daten: %s\n", buildID, plan.game, plan.tools.name, plan.tools.runtime, plan.state)
+		fmt.Printf(localized("Verified Steam build %s, package and Steam tools.\nGame: %s\nProton: %s\nRuntime: %s\nRONModBase data: %s\n", "Steam-Build %s, Paket und Steam-Tools geprüft.\nSpiel: %s\nProton: %s\nRuntime: %s\nRONModBase-Daten: %s\n"), buildID, plan.game, plan.tools.name, plan.tools.runtime, plan.state)
 		return nil
 	}
 	if !slices.Contains(plan.workshopArgs, "--no-workshop") {
@@ -503,14 +526,14 @@ func run() error {
 		}
 		for _, folder := range plan.workshopFolders {
 			if strings.Contains(folder, ":") {
-				return fmt.Errorf("Proton-Workshop-Pfad mit Doppelpunkt wird nicht unterstützt: %s", folder)
+				return fmt.Errorf(localized("Proton Workshop paths containing a colon are unsupported: %s", "Proton-Workshop-Pfad mit Doppelpunkt wird nicht unterstützt: %s"), folder)
 			}
 		}
 	}
 	if plan.managed {
 		// The package directory is mounted read-only inside the Proton container.
 		if err := os.Mkdir(filepath.Join(plan.packageDir, "patch-mods"), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("Patch-Mods-Ordner konnte nicht angelegt werden: %w", err)
+			return fmt.Errorf(localized("Could not create the patch mods folder: %w", "Patch-Mods-Ordner konnte nicht angelegt werden: %w"), err)
 		}
 	}
 	return launch(plan, flag.Args())

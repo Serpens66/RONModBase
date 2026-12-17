@@ -1,4 +1,5 @@
 #include "api.hpp"
+#include "core/launcher_language.hpp"
 #include "features.hpp"
 #include "activation.hpp"
 #include "managed_plan.hpp"
@@ -59,7 +60,7 @@ struct LiveStatus {
     rf::Config plan;
     rf::FeatureSnapshot actual;
     std::string inventory, renderer_history;
-    bool german{PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN};
+    bool german{rf::launcher_german()};
 
     bool send(bool loaded, rf::Log* log = nullptr) const {
         auto report = rf::activation::describe(plan, actual, loaded, german, inventory);
@@ -1825,7 +1826,7 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         if(initialized.load(std::memory_order_relaxed)) return static_cast<DWORD>(rf::Status::ok);
         rf::Log log(request.log_path);
         rf::configure_runtime_log(request.log_path);
-        log.write("RONModBase 0.3.0; "+rf::environment_description());
+        log.write("RONModBase 0.3.1; "+rf::environment_description());
         const std::filesystem::path path = rf::module_path();
         auto identity=rf::inspect_binary(path);
         log.write("Host="+rf::utf8(path.wstring())+" SHA256="+identity.sha256+" GUID="+identity.guid+" age="+std::to_string(identity.age));

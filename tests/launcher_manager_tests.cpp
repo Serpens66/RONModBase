@@ -1,4 +1,5 @@
 #include "launcher/manager_ui.hpp"
+#include "core/launcher_language.hpp"
 #include <RoNFixes/plugins.h>
 
 #include <algorithm>
@@ -511,6 +512,41 @@ void test_release_packages(const fs::path& root, const fs::path& cbp, const fs::
     rf::manager::accept_changes = false;
 }
 
+void test_launcher_language_and_paths(const fs::path& root, rf::Config& config, rf::Log& log) {
+    const auto installation = root / "install";
+    const auto other = root / "other";
+    fs::create_directory(installation);
+    fs::create_directory(other);
+    const auto state = rf::manager::install_state(installation);
+    expect(state.filename().native().size() == 20 && state == rf::manager::install_state(installation / "."),
+        "The installation key must be compact and stable");
+    expect(state != rf::manager::install_state(other), "Different installs must not share settings");
+    const auto test_state = root / state.filename();
+    Model model{installation, {}, {}, test_state, config, log, true, false};
+    model.save_feature_preferences();
+    expect(fs::exists(test_state / L"Features.ini"), "Default profile must use the short filename");
+    model.profile = installation / L"ronmodbase.INI";
+    model.save_feature_preferences();
+    model.profile = other / L"RONModBase.ini";
+    model.save_feature_preferences();
+    unsigned count = 0;
+    for (const auto& file : fs::directory_iterator(test_state)) {
+        ++count;
+        expect(file.path().filename().native().size() <= 33, "Unexpected long feature filename");
+    }
+    expect(count == 2, "Profile keys should distinguish directories and ignore case");
+
+    // This test runs in its own process. Restore automatic selection after the overrides.
+    SetEnvironmentVariableW(L"RONMODBASE_LANG", L"EN");
+    expect(!rf::launcher_german(), "English override ignored");
+    SetEnvironmentVariableW(L"RONMODBASE_LANG", L"de");
+    expect(rf::launcher_german(), "German override ignored");
+    SetEnvironmentVariableW(L"RONMODBASE_LANG", L"de-invalid");
+    expect(rf::launcher_german() == (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN),
+        "An invalid language must preserve automatic selection");
+    SetEnvironmentVariableW(L"RONMODBASE_LANG", nullptr);
+}
+
 void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
     Model written{root, {}, {}, root, config, log, true, false};
     written.quick = true;
@@ -572,6 +608,7 @@ int wmain(int argc, wchar_t** argv) {
         rf::Config config;
         Model model{root.path, {}, {}, root.path, config, log, true, false};
         test_selection(model);
+        test_launcher_language_and_paths(root.path, config, log);
         test_preferences(root.path, config, log);
         test_modes(root.path, log);
         test_rule_edits(root.path, log);

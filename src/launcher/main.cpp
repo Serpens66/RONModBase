@@ -1,4 +1,5 @@
 #include "core/api.hpp"
+#include "core/launcher_language.hpp"
 #include "core/config.hpp"
 #include "core/managed_plan.hpp"
 #include "core/platform.hpp"
@@ -413,7 +414,7 @@ int wmain(int argc,wchar_t** argv) {
     } catch (const std::exception& ex) {
         std::cerr << "RONModBaseLauncher: " << ex.what() << "\n";
         if (argc == 1) {
-            const bool german = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_GERMAN;
+            const bool german = rf::launcher_german();
             const auto hint = german ?
                 L"RONModBase konnte nicht gestartet werden. Bitte die Meldung im Konsolenfenster beachten. "
                 L"Steam muss laufen und der komplette Paketordner inklusive Start-RONModBase.ps1 muss vorhanden sein." :
