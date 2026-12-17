@@ -10,7 +10,7 @@ RONModBase is the mod host for **Rise of Nations: Extended Edition**, Steam buil
 
 1. Download the Windows ZIP or Linux Steam Proton archive from [RONModBase Releases](https://github.com/Serpens66/RONModBase/releases). Extract it into a writable folder outside the Steam game installation. You can also [build it from source](docs/Build_and_Packaging.md).
 2. Open Steam and sign in. Double-click **Start-RONModBase.cmd** on Windows or **Start-RONModBase** on Linux. Click **Play** in the Mod Manager. [Linux requirements and troubleshooting](docs/Linux_Steam_Proton.md).
-3. For optional [RoNFixes](https://github.com/Serpens66/RoNFixes/releases), use **Open patch mods folder** in the manager. Extract the RoNFixes ZIP there, refresh the list and enable RoNFixes.
+3. For optional [RoNFixes](https://github.com/Serpens66/RoNFixes/releases), use **Mods folder** in the manager. Extract the RoNFixes ZIP there, refresh the list and enable RoNFixes.
 
 Steam's regular **Play** button starts the unmodified game. See the [portable guide](docs/Portable_Release.md) for quick start, updates, older profiles and logs.
 
@@ -44,7 +44,7 @@ RONModBase ist die Mod-Basis für **Rise of Nations: Extended Edition**, Steam-B
 
 1. Lade das Windows-ZIP oder das Linux-Archiv für Steam und Proton aus den [RONModBase-Releases](https://github.com/Serpens66/RONModBase/releases) herunter. Entpacke es in einen beschreibbaren Ordner außerhalb der Steam-Spielinstallation. Du kannst RONModBase auch [aus dem Quellcode bauen](docs/Build_and_Packaging.md#deutsch).
 2. Öffne Steam und melde dich an. Doppelklicke unter Windows auf **Start-RONModBase.cmd** oder unter Linux auf **Start-RONModBase**. Klicke im Mod-Manager auf **Spielen**. [Linux-Voraussetzungen und Fehlerbehebung](docs/Linux_Steam_Proton.md#deutsch).
-3. Für [RoNFixes](https://github.com/Serpens66/RoNFixes/releases) klicke im Manager auf **Patch-Mods-Ordner öffnen**. Entpacke das RoNFixes-ZIP dort, aktualisiere die Liste und aktiviere RoNFixes.
+3. Für [RoNFixes](https://github.com/Serpens66/RoNFixes/releases) klicke im Manager auf **Mod-Ordner**. Entpacke das RoNFixes-ZIP dort, aktualisiere die Liste und aktiviere RoNFixes.
 
 Steams reguläre Schaltfläche **Spielen** startet das Originalspiel. Der [Leitfaden](docs/Portable_Release.md#deutsch) beschreibt den Schnellstart, Updates, ältere Profile und Protokolle.
 

@@ -12,7 +12,7 @@ On Windows you can also double-click `RONModBaseLauncher.exe` in the complete pa
 
 ## Install, switch or remove a patch mod
 
-In the manager select **Open patch mods folder**. Extract the [RoNFixes ZIP](https://github.com/Serpens66/RoNFixes/releases) there so that `patch-mods/serp.ronfixes/ronmodbase-mod.ini` exists. Refresh the list and enable RoNFixes. To remove it, disable it first, then move the `serp.ronfixes` folder out of `patch-mods` while the game is closed. For [native Workshop mods](Workshop.md), subscribe in Steam and enable the downloaded package in this same list. Manage ordinary XML and BHS Workshop content in the game.
+In the manager select **Mods folder**. Extract the [RoNFixes ZIP](https://github.com/Serpens66/RoNFixes/releases) there so that `patch-mods/serp.ronfixes/ronmodbase-mod.ini` exists. Refresh the list and enable RoNFixes. To remove it, disable it first, then move the `serp.ronfixes` folder out of `patch-mods` while the game is closed. For [native Workshop mods](Workshop.md), subscribe in Steam and enable the downloaded package in this same list. Manage ordinary XML and BHS Workshop content in the game.
 
 ## Language and settings
 
@@ -22,9 +22,9 @@ Starting with 0.3.1, the settings folder under `%LOCALAPPDATA%\RONModBase\Launch
 
 ## Quick start and updates
 
-Choose **Play directly next time** to start after a short countdown. Use **Manage mods** or press Esc during the countdown to open the full manager. The manager stores this preference in `Launcher.ini` in the user settings folder. **Open settings folder** takes you there. To turn the countdown off in the file, set `quick_start=false` under `[launcher]`.
+Choose **Play directly next time** to start after a short countdown. Use **Manage mods** or press Esc during the countdown to open the full manager. The manager stores this preference in `Launcher.ini` in the user settings folder. **Settings folder** takes you there. To turn the countdown off in the file, set `quick_start=false` under `[launcher]`.
 
-Choose **Check all for updates** to check GitHub releases for RONModBase and supported mods. You can also select a package and choose **Check selected for update**. Open the release page to get the ZIP. Close the game and the manager before updating. For a patch mod, replace its complete folder in `patch-mods`. For a RONModBase update, unpack the new base into the same folder and carry over your own fixes and other overrides from a backup of `RONModBase.ini`. The selection is stored separately from the release. You will be asked to approve changed mod files.
+Choose **Check all updates** to check GitHub releases for RONModBase and supported mods. You can also select a package and choose **Check for update**. Open the release page to get the ZIP. Close the game and the manager before updating. For a patch mod, replace its complete folder in `patch-mods`. For a RONModBase update, unpack the new base into the same folder and carry over your own fixes and other overrides from a backup of `RONModBase.ini`. The selection is stored separately from the release. You will be asked to approve changed mod files.
 
 ## Use an older profile
 
@@ -46,7 +46,7 @@ Unter Windows kannst du im vollständigen Paket auch `RONModBaseLauncher.exe` do
 
 ## Patch-Mods installieren, wechseln oder entfernen
 
-Wähle im Manager **Patch-Mods-Ordner öffnen**. Entpacke das [RoNFixes-ZIP](https://github.com/Serpens66/RoNFixes/releases) dort, sodass `patch-mods/serp.ronfixes/ronmodbase-mod.ini` existiert. Aktualisiere die Liste und aktiviere RoNFixes. Zum Entfernen deaktiviere es zuerst. Verschiebe dann bei geschlossenem Spiel den Ordner `serp.ronfixes` aus `patch-mods`. [Native Workshop-Mods](Workshop.md#deutsch) abonnierst du über Steam und aktivierst das heruntergeladene Paket anschließend in derselben Liste. Gewöhnliche XML- und BHS-Workshop-Inhalte verwaltest du im Spiel.
+Wähle im Manager **Mod-Ordner**. Entpacke das [RoNFixes-ZIP](https://github.com/Serpens66/RoNFixes/releases) dort, sodass `patch-mods/serp.ronfixes/ronmodbase-mod.ini` existiert. Aktualisiere die Liste und aktiviere RoNFixes. Zum Entfernen deaktiviere es zuerst. Verschiebe dann bei geschlossenem Spiel den Ordner `serp.ronfixes` aus `patch-mods`. [Native Workshop-Mods](Workshop.md#deutsch) abonnierst du über Steam und aktivierst das heruntergeladene Paket anschließend in derselben Liste. Gewöhnliche XML- und BHS-Workshop-Inhalte verwaltest du im Spiel.
 
 ## Sprache und Einstellungen
 
@@ -56,9 +56,9 @@ Ab 0.3.1 verwendet der Einstellungsordner unter `%LOCALAPPDATA%\RONModBase\Launc
 
 ## Schnellstart und Updates
 
-Wähle **Künftig direkt spielen**, um nach einem kurzen Countdown zu starten. Während des Countdowns öffnest du den Manager über **Mods verwalten** oder mit Esc. Der Manager speichert diese Einstellung in `Launcher.ini` im persönlichen Einstellungsordner. **Einstellungsordner öffnen** führt dich dorthin. In der Datei schaltest du den Countdown mit `quick_start=false` unter `[launcher]` aus.
+Wähle **Künftig direkt spielen**, um nach einem kurzen Countdown zu starten. Während des Countdowns öffnest du den Manager über **Mods verwalten** oder mit Esc. Der Manager speichert diese Einstellung in `Launcher.ini` im persönlichen Einstellungsordner. **Einstellungsordner** führt dich dorthin. In der Datei schaltest du den Countdown mit `quick_start=false` unter `[launcher]` aus.
 
-Über **Alle auf Updates prüfen** prüfst du GitHub-Releases für RONModBase und unterstützte Mods. Für einen einzelnen Eintrag wähle **Auswahl auf Update prüfen**. Auf der Release-Seite findest du das ZIP. Beende Spiel und Manager vor dem Aktualisieren. Ersetze bei einem Patch-Mod den gesamten Unterordner in `patch-mods`. Für ein Update von RONModBase entpacke die Basis in denselben Ordner und übernimm eigene Fix-Schalter und andere Anpassungen aus einer Sicherung deiner `RONModBase.ini`. Die Mod-Auswahl liegt getrennt von den Release-Dateien. Geänderte Mod-Dateien gibst du beim nächsten Start erneut frei.
+Über **Alle Updates prüfen** prüfst du GitHub-Releases für RONModBase und unterstützte Mods. Für einen einzelnen Eintrag wähle **Update prüfen**. Auf der Release-Seite findest du das ZIP. Beende Spiel und Manager vor dem Aktualisieren. Ersetze bei einem Patch-Mod den gesamten Unterordner in `patch-mods`. Für ein Update von RONModBase entpacke die Basis in denselben Ordner und übernimm eigene Fix-Schalter und andere Anpassungen aus einer Sicherung deiner `RONModBase.ini`. Die Mod-Auswahl liegt getrennt von den Release-Dateien. Geänderte Mod-Dateien gibst du beim nächsten Start erneut frei.
 
 ## Ein älteres Profil weiterverwenden
 
