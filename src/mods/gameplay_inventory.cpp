@@ -57,6 +57,8 @@ std::string gameplay_installation_fingerprint(std::string_view declared_packages
 std::vector<std::string> effective_native_features(std::span<const NativeGameplayPlugin> plugins) {
     std::vector<std::string> result;
     for (const auto& plugin : plugins) {
+        if (plugin.active_required_id && plugin.id.size() <= 63 && valid_feature_id(plugin.id))
+            result.push_back(plugin.id);
         std::string_view declaration = plugin.configuration;
         while (!declaration.empty()) {
             const auto end = declaration.find('\n');

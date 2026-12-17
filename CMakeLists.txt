@@ -122,6 +122,10 @@ target_link_libraries(ronmodbase_components PUBLIC ronmodbase_settings_editor)
 
 add_library(RONModBase SHARED src/core/runtime.cpp src/core/exports.def)
 target_link_libraries(RONModBase PRIVATE RONModBase::SDK)
+# The launcher checks the host DLL CodeView identity even in optimized builds.
+set(ronmodbase_codeview_options
+  "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>>:/DEBUG:FULL;/OPT:REF;/OPT:ICF;/INCREMENTAL:NO>")
+target_link_options(RONModBase PRIVATE "${ronmodbase_codeview_options}")
 
 function(ronmodbase_plugin id source)
   set(target "ronmodbase_plugin_${id}")
@@ -387,6 +391,10 @@ if(BUILD_TESTING)
   add_library(RoNFixesProbe SHARED src/core/runtime.cpp src/core/exports.def)
   target_compile_definitions(RoNFixesProbe PRIVATE RONFIXES_TEST_HOST=1)
   target_link_libraries(RoNFixesProbe PRIVATE RONModBase::SDK)
+  # These fixtures inspect themselves or pass through the same launcher identity check.
+  foreach(target IN ITEMS RoNFixesFixture RoNFixesProbe RoNFixesTests LaaExecutableTests)
+    target_link_options("${target}" PRIVATE "${ronmodbase_codeview_options}")
+  endforeach()
   add_test(NAME core COMMAND RoNFixesTests)
   add_test(NAME launcher_bootstrap COMMAND RONModBaseLauncher
     --game "$<TARGET_FILE:RoNFixesFixture>" --dll "$<TARGET_FILE:RoNFixesProbe>"

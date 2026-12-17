@@ -235,6 +235,7 @@ struct NativePlugins::State {
         std::string startup_values;
         std::set<std::string_view, std::less<>> required_features;
         bool networked{};
+        bool active_required_id{};
         std::uint32_t workshop_package{};
         bool world_coordinate_capacity{};
         bool object_capacity{};
@@ -841,6 +842,10 @@ struct NativePlugins::State {
                 const auto status = installed->status(id);
                 return status == RF_FEATURE_ACTIVE || status == RF_FEATURE_ACTIVE_VIA_BUNDLE;
             };
+            // Only a published snapshot may satisfy a data prerequisite. A requested
+            // feature can still lose its hook group or decline activation.
+            plugin.active_required_id = installed && plugin.descriptor->network_mode == RF_NETWORK_REQUIRED &&
+                enabled(plugin.id);
             for (const auto id : plugin.required_features) {
                 if (!enabled(id)) continue;
                 plugin.configuration.append(id);
@@ -1042,6 +1047,13 @@ struct NativePlugins::State {
         for (const auto& plugin : plugins)
             if (plugin->networked)
                 plugin->configuration.append("load-order:" + std::to_string(++rank) + "\n");
+    }
+
+    static bool __stdcall active_required_id(void* context, const char* id) noexcept {
+        if (!context || !id) return false;
+        for (const auto& entry : static_cast<Loaded*>(context)->owner.plugins)
+            if (entry->id == id) return entry->active_required_id;
+        return false;
     }
 
     static RoNFixesNetworkedPluginV1 gameplay_plugin(const Loaded& plugin) noexcept {
@@ -4536,6 +4548,11 @@ void NativePlugins::start(Log& log, bool replay_recording_ready) {
     for (auto& plugin : state_->plugins) {
         const auto host = state_->host(*plugin);
         const auto& descriptor = *plugin->descriptor;
+        if (plugin->packaged && (plugin->id == "mod_content" || plugin->id == "multiplayer_fingerprint")) {
+            if (const auto bind = reinterpret_cast<mods::BindRequiredIds>(
+                    GetProcAddress(plugin->library, "RoNModBasePluginBindRequiredIdsV1")))
+                bind(State::active_required_id);
+        }
         const auto result = descriptor.start(&host);
         if (result) throw std::runtime_error(plugin->id + ": start refused (status " + std::to_string(result) + ")");
         log.write("Plugin active: " + plugin->id + " " + descriptor.version
@@ -4564,7 +4581,7 @@ std::vector<mods::NativeGameplayPlugin> NativePlugins::gameplay_plugins() const 
     for (const auto& plugin : state_->plugins) {
         if (!plugin->networked) continue;
         const auto entry = State::gameplay_plugin(*plugin);
-        result.push_back({entry.id, entry.version, entry.path, entry.configuration});
+        result.push_back({entry.id, entry.version, entry.path, entry.configuration, plugin->active_required_id});
     }
     return result;
 }

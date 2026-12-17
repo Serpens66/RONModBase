@@ -68,6 +68,11 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
         require(snapshot.status("missing_ini_feature") == RF_FEATURE_UNAVAILABLE &&
             plugins.requires_sync("missing_ini_feature", true) && !plugins.requires_sync("missing_ini_feature", false),
             "An absent direct INI provider has no proven local classification");
+        const auto actual = rf::mods::effective_native_features(plugins.gameplay_plugins());
+        std::vector<std::string> expected_features{"fixture_group_a", "fixture_group_b",
+            prefer_second ? "fixture_group_b_shared" : "fixture_group_a_shared"};
+        std::ranges::sort(expected_features);
+        require(actual == expected_features, "Native prerequisites must include both required IDs and only the admitted shared feature");
         require(snapshot.status("fixture_group_a_shared") == static_cast<std::uint32_t>(
                     prefer_second ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_ACTIVE),
             "First plugin reported wrong effective status");
@@ -102,6 +107,15 @@ void exercise(const std::filesystem::path& directory, rf::Log& log, bool reverse
             gameplay[1].configuration == std::string("engine:simulation_sdk=3\n") +
                 (prefer_second ? "load-order:2\n" : ""),
             "Host's copied gameplay inventory differs from the compatibility callback");
+        snapshot.set(primary, RF_FEATURE_UNAVAILABLE);
+        snapshot.set(secondary, RF_FEATURE_ACTIVE_VIA_BUNDLE);
+        plugins.refresh_network_inventory(snapshot);
+        const auto revised = rf::mods::effective_native_features(plugins.gameplay_plugins());
+        require(std::ranges::find(revised, primary) == revised.end() &&
+                std::ranges::find(revised, secondary) != revised.end(),
+                "Only accepted plugin IDs can satisfy native prerequisites after a status refresh");
+        snapshot.set(primary, RF_FEATURE_ACTIVE);
+        snapshot.set(secondary, RF_FEATURE_ACTIVE);
         plugins.refresh_network_inventory(snapshot);
         const auto refreshed = plugins.gameplay_plugins();
         require(refreshed.size() == gameplay.size() &&

@@ -1408,7 +1408,8 @@ void Binding::start(const RoNFixesPluginHostV1& host) {
     RoNFixesNetworkedPluginV1 entry{};
     if (!host.networked_plugin) throw std::runtime_error("Native compatibility inventory unavailable");
     for (std::uint32_t index = 0; host.networked_plugin(host.context, index, &entry); ++index)
-        natives.push_back({entry.id, entry.version, entry.path, entry.configuration ? entry.configuration : ""});
+        natives.push_back({entry.id, entry.version, entry.path, entry.configuration ? entry.configuration : "",
+                           mods::active_required_id && mods::active_required_id(host.context, entry.id)});
     state_->inspection = std::async(std::launch::async, load_content, state_->game, fs::path(host.profile), std::move(natives), inspect_binary(host.game_exe).sha256);
 }
 

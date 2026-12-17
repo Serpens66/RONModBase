@@ -3,6 +3,13 @@
 #include <RoNFixes/feature_status.h>
 #include <cstring>
 
+#include "mods/gameplay_inventory.hpp"
+
+#pragma comment(linker, "/EXPORT:RoNModBasePluginBindRequiredIdsV1=_RoNModBasePluginBindRequiredIdsV1@4")
+extern "C" void __stdcall RoNModBasePluginBindRequiredIdsV1(rf::mods::ActiveRequiredId query) noexcept {
+    rf::mods::active_required_id = query;
+}
+
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
 #pragma comment(linker, "/EXPORT:RoNModBasePluginBindReplayLobbyV1=_RoNModBasePluginBindReplayLobbyV1@4")
 #pragma comment(linker, "/EXPORT:RoNModBasePluginConsumeReplayLobbyV1=_RoNModBasePluginConsumeReplayLobbyV1@8")

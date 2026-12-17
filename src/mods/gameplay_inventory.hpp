@@ -14,7 +14,15 @@ struct NativeGameplayPlugin {
     std::string version;
     std::filesystem::path path;
     std::string configuration;
+    // Internal admission metadata. The lobby v2 digest already includes the DLL ID.
+    bool active_required_id{};
 };
+
+// Private startup binding for the two built-in package readers. A local DLL
+// may have required settings or services, so roster membership alone is insufficient.
+using ActiveRequiredId = bool (__stdcall *)(void*, const char*) noexcept;
+using BindRequiredIds = void (__stdcall *)(ActiveRequiredId) noexcept;
+inline ActiveRequiredId active_required_id{};
 
 std::vector<std::string> effective_native_features(std::span<const NativeGameplayPlugin> plugins);
 

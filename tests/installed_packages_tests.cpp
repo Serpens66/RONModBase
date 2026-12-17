@@ -72,6 +72,17 @@ void verify_gameplay_installation(const fs::path& directory) {
                        NativeGameplayPlugin{"native-a", "1.2.3", alpha, "load-order:1"}};
     std::vector<NativeGameplayDigest> details;
     const auto first = gameplay_installation_fingerprint("required-fixture", plugins, &details);
+    auto standalone = plugins;
+    standalone[0].id = "object_mask_damage";
+    standalone[1].id = "local_ui";
+    standalone[1].configuration = "network_child\nnetwork_child\nsetting:debug=1\n";
+    const auto baseline = gameplay_installation_fingerprint("required-fixture", standalone);
+    check(effective_native_features(standalone) == std::vector<std::string>{"network_child"},
+          "Inactive direct fixes and local owners of required features cannot satisfy prerequisites");
+    standalone[0].active_required_id = true;
+    check(effective_native_features(standalone) == std::vector<std::string>{"network_child", "object_mask_damage"} &&
+          gameplay_installation_fingerprint("required-fixture", standalone) == baseline,
+          "Admit active required plugin IDs without changing the existing fingerprint");
     // Golden digest from the existing lobby v2 wire material.
     check(first == "d7b9dcdfd0f6553d847d205b84a0699978db3cc1551ca45c0949ca3ab925b15a" &&
           details.size() == 2 && details.front().id == "native-a" &&

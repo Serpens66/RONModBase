@@ -8,6 +8,11 @@
 #include <RoNFixes/feature_status.h>
 #include <RoNFixes/xml_paths.h>
 
+#pragma comment(linker, "/EXPORT:RoNModBasePluginBindRequiredIdsV1=_RoNModBasePluginBindRequiredIdsV1@4")
+extern "C" void __stdcall RoNModBasePluginBindRequiredIdsV1(rf::mods::ActiveRequiredId query) noexcept {
+    rf::mods::active_required_id = query;
+}
+
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginV1=_RoNFixesGetPluginV1@0")
 #pragma comment(linker, "/EXPORT:RoNFixesGetPluginNetworkModeV1=_RoNFixesGetPluginNetworkModeV1@4")
 #pragma comment(linker, "/EXPORT:RoNFixesPluginReadModEventV1=_RoNFixesPluginReadModEventV1@16")
@@ -86,7 +91,8 @@ std::uint32_t __stdcall start(const RoNFixesPluginHostV1* host) noexcept {
         if (host && host->networked_plugin) {
             RoNFixesNetworkedPluginV1 entry{};
             for (std::uint32_t index = 0; host->networked_plugin(host->context,index,&entry); ++index)
-                declarations.push_back({entry.id,entry.version,entry.path,entry.configuration ? entry.configuration : ""});
+                declarations.push_back({entry.id,entry.version,entry.path,entry.configuration ? entry.configuration : "",
+                                        rf::mods::active_required_id && rf::mods::active_required_id(host->context, entry.id)});
         }
         rf::additive_mods::bind_native_features(rf::mods::effective_native_features(declarations),host && host->networked_plugin);
         if (!observation) return rf::plugin_support::success;
