@@ -37,7 +37,15 @@ struct Model {
     const std::filesystem::path installation, game, log_path, state;
     const Config& config;
     Log& log;
-    const bool no_workshop, german;
+    const bool no_workshop;
+    bool german;
+    const bool automatic_german{german};
+    enum class Language { automatic, english, deutsch };
+    Language language{Language::automatic};
+    void set_language(Language value) {
+        language = value;
+        german = value == Language::automatic ? automatic_german : value == Language::deutsch;
+    }
     bool quick{};
     bool large_address_aware{config.large_address_aware};
     std::optional<bool> large_address_aware_override;

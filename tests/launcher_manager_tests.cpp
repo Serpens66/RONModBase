@@ -550,12 +550,21 @@ void test_launcher_language_and_paths(const fs::path& root, rf::Config& config, 
 void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
     Model written{root, {}, {}, root, config, log, true, false};
     written.quick = true;
+    written.set_language(Model::Language::deutsch);
     written.choices.emplace("example.zip", rf::manager::Selection{"local", std::string(64, 'a')});
     written.choices.emplace("example.workshop", rf::manager::Selection{"workshop:77", std::string(64, 'b')});
     written.save();
 
     Model loaded{root, {}, {}, root, config, log, true, false};
     loaded.read();
+    expect(loaded.german && loaded.language == Model::Language::deutsch, "German preference lost");
+    loaded.set_language(Model::Language::english);
+    loaded.save();
+    Model restored_language{root, {}, {}, root, config, log, true, true};
+    restored_language.read();
+    expect(!restored_language.german && restored_language.language == Model::Language::english, "English override lost");
+    restored_language.set_language(Model::Language::automatic);
+    expect(restored_language.german, "Auto did not restore the system language");
     expect(loaded.quick && loaded.choices.size() == 2 && loaded.choices.at("example.workshop").source == "workshop:77",
         "Saved settings or source selection did not round-trip");
 

@@ -7,7 +7,9 @@ STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAM
 CAPTION "RONModBase"
 FONT 9, "Segoe UI"
 BEGIN
-    LTEXT           "", IDC_NOTICE,           9,   7, 361, 20, SS_NOPREFIX
+    LTEXT           "", IDC_NOTICE,           9,   7, 209, 20, SS_NOPREFIX
+    RTEXT           "", IDC_LANGUAGE_LABEL, 220,  10,  48, 12
+    COMBOBOX        IDC_LANGUAGE,           272,   7,  97, 70, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
     PUSHBUTTON      "", IDC_REPORT,         376,   7,  94, 16
     PUSHBUTTON      "", IDC_REFRESH_MODS,   475,   7,  88, 16
 

@@ -16,9 +16,9 @@ In the manager select **Mods folder**. Extract the [RoNFixes ZIP](https://github
 
 ## Language and settings
 
-The Windows launcher follows the Windows display language. The Linux starter uses the message locale. Both support German and otherwise default to English. To choose English for one launch, run `Start-RONModBase.cmd -Language en` on Windows or `RONMODBASE_LANG=en ./Start-RONModBase` on Linux. Use `de` for German. The manager and launch report follow this choice. The game has its own language setting.
+At the top of the manager, next to **Last report**, open **Language** and choose **English**, **Deutsch** or **Auto**. The manager switches immediately and remembers your choice for this installation. Auto follows the system language and uses English when German is unavailable. The game language is independent.
 
-Starting with 0.3.1, the settings folder under `%LOCALAPPDATA%\RONModBase\Launcher` uses a 20-character ID per installation. The standard profile uses `Features.ini`. After updating, select your local mods and settings again and review their approvals. Old settings folders are left untouched.
+Starting with 0.3.1, the settings folder under `%LOCALAPPDATA%\RONModBase\Launcher` uses a 20-character ID per installation. The standard profile uses `Features.ini`. When upgrading from a version before 0.3.1, select your local mods and settings again and review their approvals. Old settings folders are left untouched.
 
 ## Quick start and updates
 
@@ -50,9 +50,9 @@ Wähle im Manager **Mod-Ordner**. Entpacke das [RoNFixes-ZIP](https://github.com
 
 ## Sprache und Einstellungen
 
-Der Windows-Starter folgt der Windows-Anzeigesprache, der Linux-Starter der Sprache für Systemmeldungen. Beide verwenden Deutsch oder andernfalls Englisch. Für einen Start auf Englisch verwende unter Windows `Start-RONModBase.cmd -Language en`, unter Linux `RONMODBASE_LANG=en ./Start-RONModBase`. Mit `de` wählst du Deutsch. Die Auswahl gilt auch für den Manager und den Startbericht. Die Sprache des Spiels bleibt unabhängig davon.
+Oben im Manager neben **Letzter Bericht** findest du **Sprache**. Wähle **Deutsch**, **English** oder **Auto**. Der Manager wechselt sofort und merkt sich die Auswahl für diese Installation. Auto verwendet bei deutscher Systemsprache Deutsch, sonst Englisch. Die Spielsprache bleibt unabhängig davon.
 
-Ab 0.3.1 verwendet der Einstellungsordner unter `%LOCALAPPDATA%\RONModBase\Launcher` eine Kennung mit 20 Zeichen pro Installation. Das Standardprofil verwendet `Features.ini`. Wähle deine lokalen Mods und Einstellungen nach dem Update erneut und prüfe die Freigaben. Alte Einstellungsordner bleiben unberührt.
+Ab 0.3.1 verwendet der Einstellungsordner unter `%LOCALAPPDATA%\RONModBase\Launcher` eine Kennung mit 20 Zeichen pro Installation. Das Standardprofil verwendet `Features.ini`. Wähle deine lokalen Mods und Einstellungen beim Update von einer Version vor 0.3.1 erneut und prüfe die Freigaben. Alte Einstellungsordner bleiben unberührt.
 
 ## Schnellstart und Updates
 

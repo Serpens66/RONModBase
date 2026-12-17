@@ -133,6 +133,7 @@ void Model::read() {
     decltype(choices) parsed;
     bool quick_value = false;
     bool have_quick = false;
+    auto preferred = Language::automatic;
     while (std::getline(input, line)) {
         if (line.starts_with("\xef\xbb\xbf")) line.erase(0, 3);
         const auto start = line.find_first_not_of(" \t\r");
@@ -156,6 +157,8 @@ void Model::read() {
             if (have_quick || (value != "true" && value != "false")) return;
             have_quick = true;
             quick_value = value == "true";
+        } else if (section == "[launcher]" && key == "language") {
+            preferred = value == "en" ? Language::english : value == "de" ? Language::deutsch : Language::automatic;
         } else if (section == "[enabled]") {
             const auto comma = value.find(',');
             if (comma == value.npos || key.size() > 80 || !additive_mods::valid_mod_id(key) ||
@@ -168,11 +171,14 @@ void Model::read() {
     if (!input.eof() || !have_quick) return;
     choices = std::move(parsed);
     quick = quick_value;
+    set_language(preferred);
 }
 
 void Model::save() const {
     std::ostringstream content;
-    content << "[launcher]\r\nquick_start=" << (quick ? "true" : "false") << "\r\n\r\n[enabled]\r\n";
+    content << "[launcher]\r\nquick_start=" << (quick ? "true" : "false") << "\r\nlanguage="
+            << (language == Language::english ? "en" : language == Language::deutsch ? "de" : "auto")
+            << "\r\n\r\n[enabled]\r\n";
     for (const auto& [id, choice] : choices)
         content << id << '=' << choice.source << ',' << choice.digest << "\r\n";
     atomic_preferences(state / L"Launcher.ini", content.str());
@@ -889,7 +895,8 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
             throw std::runtime_error("RONModBase is already running for this installation");
         guard = std::move(lock);
     }
-    const bool german = rf::launcher_german();
+    // Keep Auto independent of the language passed to a previous game process on retry.
+    static const bool german = rf::launcher_german();
     manager::Model model{installation, game, log_path, state, config, log, no_workshop, german};
     model.large_address_aware = large_address_aware;
     model.message = failure;
@@ -911,6 +918,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
             base_only.stage(staged);
             session=std::move(staged);
             large_address_aware=model.large_address_aware;
+            SetEnvironmentVariableW(L"RONMODBASE_LANG", model.german ? L"de" : L"en");
             return true;
         }
         try {
@@ -918,6 +926,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
             model.stage(staged);
             session = std::move(staged);
             large_address_aware = model.large_address_aware;
+            SetEnvironmentVariableW(L"RONMODBASE_LANG", model.german ? L"de" : L"en");
             return true;
         } catch (const std::exception& error) {
             log.write("MOD_MANAGER stage rejected: " + std::string(error.what()));

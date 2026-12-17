@@ -60,6 +60,7 @@ struct Layout {
             switch (id) {
             case IDC_REPORT_BODY: w += dx; h += dy; break;
             case IDC_NOTICE: w += dx; break;
+            case IDC_LANGUAGE_LABEL: case IDC_LANGUAGE:
             case IDC_REFRESH_MODS: case IDC_REPORT: x += dx; break;
             case IDC_MOD_TITLE: case IDC_MOD_SEARCH: w += left; break;
             case IDC_MOD_STATUS: w += left / 2; break;
@@ -175,8 +176,10 @@ bool matches(const std::wstring& text, const std::wstring& needle) {
 }
 
 void choices(HWND window, int id, std::initializer_list<const wchar_t*> items) {
+    const auto previous = SendDlgItemMessageW(window, id, CB_GETCURSEL, 0, 0);
+    SendDlgItemMessageW(window, id, CB_RESETCONTENT, 0, 0);
     for (auto item : items) SendDlgItemMessageW(window, id, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(item));
-    SendDlgItemMessageW(window, id, CB_SETCURSEL, 0, 0);
+    SendDlgItemMessageW(window, id, CB_SETCURSEL, previous == CB_ERR ? 0 : previous, 0);
 }
 
 std::wstring title(const Model& model, const std::string& id, const FeaturePreview& feature) {
@@ -687,6 +690,45 @@ void start_checks(HWND window, ManagerDialog& dialog, bool all) {
     details(window, dialog);
 }
 
+void translate_manager(HWND window, const Model& model) {
+    label(window, IDC_LANGUAGE_LABEL, model.t(L"Language", L"Sprache"));
+    label(window, IDC_MOD_TITLE, model.t(L"&Find mods", L"&Mods suchen"));
+    label(window, IDC_FEATURE_TITLE, model.t(L"&Find settings    ·    Requested → planned    ·    MP = must match",
+        L"&Einstellungen suchen    ·    Gewünscht → geplant    ·    MP = abzugleichen"));
+    for (const int id : {IDC_MOD_SEARCH, IDC_FEATURE_SEARCH})
+        SendDlgItemMessageW(window, id, EM_SETLIMITTEXT, 256, 0);
+    choices(window, IDC_MOD_STATUS, {model.t(L"All states", L"Alle Zustände"),
+        model.t(L"Enabled", L"Aktiviert"), model.t(L"Disabled", L"Deaktiviert"), model.t(L"Issues", L"Probleme")});
+    choices(window, IDC_MOD_SOURCE, {model.t(L"All sources", L"Alle Quellen"),
+        model.t(L"Local packages", L"Lokale Pakete"), L"Steam Workshop", L"RONModBase"});
+    choices(window, IDC_FEATURE_STATUS, {model.t(L"All settings", L"Alle Einstellungen"),
+        model.t(L"Requested on", L"Gewünscht an"), model.t(L"Requested off", L"Gewünscht aus"),
+        model.t(L"Issues / suspended", L"Probleme / ausgesetzt"), model.t(L"Local", L"Lokal"),
+        model.t(L"Multiplayer", L"Mehrspieler"), model.t(L"Startup values", L"Startwerte")});
+    label(window, IDC_REPORT, model.t(L"Last &report", L"Letzter &Bericht"));
+    label(window, IDC_FEATURE_BULK, model.t(L"Edit switches…", L"Schalter bearbeiten…"));
+    label(window, IDC_FEATURE_RESET, model.t(L"Reset switches", L"Schalter zurücksetzen"));
+    label(window, IDOK, model.t(L"&Play", L"&Spielen"));
+    label(window, IDCANCEL, model.t(L"Close", L"Schließen"));
+    const bool legacy = std::ranges::any_of(model.config.plugins, [](const auto& entry) { return entry.second; });
+    label(window, IDC_BASE_ONLY, legacy ? model.t(L"Play once without listed mods", L"Einmal ohne gelistete Mods spielen") :
+        model.t(L"Play once without patch mods", L"Einmal ohne Patch-Mods spielen"));
+    label(window, IDC_LARGE_ADDRESS_AWARE, model.t(L"Larger address space (LAA)", L"Größerer Adressraum (LAA)"));
+    label(window, IDC_QUICK_START, model.t(L"Play directly next time", L"Künftig direkt spielen"));
+    label(window, IDC_DISABLE_MOD, model.t(L"Disable", L"Deaktivieren"));
+    label(window, IDC_EDIT_MOD_SETTINGS, model.t(L"Startup values…", L"Startwerte ändern…"));
+    label(window, IDC_CHOOSE_MODE, model.t(L"Choose mode…", L"Modus wählen…"));
+    label(window, IDC_REQUIREMENT, model.t(L"Dependencies…", L"Abhängigkeiten…"));
+    label(window, IDC_REFRESH_MODS, model.t(L"Refresh list", L"Liste aktualisieren"));
+    label(window, IDC_MOD_FOLDER, model.t(L"Mods folder", L"Mod-Ordner"));
+    label(window, IDC_SETTINGS_FOLDER, model.t(L"Settings folder", L"Einstellungsordner"));
+    label(window, IDC_DOWNLOAD_FIXES, model.t(L"Get RoNFixes", L"RoNFixes laden"));
+    label(window, IDC_CHECK_UPDATE, model.t(L"Check for update", L"Update prüfen"));
+    label(window, IDC_CHECK_ALL, model.t(L"Check all updates", L"Alle Updates prüfen"));
+    label(window, IDC_OPEN_RELEASE, model.t(L"Open release page", L"Downloadseite öffnen"));
+    label(window, IDC_OPEN_LOG, model.t(L"Open log", L"Log öffnen"));
+}
+
 INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
     auto data = reinterpret_cast<ManagerDialog*>(GetWindowLongPtrW(window, DWLP_USER));
     if (message == WM_INITDIALOG) {
@@ -698,41 +740,9 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
     try {
         if (message == WM_INITDIALOG) {
             data->layout.capture(window);
-            label(window, IDC_MOD_TITLE, model.t(L"&Find mods", L"&Mods suchen"));
-            label(window, IDC_FEATURE_TITLE, model.t(L"&Find settings    ·    Requested → planned    ·    MP = must match",
-                L"&Einstellungen suchen    ·    Gewünscht → geplant    ·    MP = abzugleichen"));
-            for (const int id : {IDC_MOD_SEARCH, IDC_FEATURE_SEARCH})
-                SendDlgItemMessageW(window, id, EM_SETLIMITTEXT, 256, 0);
-            choices(window, IDC_MOD_STATUS, {model.t(L"All states", L"Alle Zustände"),
-                model.t(L"Enabled", L"Aktiviert"), model.t(L"Disabled", L"Deaktiviert"), model.t(L"Issues", L"Probleme")});
-            choices(window, IDC_MOD_SOURCE, {model.t(L"All sources", L"Alle Quellen"),
-                model.t(L"Local packages", L"Lokale Pakete"), L"Steam Workshop", L"RONModBase"});
-            choices(window, IDC_FEATURE_STATUS, {model.t(L"All settings", L"Alle Einstellungen"),
-                model.t(L"Requested on", L"Gewünscht an"), model.t(L"Requested off", L"Gewünscht aus"),
-                model.t(L"Issues / suspended", L"Probleme / ausgesetzt"), model.t(L"Local", L"Lokal"),
-                model.t(L"Multiplayer", L"Mehrspieler"), model.t(L"Startup values", L"Startwerte")});
-            label(window, IDC_REPORT, model.t(L"Last &report", L"Letzter &Bericht"));
-            label(window, IDC_FEATURE_BULK, model.t(L"Edit switches…", L"Schalter bearbeiten…"));
-            label(window, IDC_FEATURE_RESET, model.t(L"Reset switches", L"Schalter zurücksetzen"));
-            label(window, IDOK, model.t(L"&Play", L"&Spielen"));
-            label(window, IDCANCEL, model.t(L"Close", L"Schließen"));
-            const bool legacy = std::ranges::any_of(model.config.plugins, [](const auto& entry) { return entry.second; });
-            label(window, IDC_BASE_ONLY, legacy ? model.t(L"Play once without listed mods", L"Einmal ohne gelistete Mods spielen") :
-                model.t(L"Play once without patch mods", L"Einmal ohne Patch-Mods spielen"));
-            label(window, IDC_LARGE_ADDRESS_AWARE, model.t(L"Larger address space (LAA)", L"Größerer Adressraum (LAA)"));
-            label(window, IDC_QUICK_START, model.t(L"Play directly next time", L"Künftig direkt spielen"));
-            label(window, IDC_DISABLE_MOD, model.t(L"Disable", L"Deaktivieren"));
-            label(window, IDC_EDIT_MOD_SETTINGS, model.t(L"Startup values…", L"Startwerte ändern…"));
-            label(window, IDC_CHOOSE_MODE, model.t(L"Choose mode…", L"Modus wählen…"));
-            label(window, IDC_REQUIREMENT, model.t(L"Dependencies…", L"Abhängigkeiten…"));
-            label(window, IDC_REFRESH_MODS, model.t(L"Refresh list", L"Liste aktualisieren"));
-            label(window, IDC_MOD_FOLDER, model.t(L"Mods folder", L"Mod-Ordner"));
-            label(window, IDC_SETTINGS_FOLDER, model.t(L"Settings folder", L"Einstellungsordner"));
-            label(window, IDC_DOWNLOAD_FIXES, model.t(L"Get RoNFixes", L"RoNFixes laden"));
-            label(window, IDC_CHECK_UPDATE, model.t(L"Check for update", L"Update prüfen"));
-            label(window, IDC_CHECK_ALL, model.t(L"Check all updates", L"Alle Updates prüfen"));
-            label(window, IDC_OPEN_RELEASE, model.t(L"Open release page", L"Downloadseite öffnen"));
-            label(window, IDC_OPEN_LOG, model.t(L"Open log", L"Log öffnen"));
+            choices(window, IDC_LANGUAGE, {L"Auto", L"English", L"Deutsch"});
+            SendDlgItemMessageW(window, IDC_LANGUAGE, CB_SETCURSEL, static_cast<WPARAM>(model.language), 0);
+            translate_manager(window, model);
             CheckDlgButton(window, IDC_QUICK_START, model.quick ? BST_CHECKED : BST_UNCHECKED);
             CheckDlgButton(window, IDC_LARGE_ADDRESS_AWARE, model.large_address_aware ? BST_CHECKED : BST_UNCHECKED);
             const auto issue = std::ranges::find_if(model.rows, [](const Row& row) {
@@ -795,6 +805,24 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         const auto row = row_at(model, index);
         const auto command = LOWORD(wparam);
         switch (command) {
+        case IDC_LANGUAGE: {
+            if (HIWORD(wparam) != CBN_SELCHANGE) return TRUE;
+            const auto choice = SendDlgItemMessageW(window, IDC_LANGUAGE, CB_GETCURSEL, 0, 0);
+            const auto previous = model.language;
+            if (choice < 0 || choice > static_cast<int>(Model::Language::deutsch) ||
+                choice == static_cast<int>(previous)) return TRUE;
+            model.set_language(static_cast<Model::Language>(choice));
+            try { model.save(); }
+            catch (...) {
+                model.set_language(previous);
+                SendDlgItemMessageW(window, IDC_LANGUAGE, CB_SETCURSEL, static_cast<WPARAM>(previous), 0);
+                throw;
+            }
+            model.validate();
+            translate_manager(window, model);
+            fill(window, *data, index);
+            return TRUE;
+        }
         case IDC_MOD_SEARCH:
         case IDC_MOD_STATUS:
         case IDC_MOD_SOURCE:
