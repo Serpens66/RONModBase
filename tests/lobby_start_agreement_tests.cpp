@@ -193,6 +193,29 @@ void replay_manifest_agreement() {
     check(recording.read(1, 2).empty(), "An invalid simulation digest was pinned");
 }
 
+void bhs_source_agreement() {
+    const std::string source(64, 'c');
+    const auto checked = start::bhs_fingerprint(digest, source);
+    const auto different = start::bhs_fingerprint(digest, std::string(64, 'd'));
+    check(start::bhs_fingerprint(digest, {}) == digest && checked && different &&
+          *checked != digest && *different != *checked && checked != start::replay_fingerprint(digest, source),
+          "BHS source agreement did not bind the bundle or changed the ordinary lobby");
+    check(!start::bhs_fingerprint(digest, "invalid"), "An unverified BHS digest entered the agreement");
+
+    TestLobby lobby;
+    lobby.view.fingerprint = *checked;
+    lobby.view.members[0].property = member_property(*checked);
+    lobby.view.members[1].property = member_property(*different);
+    check(lobby.owner().status == Status::mismatch && !lobby.owner().propose,
+          "A different BHS bundle or script order passed the start agreement");
+    lobby.view.members[1].property = member_property(*checked);
+    lobby.open();
+    lobby.commit();
+    lobby.acknowledge();
+    check(lobby.owner().status == Status::matched && lobby.participant().status == Status::matched,
+          "Matching BHS sources did not participate in the ordinary start agreement");
+}
+
 void invalidation() {
     TestLobby lobby;
     lobby.open();
@@ -226,6 +249,7 @@ int main() try {
     temporary_loss_of_evidence();
     invalidation();
     replay_manifest_agreement();
+    bhs_source_agreement();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "Lobby start agreement: " << error.what() << '\n';

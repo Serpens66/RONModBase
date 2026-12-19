@@ -3,6 +3,7 @@
 #include <RoNFixes/feature_status.h>
 #include "game/ee2024/replay_playback.hpp"
 #include "game/ee2024/map_size_profiles.hpp"
+#include "game/ee2024/automatic_script_session.hpp"
 #include "core/platform.hpp"
 #include "game/ee2024/object_lifetimes.hpp"
 #include "game/ee2024/local_colored_pings.hpp"
@@ -47,6 +48,8 @@ public:
 };
 constexpr std::array<std::uint8_t, 8> magic{'R', 'O', 'N', 'M', 'O', 'D', 'S', 1};
 constexpr std::uint32_t plugin_limit = 1024 * 1024;
+constexpr std::string_view bhs_id = "!bhs_order";
+constexpr auto bhs_record_limit = 9 + bhs_id.size() + automatic_script_checkpoint::payload_size;
 constexpr std::string_view lifetime_id = "!object_lifetimes";
 constexpr std::uint32_t lifetime_version = 1;
 constexpr std::string_view ground_id = "!world_ground";
@@ -678,6 +681,13 @@ std::vector<std::uint8_t> SimulationStateDispatch::encode() const {
         append_u32(payload, version);
         append_u32(payload, static_cast<std::uint32_t>(length));
     };
+    if (bhs_ && bhs_->has_sources()) {
+        append_header(bhs_id, automatic_script_checkpoint::version, automatic_script_checkpoint::payload_size);
+        const auto offset = payload.size();
+        payload.resize(offset + automatic_script_checkpoint::payload_size);
+        if (!bhs_->save(std::span(payload).subspan(offset)))
+            throw std::runtime_error("Automatic BHS order could not be saved");
+    }
     if (object_lifetimes_) {
         const auto snapshot_length = object_lifetimes_->snapshot_size();
         if (snapshot_length) {
@@ -706,11 +716,12 @@ std::vector<std::uint8_t> SimulationStateDispatch::encode() const {
 }
 
 bool SimulationStateDispatch::decode(std::span<const std::uint8_t> payload, LoadKind kind) const {
-    if (payload.size() > plugin_limit + (object_lifetimes_ ? lifetime_record_limit : 0) +
+    if (payload.size() > plugin_limit + (bhs_ ? bhs_record_limit : 0) + (object_lifetimes_ ? lifetime_record_limit : 0) +
             (ground_image_ ? ground_record_limit : 0)) return false;
     std::vector<std::span<const std::uint8_t>> values(subscribers_.size());
     std::span<const std::uint8_t> lifetime_snapshot;
     std::optional<world_generation::GroundCheckpoint> ground_snapshot;
+    std::optional<automatic_script_checkpoint::State> bhs_state;
     std::size_t plugin_bytes = 0;
     std::string_view previous;
     while (!payload.empty()) {
@@ -725,6 +736,14 @@ bool SimulationStateDispatch::decode(std::span<const std::uint8_t> payload, Load
         const auto length = read_u32(payload.data() + 4);
         payload = payload.subspan(8);
         if (!version || !length || payload.size() < length) return false;
+        if (id == bhs_id) {
+            if (!bhs_ || version != automatic_script_checkpoint::version || length != automatic_script_checkpoint::payload_size)
+                return false;
+            bhs_state = automatic_script_checkpoint::decode(payload.first(length));
+            if (!bhs_state || !bhs_->bindable(*bhs_state)) return false;
+            payload = payload.subspan(length);
+            continue;
+        }
         if (id == ground_id) {
             if (!ground_image_ || version != ground_version || length > world_generation::ground_snapshot_limit)
                 return false;
@@ -777,6 +796,10 @@ bool SimulationStateDispatch::decode(std::span<const std::uint8_t> payload, Load
     }
     for (std::size_t i = 0; i < subscribers_.size(); ++i)
         subscribers_[i].state.restore(values[i].data(), static_cast<std::uint32_t>(values[i].size()));
+    if (bhs_) {
+        if (bhs_state) return bhs_->publish(std::move(*bhs_state));
+        bhs_->clear();
+    }
     return true;
 }
 
@@ -786,8 +809,15 @@ std::uint32_t SimulationStateDispatch::checksum() const noexcept {
         const auto lifetimes = object_lifetimes_ ? object_lifetimes_->checksum() : 0;
         const bool include_lifetimes = lifetimes || lifetime_checkpoints_ == LifetimeCheckpoints::required;
         const auto ground = ground_image_ ? world_generation::ground_checksum(ground_image_) : 0;
-        if (payload.empty() && !include_lifetimes && !ground) return 0;
+        const bool include_bhs = bhs_ && bhs_->has_sources();
+        if (payload.empty() && !include_lifetimes && !ground && !include_bhs) return 0;
         std::uint32_t hash = 2166136261u;
+        if (include_bhs) {
+            std::vector<std::uint8_t> bhs(automatic_script_checkpoint::payload_size);
+            if (!bhs_->save(bhs)) throw std::runtime_error("Automatic BHS order could not be hashed");
+            for (const auto byte : bhs_id) hash = (hash ^ static_cast<std::uint8_t>(byte)) * 16777619u;
+            for (const auto byte : bhs) hash = (hash ^ byte) * 16777619u;
+        }
         for (const auto byte : payload) hash = (hash ^ byte) * 16777619u;
         if (include_lifetimes) {
             for (unsigned shift = 0; shift < 32; shift += 8)
@@ -806,6 +836,7 @@ std::uint32_t SimulationStateDispatch::checksum() const noexcept {
 }
 
 void SimulationStateDispatch::reset(bool native_world_close) const noexcept {
+    if (bhs_) bhs_->clear();
     local_colored_pings::reset_transients();
     if (ground_image_) world_generation::clear_ground();
     if (object_lifetimes_) {
@@ -1004,7 +1035,7 @@ int SimulationStateDispatch::load(void* native_load, void* stream, std::uintptr_
                 std::array<std::uint8_t, 4> size{};
                 if (input.read(size) == static_cast<int>(size.size())) {
                     const auto length = read_u32(size.data());
-                    if (length && length <= plugin_limit + (object_lifetimes_ ? lifetime_record_limit : 0) +
+                    if (length && length <= plugin_limit + (bhs_ ? bhs_record_limit : 0) + (object_lifetimes_ ? lifetime_record_limit : 0) +
                             (ground_image_ ? ground_record_limit : 0)) {
                         std::vector<std::uint8_t> payload(length);
                         if (input.read(payload) == static_cast<int>(length) && decode(payload, kind)) {

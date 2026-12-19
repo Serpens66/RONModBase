@@ -16,6 +16,7 @@ constexpr std::uint32_t bhs_read = 0x5bbfe0;
 constexpr std::uint32_t tga_decoded = 0x112d3f;
 constexpr std::uint32_t scenario_read = 0x5b1622;
 std::atomic<mods::ObserveGameplayInput> observe_gameplay_input;
+std::atomic<mods::ObserveGameplayInputV2> observe_gameplay_input_v2;
 std::atomic<mods::ScenarioGuard> scenario_guard;
 
 // Read by the game's own string routines at both source paths. An owned
@@ -51,9 +52,15 @@ void record_xml(safetyhook::Context& context) noexcept {
 void record_gameplay_read(RoNFixesModFileSource source, std::wstring_view path, const std::uint8_t* bytes,
                           std::uint32_t count) noexcept {
     const auto observe = observe_gameplay_input.load(std::memory_order_acquire);
-    if (!observe && (path.empty() || !bytes)) return;
+    const auto observe_v2 = observe_gameplay_input_v2.load(std::memory_order_acquire);
+    if (!observe && !observe_v2 && (path.empty() || !bytes)) return;
     PreserveThreadState native_state;
     if (observe) observe(source, bytes, count);
+    if (observe_v2) {
+        const auto observed_path = bytes ? path : std::wstring_view{};
+        observe_v2(source, observed_path.empty() ? nullptr : observed_path.data(),
+                   static_cast<std::uint32_t>(observed_path.size()), bytes, count);
+    }
     if (bytes && !path.empty()) mods::observe_opened_file(path, source);
 }
 
@@ -105,22 +112,42 @@ void bind_gameplay_input(mods::ObserveGameplayInput observe) noexcept {
     observe_gameplay_input.store(observe, std::memory_order_release);
 }
 
+void bind_gameplay_input_v2(mods::ObserveGameplayInputV2 observe) noexcept {
+    observe_gameplay_input_v2.store(observe, std::memory_order_release);
+}
+
 ModuleCheck check(const BuildIdentity& identity) {
     return is_ee2024(identity) ? ModuleCheck{Status::ok, "Observe native XML, BHS, TGA and scenario consumption"}
                               : ModuleCheck{Status::unsupported_build, "Unsupported mod observation build"};
+}
+
+namespace {
+std::vector<HookRequest> gameplay_input_hooks() {
+    return {
+        {"mod_bhs_read", bhs_read, {0xff, 0x76, 0x54, 0x89, 0x46, 0x58},
+         HookKind::mid_hook, reinterpret_cast<void*>(record_bhs)},
+        {"mod_scenario_read", scenario_read, {0xff, 0x75, 0x98, 0x8d, 0x4d, 0xd8},
+         HookKind::mid_hook, reinterpret_cast<void*>(record_scenario)}
+    };
+}
+}
+
+std::vector<HookRequest> replay_hooks(const BuildIdentity& identity) {
+    auto requests = gameplay_input_hooks();
+    auto artifacts = artifact_hooks(identity, true);
+    requests.insert(requests.end(), std::make_move_iterator(artifacts.begin()), std::make_move_iterator(artifacts.end()));
+    return requests;
 }
 
 std::vector<HookRequest> hooks(const BuildIdentity& identity) {
     std::vector<HookRequest> requests{
         {"mod_xml_parsed", xml_loaded, {0x8b, 0x75, 0xe8, 0x8b, 0x7d, 0xec},
          HookKind::mid_hook, reinterpret_cast<void*>(record_xml)},
-        {"mod_bhs_read", bhs_read, {0xff, 0x76, 0x54, 0x89, 0x46, 0x58},
-         HookKind::mid_hook, reinterpret_cast<void*>(record_bhs)},
         {"mod_tga_decoded", tga_decoded, {0x8b, 0x7d, 0x24, 0x33, 0xf6},
-         HookKind::mid_hook, reinterpret_cast<void*>(record_tga)},
-        {"mod_scenario_read", scenario_read, {0xff, 0x75, 0x98, 0x8d, 0x4d, 0xd8},
-         HookKind::mid_hook, reinterpret_cast<void*>(record_scenario)}
+         HookKind::mid_hook, reinterpret_cast<void*>(record_tga)}
     };
+    auto inputs = gameplay_input_hooks();
+    requests.insert(requests.end(), std::make_move_iterator(inputs.begin()), std::make_move_iterator(inputs.end()));
     auto contexts = context_hooks(identity);
     requests.insert(requests.end(), std::make_move_iterator(contexts.begin()), std::make_move_iterator(contexts.end()));
     auto artifacts = artifact_hooks(identity);

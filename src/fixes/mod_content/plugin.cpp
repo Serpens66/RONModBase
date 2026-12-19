@@ -21,6 +21,7 @@ extern "C" void __stdcall RoNModBasePluginBindRequiredIdsV1(rf::mods::ActiveRequ
 #pragma comment(linker, "/EXPORT:RoNModBasePluginBindReplayArtifactV1=_RoNModBasePluginBindReplayArtifactV1@8")
 
 #pragma comment(linker, "/EXPORT:RoNModBasePluginBindGameplayInputV1=_RoNModBasePluginBindGameplayInputV1@4")
+#pragma comment(linker, "/EXPORT:RoNModBasePluginBindGameplayInputV2=_RoNModBasePluginBindGameplayInputV2@4")
 
 #pragma comment(linker, "/EXPORT:RoNModBasePluginBindScenarioGuardV1=_RoNModBasePluginBindScenarioGuardV1@4")
 
@@ -35,6 +36,7 @@ const wchar_t* __stdcall rules_path(const RONModBaseXmlPathEventV1* event) noexc
 namespace {
 constexpr char plugin_id[] = "mod_content";
 bool observation{};
+bool replay_observation{};
 bool additive_rules{};
 bool additive_conflict{};
 bool settings{};
@@ -48,6 +50,11 @@ std::uint32_t __stdcall prepare(const RoNFixesPluginHostV1* host) noexcept {
                 rf::mod_observation::check, rf::mod_observation::hooks);
             if (result != rf::plugin_support::success) return result;
             observation = true;
+        } else if (api.feature_enabled(api.context, rf::mods::replay_observation_feature)) {
+            const auto result = rf::plugin_support::prepare_fix(api, rf::mods::replay_observation_feature,
+                rf::mod_observation::check, rf::mod_observation::replay_hooks);
+            if (result != rf::plugin_support::success) return result;
+            replay_observation = true;
         }
         auto rules_enabled = api.feature_enabled(api.context, "additive_mods") != 0;
         const auto settings_enabled = api.feature_enabled(api.context, "mod_settings") != 0;
@@ -118,6 +125,7 @@ std::uint32_t __stdcall status(const char* id) noexcept {
     const std::string_view name(id);
     if (name == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE) return native_requirements ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "mod_observation") return observation ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
+    if (name == rf::mods::replay_observation_feature) return observation || replay_observation ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "mod_settings") return settings ? RF_FEATURE_ACTIVE : RF_FEATURE_OFF;
     if (name == "additive_mods")
         return additive_rules ? RF_FEATURE_ACTIVE : additive_conflict ? RF_FEATURE_UNAVAILABLE : RF_FEATURE_OFF;
@@ -128,9 +136,11 @@ void __stdcall abort_preparation() noexcept {
     rf::mod_observation::bind_replay_artifact(nullptr, nullptr);
     rf::mod_observation::bind_scenario_guard(nullptr);
     rf::mod_observation::bind_gameplay_input(nullptr);
+    rf::mod_observation::bind_gameplay_input_v2(nullptr);
     rf::mods::unbind_artifact_outbox();
     rf::mods::abort_mod_observation();
     observation = false;
+    replay_observation = false;
     additive_rules = false;
     additive_conflict = false;
     settings = false;
@@ -151,7 +161,7 @@ extern "C" void __stdcall RoNModBasePluginBindContextDispatchV1(rf::ContextBegin
 
 extern "C" void __stdcall RoNModBasePluginBindReplayArtifactV1(rf::mods::WantsReplayArtifact wants,
                                                                rf::mods::ReplayArtifactFinished finished) noexcept {
-    if (observation) rf::mod_observation::bind_replay_artifact(wants, finished);
+    if (observation || replay_observation) rf::mod_observation::bind_replay_artifact(wants, finished);
 }
 
 extern "C" bool __stdcall RoNModBasePluginBindScenarioGuardV1(rf::mods::ScenarioGuard guard) noexcept {
@@ -161,7 +171,11 @@ extern "C" bool __stdcall RoNModBasePluginBindScenarioGuardV1(rf::mods::Scenario
 }
 
 extern "C" void __stdcall RoNModBasePluginBindGameplayInputV1(rf::mods::ObserveGameplayInput observe) noexcept {
-    if (observation) rf::mod_observation::bind_gameplay_input(observe);
+    if (observation || replay_observation) rf::mod_observation::bind_gameplay_input(observe);
+}
+
+extern "C" void __stdcall RoNModBasePluginBindGameplayInputV2(rf::mods::ObserveGameplayInputV2 observe) noexcept {
+    if (observation || replay_observation) rf::mod_observation::bind_gameplay_input_v2(observe);
 }
 
 extern "C" std::uint32_t __stdcall RoNFixesGetPluginNetworkModeV1(const char* id) {

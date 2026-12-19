@@ -5,6 +5,8 @@
 #include "core/lobby_share.hpp"
 #include "mods/lobby_profile_packet.hpp"
 #include "game/ee2024/command_outbox.hpp"
+#include "game/ee2024/bhs_lobby_transport.hpp"
+#include "mods/bhs_lobby_transfer.hpp"
 #include "game/ee2024/native_strings.hpp"
 #include "mods/game_language.hpp"
 #include "mods/lobby_fingerprint.hpp"
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <future>
 #include <map>
@@ -30,6 +33,8 @@ namespace exchange = mods::lobby_fingerprint;
 namespace agreement = mods::lobby_start_agreement;
 namespace diagnostics = mods::lobby_mod_diagnostics;
 namespace profiles = mods::lobby_profile_packet;
+namespace bhs_transfer = mods::bhs_lobby_transfer;
+namespace bhs_native = ee2024::bhs_lobby_transport;
 namespace fs = std::filesystem;
 using Lobby = void*;
 
@@ -345,6 +350,7 @@ struct AutomaticAttempt {
 struct MatchedStart {
     std::string simulation;
     std::string manifest;
+    std::string bhs;
     std::uint32_t owner_player{};
     std::int32_t owner_seat{-1};
     bool local_owner{};
@@ -375,6 +381,28 @@ struct State {
     exchange::Exchange exchange;
     agreement::Agreement agreement;
     ReadReplayOffer read_replay_offer{};
+    ReadBhsLobbyOffer read_bhs{};
+    ConsumeBhsLobbyOffer consume_bhs{};
+    ReadHostBhsBundle read_host_bhs{};
+    ConsumeWireBhsBundle consume_wire_bhs{};
+    bhs_native::Binding bhs_transport;
+    bool bhs_transport_ready{};
+    struct BhsPeer {
+        std::uintptr_t player{};
+        std::string ready;
+        std::uint32_t sent{};
+        std::uint32_t attempt{};
+    };
+    struct BhsRound {
+        std::string lobby, owner, local, scope, announced;
+        std::uint64_t bhs_progress{};
+        std::uint32_t attempt{};
+        std::map<std::string, BhsPeer, std::less<>> peers;
+        std::optional<bhs_transfer::Offer> offer;
+        std::vector<std::uint8_t> bytes;
+        bhs_transfer::Receiver receiver;
+    } bhs_round;
+    std::uint32_t next_bhs_revision{};
     agreement::ReplayStartPermit replay_start;
     agreement::ReplaySimulationScope replay_simulation;
     BoundHost host;
@@ -402,6 +430,7 @@ struct State {
     std::string offer_signature;
 
     void reset(Lobby lobby) noexcept {
+        bhs_round = {};
         channel.clear();
         next_offer = setup_until = 0;
         offer_signature.clear();
@@ -499,6 +528,217 @@ struct State {
     }
 
     using Writes = std::vector<std::pair<const char*, std::optional<std::string>>>;
+
+    static constexpr char bhs_key[] = "rmb_bhs_transfer_v1";
+
+    void advertise_bhs(Lobby lobby, const EntityName& local, std::uint64_t now,
+                       std::string value, bool read_only) {
+        if (read_only) return;
+        const auto actual = property(lobby, local.native(), bhs_key, 256);
+        if (!actual || *actual != value) post(lobby, local, now, {{bhs_key, std::move(value)}});
+    }
+
+    static std::string encode_bhs_offer(const bhs_transfer::Offer& offer) {
+        constexpr std::string_view hex = "0123456789abcdef";
+        std::string result;
+        for (auto byte : bhs_transfer::encode_offer(offer)) {
+            result += hex[byte >> 4];
+            result += hex[byte & 15];
+        }
+        return result;
+    }
+
+    static std::optional<bhs_transfer::Offer> decode_bhs_offer(std::string_view text) {
+        constexpr std::string_view hex = "0123456789abcdef";
+        if (text.size() % 2) return {};
+        std::vector<std::uint8_t> bytes;
+        for (std::size_t i = 0; i < text.size(); i += 2) {
+            const auto upper = hex.find(text[i]), lower = hex.find(text[i + 1]);
+            if (upper == hex.npos || lower == hex.npos) return {};
+            bytes.push_back(static_cast<std::uint8_t>((upper << 4) | lower));
+        }
+        return bhs_transfer::decode_offer(bytes);
+    }
+
+    static bhs_transfer::Offer bhs_attempt(bhs_transfer::Offer offer, std::uint32_t attempt) noexcept {
+        // A retransmit uses a separate wire revision. Late frames from an earlier
+        // attempt cannot satisfy or reset a receiver waiting for the new attempt.
+        offer.revision = (offer.revision << 32) | attempt;
+        return offer;
+    }
+
+    bool authorize_bhs(const bhs_native::LobbyPlayers& players, std::uintptr_t peer) const noexcept {
+        if (thread.load(std::memory_order_relaxed) != GetCurrentThreadId() || !bhs_round.offer ||
+            bhs_round.lobby != last_id) return false;
+        try {
+            const auto service = game_lobby_service();
+            if (!service || read<Lobby>(service + 0x46c) != last_lobby) return false;
+            if (player_id(players.local + 0x2c) != bhs_round.local || player_id(players.owner + 0x2c) != bhs_round.owner)
+                return false;
+            if (players.local != players.owner)
+                return peer == players.owner && !bhs_round.announced.empty() && bhs_round.bytes.empty();
+            const auto found = bhs_round.peers.find(player_id(peer + 0x2c));
+            return found != bhs_round.peers.end() && found->second.player == peer && !found->second.ready.empty();
+        } catch (...) { return false; }
+    }
+
+    void receive_bhs(const bhs_native::LobbyPlayers& players, std::uintptr_t peer,
+                     std::span<const std::uint8_t> bytes) noexcept {
+        if (players.local == players.owner || peer != players.owner) return;
+        auto& current = bhs_round;
+        try {
+            switch (current.receiver.receive(current.lobby, current.owner, bytes)) {
+            case bhs_transfer::ReceiveResult::complete:
+                current.bytes = current.receiver.take_verified_bytes();
+                runtime_event("MPFINGERPRINT bhs_transfer=verified bytes=" + std::to_string(current.bytes.size()));
+                break;
+            case bhs_transfer::ReceiveResult::receiving:
+                current.bhs_progress = GetTickCount64();
+                break;
+            case bhs_transfer::ReceiveResult::rejected:
+                current.bytes.clear();
+                current.bhs_progress = 0;
+                ++current.attempt;
+                break;
+            default: break;
+            }
+        } catch (...) {
+            current.receiver.reset();
+            current.bytes.clear();
+            current.bhs_progress = 0;
+            ++current.attempt;
+        }
+    }
+
+    BhsLobbyOffer poll_bhs_transfer(Lobby lobby, const BhsLobbyQuery& query,
+                                    const EntityName& owner, const EntityName& local,
+                                    const std::vector<EntityName>& members, std::uint64_t now, bool read_only) {
+        auto& current = bhs_round;
+        std::string selection;
+        append_field(selection, query.lobby);
+        append_field(selection, query.owner);
+        append_field(selection, std::string_view(query.selection, query.selection_size));
+        append_field(selection, query.replay_manifest ? query.replay_manifest : "");
+        const auto scope = hash_text(selection);
+        if (scope != current.scope || current.local != query.local) {
+            current = {};
+            current.lobby = query.lobby;
+            current.owner = query.owner;
+            current.local = query.local;
+            current.scope = scope;
+        }
+        const auto key = scope + ':';
+        const auto previous = property(lobby, owner.native(), bhs_key, 256);
+        if (current.local != current.owner) {
+            if (!previous || !previous->starts_with(key) || *previous == key + "ordinary") {
+                current.offer.reset();
+                current.receiver.reset();
+                current.bytes.clear();
+                current.announced.clear();
+                return BhsLobbyOffer::ordinary;
+            }
+            const auto payload = std::string_view(*previous).substr(key.size());
+            const auto offer = decode_bhs_offer(payload);
+            if (!offer || offer->revision > UINT32_MAX) {
+                current.offer.reset();
+                current.receiver.reset();
+                current.bytes.clear();
+                current.announced.clear();
+                return payload == "pending" ? BhsLobbyOffer::pending : BhsLobbyOffer::refused;
+            }
+            if (current.offer != offer) {
+                current.bytes.clear();
+                current.bhs_progress = 0;
+                current.attempt = 0;
+            }
+            current.offer = offer;
+            current.announced = *previous;
+            if (!current.bytes.empty()) return BhsLobbyOffer::verified;
+            if (read_only) return BhsLobbyOffer::pending;
+            if (current.bhs_progress && now - current.bhs_progress > 10000) {
+                ++current.attempt;
+                current.bhs_progress = 0;
+                runtime_event("MPFINGERPRINT bhs_transfer=retry");
+            }
+            if (!current.receiver.expect(current.lobby, current.owner, bhs_attempt(*offer, current.attempt)))
+                return BhsLobbyOffer::refused;
+            const auto ready = current.announced + ':' + std::to_string(current.attempt);
+            if (!current.bhs_progress && property(lobby, local.native(), bhs_key, 256) == ready)
+                current.bhs_progress = now;
+            advertise_bhs(lobby, local, now, ready, false);
+            return BhsLobbyOffer::pending;
+        }
+
+        const std::uint8_t* bytes{};
+        std::uint32_t count{};
+        const auto requested = read_host_bhs(&query, &bytes, &count);
+        if (requested != BhsLobbyOffer::verified) {
+            current.offer.reset();
+            current.bytes.clear();
+            current.peers.clear();
+            const auto advertised = key + (requested == BhsLobbyOffer::ordinary ? "ordinary" :
+                                            requested == BhsLobbyOffer::pending ? "pending" : "refused");
+            advertise_bhs(lobby, local, now, advertised, read_only);
+            return previous == advertised ? requested : BhsLobbyOffer::pending;
+        }
+        if (!bytes || !count || count > replay_archive::max_bhs_bundle_size) return BhsLobbyOffer::refused;
+        const std::span data(bytes, count);
+        if (!current.offer || !std::ranges::equal(current.bytes, data)) {
+            if (read_only) return BhsLobbyOffer::pending;
+            current.peers.clear();
+            current.bytes.clear();
+            current.offer.reset();
+            if (!replay_archive::decode_bhs_bundle(data)) return BhsLobbyOffer::refused;
+            current.bytes.assign(data.begin(), data.end());
+            current.offer = bhs_transfer::make_offer(++next_bhs_revision, current.bytes);
+            if (!current.offer) return BhsLobbyOffer::refused;
+            runtime_event("MPFINGERPRINT bhs_transfer=offered bytes=" + std::to_string(current.bytes.size()));
+        }
+        current.announced = key + encode_bhs_offer(*current.offer);
+        advertise_bhs(lobby, local, now, current.announced, read_only);
+        if (previous != current.announced) return BhsLobbyOffer::pending;
+        if (read_only) return BhsLobbyOffer::verified;
+
+        // Enumerate only current authenticated lobby members that explicitly
+        // acknowledged this exact offer before attempting to send any bytes.
+        const auto prefix = current.announced + ':';
+        std::map<std::string, BhsPeer, std::less<>> next;
+        const auto system = read<std::uint32_t>(rise + 0xa335c8);
+        if (!system || read<std::uint32_t>(system) != net + 0x7637c) return BhsLobbyOffer::pending;
+        const auto players = read<std::uint32_t>(system + 4);
+        if (!players || players > 8) return BhsLobbyOffer::pending;
+        for (std::uint32_t index = 0; index < players; ++index) {
+            const auto player = read<std::uint32_t>(system + 8 + index * 4);
+            if (!player || read<std::uint32_t>(player) != net + 0x77c98) continue;
+            auto id = player_id(player + 0x2c);
+            if (id == current.local) continue;
+            const auto member = std::ranges::find(members, id, &EntityName::id);
+            if (member == members.end() || std::ranges::find(member + 1, members.end(), id, &EntityName::id) != members.end()) continue;
+            const auto native = member->native();
+            std::uint32_t connection{};
+            if (FAILED(sdk.member_status(lobby, &native, &connection)) || connection != 1) continue;
+            const auto ready = property(lobby, native, bhs_key, 256);
+            if (!ready || !ready->starts_with(prefix)) continue;
+            std::uint32_t attempt{};
+            const auto end = ready->data() + ready->size();
+            const auto parsed = std::from_chars(ready->data() + prefix.size(), end, attempt);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) continue;
+            const auto prior = current.peers.find(id);
+            auto sent = prior != current.peers.end() && prior->second.ready == *ready && prior->second.player == player
+                ? prior->second.sent : 0u;
+            next.emplace(std::move(id), BhsPeer{player, *ready, sent, attempt});
+        }
+        current.peers.swap(next);
+        for (auto& [id, peer] : current.peers) {
+            const auto offer = bhs_attempt(*current.offer, peer.attempt);
+            for (int i = 0; i < 16 && peer.sent < current.bytes.size(); ++i) {
+                const auto packet = bhs_transfer::encode_chunk(offer, peer.sent, current.bytes);
+                if (!bhs_transport.send(peer.player, packet)) break;
+                peer.sent += static_cast<std::uint32_t>(std::min(bhs_transfer::chunk_size, current.bytes.size() - peer.sent));
+            }
+        }
+        return BhsLobbyOffer::verified;
+    }
 
     HRESULT send_properties(Lobby lobby, const EntityName& local, const Writes& writes) const {
         std::vector<const char*> keys, values;
@@ -886,6 +1126,7 @@ struct State {
         if (FAILED(sdk.owner(lobby, &owner))) return exchange::Status::unknown;
         if (!owner || !owner->id || !owner->type) {
             // An unowned lobby ends the old host's round even if the same host returns.
+            bhs_round = {};
             exchange.reset();
             agreement.invalidate();
             notice = Notice::waiting;
@@ -920,7 +1161,7 @@ struct State {
         if (package_status != exchange::Status::matched) return package_status;
         const auto simulation = mods::effective_gameplay_fingerprint(
             content->gameplay, active_packages.registration, active_package_content->digest);
-        const auto withdraw_replay = [&](exchange::Status status) {
+        const auto withdraw_start = [&](exchange::Status status) {
             agreement.invalidate();
             replay_start.reset();
             notice = status == exchange::Status::local_error ? Notice::local_error : Notice::waiting;
@@ -940,17 +1181,43 @@ struct State {
             return status;
         };
         std::string_view manifest;
-        std::array<char, 64> offered{};
+        std::array<char, 65> offered{};
         if (read_replay_offer) {
             switch (read_replay_offer(simulation.c_str(), offered.data())) {
             case ReplayOffer::ordinary: break;
-            case ReplayOffer::verified: manifest = {offered.data(), offered.size()}; break;
-            case ReplayOffer::pending: return withdraw_replay(exchange::Status::pending);
-            default: return withdraw_replay(exchange::Status::local_error);
+            case ReplayOffer::verified: manifest = {offered.data(), offered.size() - 1}; break;
+            case ReplayOffer::pending: return withdraw_start(exchange::Status::pending);
+            default: return withdraw_start(exchange::Status::local_error);
             }
         }
-        const auto fingerprint = agreement::replay_fingerprint(simulation, manifest);
-        if (!fingerprint) return withdraw_replay(exchange::Status::local_error);
+        std::string_view bhs;
+        std::array<char, 64> scripts{};
+        const BhsLobbyQuery query{lobby_id.c_str(), owner_name.id.c_str(), local_name.id.c_str(), selection.scope.c_str(),
+            manifest.empty() ? nullptr : offered.data(), static_cast<std::uint32_t>(selection.scope.size()), required != nullptr};
+        if (read_host_bhs) {
+            switch (poll_bhs_transfer(lobby, query, owner_name, local_name, names, now, required != nullptr)) {
+            case BhsLobbyOffer::ordinary: break;
+            case BhsLobbyOffer::verified:
+                if (!bhs_round.offer || bhs_round.bytes.empty()) return withdraw_start(exchange::Status::local_error);
+                bhs = bhs_round.offer->manifest_sha256;
+                break;
+            case BhsLobbyOffer::pending: return withdraw_start(exchange::Status::pending);
+            default: return withdraw_start(exchange::Status::local_error);
+            }
+        } else if (read_bhs) {
+            switch (read_bhs(&query, scripts.data())) {
+            case BhsLobbyOffer::ordinary: break;
+            case BhsLobbyOffer::verified: bhs = {scripts.data(), scripts.size()}; break;
+            case BhsLobbyOffer::pending: return withdraw_start(exchange::Status::pending);
+            default: return withdraw_start(exchange::Status::local_error);
+            }
+        }
+        const auto fingerprint = [&]() -> std::optional<std::string> {
+            if (bhs.empty()) return agreement::replay_fingerprint(simulation, manifest);
+            const auto checked_bhs = agreement::bhs_fingerprint(simulation, bhs);
+            return checked_bhs ? agreement::replay_fingerprint(*checked_bhs, manifest) : std::nullopt;
+        }();
+        if (!fingerprint) return withdraw_start(exchange::Status::local_error);
         exchange::View view{lobby_id, owner_name.key(), local_name.key(), selection.scope, *fingerprint, {}};
         std::set<std::string> connected;
         std::map<std::string, std::string> installations;
@@ -1030,7 +1297,7 @@ struct State {
         else if (can_agree) decision = agreed.status;
         else if (!canonical.empty()) decision = exchange::Status::pending;
         if (matched_start && native_roster && decision == exchange::Status::matched)
-            *matched_start = {simulation, std::string(manifest), native_roster->owner_player,
+            *matched_start = {simulation, std::string(manifest), std::string(bhs), native_roster->owner_player,
                 confirmed_host_seat(rise, *native_roster), native_roster->local_owner};
         if (!required && last_agreement != decision) {
             last_agreement = decision;
@@ -1449,6 +1716,22 @@ void before_network_game(safetyhook::Context& context) noexcept {
         MatchedStart match;
         const auto status = active->check_participants(service, false, &match);
         if (status == exchange::Status::matched) {
+            const auto consume_scripts = [&]() {
+                if (active->consume_wire_bhs) {
+                    if (match.bhs.empty()) return active->consume_wire_bhs(context.esi, nullptr, 0) != 0;
+                    const auto& transfer = active->bhs_round;
+                    return transfer.offer && match.bhs == transfer.offer->manifest_sha256 && !transfer.bytes.empty() &&
+                        active->consume_wire_bhs(context.esi, transfer.bytes.data(),
+                            static_cast<std::uint32_t>(transfer.bytes.size())) != 0;
+                }
+                return match.bhs.empty() || (active->consume_bhs && active->consume_bhs(context.esi,
+                    match.bhs.data(), static_cast<std::uint32_t>(match.bhs.size())) != 0);
+            };
+            if (!consume_scripts()) {
+                runtime_event("MPFINGERPRINT network_entry=rejected state=bhs_sources_unavailable");
+                context.eip = active->rise + 0x187688;
+                return;
+            }
             active->replay_start.grant(match.manifest);
             active->replay_simulation.bind(context.esi, thread, std::move(match.simulation));
             active->host = {context.esi, match.owner_player, {match.owner_seat, match.local_owner}};
@@ -1516,6 +1799,38 @@ void Binding::bind_replay_lobby(ReadReplayOffer provider) {
     state_->agreement.invalidate();
     state_->read_replay_offer = provider;
 }
+
+void Binding::bind_bhs_lobby(ReadBhsLobbyOffer provider, ConsumeBhsLobbyOffer consume) {
+    if (static_cast<bool>(provider) != static_cast<bool>(consume)) throw std::invalid_argument("Incomplete BHS lobby binding");
+    state_->agreement.invalidate();
+    state_->read_bhs = provider;
+    state_->consume_bhs = consume;
+}
+
+bool Binding::bind_bhs_transfer(ReadHostBhsBundle provider, ConsumeWireBhsBundle consume) noexcept {
+    if (static_cast<bool>(provider) != static_cast<bool>(consume) || (provider && !state_->bhs_transport_ready))
+        return false;
+    state_->agreement.invalidate();
+    state_->bhs_round = {};
+    state_->read_host_bhs = provider;
+    state_->consume_wire_bhs = consume;
+    return true;
+}
+
+std::vector<HookRequest> Binding::bhs_transport_hooks(HMODULE net) {
+    if (!net || reinterpret_cast<std::uintptr_t>(net) != state_->net) return {};
+    return state_->bhs_transport.prepare(reinterpret_cast<HMODULE>(state_->rise), net, {
+        state_.get(),
+        [](void* context, const bhs_native::LobbyPlayers& players, std::uintptr_t peer) noexcept {
+            return static_cast<State*>(context)->authorize_bhs(players, peer);
+        },
+        [](void* context, const bhs_native::LobbyPlayers& players, std::uintptr_t peer,
+           std::span<const std::uint8_t> bytes) noexcept {
+            static_cast<State*>(context)->receive_bhs(players, peer, bytes);
+        }});
+}
+
+void Binding::enable_bhs_transport() noexcept { state_->bhs_transport_ready = true; }
 
 bool Binding::consume_replay_lobby(std::string_view manifest) noexcept {
     if (state_->thread.load(std::memory_order_relaxed) != GetCurrentThreadId()) return false;

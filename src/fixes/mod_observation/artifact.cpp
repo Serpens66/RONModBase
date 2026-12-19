@@ -262,13 +262,13 @@ void bind_replay_artifact(mods::WantsReplayArtifact wants, mods::ReplayArtifactF
     replay_artifact_finished = wants ? finished : nullptr;
 }
 
-std::vector<HookRequest> artifact_hooks(const BuildIdentity& identity) {
+std::vector<HookRequest> artifact_hooks(const BuildIdentity& identity, bool replay_only) {
     if (!is_ee2024(identity)) throw std::runtime_error("Unsupported save and replay observation build");
     if (!bind_game_crt(identity) && mods::artifact_outbox_enabled())
         runtime_event("MODARTIFACT native stream identity unavailable");
     // All spans contain only complete instructions and no image-base
     // relocations. HookManager validates the guarded bytes before activation.
-    return {
+    std::vector<HookRequest> requests{
         {"artifact_file_before_close", 0x62dc70, {0x56,0x57,0x8b,0xf9,0x8b,0x47,0x04}, HookKind::mid_hook,
             reinterpret_cast<void*>(before_file_close)},
         {"artifact_file_close_result", 0x62dc82, {0x83,0xc4,0x04,0xc7,0x47,0x04,0x00,0x00,0x00,0x00},
@@ -277,6 +277,11 @@ std::vector<HookRequest> artifact_hooks(const BuildIdentity& identity) {
             reinterpret_cast<void*>(after_gzip_flush)},
         {"artifact_gzip_close_result", 0x1090e4, {0x83,0xc4,0x04,0x85,0xc0}, HookKind::mid_hook,
             reinterpret_cast<void*>(after_gzip_close)},
+        {"replay_promoted", 0x552d2a, {0x83,0xc4,0x08,0x8b,0xcb}, HookKind::mid_hook,
+            reinterpret_cast<void*>(observe_replay_rename)},
+    };
+    if (replay_only) return requests;
+    requests.insert(requests.end(), {
         {"save_writer_finished", 0x1a8627, {0xc6,0x45,0xfc,0x00,0x8d,0x4d,0x9c}, HookKind::mid_hook,
             reinterpret_cast<void*>(observe_closed_save<RF_MOD_SAVE_WRITER_FINISHED, 0x64>)},
         {"ctw_save_writer_finished", 0x3a79b9, {0xc6,0x45,0xfc,0x01,0x8d,0x4d,0x98}, HookKind::mid_hook,
@@ -285,11 +290,10 @@ std::vector<HookRequest> artifact_hooks(const BuildIdentity& identity) {
             reinterpret_cast<void*>(observe_closed_save<RF_MOD_SAVE_READER_FINISHED, 0x60>)},
         {"ctw_save_reader_finished", 0x3a7cba, {0xc7,0x45,0xfc,0xff,0xff,0xff,0xff}, HookKind::mid_hook,
             reinterpret_cast<void*>(observe_closed_save<RF_MOD_SAVE_READER_FINISHED, 0x54>)},
-        {"replay_promoted", 0x552d2a, {0x83,0xc4,0x08,0x8b,0xcb}, HookKind::mid_hook,
-            reinterpret_cast<void*>(observe_replay_rename)},
         {"replay_header_accepted", 0x55378a, {0x5f,0x5e,0xb8,0x01,0x00,0x00,0x00}, HookKind::mid_hook,
             reinterpret_cast<void*>(observe_replay_header)},
-    };
+    });
+    return requests;
 }
 
 }

@@ -1,4 +1,7 @@
 #include "core/platform.hpp"
+#include "game/ee2024/automatic_script_compiler.hpp"
+#include "game/ee2024/automatic_script_hooks.hpp"
+#include "game/ee2024/automatic_script_session.hpp"
 #include "game/ee2024/build.hpp"
 #include "game/ee2024/host_commands.hpp"
 #include "game/ee2024/host_virtual_address_space.hpp"
@@ -88,6 +91,154 @@ void write_mapped(std::uint8_t* image, unsigned rva, const T& value) {
     require(VirtualProtect(page, sizeof(value), previous, &scratch) != FALSE &&
             FlushInstructionCache(GetCurrentProcess(), page, sizeof(value)) != FALSE,
             "Could not restore private fixture memory protection");
+}
+
+safetyhook::MidHookFn automatic_script_lookup{};
+const void* scoped_script_file{};
+bool exact_lookup_was_consumed{};
+unsigned automatic_invocations{};
+
+int __cdecl observe_automatic_script_lookup(void*, const void* script, int count) {
+    std::array<std::uint8_t, 20> empty_string{};
+    safetyhook::Context context{};
+    context.ecx = reinterpret_cast<std::uintptr_t>(script);
+    context.edx = reinterpret_cast<std::uintptr_t>(empty_string.data());
+    automatic_script_lookup(context);
+    const bool exact = context.edx == reinterpret_cast<std::uintptr_t>(scoped_script_file);
+    context.edx = reinterpret_cast<std::uintptr_t>(empty_string.data());
+    automatic_script_lookup(context);
+    exact_lookup_was_consumed = exact && count == 0 && context.edx == reinterpret_cast<std::uintptr_t>(empty_string.data());
+    ++automatic_invocations;
+    return 6; // Propagate the native script error without disabling the script.
+}
+
+void verify_automatic_script_plans(std::uint8_t* image, std::size_t size) {
+    const auto host = reinterpret_cast<std::uintptr_t>(image);
+    namespace bhs = rf::automatic_script_hooks;
+    auto plan = bhs::plans(host);
+    const auto localization = rf::automatic_script_compiler::localization_plan(host);
+    auto resolver = rf::automatic_script_compiler::resolve_plans(host);
+    auto lifecycle = bhs::lifecycle_plans(host);
+    static constexpr std::array relocations{
+        std::pair{0x5c6cb1u, 0x88cbb0u}, std::pair{0x5557b5u, 0x8c21b0u},
+        std::pair{0x5557ddu, 0x8061ecu}, std::pair{0x5c01d5u, 0x6c55a0u},
+        std::pair{0x18c486u, 0x683960u}};
+    std::array<std::uintptr_t, relocations.size()> saved{};
+    for (std::size_t i = 0; i < relocations.size(); ++i) {
+        const auto [site, target] = relocations[i];
+        std::memcpy(&saved[i], image + site, sizeof(saved[i]));
+        write_mapped(image, site, host + target);
+    }
+    rf::HookManager manager(image, size);
+    std::vector<rf::HookRequest> combined(plan.begin(), plan.end());
+    combined.push_back(localization);
+    combined.insert(combined.end(), resolver.begin(), resolver.end());
+    combined.insert(combined.end(), lifecycle.begin(), lifecycle.end());
+    manager.install("automatic BHS fixture", combined);
+    require(manager.count() == combined.size() && manager.recheck() == 0,
+        "Automatic BHS hooks did not pass mapped validation and installation");
+    require(manager.remove("automatic BHS fixture"), "Automatic BHS hooks did not restore their original bytes");
+
+    std::vector<std::pair<bhs::Phase, bhs::Position>> calls;
+    calls.reserve(4);
+    bhs::bind({&calls, [](void* owner, bhs::Phase phase, bhs::Position position) noexcept {
+        static_cast<decltype(calls)*>(owner)->emplace_back(phase, position);
+    }, [](void*, const void* file) noexcept { return file == scoped_script_file; }});
+    safetyhook::Context context{};
+    std::array<std::uint8_t, 0x11> turn{};
+    context.esi = reinterpret_cast<std::uintptr_t>(turn.data());
+    const auto call = [&](std::size_t index) {
+        reinterpret_cast<safetyhook::MidHookFn>(plan[index].destination)(context);
+    };
+    call(2);
+    call(3);
+    call(4);
+    call(5);
+    turn[0x10] = 1;
+    call(4);
+    turn[0x10] = 0; // The first script may unpause before the second half of the same dispatch.
+    call(5);
+    std::array<std::uint8_t, 20> file{};
+    store(file.data(), 8, std::uint16_t{1});
+    scoped_script_file = file.data();
+    automatic_script_lookup = reinterpret_cast<safetyhook::MidHookFn>(plan.front().destination);
+    exact_lookup_was_consumed = false;
+    require(bhs::run_exact(file.data(), file.data(), observe_automatic_script_lookup) == 6 && exact_lookup_was_consumed,
+            "The BHS lookup was not scoped to one call or masked the VM error");
+
+    const std::array<const void*, 1> registry{file.data()};
+    std::uintptr_t prior_registry{};
+    std::memcpy(&prior_registry, image + 0x88cbb0, sizeof(prior_registry));
+    write_mapped(image, 0x88cbb0, registry.data());
+    const std::array<std::uint8_t, 20> unqualified{};
+    context.ebx = 0;
+    context.esi = reinterpret_cast<std::uintptr_t>(unqualified.data());
+    context.eip = host + 0x5c6cb0;
+    call(1);
+    require(context.eip == host + 0x5c6d0e, "Native lookup can select an unqualified host-managed script");
+    context.esi = reinterpret_cast<std::uintptr_t>(file.data());
+    context.eip = host + 0x5c6cb0;
+    call(1);
+    require(context.eip == host + 0x5c6cb0, "The unqualified lookup guard also filtered an explicitly selected source");
+
+    std::array<std::uint8_t, 0xe0> compiled_file{};
+    std::array<std::uint8_t, 0xcc> compiled_script{};
+    const std::array<const void*, 1> compiled_scripts{compiled_script.data()};
+    const std::array<const void*, 1> compiled_files{compiled_file.data()};
+    const auto set_string = [](void* data, std::size_t offset, std::wstring_view value) {
+        store(data, offset, value.data());
+        store(data, offset + 8, static_cast<std::uint16_t>(value.size()));
+        store(data, offset + 10, std::uint8_t{1});
+    };
+    set_string(compiled_file.data(), 0x6c, L"additional.bhs");
+    set_string(compiled_script.data(), 0xac, L"additional");
+    store(compiled_file.data(), 0x20, 1);
+    store(compiled_file.data(), 0x2c, compiled_scripts.data());
+    int prior_file_count{};
+    std::memcpy(&prior_file_count, image + 0x88cba4, sizeof(prior_file_count));
+    write_mapped(image, 0x88cba4, 1);
+    write_mapped(image, 0x88cbb0, compiled_files.data());
+
+    rf::automatic_script_session::Session session(host, nullptr, observe_automatic_script_lookup);
+    namespace save_bhs = rf::automatic_script_checkpoint;
+    require(session.publish({{}, {{0, L"additional", false}}, {0}}) && session.owns(compiled_file.data()),
+            "The automatic BHS session could not bind its compiled script");
+    require(!session.publish({{}, {{0, L"other", false}}, {0}}), "The BHS session adopted a different script");
+    std::vector<std::uint8_t> checkpoint(save_bhs::payload_size);
+    require(session.save(checkpoint), "The BHS session could not write its effective order");
+    rf::SimulationStateDispatch saved_world;
+    saved_world.enable_bhs_checkpoint(session);
+    const auto world_payload = saved_world.encode();
+    const auto world_checksum = saved_world.checksum();
+    require(!world_payload.empty() && world_checksum, "An active BHS order was absent from save or checksum data");
+    session.clear();
+    const rf::SimulationStateDispatch legacy_world;
+    require(!legacy_world.decode(world_payload) && saved_world.encode().empty() && !saved_world.checksum(),
+            "An inactive BHS session changed the stock save path or accepted a foreign BHS save");
+    require(saved_world.decode(world_payload) && session.owns(compiled_file.data()) && saved_world.checksum() == world_checksum,
+            "The native save extension did not restore the BHS session's effective order");
+    scoped_script_file = compiled_file.data() + 0x6c;
+    automatic_invocations = 0;
+    session.dispatch(bhs::Phase::simulation, bhs::Position::before_game_script);
+    session.dispatch(bhs::Phase::solo_pause, bhs::Position::after_game_script);
+    require(!automatic_invocations, "The BHS session ran a script on the wrong side of the placeholder or during a pause");
+    session.dispatch(bhs::Phase::simulation, bhs::Position::after_game_script);
+    session.dispatch(bhs::Phase::simulation, bhs::Position::after_game_script);
+    require(exact_lookup_was_consumed && automatic_invocations == 2,
+            "The BHS session did not retry the same exact script after a VM error");
+
+    write_mapped(image, 0x88cba4, prior_file_count);
+    write_mapped(image, 0x88cbb0, prior_registry);
+    scoped_script_file = nullptr;
+    automatic_script_lookup = nullptr;
+    bhs::bind({});
+    require(calls == decltype(calls){
+        {bhs::Phase::simulation, bhs::Position::before_game_script},
+        {bhs::Phase::simulation, bhs::Position::after_game_script},
+        {bhs::Phase::solo_pause, bhs::Position::before_game_script},
+        {bhs::Phase::solo_pause, bhs::Position::after_game_script}}, "Automatic BHS frame or pause ordering differs");
+    for (std::size_t i = 0; i < relocations.size(); ++i)
+        write_mapped(image, relocations[i].first, saved[i]);
 }
 
 __declspec(naked) int invoke_decode(std::uintptr_t, void*, const std::uint8_t*) {
@@ -3167,6 +3318,135 @@ std::vector<std::uint8_t> replay_selection_prefix(bool picked, bool local_game, 
     return replay_selection_prefix(selection);
 }
 
+void verify_replay_bhs_bundle() {
+    using namespace rf::replay_archive;
+    const auto folder = std::filesystem::temp_directory_path();
+    const auto stem = std::wstring(L"ronmodbase-bhs-bundle-") + std::to_wstring(GetCurrentProcessId());
+    const auto native_path = folder / (stem + L".rec");
+    const auto archive_path = folder / (stem + L".ronreplay");
+    const auto stage_path = folder / (stem + L"-staged.rec");
+    struct FixtureFiles {
+        std::array<std::filesystem::path, 3> paths;
+        ~FixtureFiles() { for (const auto& path : paths) DeleteFileW(path.c_str()); }
+    } fixture{{native_path, archive_path, stage_path}};
+    const std::string native_bytes = "original native replay bytes";
+    {
+        std::ofstream native(native_path, std::ios::binary);
+        native << native_bytes;
+        require(static_cast<bool>(native), "Could not write BHS replay native fixture");
+    }
+
+    BhsBundle bundle{
+        {{"profile/bonus.bhs", {'a', 'd', 'd'}}, {"game/No_Nukes.bhs", {'n', 'o'}},
+         {"profile/lib/helpers.bhs", {'l', 'i', 'b'}}, {"profile/lang/bonus.xml", {'x', 'm', 'l'}}},
+        {{1, true, true}, {0, false, false}}};
+    const std::string executable(64, '1'), simulation(64, '2'), packages(64, '3');
+    const Session session{executable, simulation, packages, {}, {}, {}, &bundle};
+    const auto save = [&](const Session& recorded) {
+        const rf::Handle out(CreateFileW(archive_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr));
+        require(static_cast<bool>(out), "Could not create BHS replay archive fixture");
+        write(native_path, out.get(), recorded, {}, {});
+    };
+    save(session);
+    auto playback = admit(archive_path, session, {});
+    require(!playback && playback.error() == Rejection::unchecked_bhs_bundle,
+            "BHS replay playback admission accepted sources without a verifier");
+    playback = admit(archive_path, session, {}, {}, {}, ReadPurpose::metadata);
+    require(playback && playback->bhs_bundle() && *playback->bhs_bundle() == bundle,
+            "BHS replay metadata did not preserve source bytes, execution order or options");
+    playback = admit(archive_path, session, {}, {}, {}, ReadPurpose::playback, {}, {},
+        {&bundle, +[](void* context, const Playback& admitted, const BhsBundle& checked) {
+            return admitted.bhs_bundle() == &checked && checked == *static_cast<const BhsBundle*>(context);
+        }});
+    require(playback.has_value(), "BHS replay did not admit its verified source bundle");
+    {
+        const auto pinned = playback->stage(stage_path);
+        std::ifstream staged(stage_path, std::ios::binary);
+        const std::string staged_bytes((std::istreambuf_iterator<char>(staged)), {});
+        require(staged_bytes == native_bytes, "The BHS bundle leaked into the staged native replay");
+    }
+    const auto source_directory = folder / (stem + L"-sources");
+    {
+        const StagedBhsBundle staged(source_directory, *playback->bhs_bundle());
+        std::ifstream input(staged.path(2), std::ios::binary);
+        require(std::string((std::istreambuf_iterator<char>(input)), {}) == "lib",
+                "A staged BHS Include was missing or contained different bytes");
+        const rf::Handle writable(CreateFileW(staged.path(2).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+        require(!writable, "Another writer could modify pinned replay sources");
+        bool collision_rejected = false;
+        try {
+            const StagedBhsBundle collision(source_directory, *playback->bhs_bundle());
+        } catch (const std::runtime_error&) {
+            collision_rejected = true;
+        }
+        require(collision_rejected && std::filesystem::exists(staged.path(2)),
+                "Staging reused or damaged an existing source directory");
+    }
+    require(!std::filesystem::exists(source_directory), "Private BHS sources were not cleaned up");
+    {
+        namespace session = rf::automatic_script_session;
+        const auto logical_library = folder / L"installed-scenario-library" / L"helpers.bhs";
+        const std::array aliases{session::SourceAlias{logical_library, 2}};
+        const session::PreparedBundle staged(source_directory, *playback->bhs_bundle(), aliases);
+        const auto order = staged.order();
+        require(order.size() == 2 && order.front().source.empty() && order.back().source.filename() == L"bonus.bhs",
+                "A staged BHS bundle moved the original game script's place in the order");
+        const auto& resolver = order.back().resolver;
+        const auto* mapped = resolver.resolve(resolver.owner, logical_library.native());
+        require(mapped && std::filesystem::path(mapped) == source_directory / L"profile" / L"lib" / L"helpers.bhs" &&
+                !resolver.resolve(resolver.owner, (folder / L"unrecorded.bhs").native()),
+                "Archived BHS resolution did not pin the recorded Include or fell back to an unrecorded file");
+    }
+    playback = std::unexpected(Rejection::file_error); // Release the archive before changing the fixture.
+    {
+        std::fstream archive(archive_path, std::ios::binary | std::ios::in | std::ios::out);
+        const std::string data((std::istreambuf_iterator<char>(archive)), {});
+        const auto offset = data.find("profile/bonus.bhs");
+        require(offset != data.npos, "Could not locate BHS archive data for the tamper check");
+        archive.seekp(static_cast<std::streamoff>(offset));
+        archive.put('X');
+        require(static_cast<bool>(archive), "Could not mutate BHS archive fixture");
+    }
+    playback = admit(archive_path, session, {}, {}, {}, ReadPurpose::metadata);
+    require(!playback && playback.error() == Rejection::invalid_archive, "A modified BHS bundle passed integrity checks");
+
+    const auto rejects = [&] {
+        try {
+            save(session);
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    bundle.files[2].relative_path = "../escape.bhs";
+    require(rejects(), "A BHS bundle accepted a traversal path");
+    bundle.files[2].relative_path = "profile/NUL.bhs";
+    require(rejects(), "A BHS bundle accepted a device path");
+    bundle.files[2].relative_path = "profile/BONUS.bhs";
+    require(rejects(), "A BHS bundle accepted case-insensitively duplicate paths");
+    bundle.files[2].relative_path = "profile/lib/helpers.bhs";
+    bundle.roots[1] = {3, false, false};
+    require(rejects(), "A BHS bundle accepted an XML file as a script root");
+
+    bundle.roots = {{0, false, false}, {BhsRoot::native_slot, true, true}};
+    require(rejects(), "A portable native BHS slot cannot override the game's pause policy");
+    bundle.roots[1] = {BhsRoot::native_slot, false, false};
+    require(rejects(), "A portable native BHS slot cannot stand in for an additional script source");
+    bundle.roots[1] = {BhsRoot::native_slot, true, false};
+    bundle.roots.push_back({1, true, false});
+    require(rejects(), "A BHS archive cannot contain two native game-script slots");
+
+    auto legacy = session;
+    legacy.bhs_bundle = nullptr;
+    legacy.object_layout = rf::object_capacity::Layout{15000, 3000};
+    save(legacy);
+    playback = admit(archive_path, legacy, {}, {}, {}, ReadPurpose::metadata);
+    require(playback && !playback->bhs_bundle() && playback->object_layout() == legacy.object_layout,
+            "The BHS replay codec rejected an existing archive format");
+}
+
 void verify_replay_header_selection() {
     using rf::replay_header::read_selection;
     auto header = replay_selection_prefix();
@@ -4330,7 +4610,8 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
         {rf::mods::ActivePackage{local_root, 0}, {}}, {scratch.path, "en", false});
     const auto write_setup_archive = [&](std::vector<std::uint8_t> bytes, std::string_view simulation,
                                          std::string_view selections, std::string script_digest,
-                                         bool alternate = false, bool saved = false) {
+                                         bool alternate = false, bool saved = false,
+                                         const archive::BhsBundle* bundle = nullptr) {
         const auto semaphore_header = bytes.size() + 404;
         bytes.resize(semaphore_header + 8 + 32 + 4 + 4);
         store(bytes.data(), semaphore_header, std::uint32_t{256});
@@ -4347,7 +4628,8 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
         require(static_cast<bool>(out), "Could not create the setup script replay fixture");
         const std::array inputs{archive::ObservedInput{RF_MOD_BHS_READ, startup_script_bytes.size(), 0,
                                                        std::move(script_digest)}};
-        archive::write(setup_source, out.get(), {fixture_executable, simulation, selections, inputs}, schema,
+        archive::write(setup_source, out.get(), {fixture_executable, simulation, selections, inputs, {}, {}, bundle},
+                       schema,
                        {rf::command_framing::Encoding::plaintext, rf::command_framing::Padding::none, 0});
     };
     const auto write_loose_archive = [&](std::string digest, bool alternate = false, bool saved = false) {
@@ -4541,6 +4823,38 @@ void verify_offline_replay_handoff(std::uint8_t* image, std::size_t image_size) 
     std::filesystem::remove(scratch.path / setup_script_relative_path);
     refuses_builtin_setup(true, "A missing built-in must not activate and fall through to another file");
     setup_script_relative_path = loose_setup_script_path;
+
+    const auto fresh_bundle = archive::BhsBundle{
+        {{"profile/extra.bhs", {'a', 'd', 'd'}}},
+        {{0, false, true}, {archive::BhsRoot::native_slot, true, false}}};
+    const auto write_bhs_archive = [&](bool saved = false) {
+        write_setup_archive(replay_selection_prefix(false), unselected_simulation, unselected_digest,
+                            script_digest, false, saved, &fresh_bundle);
+    };
+    write_bhs_archive();
+    require(invoke_replay_header(record_game.data()) == 0 && !opened_stream,
+            "BHS playback must wait for the execution owner");
+    rf::replay_playback::enable_bhs_restore(true);
+    require(invoke_replay_header(record_game.data()) == 1, "Fresh BHS archive did not reach the native reader");
+    const auto bhs_start = rf::replay_playback::bhs_start_for_game(base, game.data());
+    require(bhs_start && !bhs_start->starts_from_save && bhs_start->bundle && *bhs_start->bundle == fresh_bundle &&
+            !rf::replay_playback::bhs_start_for_game(base, record_game.data()),
+            "Only the replay's live game may use its verified source bundle");
+    invoke_replay_close(file);
+    require(!rf::replay_playback::bhs_start_for_game(base, game.data()) && *bhs_start->bundle == fresh_bundle,
+            "Closing the replay must retire the live binding without invalidating a held bundle");
+    write_bhs_archive(true);
+    require(invoke_replay_header(record_game.data()) == 0 && !opened_stream,
+            "Embedded saves must use their restored registry instead of fresh script sources");
+    requested_replay = stock;
+    store(game.data(), 0x53c, FixtureString(L"fixture.svx"));
+    require(invoke_replay_header(record_game.data()) == 1, "A stock embedded replay must still open");
+    const auto stock_start = rf::replay_playback::bhs_start_for_game(base, game.data());
+    require(stock_start && stock_start->starts_from_save && !stock_start->bundle,
+            "A stock embedded replay has no fresh BHS sources");
+    invoke_replay_close(file);
+    store(game.data(), 0x53c, FixtureString(L""));
+    rf::replay_playback::enable_bhs_restore(false);
 
     require(manager.remove("verified replay setup script") && manager.remove("setup replay fixture continuations"),
             "Restore both original setup script sites");
@@ -4947,6 +5261,7 @@ int wmain(int argc, wchar_t** argv) {
         const std::unique_ptr<std::uint8_t, decltype(unmap)> image(
             static_cast<std::uint8_t*>(MapViewOfFile(mapped.get(), FILE_MAP_READ, 0, 0, 0)), unmap);
         require(static_cast<bool>(image), "Could not map fixture executable");
+        verify_automatic_script_plans(image.get(), identity.image_size);
         verify_shared_replay_plans(image.get(), identity);
         verify_address_space_measurement();
         verify_solo_checksum_shortcut(image.get(), identity.image_size);
@@ -4959,6 +5274,7 @@ int wmain(int argc, wchar_t** argv) {
         // SEC_IMAGE mappings in the fixture may still carry preferred-base operands.
         write_mapped(image.get(), 0x639d76, reinterpret_cast<std::uintptr_t>(image.get()) + 0x6b22d0);
         write_mapped(image.get(), 0x639d88, reinterpret_cast<std::uintptr_t>(image.get()) + 0x8060a4);
+        verify_replay_bhs_bundle();
         verify_replay_header_selection();
         verify_recording_capture(image.get(), identity.image_size);
         verify_replay_chooser(image.get(), identity.image_size);

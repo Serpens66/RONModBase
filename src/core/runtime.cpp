@@ -6,6 +6,7 @@
 #include "module.hpp"
 #include "platform.hpp"
 #include "plugins.hpp"
+#include "game/ee2024/automatic_script_runtime.hpp"
 #include "game/ee2024/path_tree_cache.hpp"
 #include "workshop_plan.hpp"
 #include "game/ee2024/camera_zoom.hpp"
@@ -107,6 +108,8 @@ rf::replay_archive::Session local_replay_session() noexcept {
 
 void __stdcall observe_replay_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes,
                                              std::uint32_t count) noexcept {
+    // The automatic compiler separately captures and pins these reads in the BHS bundle.
+    if (source == RF_MOD_BHS_READ && rf::automatic_script_compiler::active()) return;
     rf::replay_recording::observe_gameplay_input(source, bytes, count);
     rf::replay_playback::observe_gameplay_input(source, bytes, count);
 }
@@ -1930,13 +1933,19 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             });
             const auto has_map_sizes = plugins->has_map_size_profiles();
             const auto has_object_capacity = plugins->has_object_capacity_profile();
-            const bool can_record = (has_simulation_commands || has_map_sizes || has_object_capacity) &&
-                features.status("mod_observation") == RF_FEATURE_ACTIVE && bind_replay && bind_gameplay_input;
+            const bool recording_provider = plugins->has_replay_observation() && bind_replay && bind_gameplay_input;
+            const bool bhs_ready = plugins->prepare_automatic_scripts(host, local_replay_session,
+                config.bhs_order, recording_provider, log);
+            if (!bhs_ready && std::ranges::any_of(config.bhs_order, &rf::automatic_scripts::Entry::enabled))
+                return static_cast<DWORD>(rf::Status::plugin_error);
+            const bool full_recording = recording_provider && features.status("mod_observation") == RF_FEATURE_ACTIVE;
+            const bool can_record = (recording_provider && bhs_ready) ||
+                (full_recording && (has_simulation_commands || has_map_sizes || has_object_capacity));
             if (has_simulation_commands) {
-                features.set(rf::simulation_commands_feature, can_record ? RF_FEATURE_ACTIVE : RF_FEATURE_UNAVAILABLE);
+                features.set(rf::simulation_commands_feature, full_recording ? RF_FEATURE_ACTIVE : RF_FEATURE_UNAVAILABLE);
                 plugins->refresh_network_inventory(features);
             }
-            if (!registrations.empty() || has_map_sizes || has_object_capacity) {
+            if (!registrations.empty() || has_map_sizes || has_object_capacity || bhs_ready) {
                 features.set(rf::replay_archive_feature, RF_FEATURE_UNAVAILABLE);
                 try {
                     const auto game = path.parent_path();
@@ -1968,6 +1977,19 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             log.write(std::string("Plugin startup rejected: ") + ex.what());
             return static_cast<DWORD>(rf::Status::plugin_error);
         }
+        if constexpr (!fixture) {
+            if (plugins->has_replay_observation()) {
+                if (bind_replay)
+                    bind_replay(rf::replay_recording::wants_promotion, rf::replay_recording::finish_promotion);
+                if (bind_gameplay_input) {
+                    bind_gameplay_input(observe_replay_gameplay_input);
+                    rf::replay_playback::enable_gameplay_input_observation(true);
+                }
+                if (const auto bind_bhs_input = reinterpret_cast<rf::mods::BindGameplayInputV2>(
+                        plugins->find_export("mod_content", rf::mods::bind_gameplay_input_v2_export)))
+                    bind_bhs_input(rf::automatic_script_runtime::Runtime::observe);
+            }
+        }
         if constexpr (fixture) {
             if (config.enabled("mod_observation")) {
                 plugins->start_context_callbacks(log);
@@ -1979,12 +2001,6 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
             if (bind) {
                 plugins->start_context_callbacks(log);
                 bind(begin_context, end_context);
-            }
-            if (bind_replay)
-                bind_replay(rf::replay_recording::wants_promotion, rf::replay_recording::finish_promotion);
-            if (bind_gameplay_input) {
-                bind_gameplay_input(observe_replay_gameplay_input);
-                rf::replay_playback::enable_gameplay_input_observation(true);
             }
             if (features.status(rf::simulation_commands_feature) == RF_FEATURE_ACTIVE ||
                 plugins->has_object_capacity_profile()) {

@@ -25,6 +25,7 @@ bool bind_network_lobby(multiplayer_fingerprint::BindReplayLobby bind,
 // The file-consumption owner must deliver exact buffers on the game thread.
 void enable_gameplay_input_observation(bool enabled) noexcept;
 void enable_setup_script_restore(bool enabled) noexcept;
+void enable_bhs_restore(bool enabled) noexcept;
 std::array<HookRequest, 3> setup_script_plans(std::uintptr_t base);
 void observe_gameplay_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept;
 
@@ -37,6 +38,17 @@ std::optional<object_capacity::Layout> object_layout_for_world(std::uintptr_t ba
 bool is_playback_stream(std::uintptr_t base, const void* stream) noexcept;
 std::optional<map_size_profiles::ReplayStart> map_start_for_world(std::uintptr_t base, const void* game) noexcept;
 std::optional<object_capacity::Layout> object_layout_for_load(std::uintptr_t base, const void* stream) noexcept;
+
+struct BhsReplayStart {
+    bool starts_from_save;
+    std::shared_ptr<const replay_archive::BhsBundle> bundle;
+};
+
+// Fresh recordings can supply verified sources. Embedded saves restore the native
+// registry and the RONModBase execution state through the save loader.
+std::optional<BhsReplayStart> bhs_start_for_game(std::uintptr_t base, const void* game) noexcept;
+// The execution owner confirms successful compilation before packets may run.
+void confirm_bhs_start(std::uintptr_t base, const void* game) noexcept;
 
 struct PackageEnvironment {
     std::filesystem::path game_exe;

@@ -31,6 +31,7 @@ public:
     static std::array<HookRequest, 10> work_plans(std::uintptr_t base);
     // Queue the script origins, VM dispatch and modal exclusions together.
     static std::array<HookRequest, 7> script_work_plans(std::uintptr_t base);
+    static int __cdecl invoke_frame_script(void* runtime, const void* script, int count);
     void enable_gather_edge_refresh(std::uint32_t interval) noexcept { gather_edge_interval_ = interval; }
     void frame(std::uintptr_t base, const void* game) const noexcept;
     struct CommandWorld {

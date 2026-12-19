@@ -735,6 +735,34 @@ void test_launcher_language_and_paths(const fs::path& root, rf::Config& config, 
     SetEnvironmentVariableW(L"RONMODBASE_LANG", nullptr);
 }
 
+void test_bhs_order(const fs::path& directory, const rf::Config& config, rf::Log& log) {
+    const auto root=directory/"bhs-order";
+    fs::create_directories(root);
+    Model model{root, {}, {}, root, config, log, true, false};
+    model.profile=root/"RONModBase.ini";
+    model.validate();
+    model.begin_preview();
+    const rf::automatic_scripts::Entry before{rf::utf8((root/L"First script.BHS").wstring()),true,true};
+    const rf::automatic_scripts::Entry after{rf::utf8((root/L"Last script.bhs").wstring()),true,false};
+    const rf::automatic_scripts::Entry disabled{rf::utf8((root/L"Disabled script.bhs").wstring()),false,false};
+    model.bhs_order={before,{},disabled,after};
+    expect(model.dirty() && model.save_as(nullptr,L"BHS order"),"BHS order did not participate in Save as");
+    model.load_profile(L"Standard");
+    expect(model.bhs_order==rf::automatic_scripts::Order{{}},"Legacy profile did not get one game-script entry");
+    model.load_profile(L"BHS order");
+    expect(model.bhs_order==rf::automatic_scripts::Order{before,{},disabled,after},"Profile lost BHS order or flags");
+    Model reopened{root, {}, {}, root, config, log, true, false};
+    reopened.profile=model.profile;
+    reopened.read();
+    reopened.read_feature_preferences();
+    expect(reopened.bhs_order==model.bhs_order,"Launcher restart lost the BHS order");
+    rf::WorkshopSession launch;
+    model.stage(launch);
+    auto applied=config;
+    rf::apply_managed_plan(applied,&launch.plan());
+    expect(applied.bhs_order==rf::automatic_scripts::Order{before,{},after},"Launch plan lost order or included a disabled script");
+}
+
 void test_profiles(const fs::path& directory, rf::Config& config, rf::Log& log) {
     const auto root=directory/"preview";
     fs::create_directories(root);
@@ -1086,6 +1114,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         test_launcher_language_and_paths(root.path, config, log);
         test_profiles(root.path, config, log);
+        test_bhs_order(root.path, config, log);
         test_preferences(root.path, config, log);
         test_group_edits(root.path, log);
         test_variants(root.path, log);

@@ -434,6 +434,10 @@ std::array<HookRequest, 10> SimulationDispatch::work_plans(std::uintptr_t base) 
     }};
 }
 
+int __cdecl SimulationDispatch::invoke_frame_script(void* runtime, const void* script, int count) {
+    return run_frame_script(runtime, script, count);
+}
+
 std::array<HookRequest, 7> SimulationDispatch::script_work_plans(std::uintptr_t base) {
     script_work_image = base;
     constexpr auto feature = "simulation_script_work";

@@ -63,17 +63,24 @@ std::string roster_binding(const lobby_fingerprint::View& view, std::string_view
     for (const auto& id : required) append(id);
     return rf::sha256(std::span(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
 }
-}
-
-std::optional<std::string> replay_fingerprint(std::string_view simulation, std::string_view manifest) {
+std::optional<std::string> bind_fingerprint(std::string_view domain, std::string_view simulation, std::string_view manifest) {
     if (!valid_hex(simulation, digest_size)) return std::nullopt;
     if (manifest.empty()) return std::string(simulation);
     if (!valid_hex(manifest, digest_size)) return std::nullopt;
-    std::string material = "RONModBase lobby replay manifest v1\n";
+    std::string material(domain);
     material.append(simulation);
     material += '\n';
     material.append(manifest);
     return rf::sha256({reinterpret_cast<const std::uint8_t*>(material.data()), material.size()});
+}
+}
+
+std::optional<std::string> replay_fingerprint(std::string_view simulation, std::string_view manifest) {
+    return bind_fingerprint("RONModBase lobby replay manifest v1\n", simulation, manifest);
+}
+
+std::optional<std::string> bhs_fingerprint(std::string_view simulation, std::string_view manifest) {
+    return bind_fingerprint("RONModBase lobby BHS sources v1\n", simulation, manifest);
 }
 
 void ReplayStartPermit::grant(std::string_view manifest) {

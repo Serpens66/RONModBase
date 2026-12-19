@@ -43,6 +43,7 @@ std::uintptr_t image;
 replay_playback::CurrentSession current_session;
 replay_playback::PackageEnvironment package_environment;
 multiplayer_fingerprint::ReadReplaySimulation network_simulation;
+ReadBhsBundle bhs_sources;
 std::vector<host_commands::Registration> registrations;
 bool configured;
 
@@ -62,6 +63,7 @@ struct Pending {
     std::size_t packet_bytes{};
     std::uint32_t packet_count{};
     std::vector<replay_archive::ObservedInput> observed_inputs;
+    std::shared_ptr<const replay_archive::BhsBundle> bhs_bundle;
     bool input_observation_failed{};
 };
 
@@ -259,6 +261,11 @@ bool collect(Source source, std::uintptr_t package) {
     const auto game = *reinterpret_cast<const std::uintptr_t*>(image + game_slot_rva);
     if (!game || (pending->game && pending->game != game)) return false;
     pending->game = game;
+    if (bhs_sources) {
+        std::shared_ptr<const replay_archive::BhsBundle> bundle;
+        if (!bhs_sources(game, bundle) || (pending->format && pending->bhs_bundle != bundle)) return false;
+        pending->bhs_bundle = std::move(bundle);
+    }
     // The header can precede object initialization. The first accepted packet fixes the layout.
     std::optional<object_capacity::Layout> object_layout;
     if (const auto* owner = object_capacity::FreshInitialization::for_image(image)) {
@@ -359,7 +366,7 @@ std::optional<Capture> verify_raw(const std::uint8_t* bytes, std::uint32_t count
         return std::nullopt;
     const std::span raw{bytes, count};
     const auto header = raw.first(count - pending->packet_bytes);
-    if (!pending->schemas.empty() || pending->object_layout || pending->map_start) {
+    if (!pending->schemas.empty() || pending->object_layout || pending->map_start || pending->bhs_bundle) {
         const auto& prefix = pending->header_prefix;
         if (pending->input_observation_failed || pending->simulation.empty() || pending->selected_packages.empty() ||
             prefix.empty() ||
@@ -372,9 +379,10 @@ std::optional<Capture> verify_raw(const std::uint8_t* bytes, std::uint32_t count
         if (!selection ||
             replay_playback::selected_packages_fingerprint(image, package_environment, *selection) != pending->selected_packages)
             return std::nullopt;
-        if (pending->object_layout || pending->map_start) {
+        if (pending->object_layout || pending->map_start || pending->bhs_bundle) {
             const auto start = replay_header::read_world_start(header);
-            if (!start) return std::nullopt;
+            if (!start || (pending->bhs_bundle && (start->starts_from_save || start->alternate_start)))
+                return std::nullopt;
             if (pending->map_start) {
                 const auto& measured = pending->map_start->start;
                 if (start->starts_from_save || start->map_style != measured.style ||
@@ -389,7 +397,8 @@ std::optional<Capture> verify_raw(const std::uint8_t* bytes, std::uint32_t count
                    *pending->format,
                    std::move(pending->schemas), private_recording->source, private_recording->original,
                    std::move(pending->observed_inputs), pending->object_layout,
-                   pending->map_start ? std::optional(pending->map_start->start) : std::nullopt};
+                   pending->map_start ? std::optional(pending->map_start->start) : std::nullopt,
+                   std::move(pending->bhs_bundle)};
 }
 
 std::uint32_t __fastcall verify_compression(std::uintptr_t output, void*, const std::uint8_t* bytes,
@@ -491,6 +500,10 @@ void __stdcall observe_gameplay_input(RoNFixesModFileSource source, const std::u
 
 void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept {
     network_simulation = reader;
+}
+
+void bind_bhs_sources(ReadBhsBundle reader) noexcept {
+    bhs_sources = reader;
 }
 
 void configure(std::span<const host_commands::Registration> installed, replay_playback::PackageEnvironment packages) {

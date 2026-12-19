@@ -8,11 +8,14 @@
 #include "manager_resource.h"
 #include "updates.hpp"
 #include "mods/mod_settings_dialog.hpp"
+#include "core/platform.hpp"
 
 #include <shellapi.h>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <algorithm>
 #include <atomic>
+#include <cwchar>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -36,6 +39,7 @@ struct UpdateJob {
 };
 
 #include "manager_layout.hpp"
+#include "manager_automatic_scripts.hpp"
 
 struct Leaf {
     std::string id;
@@ -479,6 +483,9 @@ INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         switch (command) {
         case IDC_OPTIONS: case IDC_PLAY_MENU: case IDC_ADD_MOD:
             tools_menu(window,*data,command);
+            return TRUE;
+        case IDC_AUTOMATIC_SCRIPTS:
+            if (edit_automatic_scripts(window, model)) fill(window, *data, index);
             return TRUE;
         case IDC_PROFILE: case IDC_PROFILES:
             if (command==IDC_PROFILE && HIWORD(wparam)!=CBN_SELCHANGE) return TRUE;

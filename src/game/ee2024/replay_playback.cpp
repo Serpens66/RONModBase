@@ -7,6 +7,7 @@
 #include "fixes/multiplayer_fingerprint/native_lobby.hpp"
 #include "mods/game_language.hpp"
 #include "hooks/preserve_thread_state.hpp"
+#include <algorithm>
 #include <format>
 #include <iterator>
 #include <chrono>
@@ -98,6 +99,7 @@ CurrentSession current_session;
 NetworkAgreement network_agreed;
 bool gameplay_input_observation_enabled;
 bool setup_script_restore_enabled;
+bool bhs_restore_enabled;
 PackageEnvironment package_environment;
 std::vector<host_commands::Registration> registrations;
 multiplayer_fingerprint::ConsumeReplayLobby consume_network_start;
@@ -339,6 +341,8 @@ class StagedFile {
     std::optional<SoloEvidence> expected_solo_;
     std::optional<object_capacity::Layout> object_layout_;
     std::uintptr_t bound_game_{};
+    std::shared_ptr<const replay_archive::BhsBundle> bhs_bundle_;
+    bool bhs_ready_{};
     std::optional<map_size_profiles::ReplayStart> map_start_;
     std::optional<map_size_profiles::LiveStart> applied_start_;
     std::vector<replay_archive::ObservedInput> required_inputs_;
@@ -460,10 +464,11 @@ public:
         input_failed_ = true;
     }
     bool ready_for_packet() const noexcept {
-        return !input_failed_ && (next_input_ == required_inputs_.size() ||
-                                  required_inputs_[next_input_].after_packets > packet_count_);
+        return (!bhs_bundle_ || bhs_ready_) && !input_failed_ &&
+            (next_input_ == required_inputs_.size() || required_inputs_[next_input_].after_packets > packet_count_);
     }
     void report_missing_input() const noexcept {
+        if (bhs_bundle_ && !bhs_ready_) runtime_event("REPLAY original BHS scripts could not start");
         if (input_failed_ || next_input_ == required_inputs_.size()) return;
         const auto& expected = required_inputs_[next_input_];
         try {
@@ -586,8 +591,20 @@ public:
         owned_setup_script_flags_ = nullptr;
     }
     void admit_map_start(map_size_profiles::ReplayStart start) noexcept { map_start_ = start; }
+    void admit_bhs(const replay_archive::BhsBundle& bundle) {
+        bhs_bundle_ = std::make_shared<const replay_archive::BhsBundle>(bundle);
+    }
+    std::shared_ptr<const replay_archive::BhsBundle> bhs_bundle(std::uintptr_t game) const noexcept {
+        return game == bound_game_ ? bhs_bundle_ : nullptr;
+    }
+    void confirm_bhs_start(std::uintptr_t game) noexcept {
+        if (game == bound_game_ && bhs_bundle_) bhs_ready_ = true;
+    }
+    bool has_setup_script() const noexcept { return setup_script_.has_value(); }
     bool bind_game(std::uintptr_t game) noexcept {
-        if ((object_layout_ || map_start_) && !game) return false;
+        if ((object_layout_ || map_start_ || bhs_bundle_) && !game) return false;
+        if (bhs_bundle_ && reinterpret_cast<const NativeString*>(game + game_save_name_offset)->length)
+            return false;
         if (map_start_) {
             const auto* fields = reinterpret_cast<const std::uint8_t*>(game);
             if (fields[0x25] != map_start_->start.style || fields[0x26] != map_start_->start.slot ||
@@ -783,6 +800,7 @@ struct SoloAdmission {
     std::vector<std::uint8_t>* metadata;
     std::unique_ptr<StagedFile> stage;
     std::optional<replay_header::WorldStart> native_start;
+    bool needs_setup_script{};
 
     static bool accept_map_start(void* context, const replay_archive::Playback&, map_size_profiles::RecordedStart start) {
         auto& self = *static_cast<SoloAdmission*>(context);
@@ -795,6 +813,30 @@ struct SoloAdmission {
         return true;
     }
 
+    static bool accept_bhs(void* context, const replay_archive::Playback& playback,
+                           const replay_archive::BhsBundle& bundle) {
+        auto& self = *static_cast<SoloAdmission*>(context);
+        if (!self.stage || !self.native_start || self.native_start->starts_from_save ||
+            self.native_start->alternate_start ||
+            std::ranges::all_of(bundle.roots, &replay_archive::BhsRoot::game_script)) return false;
+        const auto game_root = std::ranges::find_if(bundle.roots, &replay_archive::BhsRoot::game_script);
+        if (self.needs_setup_script && (game_root == bundle.roots.end() || !self.stage->has_setup_script())) {
+            runtime_event("REPLAY could not verify the selected game script before restoring additional BHS");
+            return false;
+        }
+        if (game_root != bundle.roots.end() && game_root->file_index != replay_archive::BhsRoot::native_slot) {
+            const auto reads = playback.required_inputs();
+            const auto& file = bundle.files[game_root->file_index];
+            if (reads.empty() || !self.stage->has_setup_script() || reads.front().size != file.bytes.size() ||
+                reads.front().sha256 != sha256(file.bytes)) {
+                runtime_event("REPLAY could not verify the original game script before restoring additional BHS");
+                return false;
+            }
+        }
+        self.stage->admit_bhs(bundle);
+        return true;
+    }
+
     static bool verify(void* context, const replay_archive::Playback& playback, std::string_view recorded_digest) {
         auto& self = *static_cast<SoloAdmission*>(context);
         self.stage = std::make_unique<StagedFile>(false);
@@ -804,10 +846,11 @@ struct SoloAdmission {
             inputs.front().source == RF_MOD_BHS_READ && !inputs.front().after_packets;
         auto& setup_trace = self.stage->setup_trace();
         setup_trace.status = !setup_script_restore_enabled ? "restore hooks unavailable" : "no eligible initial BHS read";
-        if ((playback.map_start() || setup_candidate) && !self.metadata) self.native_start.emplace();
+        const auto* const bundle = self.metadata ? nullptr : playback.bhs_bundle();
+        if ((playback.map_start() || setup_candidate || bundle) && !self.metadata) self.native_start.emplace();
         auto selection = read_native_selection(self.stage->name(), self.wide_mode, self.mode, self.metadata,
                                                self.native_start ? &*self.native_start : nullptr);
-        if (!selection && setup_candidate && !playback.map_start()) {
+        if (!selection && setup_candidate && !playback.map_start() && !bundle) {
             self.native_start.reset();
             selection = read_native_selection(self.stage->name(), self.wide_mode, self.mode);
         }
@@ -858,6 +901,7 @@ struct SoloAdmission {
                 }
             }
         }
+        self.needs_setup_script = !selection->scenario_script.empty() && selection->scenario_path.empty();
         self.stage->expect_solo({std::move(*selection), std::string(recorded_digest), std::string(expected_packages)});
         return true;
     }
@@ -894,7 +938,10 @@ void* __cdecl open_stream(std::uintptr_t file, const wchar_t* name, const wchar_
             : replay_archive::ObjectLayoutCheck{};
         const auto map_check = check.verify && !opening_metadata
             ? replay_archive::MapStartCheck{&solo, SoloAdmission::accept_map_start} : replay_archive::MapStartCheck{};
-        auto replay = replay_archive::admit(name, session, registrations, check, input_check, purpose, layout_check, map_check);
+        const auto bhs_check = bhs_restore_enabled && input_check.accept && check.verify && !opening_metadata
+            ? replay_archive::BhsBundleCheck{&solo, SoloAdmission::accept_bhs} : replay_archive::BhsBundleCheck{};
+        auto replay = replay_archive::admit(name, session, registrations, check, input_check, purpose,
+                                            layout_check, map_check, bhs_check);
         if (!replay) {
             if (replay.error() != replay_archive::Rejection::not_archive ||
                 (bound_network && expects_archive) || archive_extension(name)) {
@@ -1310,6 +1357,24 @@ void enable_gameplay_input_observation(bool enabled) noexcept { gameplay_input_o
 
 void enable_setup_script_restore(bool enabled) noexcept { setup_script_restore_enabled = enabled; }
 
+void enable_bhs_restore(bool enabled) noexcept { bhs_restore_enabled = enabled; }
+
+std::optional<BhsReplayStart> bhs_start_for_game(std::uintptr_t base, const void* game) noexcept {
+    if (base != image || !game || !playing_file || opening_file ||
+        *reinterpret_cast<const void* const*>(game_slot) != game) return std::nullopt;
+    const auto* save = reinterpret_cast<const NativeString*>(
+        reinterpret_cast<std::uintptr_t>(game) + game_save_name_offset);
+    const bool saved = save->length != 0;
+    return BhsReplayStart{saved, !saved && staged
+        ? staged->bhs_bundle(reinterpret_cast<std::uintptr_t>(game)) : nullptr};
+}
+
+void confirm_bhs_start(std::uintptr_t base, const void* game) noexcept {
+    if (base == image && game && playing_file && !opening_file && staged &&
+        *reinterpret_cast<const void* const*>(game_slot) == game)
+        staged->confirm_bhs_start(reinterpret_cast<std::uintptr_t>(game));
+}
+
 HookRequest wide_string_assign_guard() {
     return {"assign native replay strings", wide_string_assign_rva,
             {0x55,0x8b,0xec,0x56,0x57,0x8b,0x7d,0x08}, HookKind::guard, nullptr, nullptr, feature, "ronmodbase"};
@@ -1362,6 +1427,7 @@ std::vector<HookRequest> plans(std::uintptr_t base, CurrentSession session,
     if (!base || !session) throw std::invalid_argument("Missing replay session source");
     configure(installed, std::move(packages));
     setup_script_restore_enabled = false;
+    bhs_restore_enabled = false;
     image = base;
     gzip_open_address = base + gzip_open_rva;
     get_preference = base + prefs2_get_rva;

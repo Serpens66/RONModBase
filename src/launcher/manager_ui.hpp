@@ -86,6 +86,7 @@ struct Model {
     Row base;
     managed::Plan plan;
     std::map<std::string,std::string,std::less<>> mode_keys;
+    automatic_scripts::Order bhs_order{{}};
     struct Snapshot {
         std::wstring name;
         decltype(Model::choices) selection;
@@ -94,6 +95,7 @@ struct Model {
         std::optional<bool> laa;
         mod_settings::DraftValues values;
         std::set<std::tuple<std::string,std::string,std::string>> consent;
+        automatic_scripts::Order bhs_order{{}};
         bool operator==(const Snapshot&) const = default;
     };
     std::wstring active_profile{L"Standard"};

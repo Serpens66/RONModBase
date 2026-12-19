@@ -1,6 +1,7 @@
 #pragma once
 
 #include "features.hpp"
+#include "automatic_scripts.hpp"
 #include "mods/gameplay_inventory.hpp"
 #include "game/ee2024/replay_playback.hpp"
 #include <RoNFixes/plugins.h>
@@ -61,6 +62,9 @@ public:
     std::span<const host_commands::Registration> replay_commands() const noexcept;
     bool has_map_size_profiles() const noexcept;
     bool has_object_capacity_profile() const noexcept;
+    bool has_replay_observation() const noexcept;
+    bool prepare_automatic_scripts(void* image, replay_playback::CurrentSession session,
+                                   const automatic_scripts::Order& order, bool record, Log& log);
     std::uint32_t request_object_capacity(void* image, replay_playback::CurrentSession session,
         const RONModBaseObjectCapacityProfileV1* profile, RONModBaseObjectCapacityClaimV1* claim);
     std::uint32_t claim_map_size_profiles(void* image, replay_playback::CurrentSession session,

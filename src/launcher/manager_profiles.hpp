@@ -36,6 +36,11 @@ std::string encode_profile(const GameSelection& p) {
     for (const auto& [key,values]:p.values)
         for (const auto& [id,value]:values)
             s<<"value "<<key.first<<' '<<key.second<<' '<<id<<' '<<std::quoted(value)<<"\r\n";
+    if (p.bhs_order.size()>1) for (const auto& entry:p.bhs_order) {
+        s<<"bhs ";
+        automatic_scripts::write_entry(s,entry);
+        s<<"\r\n";
+    }
     return s.str();
 }
 
@@ -46,13 +51,20 @@ GameSelection decode_profile(const fs::path& file) {
     std::string line;
     require(std::getline(input,line) && line.starts_with("game-v1 "));
     GameSelection p;
+    p.bhs_order.clear();
     p.name=wide(line.substr(8));
     require(valid_profile_name(p.name));
     while (std::getline(input,line)) {
         std::istringstream s(line);
         std::string type,a,b,c,d,tail;
         bool flag{};
-        require(bool(s>>type>>a));
+        require(bool(s>>type));
+        if (type=="bhs") {
+            automatic_scripts::read_entry(s,p.bhs_order);
+            require(!(s>>tail));
+            continue;
+        }
+        require(bool(s>>a));
         if (type=="laa") {
             require(!p.laa && (a=="0" || a=="1"));
             p.laa=a=="1";
@@ -69,6 +81,7 @@ GameSelection decode_profile(const fs::path& file) {
         require(!(s>>tail));
     }
     require(input.eof());
+    automatic_scripts::complete(p.bhs_order);
     return p;
 }
 
@@ -131,7 +144,7 @@ struct ProfileTransaction {
 }
 
 Model::Snapshot Model::snapshot() const {
-    return {active_profile,choices,feature_overrides,mode_choices,large_address_aware_override,values,consent};
+    return {active_profile,choices,feature_overrides,mode_choices,large_address_aware_override,values,consent,bhs_order};
 }
 
 void Model::begin_preview() {
@@ -154,6 +167,7 @@ void Model::restore(const Snapshot& p) {
     large_address_aware=p.laa.value_or(config.large_address_aware);
     values=p.values;
     consent=p.consent;
+    bhs_order=p.bhs_order;
     // Loading or undoing a profile must not lose blockers when the selected mod is absent.
     std::erase_if(rows,[](const Row& row){return row.missing;});
     for (const auto& [id,choice]:choices) {
@@ -216,6 +230,7 @@ std::wstring Model::changes() const {
     };
     if (saved->name!=active_profile) text+=t(L"Profile: ",L"Profil: ")+active_profile+L"\r\n";
     if (saved->laa!=large_address_aware_override) append(L"LAA",large_address_aware);
+    if (saved->bhs_order!=bhs_order) text+=t(L"Always-active scripts\r\n",L"Dauerhaft aktive Skripte\r\n");
     const auto describe=[&](const Row& row) {
         const auto old=saved->selection.find(row.package.id);
         const bool selected=old!=saved->selection.end() && old->second.source==row.source;

@@ -3,6 +3,7 @@
 #include "replay_playback.hpp"
 #include "mods/replay_artifact.hpp"
 #include "mods/gameplay_input_observation.hpp"
+#include <memory>
 
 namespace rf::replay_recording {
 
@@ -17,9 +18,11 @@ struct Capture {
     std::vector<replay_archive::ObservedInput> observed_inputs;
     std::optional<object_capacity::Layout> object_layout;
     std::optional<map_size_profiles::RecordedStart> map_start;
+    std::shared_ptr<const replay_archive::BhsBundle> bhs_bundle;
 
     replay_archive::Session session() const noexcept {
-        return {executable_sha256, simulation_sha256, selected_packages_sha256, observed_inputs, object_layout, map_start};
+        return {executable_sha256, simulation_sha256, selected_packages_sha256, observed_inputs, object_layout,
+                map_start, bhs_bundle.get()};
     }
 };
 
@@ -33,6 +36,11 @@ void __stdcall observe_gameplay_input(RoNFixesModFileSource source, const std::u
                                       std::uint32_t count) noexcept;
 
 void bind_network_simulation(multiplayer_fingerprint::ReadReplaySimulation reader) noexcept;
+// After native initialization, supply the session's immutable source bundle.
+// Success with an empty pointer means the native recording needs no separate
+// BHS sources. Failure prevents promotion of an incomplete recording.
+using ReadBhsBundle = bool (*)(std::uintptr_t game, std::shared_ptr<const replay_archive::BhsBundle>& bundle) noexcept;
+void bind_bhs_sources(ReadBhsBundle reader) noexcept;
 
 // Reserve alongside the base replay reader, which owns the wide string guard.
 // Keep the native path until startup has an effective inventory and promotion provider.

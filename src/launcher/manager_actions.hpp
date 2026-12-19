@@ -151,6 +151,7 @@ void tools_menu(HWND w,ManagerDialog& d,int cmd) {
         menu.line();
         menu.add(IDC_QUICK_START,m.t(L"Play directly next time",L"Künftig direkt spielen"),true,m.quick);
         menu.add(IDC_LARGE_ADDRESS_AWARE,m.t(L"Larger address space (LAA)",L"Größerer Adressraum (LAA)"),true,m.large_address_aware);
+        menu.add(IDC_AUTOMATIC_SCRIPTS,m.t(L"Always-active scripts…",L"Dauerhaft aktive Skripte…"));
         if (!d.native_plugins.empty() && index==0)
             menu.add(IDC_EDIT_MOD_SETTINGS,m.t(L"Mod settings…",L"Mod-Einstellungen…"));
         menu.line();

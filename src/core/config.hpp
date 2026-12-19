@@ -1,4 +1,5 @@
 #pragma once
+#include "automatic_scripts.hpp"
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -12,6 +13,7 @@ struct Config {
     std::map<std::string,std::string,std::less<>> planned_labels, planned_values, planned_reasons, planned_settings;
     std::set<std::string,std::less<>> planned_required, planned_bundled;
     std::vector<std::string> planned_order;
+    automatic_scripts::Order bhs_order;
     std::map<std::string,std::set<std::string>> planned_dependencies;
     bool large_address_aware{}; // Launcher selection, not an in-process patch.
     std::map<std::string, bool, std::less<>> fixes;

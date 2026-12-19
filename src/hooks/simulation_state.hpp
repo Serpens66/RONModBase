@@ -9,6 +9,7 @@ namespace rf {
 
 namespace object_lifetimes { class State; }
 namespace object_capacity { struct SaveLayoutProbe; }
+namespace automatic_script_session { class Session; }
 
 class SimulationStateDispatch {
 public:
@@ -24,6 +25,7 @@ private:
     };
     std::vector<Subscriber> subscribers_;
     object_lifetimes::State* object_lifetimes_{};
+    automatic_script_session::Session* bhs_{};
     LifetimeCheckpoints lifetime_checkpoints_{LifetimeCheckpoints::optional};
     std::uintptr_t ground_image_{};
     std::uintptr_t image_{};
@@ -43,6 +45,7 @@ public:
     // Legacy loads may leave the tracker inactive. A present block must always validate.
     void enable_object_lifetimes(object_lifetimes::State& state, LifetimeCheckpoints checkpoints);
     void enable_ground_checkpoint(std::uintptr_t image) noexcept { ground_image_ = image; }
+    void enable_bhs_checkpoint(automatic_script_session::Session& session) noexcept { bhs_ = &session; }
     void remove_last() noexcept;
     void enable_native_requirements() noexcept { native_requirements_ = true; }
     void bind_native_features(std::vector<std::string> accepted, bool additive) { native_features_ = std::move(accepted); additive_content_ = additive; native_features_available_ = true; }

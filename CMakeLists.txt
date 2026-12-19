@@ -28,7 +28,7 @@ FetchContent_GetProperties(Zydis SOURCE_DIR ronmodbase_zydis_source)
 # competing dependency files for source files with the same base name.
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
-add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp
+add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/core/plugins.cpp src/core/automatic_scripts.cpp
   src/core/dialog_ui.cpp src/mods/game_language.cpp src/mods/tooltip_game.cpp src/mods/tooltip_values.cpp
   src/mods/tooltip_bindings.cpp src/mods/tooltip_rule_values.cpp
   src/mods/tooltip_city_help.cpp src/mods/tooltip_nation.cpp
@@ -56,6 +56,11 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/game/ee2024/replay_recording.cpp src/game/ee2024/replay_header.cpp
   src/game/ee2024/replay_selection.cpp
   src/game/ee2024/replay_playback.cpp
+  src/game/ee2024/automatic_script_hooks.cpp src/game/ee2024/automatic_script_compiler.cpp
+  src/game/ee2024/automatic_script_checkpoint.cpp
+  src/game/ee2024/automatic_script_session.cpp
+  src/game/ee2024/automatic_script_runtime.cpp
+  src/game/ee2024/bhs_lobby_transport.cpp
   src/game/ee2024/selection_spell_command.cpp
   src/game/ee2024/selection_group_spell.cpp
   src/game/ee2024/selection_spell_receive.cpp
@@ -82,6 +87,7 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/mods/lobby_fingerprint.cpp src/mods/lobby_start_agreement.cpp src/mods/artifact_sidecar.cpp
   src/fixes/multiplayer_fingerprint/native_lobby.cpp
   src/mods/replay_archive.cpp
+  src/mods/bhs_lobby_transfer.cpp
   src/mods/lobby_mod_diagnostics.cpp
   src/mods/mod_settings.cpp src/mods/mod_settings_widget.cpp
   src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp)
@@ -162,7 +168,7 @@ add_executable(RONModBaseLauncher
   src/launcher/main.cpp src/launcher/workshop.cpp src/launcher/manager.cpp
   src/launcher/manager_ui.cpp src/launcher/manager.rc src/launcher/updates.cpp)
 target_compile_definitions(RONModBaseLauncher PRIVATE RONMODBASE_RELEASE_VERSION="${PROJECT_VERSION}")
-target_link_libraries(RONModBaseLauncher PRIVATE ronmodbase_workshop ronmodbase_settings_editor shell32 winhttp)
+target_link_libraries(RONModBaseLauncher PRIVATE ronmodbase_workshop ronmodbase_settings_editor shell32 winhttp comdlg32)
 add_executable(RONModBaseMods src/mods/main.cpp)
 target_link_libraries(RONModBaseMods PRIVATE RONModBase::SDK)
 add_custom_command(TARGET RONModBase POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -203,6 +209,12 @@ if(BUILD_TESTING)
   target_compile_definitions(LauncherManagerTests PRIVATE RONMODBASE_RELEASE_VERSION="${PROJECT_VERSION}")
   target_link_libraries(LauncherManagerTests PRIVATE ronmodbase_workshop ronmodbase_settings_editor shell32)
   add_test(NAME launcher_manager COMMAND LauncherManagerTests)
+  add_executable(BhsLobbyTransferTests tests/bhs_lobby_transfer_tests.cpp)
+  target_link_libraries(BhsLobbyTransferTests PRIVATE RONModBase::SDK)
+  add_test(NAME bhs_lobby_transfer COMMAND BhsLobbyTransferTests)
+  add_executable(AutomaticScriptCheckpointTests tests/automatic_script_checkpoint_tests.cpp)
+  target_link_libraries(AutomaticScriptCheckpointTests PRIVATE RONModBase::SDK)
+  add_test(NAME automatic_script_checkpoint COMMAND AutomaticScriptCheckpointTests)
   add_test(NAME launcher_lobby_panel COMMAND LauncherManagerTests --lobby-panel)
   set_tests_properties(launcher_lobby_panel PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
   add_executable(LauncherSettingsEditorTests tests/launcher_settings_editor_tests.cpp)

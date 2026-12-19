@@ -21,6 +21,7 @@ struct Result {
 // The old wire exchange is preserved for ordinary games. An extended replay
 // binds its entire manifest to the effective simulation fingerprint.
 std::optional<std::string> replay_fingerprint(std::string_view simulation, std::string_view manifest);
+std::optional<std::string> bhs_fingerprint(std::string_view simulation, std::string_view manifest);
 
 class ReplayStartPermit {
     std::string manifest_;

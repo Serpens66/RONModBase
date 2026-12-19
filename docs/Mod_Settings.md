@@ -2,6 +2,16 @@
 
 # Mod settings
 
+## Always-active BHS scripts
+
+In Mod Manager, open **Always-active scripts**, add your `.bhs` files, and use **Move up** and **Move down** to set their execution order. **Game or scenario script** marks the place of the Quick Battle selection or the script supplied by a scenario or campaign battle. Each additional script runs independently. Enable **Run during pause** only for scripts that need to run while a solo game is paused.
+
+The host's list and source bundle are required gameplay content in a multiplayer match. Guests receive the bundle through RONModBase's lobby transfer and use the host's order. Keep the scripts compatible with one another. Each script can make changes the following scripts will see or override.
+
+Battle saves retain the original script order and compiled state, including variables and triggers. Checked replays of fresh starts retain the additional source bundle. A new solo game skips a file that cannot be compiled and reports it. When a running script reports a recoverable error, its next scheduled call still runs.
+
+Keep custom includes and localization XML with the script they belong to. Use simulation time for state changes you expect to reproduce in a replay. Wall-clock time and work performed during a solo pause can differ during playback.
+
 Open the game's **Tools & Extras → Steam Workshop** menu, select an XML or script package that declares options, and choose **Mod Settings**. Edit the values and save. RONModBase creates a local **Configured** package. Use **Reload Assets** and select that package or its generated script in Solo Quick Battle. The digest in the display name identifies the prepared files. Earlier configurations stay available. Native startup settings take effect the next time the game starts.
 
 The first version covers Solo data packages and startup settings for native plugins installed beside the selected profile. Host transfer, settings that change on entering a match, and saving or replaying a configuration have separate verification requirements.
@@ -40,6 +50,16 @@ The [setting widget API](../include/RoNFixes/setting_widgets.h) creates the same
 <a name="deutsch"></a>
 
 # Mod-Einstellungen
+
+## Dauerhaft aktive BHS-Skripte
+
+Öffne im Mod Manager **Dauerhaft aktive Skripte**, füge deine `.bhs`-Dateien hinzu und sortiere sie mit **Nach oben** und **Nach unten**. Der verschiebbare Eintrag **Spiel- oder Szenarioskript** steht für das in der Schnellschlacht ausgewählte Skript oder das Hauptskript eines Szenarios oder Kampagnengefechts. Jedes Zusatzskript läuft eigenständig. Mit **Während Pause ausführen** erlaubst du einem Skript, auch in einer pausierten Einzelspielerpartie zu laufen.
+
+Im Multiplayer sind Liste und Quelldateien des Hosts Pflichtinhalt. RONModBase überträgt das Skriptpaket an die Gäste. Alle verwenden dieselbe Reihenfolge. Skripte können auf dieselben Spielwerte zugreifen und Änderungen vorheriger Skripte überschreiben.
+
+Spielstände behalten die ursprüngliche Reihenfolge und den kompilierten Zustand mit Variablen und Triggern. Geprüfte Replays neu gestarteter Partien enthalten das Paket der Zusatzskripte. Kann eine neue Einzelspielerpartie eine Datei nicht kompilieren, meldet und überspringt RONModBase sie. Nach einem abfangbaren Laufzeitfehler wird das Skript beim nächsten vorgesehenen Zeitpunkt erneut aufgerufen.
+
+Lege eigene Includes und Lokalisierungs-XML zum jeweiligen Skript. Verwende für Änderungen, die sich im Replay wiederholen sollen, die Simulationszeit. Echtzeit und Skriptaufrufe während einer Einzelspieler-Pause können bei der Wiedergabe abweichen.
 
 Öffne **Extras → Steam Workshop** im Spiel, wähle ein XML- oder Skriptpaket mit eigenen Optionen und klicke **Mod-Einstellungen**. Nach dem Speichern liegt ein lokales **Configured**-Paket vor. Klicke **Assets neu laden** und wähle in der Solo-Schnellschlacht dieses Paket oder sein erzeugtes Skript. Die Prüfsumme im Namen kennzeichnet den erzeugten Stand. Frühere Varianten bleiben auswählbar. Startwerte nativer Plugins gelten ab dem nächsten Spielprozess.
 

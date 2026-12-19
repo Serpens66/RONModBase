@@ -7,6 +7,6 @@
 namespace rf::mod_observation {
 
 void bind_replay_artifact(mods::WantsReplayArtifact wants, mods::ReplayArtifactFinished finished) noexcept;
-std::vector<HookRequest> artifact_hooks(const BuildIdentity& identity);
+std::vector<HookRequest> artifact_hooks(const BuildIdentity& identity, bool replay_only = false);
 
 }

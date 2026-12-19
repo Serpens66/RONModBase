@@ -5,6 +5,7 @@
 #include <array>
 #include <cstring>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string_view>
 
@@ -22,14 +23,45 @@ struct Input {
 std::array<Input, 4> consumed{};
 std::size_t next_input{};
 
-void __stdcall observe_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept {
-    if (next_input == consumed.size()) return;
-    auto& input = consumed[next_input++];
+void store_input(Input& input, RoNFixesModFileSource source, const std::uint8_t* bytes,
+                 std::uint32_t count) noexcept {
     input.source = source;
     input.count = count;
     input.had_buffer = bytes != nullptr;
     if (bytes && count == input.bytes.size()) std::memcpy(input.bytes.data(), bytes, count);
 }
+
+void __stdcall observe_input(RoNFixesModFileSource source, const std::uint8_t* bytes, std::uint32_t count) noexcept {
+    if (next_input == consumed.size()) return;
+    store_input(consumed[next_input++], source, bytes, count);
+}
+
+struct PathInput {
+    Input input;
+    std::array<wchar_t, 64> path{};
+    std::uint32_t length{};
+    bool had_path{};
+};
+std::array<PathInput, 4> consumed_with_path{};
+std::size_t next_path_input{};
+
+void __stdcall observe_input_v2(RoNFixesModFileSource source, const wchar_t* path, std::uint32_t path_length,
+                                const std::uint8_t* bytes, std::uint32_t count) noexcept {
+    if (next_path_input == consumed_with_path.size()) return;
+    auto& item = consumed_with_path[next_path_input++];
+    store_input(item.input, source, bytes, count);
+    item.had_path = path != nullptr;
+    item.length = path_length;
+    if (path && path_length <= item.path.size()) std::copy_n(path, path_length, item.path.begin());
+}
+
+struct NativeName {
+    const void* backing;
+    std::uint16_t constant_length;
+    std::uint16_t offset;
+    std::uint16_t length;
+    std::uint8_t flags;
+};
 
 void verify_gameplay_read_hooks() {
     const rf::BuildIdentity identity{rf::ee2024_hash, rf::ee2024_guid, 1, IMAGE_FILE_MACHINE_I386};
@@ -42,11 +74,15 @@ void verify_gameplay_read_hooks() {
     const auto read_bhs = callback("mod_bhs_read");
     const auto read_scenario = callback("mod_scenario_read");
     rf::mod_observation::bind_gameplay_input(observe_input);
+    rf::mod_observation::bind_gameplay_input_v2(observe_input_v2);
     const std::array<std::uint8_t, 4> disk{0xff, 0xfe, 0x61, 0};
-    alignas(4) std::array<std::uint8_t, 24> empty_name{};
+    constexpr std::wstring_view bhs_path = LR"(X:\Data\library.bhs)";
+    constexpr wchar_t bhs_backing[] = LR"(>X:\Data\library.bhs<)";
+    const NativeName bhs_name{bhs_backing, static_cast<std::uint16_t>(std::size(bhs_backing) - 1), 1,
+                              static_cast<std::uint16_t>(bhs_path.size()), 1};
     safetyhook::Context script{};
     script.edi = reinterpret_cast<std::uintptr_t>(disk.data());
-    script.esi = reinterpret_cast<std::uintptr_t>(empty_name.data());
+    script.esi = reinterpret_cast<std::uintptr_t>(&bhs_name);
     script.eax = script.ebx = static_cast<std::uint32_t>(disk.size());
     read_bhs(script);
     script.eax = 3;
@@ -56,6 +92,10 @@ void verify_gameplay_read_hooks() {
 
     const std::array<std::uint8_t, 4> scenario{0x5c, 0x9a, 0x34, 0x01};
     alignas(4) std::array<std::uint8_t, 0x158> frame{};
+    constexpr std::wstring_view scenario_path = LR"(X:\Scenarios\match.scx)";
+    const wchar_t* scenario_backing = LR"(>X:\Scenarios\match.scx<)";
+    const NativeName scenario_name{&scenario_backing, 0, 1, static_cast<std::uint16_t>(scenario_path.size()), 0};
+    std::memcpy(frame.data() + frame.size() - 0x150, &scenario_name, sizeof(scenario_name));
     constexpr std::int32_t request = static_cast<std::int32_t>(scenario.size());
     std::memcpy(frame.data() + frame.size() - 0x68, &request, sizeof(request));
     safetyhook::Context chunk{};
@@ -76,6 +116,19 @@ void verify_gameplay_read_hooks() {
             consumed[2].source == RF_MOD_SCENARIO_READ && consumed[2].bytes == scenario &&
             !consumed[3].had_buffer && consumed[3].count == 0,
             "The shared observer lost the consumed bytes or accepted a partial read");
+    const auto has_path = [](const PathInput& item, std::wstring_view expected) {
+        return item.had_path && item.length == expected.size() &&
+            std::wstring_view(item.path.data(), item.length) == expected;
+    };
+    const auto failed_without_path = [](const PathInput& item) {
+        return !item.had_path && item.length == 0 && !item.input.had_buffer && item.input.count == 0;
+    };
+    require(next_path_input == 4 && has_path(consumed_with_path[0], bhs_path) &&
+            consumed_with_path[0].input.source == RF_MOD_BHS_READ && consumed_with_path[0].input.bytes == disk &&
+            failed_without_path(consumed_with_path[1]) && has_path(consumed_with_path[2], scenario_path) &&
+            consumed_with_path[2].input.source == RF_MOD_SCENARIO_READ && consumed_with_path[2].input.bytes == scenario &&
+            failed_without_path(consumed_with_path[3]),
+            "The path-aware observer lost a native filename or reported a path for a partial read");
 
     const auto guards = rf::scenario_import::plans(0);
     for (const auto& guard : guards) for (const auto& hook : plans)
@@ -94,9 +147,15 @@ void verify_gameplay_read_hooks() {
             "Partial input must reach neither the terrain parser nor the native reader");
     rf::mod_observation::bind_scenario_guard(nullptr);
     rf::mod_observation::bind_gameplay_input(nullptr);
+    next_path_input = 0;
     std::memcpy(frame.data() + frame.size() - 0x68, &request, sizeof request);
     read_scenario(chunk);
-    require(length() == request, "Removing the map-size guard must restore observation-only behavior");
+    require(length() == request && next_input == 2 && next_path_input == 1 &&
+            failed_without_path(consumed_with_path[0]),
+            "Removing V1 or the map-size guard must leave the V2 observer active");
+    rf::mod_observation::bind_gameplay_input_v2(nullptr);
+    read_scenario(chunk);
+    require(next_path_input == 1, "Removing V2 must stop delivery to that observer");
 }
 }
 

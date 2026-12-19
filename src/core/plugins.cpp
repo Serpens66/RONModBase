@@ -50,6 +50,7 @@
 #include "game/ee2024/caravan_search_budget.hpp"
 #include "game/ee2024/caravan_search_resume.hpp"
 #include "game/ee2024/simulation_work.hpp"
+#include "game/ee2024/automatic_script_runtime.hpp"
 #include "game/ee2024/path_tree_cache.hpp"
 #include "game/ee2024/minimap_mountains.hpp"
 #include "game/ee2024/nuke_screen_effects.hpp"
@@ -381,6 +382,7 @@ struct NativePlugins::State {
     std::string_view gather_edge_owner;
     SimulationStateDispatch simulation_state;
     bool simulation_state_queued{};
+    std::unique_ptr<automatic_script_runtime::Runtime> automatic_bhs;
     bool native_data_requirements_queued{};
     bool native_data_requirements_requested{};
     bool host_virtual_address_space_queued{};
@@ -525,6 +527,7 @@ struct NativePlugins::State {
     std::atomic<bool> running{};
 
     ~State() {
+        if (automatic_bhs) automatic_bhs->unbind();
         // Trampolines and their output slots are owned by still-loaded plugins.
         while (!images.empty()) images.pop_back();
         if (group_append_queued || command_append_queued) group_append::unbind();
@@ -747,6 +750,8 @@ struct NativePlugins::State {
         const auto& plugin = *static_cast<Loaded*>(context);
         if (id && plugin.id == "mod_content" && std::string_view(id) == RONMODBASE_NATIVE_DATA_REQUIREMENTS_V1_FEATURE)
             return plugin.owner.native_data_requirements_requested;
+        if (id && plugin.packaged && plugin.id == "mod_content" && std::string_view(id) == mods::replay_observation_feature)
+            return 1;
         const auto* config = plugin.owner.config;
         return config && id && config->enabled(id) ? 1u : 0u;
     }
@@ -1272,6 +1277,44 @@ bool NativePlugins::has_map_size_profiles() const noexcept {
 
 bool NativePlugins::has_object_capacity_profile() const noexcept {
     return state_->object_capacity_claims.effective().has_value();
+}
+
+bool NativePlugins::has_replay_observation() const noexcept {
+    for (const auto& plugin : state_->plugins) {
+        if (!plugin->packaged || plugin->id != "mod_content" || !plugin->descriptor->feature_status) continue;
+        const auto status = plugin->descriptor->feature_status;
+        return status(mods::replay_observation_feature) == RF_FEATURE_ACTIVE || status("mod_observation") == RF_FEATURE_ACTIVE;
+    }
+    return false;
+}
+
+bool NativePlugins::prepare_automatic_scripts(void* image, replay_playback::CurrentSession current,
+    const automatic_scripts::Order& order, bool record, Log& log) {
+    const auto base = reinterpret_cast<std::uintptr_t>(image);
+    try {
+        auto bhs = std::make_unique<automatic_script_runtime::Runtime>(base, order, state_->game,
+            state_->simulation_work_queued ? SimulationDispatch::invoke_frame_script : nullptr);
+        auto plans = state_->replay_plans(base, current, record);
+        const auto append = [&](auto more) { std::ranges::move(more, std::back_inserter(plans)); };
+        append(automatic_script_hooks::plans(base));
+        append(automatic_script_hooks::lifecycle_plans(base));
+        plans.push_back(automatic_script_compiler::localization_plan(base));
+        append(automatic_script_compiler::resolve_plans(base));
+        if (!state_->simulation_state_queued) append(state_->simulation_state.plans(base));
+        RONModBaseHookConflictV1 conflict{};
+        if (try_queue_shared_group(image, plans, &conflict) != RONMODBASE_HOOK_GROUP_OK) {
+            log.write(std::string("BHS hooks unavailable: ") + conflict.owner.owner);
+            return false;
+        }
+        state_->mark_replay_queued(record, image);
+        state_->simulation_state.enable_bhs_checkpoint(bhs->session());
+        state_->simulation_state_queued = true;
+        state_->automatic_bhs = std::move(bhs);
+        return true;
+    } catch (const std::exception& error) {
+        log.write(std::string("BHS hooks unavailable: ") + error.what());
+        return false;
+    }
 }
 
 std::uint32_t NativePlugins::request_object_capacity(void* image, replay_playback::CurrentSession session,
@@ -4182,6 +4225,10 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
     std::set<std::string_view> packaged;
     if (state_->native_data_requirements_requested) packaged.insert("mod_content");
     if (!fixture) {
+        const auto content = config.plugins.find("mod_content");
+        if ((content == config.plugins.end() || content->second) &&
+            std::filesystem::is_regular_file(std::filesystem::path(state_->builtins) / L"mod_content.dll"))
+            packaged.insert("mod_content");
         for (auto feature : features)
             if (config.enabled(feature)) packaged.insert(fix_plugin(feature));
         for (const auto& [id, enabled] : config.plugins)
@@ -4536,6 +4583,7 @@ void NativePlugins::start(Log& log, bool replay_recording_ready) {
         target.manager->activate();
         target.plans.clear();
     }
+    if (state_->automatic_bhs) state_->automatic_bhs->bind();
     if (state_->object_capacity_image) {
         const auto target = std::ranges::find(state_->images, state_->object_capacity_image, &State::Image::base);
         const auto& profile = *state_->object_capacity_claims.effective();
@@ -4557,6 +4605,12 @@ void NativePlugins::start(Log& log, bool replay_recording_ready) {
         if (result) throw std::runtime_error(plugin->id + ": start refused (status " + std::to_string(result) + ")");
         log.write("Plugin active: " + plugin->id + " " + descriptor.version
             + " NetworkMode=" + std::to_string(descriptor.network_mode));
+    }
+    if (state_->automatic_bhs) {
+        const auto bind = reinterpret_cast<multiplayer_fingerprint::BindBhsTransfer>(
+            find_export("multiplayer_fingerprint", multiplayer_fingerprint::bind_bhs_transfer_export));
+        if (bind && !state_->automatic_bhs->bind_lobby(bind))
+            log.write("BHS multiplayer transfer could not bind to the lobby provider");
     }
     for (const auto& target : state_->images) {
         const auto path = std::filesystem::path(module_path(static_cast<HMODULE>(target.base)));

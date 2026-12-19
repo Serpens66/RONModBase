@@ -7,6 +7,7 @@
 #include <map>
 #include <set>
 #include <span>
+#include <sstream>
 
 namespace rf::managed {
 using Strings = std::vector<std::string>;
@@ -90,6 +91,7 @@ struct Plan {
     Entries entries;
     Dictionary values, presets;
     Strings order;
+    automatic_scripts::Order scripts;
     std::map<std::string,std::set<std::string>> dependencies;
     void put(WorkshopPlan& out) const {
         std::string text;
@@ -107,6 +109,11 @@ struct Plan {
                 join(e.needs),join(e.claims),join(e.conflicts),join(e.includes)});
         for (const auto& [key,value] : values) line({"V",key,value});
         for (const auto& [key,value] : presets) line({"P",key,value});
+        for (const auto& entry : scripts) {
+            std::ostringstream encoded;
+            automatic_scripts::write_entry(encoded, entry);
+            line({"B",encoded.str()});
+        }
         for (const auto& id : order) {
             line({"O",id});
             if (const auto it=dependencies.find(id);it!=dependencies.end())
@@ -140,6 +147,11 @@ inline void apply_managed_plan(Config& config, const WorkshopPlan* source) {
         else if (fields.size()==3 && fields[0]=="P") {
             if (!plan.presets.emplace(fields[1],fields[2]).second) throw std::runtime_error("Duplicate planned setting");
         }
+        else if (fields.size()==2 && fields[0]=="B") {
+            std::istringstream encoded(fields[1]);
+            automatic_scripts::read_entry(encoded, plan.scripts);
+            if (std::string tail; encoded >> tail) throw std::runtime_error("Invalid launcher BHS record");
+        }
         else if (fields.size()==2 && fields[0]=="O" && valid_feature_id(fields[1])) plan.order.push_back(fields[1]);
         else if (fields.size()==3 && fields[0]=="D" && fields[1]!=fields[2] &&
                 !plan.order.empty() && fields[1]==plan.order.back() &&
@@ -148,6 +160,7 @@ inline void apply_managed_plan(Config& config, const WorkshopPlan* source) {
         else throw std::runtime_error("Invalid launcher record");
     }
     managed::verify(plan.entries,plan.values);
+    if (!plan.scripts.empty()) automatic_scripts::complete(plan.scripts);
     std::set<std::string> roster(plan.order.begin(),plan.order.end());
     if (roster.size()!=plan.order.size() || roster.size()!=source->plugin_count)
         throw std::runtime_error("Plugin selection differs from launcher plan");
@@ -180,5 +193,6 @@ inline void apply_managed_plan(Config& config, const WorkshopPlan* source) {
     config.planned_order=std::move(plan.order);
     config.planned_dependencies=std::move(plan.dependencies);
     config.planned_settings=std::move(plan.presets);
+    config.bhs_order=std::move(plan.scripts);
 }
 }

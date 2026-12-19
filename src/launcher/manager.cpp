@@ -211,12 +211,20 @@ void Model::read_feature_preferences() {
     if (!std::getline(input, line) || (line != "format=1" && line != "format=1\r")) return;
     decltype(feature_overrides) overrides;
     decltype(mode_choices) choices_by_mode;
+    automatic_scripts::Order scripts;
     std::optional<bool> laa;
     while (std::getline(input, line)) {
         if (line.ends_with('\r')) line.pop_back();
         std::istringstream fields(line);
         std::string type, first, second, feature, value, extra;
-        if (!(fields >> type >> first >> second)) return;
+        if (!(fields >> type)) return;
+        if (type == "bhs") {
+            try { automatic_scripts::read_entry(fields, scripts); }
+            catch (const std::exception&) { return; }
+            if (fields >> extra) return;
+            continue;
+        }
+        if (!(fields >> first >> second)) return;
         if (type == "engine") {
             if ((fields >> extra) || first != "large_address_aware" || laa ||
                 (second != "true" && second != "false")) return;
@@ -232,9 +240,12 @@ void Model::read_feature_preferences() {
         } else return;
     }
     if (!input.eof()) return;
+    try { automatic_scripts::complete(scripts); }
+    catch (const std::exception&) { return; }
     if (laa) { large_address_aware = *laa; large_address_aware_override = *laa; }
     feature_overrides.swap(overrides);
     mode_choices.swap(choices_by_mode);
+    bhs_order.swap(scripts);
 }
 
 void Model::save_feature_preferences() const {
@@ -248,6 +259,11 @@ void Model::save_feature_preferences() const {
                 (value ? "true" : "false") << "\r\n";
     for (const auto& [capability, mode] : mode_choices)
         content << "mode " << capability << ' ' << mode << "\r\n";
+    if (bhs_order.size()>1) for (const auto& entry:bhs_order) {
+        content << "bhs ";
+        automatic_scripts::write_entry(content,entry);
+        content << "\r\n";
+    }
     atomic_preferences(feature_preferences(*this), content.str());
 }
 
@@ -933,7 +949,12 @@ void Model::stage(WorkshopSession& session) const {
         }
         session.add(staged, approval_state(*this, *row), overrides);
     }
-    plan.put(session.plan());
+    auto launch_plan=plan;
+    if (std::ranges::any_of(bhs_order,&automatic_scripts::Entry::enabled))
+        std::ranges::copy_if(bhs_order,std::back_inserter(launch_plan.scripts),[](const auto& entry) {
+            return entry.path.empty() || entry.enabled;
+        });
+    launch_plan.put(session.plan());
     auto validation=config;
     apply_managed_plan(validation,&session.plan());
     session.publish();
@@ -981,6 +1002,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
         if (action == manager::Action::base_only) {
             auto base_only=model;
             base_only.choices.clear();
+            base_only.bhs_order={{}};
             base_only.validate();
             if (!base_only.ready()) { action=manager::Action::manage; continue; }
             WorkshopSession staged;
