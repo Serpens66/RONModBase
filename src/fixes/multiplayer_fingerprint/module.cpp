@@ -408,8 +408,9 @@ struct State {
     BoundHost host;
     Lobby last_lobby{};
     std::string last_id;
-    std::uint64_t round{}, next_read{}, next_post{};
-    std::string last_post;
+    std::uint64_t round{}, next_read{};
+    exchange::UpdatePacer pacer;
+    std::vector<std::pair<const char*, std::optional<std::string>>> last_writes;
     std::atomic<DWORD> thread{};
     bool busy{};
     using Observed = std::tuple<exchange::Status, std::size_t, std::size_t, std::size_t>;
@@ -440,11 +441,12 @@ struct State {
         agreement.reset();
         replay_start.reset();
         last_result.reset();
-        next_read = next_post = 0;
+        next_read = 0;
+        pacer.reset();
+        last_writes.clear();
         automatic = {};
         unconfirmed.clear();
         last_agreement.reset();
-        last_post.clear();
         notice = displayed = Notice::none;
         notice_window = 0;
         next_details_post = next_details_cleanup = timeout_notice_until = 0;
@@ -752,18 +754,25 @@ struct State {
     }
 
     void post(Lobby lobby, const EntityName& local, std::uint64_t now, const Writes& writes) {
-        if (writes.empty()) return;
-        std::string signature;
+        if (writes.empty()) {
+            pacer.idle();
+            return;
+        }
+        std::string signature, keys;
         for (const auto& [key, value] : writes) {
             append_field(signature, key);
             signature += value ? 's' : '-';
             if (value) append_field(signature, *value);
+            keys += (keys.empty() ? "" : ",") + std::string(key);
         }
-        if (now < next_post && signature == last_post) return;
-        last_post = std::move(signature);
-        next_post = now + 5000;
+        const auto entity = local.native();
+        const bool landed = std::ranges::all_of(last_writes, [&](const auto& write) {
+            return property(lobby, entity, write.first, 1000) == write.second;
+        });
+        if (!pacer.admit(std::move(signature), landed, now)) return;
+        last_writes = writes;
         const auto hr = send_properties(lobby, local, writes);
-        if (SUCCEEDED(hr)) runtime_event("MPFINGERPRINT published round=" + std::to_string(round));
+        if (SUCCEEDED(hr)) runtime_event("MPFINGERPRINT published round=" + std::to_string(round) + " keys=" + keys);
         else runtime_event("MPFINGERPRINT submit_rejected hr=" + std::to_string(static_cast<std::uint32_t>(hr)));
     }
 
@@ -1265,6 +1274,15 @@ struct State {
             canonical.push_back(member->key());
         }
         if (!canonical.empty() && !std::ranges::contains(canonical, view.owner)) canonical.push_back(view.owner);
+        if (!required && view.local == view.owner) {
+            std::string roster;
+            for (const auto& member : names) append_field(roster, member.key());
+            roster += '|';
+            for (const auto& id : connected) append_field(roster, id);
+            roster += '|';
+            for (const auto& id : canonical) append_field(roster, id);
+            pacer.observe_roster(std::move(roster), now);
+        }
         auto decision = exchange::Status::unknown;
         agreement::Result agreed;
         const auto local_installation = installations.find(view.local);
@@ -1378,7 +1396,9 @@ struct State {
                     host_sharing = view.local == view.owner;
                     if (host_sharing) {
                         channel.update(true, scope, {}, {});
-                        if (writes.empty() && local_confirmed && current)
+                        // A join rotates the challenge that binds the offer, so an
+                        // offer without a recipient would never be read.
+                        if (writes.empty() && local_confirmed && current && connected.size() > 1)
                             publish_offer(lobby, local_name, scope, details_binding(installations.at(view.owner),
                                 *owner_record->property), !conflicting.empty(), now);
                     } else if (current) {

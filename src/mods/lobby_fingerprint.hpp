@@ -41,6 +41,21 @@ public:
     void reset() noexcept { first_check_.reset(); }
 };
 
+// Every property change is a separate service request, and the game shares the
+// service's request limit. Combine changes and slow down unanswered repeats.
+class UpdatePacer {
+    std::string roster_, last_;
+    std::uint64_t changed_{}, settled_{}, hold_until_{}, retry_at_{}, delay_{};
+public:
+    // A join arrives in steps (member, connection, native player). The host
+    // waits until they settle so that only the final challenge is published.
+    void observe_roster(std::string roster, std::uint64_t now);
+    // landed: the previously admitted update is visible in the lobby cache.
+    bool admit(std::string update, bool landed, std::uint64_t now);
+    void idle() noexcept { delay_ = 0; }
+    void reset() noexcept { *this = {}; }
+};
+
 struct ExchangeResult {
     Status status{Status::unknown};
     std::optional<std::string> desired_property;

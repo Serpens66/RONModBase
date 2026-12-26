@@ -95,6 +95,39 @@ void unanimous_readback() {
           "A commit cannot substitute for a missing vote");
 }
 
+void host_updates() {
+    TestLobby lobby;
+    const std::array alone{required[0]};
+    auto single = lobby.view;
+    single.members.resize(1);
+    const auto pending = lobby.host.poll(single, {}, alone, {}, {}, true, [] { return std::string(32, '9'); });
+    check(pending.status == Status::unknown && !pending.propose, "A lone host still needs its own readback");
+    const auto solo = lobby.host.poll(single,
+        lobby.host_fingerprints.poll(single, [] { return std::string(32, 'a'); }), alone, {}, {}, true,
+        [] { return std::string(32, '9'); });
+    check(solo.status == Status::matched && !solo.propose && !solo.vote, "A lone host negotiates with nobody");
+
+    lobby.host_fingerprints.reset();
+    const auto open = lobby.owner();
+    check(open.status == Status::pending && open.propose && open.vote == open.propose->substr(4),
+          "A joined guest ends the lone approval; the host votes with its proposal");
+    lobby.proposal = open.propose;
+    lobby.votes[0].value = open.vote;
+    check(!lobby.owner().vote && !lobby.owner().propose, "The host waits for the guest without another update");
+    lobby.votes[1].value = lobby.participant().vote;
+    const auto commit = lobby.owner();
+    check(commit.status == Status::pending && commit.propose && commit.vote == "c:" + commit.propose->substr(4),
+          "The host acknowledges with its commit");
+    lobby.proposal = commit.propose;
+    lobby.votes[0].value = commit.vote;
+    const auto waiting = lobby.owner();
+    check(waiting.status == Status::pending && !waiting.vote && !waiting.propose,
+          "The combined update does not replace the guest acknowledgement");
+    lobby.votes[1].value = lobby.participant().vote;
+    check(lobby.owner().status == Status::matched && lobby.participant().status == Status::matched,
+          "Two host updates complete the agreement");
+}
+
 void cancelled_attempt() {
     TestLobby lobby;
     lobby.open();
@@ -245,6 +278,7 @@ void invalidation() {
 
 int main() try {
     unanimous_readback();
+    host_updates();
     cancelled_attempt();
     temporary_loss_of_evidence();
     invalidation();

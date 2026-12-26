@@ -74,6 +74,29 @@ StartDecision StartWindow::check(Status status, std::uint64_t now, std::uint64_t
     return now - *first_check_ < budget ? StartDecision::wait : StartDecision::reject;
 }
 
+void UpdatePacer::observe_roster(std::string roster, std::uint64_t now) {
+    if (roster == roster_) return;
+    roster_ = std::move(roster);
+    // Steady arrivals must not postpone the publication without a bound.
+    if (now >= settled_) changed_ = now;
+    settled_ = std::min(now + 1000, changed_ + 3000);
+}
+
+bool UpdatePacer::admit(std::string update, bool landed, std::uint64_t now) {
+    if (now < settled_) return false;
+    if (update == last_) {
+        if (now < retry_at_) return false;
+        delay_ = delay_ ? std::min<std::uint64_t>(delay_ * 2, 30000) : 5000;
+    } else {
+        if (!last_.empty() && !landed && now < hold_until_) return false;
+        last_ = std::move(update);
+        delay_ = 5000;
+    }
+    hold_until_ = now + 2000;
+    retry_at_ = now + delay_;
+    return true;
+}
+
 ExchangeResult Exchange::poll(const View& view, const std::function<std::string()>& make_challenge) {
     if (view.lobby.empty() || view.owner.empty() || view.local.empty() ||
         !valid_hex(view.fingerprint, fingerprint_size)) return {};

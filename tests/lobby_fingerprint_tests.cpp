@@ -79,6 +79,30 @@ void roundtrip() {
           !result.desired_property && challenges.calls == 1, "Guest republishes its own digest using owner's challenge");
 }
 
+void update_pacing() {
+    UpdatePacer pacer;
+    check(pacer.admit("a", false, 100) && !pacer.admit("a", false, 5099), "An update is not repeated while it runs");
+    check(!pacer.admit("b", false, 1000) && pacer.admit("b", true, 1000), "A new update waits for the previous one");
+    check(!pacer.admit("c", false, 2999) && pacer.admit("c", false, 3000), "A lost update holds others only briefly");
+    check(pacer.admit("c", false, 8000) && !pacer.admit("c", false, 17999) && pacer.admit("c", false, 18000) &&
+          !pacer.admit("c", false, 37999) && pacer.admit("c", false, 38000) &&
+          !pacer.admit("c", false, 67999) && pacer.admit("c", false, 68000) && pacer.admit("c", false, 98000),
+          "Unanswered repeats slow down to one in 30 seconds");
+    pacer.idle();
+    check(pacer.admit("c", false, 128000) && pacer.admit("c", false, 133000), "Success restores the short retry");
+
+    pacer.reset();
+    pacer.observe_roster("host", 1000);
+    check(!pacer.admit("a", true, 1999) && pacer.admit("a", true, 2000), "Roster changes settle first");
+    for (std::uint64_t now = 10000; now < 12900; now += 500) {
+        pacer.observe_roster(std::to_string(now), now);
+        check(!pacer.admit("b", true, now), "A changing roster publishes no intermediate challenge");
+    }
+    check(!pacer.admit("b", true, 12999) && pacer.admit("b", true, 13000), "Steady arrivals cannot block publication");
+    pacer.observe_roster("12500", 20000);
+    check(pacer.admit("d", true, 20000), "An unchanged roster does not delay updates");
+}
+
 void freshness() {
     Exchange host, guest;
     Challenges challenges;
@@ -250,6 +274,7 @@ void automatic_start() {
 
 int main() try {
     roundtrip();
+    update_pacing();
     freshness();
     invalid_input();
     native_start();

@@ -66,6 +66,8 @@ The host uses reported feature status after preparation. Both an active feature 
 
 In RONModBase, `local_mod_startup`, `multiplayer_mod_acquisition` and `additive_mods` are required when active. The Solo script path, game restart, Workshop settings editor and observation are local. `multiplayer_fingerprint` implements the compatibility protocol and participates through its versioned lobby agreement.
 
+The agreement shares the service's lobby update limit with the game. The host waits up to three seconds until joins and departures settle, combines its vote with the proposal or commit, and needs no agreement while it is the only player. A changed update waits up to two seconds for the previous one. Unanswered repeats slow down from 5 to 30 seconds.
+
 ## Engine mod events
 
 The [optional observation feature](Mod_Observation.md) provides a versioned polling API for local game-context, mod-file and artifact events. Native plugins can also subscribe to [Pre/Post context callbacks](Mod_Observation.md#win32-context-callbacks). The same context adapter owns the hooks for both services.
@@ -150,6 +152,8 @@ Setze im V1-Deskriptor der DLL `network_mode` auf `RF_NETWORK_LOCAL` oder `RF_NE
 Der Host verwendet den gemeldeten Feature-Zustand nach der Vorbereitung. Direkt aktive und von einem Gesamtmodul gelieferte Features zählen gleichermaßen als aktiv. Im nativen Einstellungsmanifest kann jede `OPTION` mit `networkMode="0"` oder `networkMode="1"` gekennzeichnet werden. Ohne Kennzeichnung gilt der DLL-Modus. Pflichtoptionen fließen mit den kanonischen Werten ein, die der Startcallback angenommen hat.
 
 In RONModBase gelten `local_mod_startup`, `multiplayer_mod_acquisition` und `additive_mods` bei Aktivierung als Pflicht. Solo-Skriptpfad, Spielneustart, Workshop-Einstellungseditor und Beobachtung sind lokal. `multiplayer_fingerprint` stellt das Prüfprotokoll bereit und nimmt über die versionierte Lobby-Vereinbarung teil.
+
+Die Vereinbarung teilt sich die Grenze des Dienstes für Lobbyupdates mit dem Spiel. Der Host wartet bis zu drei Sekunden, bis Beitritte und Austritte abgeschlossen sind, sendet seine Stimme zusammen mit Vorschlag oder Bestätigung und braucht allein keine Vereinbarung. Ein geändertes Update wartet bis zu zwei Sekunden auf das vorige. Unbeantwortete Wiederholungen werden von 5 auf 30 Sekunden gestreckt.
 
 ## Beobachtete Spielkontexte
 

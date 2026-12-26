@@ -183,7 +183,16 @@ Result Agreement::poll(const lobby_fingerprint::View& view,
         retire();
         binding_ = binding;
     }
+    // Nobody else has to agree. A joining player changes the required roster
+    // and the challenge, so this result cannot carry over to them.
+    if (hosting && required_.size() == 1) {
+        retire();
+        result.status = Status::matched;
+        return result;
+    }
     const auto proposal = read_proposal(owner_proposal, binding);
+    // The host knows its own proposal. Its vote travels in the same update.
+    const bool host_votes = hosting && std::ranges::contains(required, view.local);
     if (hosting) {
         if (authored_.empty() && make_nonce) {
             const auto next = make_nonce();
@@ -195,6 +204,7 @@ Result Agreement::poll(const lobby_fingerprint::View& view,
         if (authored_.empty()) return result;
         if (proposal.token != authored_) {
             result.propose = std::string(open_prefix) + authored_;
+            if (host_votes) result.vote = authored_;
             return result;
         }
     } else {
@@ -232,6 +242,7 @@ Result Agreement::poll(const lobby_fingerprint::View& view,
     if (!unanimous) return result;
     if (!proposal.committed) {
         if (hosting) result.propose = std::string(commit_prefix) + authored_;
+        if (host_votes) result.vote = acknowledged;
         return result;
     }
 
