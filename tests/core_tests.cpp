@@ -18,6 +18,43 @@ static void check(bool value,const char* label) { if(!value) throw std::runtime_
 template<class F> static void rejects(F&& f,const char* label) { bool failed=false; try { f(); } catch(const std::exception&) { failed=true; } check(failed,label); }
 static DWORD WINAPI replacement() { return 99; }
 static void mid(safetyhook::Context& context) { context.eax=41; }
+// The game image has a random low address. With nothing free below it and only unaligned free starts above it, the
+// pinned SafetyHook finds no place for its trampolines although nearly the whole address space is free.
+static void verify_scarce_address_space() {
+    constexpr std::uintptr_t block = 0x10000;
+    std::vector<void*> held;
+    struct Release { std::vector<void*>& all; ~Release() { for (auto* p : all) VirtualFree(p, 0, MEM_RELEASE); } } release{held};
+    held.reserve(0x10000);
+    auto* const code = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    check(code != nullptr, "Allocate scarce fixture");
+    held.push_back(code);
+    const std::vector<std::uint8_t> body{0xb8, 7, 0, 0, 0, 0xc3};
+    std::copy(body.begin(), body.end(), code);
+    std::copy(body.begin(), body.end(), code + 64);
+    MEMORY_BASIC_INFORMATION region{};
+    for (std::uintptr_t p = block; VirtualQuery(reinterpret_cast<void*>(p), &region, sizeof(region));) {
+        const auto end = p + region.RegionSize;
+        if (end <= p) break;
+        const auto start = (p + block - 1) & ~(block - 1);
+        if (region.State == MEM_FREE && start < end) {
+            const bool below = start < reinterpret_cast<std::uintptr_t>(code);
+            if (auto* taken = VirtualAlloc(reinterpret_cast<void*>(start), below ? end - start : 4096, MEM_RESERVE, PAGE_NOACCESS))
+                held.push_back(taken);
+        }
+        p = end;
+    }
+    check(!safetyhook::InlineHook::create(code, reinterpret_cast<void*>(replacement), safetyhook::InlineHook::StartDisabled),
+          "The scarce fixture reproduces the search failure");
+    rf::HookManager manager(code, 4096, "scarce.exe");
+    void* original{};
+    std::array hooks{rf::HookRequest{"inline", 0, body, rf::HookKind::inline_hook, reinterpret_cast<void*>(replacement), &original},
+                     rf::HookRequest{"middle", 64, body, rf::HookKind::mid_hook, reinterpret_cast<void*>(mid)}};
+    manager.install("scarce", hooks);
+    const auto call = [&](int offset) { return reinterpret_cast<DWORD(WINAPI*)()>(code + offset)(); };
+    check(call(0) == 99 && reinterpret_cast<DWORD(WINAPI*)()>(original)() == 7, "Hook works in a scarce address space");
+    call(64);
+    check(manager.remove("scarce") && call(0) == 7 && call(64) == 7, "Scarce hooks are removed");
+}
 static void verify_activation_status() {
     using namespace rf::activation;
     check(std::string_view(end_label(8008,false,true))=="Sitzung beendet" &&
@@ -160,6 +197,7 @@ int wmain(int argc,wchar_t** argv) {
         for(auto which:{0,1,2}) { auto bad=known; if(which==0) bad.sha256[0]='0'; if(which==1) bad.guid[0]='0'; if(which==2) bad.age=2; check(!rf::is_ee2024(bad),"Hash/GUID/age mismatch rejected"); }
         rejects([&]{rf::inspect_pe(std::span(own).first(20));},"Truncated PE rejected");
         auto corrupted=own; corrupted[0]=0; rejects([&]{rf::inspect_pe(corrupted);},"Malformed header rejected");
+        verify_scarce_address_space();
         SYSTEM_INFO system{};
         GetSystemInfo(&system);
         const auto page_size = static_cast<std::uint32_t>(system.dwPageSize);

@@ -40,6 +40,36 @@ std::string hex_bytes(std::span<const std::uint8_t> bytes) {
     return result;
 }
 
+std::string reason(const safetyhook::InlineHook::Error& error) {
+    using Error = safetyhook::InlineHook::Error;
+    if (error.type == Error::BAD_ALLOCATION)
+        return error.allocator_error == safetyhook::Allocator::Error::NO_MEMORY_IN_RANGE ? "no memory in range" : "memory allocation failed";
+    if (error.type == Error::NOT_ENOUGH_SPACE) return "not enough space";
+    return std::format("instruction error {} at 0x{:X}", static_cast<int>(error.type), reinterpret_cast<std::uintptr_t>(error.ip));
+}
+
+std::string reason(const safetyhook::MidHook::Error& error) {
+    return error.type == safetyhook::MidHook::Error::BAD_INLINE_HOOK ? reason(error.inline_hook_error) : "stub allocation failed";
+}
+
+// The pinned allocator searches near the target. Above it, it tries free regions at their unaligned start, where
+// VirtualAlloc fails, and skips them. Windows loads the game at a random low address, so sometimes nothing is free
+// below it either and the start failed. In 32 bits every address is in reach, so let Windows choose a block
+// and leave it in the allocator for the second attempt.
+template<class Create> auto create_hook(Create create, const char* kind, const std::string& name) {
+    const auto allocator = safetyhook::Allocator::global();
+    auto result = create(allocator);
+    if (!result) {
+        const auto first = reason(result.error());
+        if (auto block = allocator->allocate(0x8000)) {
+            block->free();
+            result = create(allocator);
+        }
+        if (!result) throw std::runtime_error(std::format("{} preparation failed: {}; {}; then {}", kind, name, first, reason(result.error())));
+    }
+    return std::move(*result);
+}
+
 struct InstructionSpan { std::size_t displaced{}, relocated{}; };
 
 InstructionSpan decode_span(std::span<const std::uint8_t> expected) {
@@ -255,14 +285,14 @@ void HookManager::prepare(std::string_view module, std::span<const HookRequest> 
             throw std::runtime_error("Hook continuation is outside executable image memory: " + request.name);
         Hook hook;
         if (request.kind == HookKind::inline_hook) {
-            auto result = safetyhook::InlineHook::create(site, request.destination, safetyhook::InlineHook::StartDisabled);
-            if (!result) throw std::runtime_error("InlineHook preparation failed: " + request.name);
-            hook = std::move(*result);
+            hook = create_hook([&](const auto& allocator) {
+                return safetyhook::InlineHook::create(allocator, site, request.destination, safetyhook::InlineHook::StartDisabled);
+            }, "InlineHook", request.name);
         } else {
-            auto result = safetyhook::MidHook::create(site, reinterpret_cast<safetyhook::MidHookFn>(request.destination),
-                                                     safetyhook::MidHook::StartDisabled);
-            if (!result) throw std::runtime_error("MidHook preparation failed: " + request.name);
-            hook = std::move(*result);
+            hook = create_hook([&](const auto& allocator) {
+                return safetyhook::MidHook::create(allocator, site, reinterpret_cast<safetyhook::MidHookFn>(request.destination),
+                                                   safetyhook::MidHook::StartDisabled);
+            }, "MidHook", request.name);
         }
         const auto& saved = std::visit([](const auto& h) -> const auto& { return h.original_bytes(); }, hook);
         if (saved.size() != span.displaced || !std::equal(saved.begin(), saved.end(), request.expected.begin()))
