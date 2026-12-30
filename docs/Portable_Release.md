@@ -10,6 +10,14 @@
 
 On Windows you can also double-click `RONModBaseLauncher.exe` in the complete package. With no arguments it uses the same PowerShell starter as the CMD file. The starter checks Steam for Rise of Nations: Extended Edition from June 2024 (build 14787288). If no compatible installation is found, the message lists the detected Steam builds. The starter does not change the Steam branch.
 
+## Optional Steam launch on Windows
+
+For stock EE 14787288 with local_mod_startup enabled, the launcher can accept the Steam lobby argument at startup. To try the integration, save your previous Steam launch options and substitute the actual path to the launcher from this build in the game's launch options.
+
+    "D:\Mods\RONModBase\RONModBaseLauncher.exe" --steam %command%
+
+This routes ordinary Play through the manager too. Restore your previous options to undo it. The adapter accepts riseofnations.exe or patriots.exe with no arguments or a single `+connect_lobby ID`. The portable starter still verifies the game. A direct lobby launch with an installed Workshop package passed a two-PC test using a verified Steam lobby ID. Steam's own invitation UI and command substitution still need end-to-end testing.
+
 ## Install, switch or remove a patch mod
 
 In the manager select **+ → Open mods folder**. Extract the [RoNFixes ZIP](https://github.com/Serpens66/RoNFixes/releases) there so that `patch-mods/serp.ronfixes/ronmodbase-mod.ini` exists. Refresh the list and enable RoNFixes. To remove it, disable it first, then move the `serp.ronfixes` folder out of `patch-mods` while the game is closed. For [native Workshop mods](Workshop.md), subscribe in Steam and enable the downloaded package in this same list. Manage ordinary XML and BHS Workshop content in the game.
@@ -72,6 +80,14 @@ Use `-Game` on Windows to point to a separate matching game executable. Windows 
 3. Klicke im Mod-Manager auf **Spielen**. Steams reguläre Schaltfläche **Spielen** startet das Spiel ohne RONModBase.
 
 Unter Windows kannst du im vollständigen Paket auch `RONModBaseLauncher.exe` doppelklicken. Ohne Argumente verwendet die EXE denselben PowerShell-Starter wie die CMD-Datei. Der Starter prüft, ob Rise of Nations: Extended Edition vom Juni 2024 (Build 14787288) in Steam installiert ist. Falls keine passende Installation vorliegt, nennt die Meldung die erkannten Steam-Builds. Der Steam-Branch bleibt unverändert.
+
+## Optionaler Steam-Start unter Windows
+
+Für die Original-EXE von EE 14787288 mit aktivem local_mod_startup kann der Launcher beim Start die Lobby-ID übernehmen. Zum Ausprobieren die bisherigen Steam-Startoptionen sichern und im folgenden Beispiel den tatsächlichen Pfad zum Launcher dieses Builds eintragen.
+
+    "D:\Mods\RONModBase\RONModBaseLauncher.exe" --steam %command%
+
+Auch „Spielen“ führt dann über den Manager. Zur Rücknahme die alten Startoptionen wiederherstellen. Der Adapter akzeptiert riseofnations.exe oder patriots.exe ohne weitere Argumente oder mit genau einem `+connect_lobby ID`. Der portable Starter prüft das Spiel weiterhin. Ein direkter Start mit installierter Workshop-Mod und bestätigter Steam-Lobby-ID bestand den Zwei-Rechner-Test. Die Übergabe aus dem Steam-Einladungsdialog und die Ersetzung von %command% durch Steam sind noch ungeprüft.
 
 ## Patch-Mods installieren, wechseln oder entfernen
 

@@ -1,5 +1,6 @@
 #include "core/config.hpp"
 #include "launcher/game_arguments.hpp"
+#include "fixes/local_mod_startup/workshop_start.hpp"
 #include "core/activation.hpp"
 #include <memory>
 #include "core/object_capacity_claims.hpp"
@@ -174,11 +175,40 @@ int wmain(int argc,wchar_t** argv) {
             check(parsed!=nullptr,"Parse quoted argument"); bool correct=count==2 && std::wstring(parsed[1])==arg; LocalFree(parsed); check(correct,"Roundtrip argument");
         }
         {
+            using rf::local_mod_startup::WorkshopStart;
+            using rf::local_mod_startup::workshop_entry_matches;
+            std::array<unsigned char,10> entry{0x55,0x8b,0xec,0x6a,0xff,0x68,0x68,0x07,0xa8,0x00};
+            check(workshop_entry_matches(entry.data(),0x400000), "Preferred Workshop address");
+            check(!workshop_entry_matches(entry.data(),0x1400000), "Unrelocated Workshop handler");
+            entry.back() = 1;
+            check(workshop_entry_matches(entry.data(),0x1400000), "Relocated Workshop handler");
+            for (auto& byte : entry) {
+                byte ^= 1;
+                check(!workshop_entry_matches(entry.data(),0x1400000), "Changed Workshop entry");
+                byte ^= 1;
+            }
+            WorkshopStart direct, menu, changed;
+            check(!direct.claim_direct(4,true) && !direct.claim_direct(3,true), "Other multiplayer routes");
+            check(direct.claim_direct(5,true) && !direct.claim_direct(5,true) && !direct.claim_menu(),
+                  "Direct Workshop startup is exclusive");
+            check(menu.claim_menu() && !menu.claim_direct(5,true), "Normal startup owns Workshop");
+            check(!changed.claim_direct(5,false) && changed.claim_menu(), "Changed target preserves menu startup");
+        }
+        {
             using Args = std::vector<std::wstring>;
             const auto command = [](const Args& args, bool stock = true) {
                 return rf::launcher::game_command(L"C:\\Test Game\\rise.exe", args, stock);
             };
             const std::wstring exe = L"\"C:\\Test Game\\rise.exe\"";
+            using rf::launcher::steam_lobby;
+            check(steam_lobby(Args{L"C:\\RoN Game\\patriots.exe"}).empty(), "Steam normal launch");
+            check(steam_lobby(Args{L"C:\\RoN Game\\RiseOfNations.exe",L"+connect_lobby",L"123"}) == L"123",
+                  "Steam invitation forwarding");
+            rejects([&] { steam_lobby(Args{}); }, "Missing Steam command");
+            rejects([&] { steam_lobby(Args{L"other.exe"}); }, "Unexpected Steam command");
+            rejects([&] { steam_lobby(Args{L"patriots.exe",L"+connect_lobby",L"42 43"}); }, "Multiple IDs");
+            rejects([&] { steam_lobby(Args{L"patriots.exe",L"--game",L"42"}); }, "Launcher flags from Steam");
+            rejects([&] { steam_lobby(Args{L"patriots.exe",L"+connect_lobby",L"42",L"extra"}); }, "Extra Steam argument");
             const Args invite{L"+connect_lobby", L"12345678901234567"};
             check(command(invite) == exe + L" +connect_lobby 12345678901234567", "Raw Steam invitation");
             check(command(invite, false) == exe + L" \"+connect_lobby\" \"12345678901234567\"", "Other builds");

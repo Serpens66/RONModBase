@@ -272,7 +272,7 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
 
 // Keep double-click discovery, payload verification and the Steam environment in
 // one place. The installed script returns here with explicit --game arguments.
-int start_interactive(const std::filesystem::path& root) {
+int start_interactive(const std::filesystem::path& root, const std::wstring& lobby = {}) {
     const auto starter = root / L"Start-RONModBase.ps1";
     if (!std::filesystem::is_regular_file(starter))
         throw std::runtime_error("Start-RONModBase.ps1 is missing.");
@@ -282,6 +282,7 @@ int start_interactive(const std::filesystem::path& root) {
     const auto powershell = std::filesystem::path(system) / L"WindowsPowerShell\\v1.0\\powershell.exe";
     auto command = rf::quote_argument(powershell.wstring()) +
         L" -NoProfile -STA -ExecutionPolicy Bypass -File " + rf::quote_argument(starter.wstring()) + L" -DirectStart";
+    if (!lobby.empty()) command += L" -ConnectLobby " + lobby;
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
     require(CreateProcessW(powershell.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
@@ -300,6 +301,10 @@ int wmain(int argc,wchar_t** argv) {
     try {
         auto root=std::filesystem::path(rf::module_path()).parent_path();
         if (argc == 1) return start_interactive(root);
+        if (std::wstring_view(argv[1]) == L"--steam") {
+            const std::vector<std::wstring> steam_args(argv + 2, argv + argc);
+            return start_interactive(root, rf::launcher::steam_lobby(steam_args));
+        }
         std::filesystem::path game,dll=root/L"RONModBase.dll",config=root/L"RONModBase.ini",log=root/L"logs"/L"RONModBase.log";
         std::vector<std::wstring> arguments;
         rf::WorkshopRequest workshop_request;

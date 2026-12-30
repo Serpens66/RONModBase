@@ -1,5 +1,6 @@
 #include "core/module.hpp"
 #include "core/platform.hpp"
+#include "workshop_start.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -11,6 +12,10 @@ namespace rf::local_mod_startup {
 namespace {
 constexpr std::uint32_t startup_site = 0x160d1e;
 constexpr std::uint32_t workshop_init_call_site = 0x19fcfa;
+constexpr std::uint32_t multiplayer_call = 0x196307;
+constexpr std::uint32_t game_type_rva = 0x8ab374;
+constexpr std::uint32_t workshop_init = 0x166ae0;
+WorkshopStart workshop;
 constexpr std::uint32_t manager_rva = 0xad6760;
 constexpr std::uint32_t steam_user_rva = 0x1b3d0;
 constexpr std::uint32_t read_status_rva = 0x6244e0;
@@ -88,7 +93,7 @@ void apply_saved_local_status(safetyhook::Context&) {
     runtime_event("local_mod_startup: applied saved local Enabled state and priority before asset initialization");
 }
 
-void restore_scan_order_before_workshop(safetyhook::Context&) {
+void restore_scan_order_before_workshop() {
     if (order_before_status_read.empty()) return;
     const auto original = std::exchange(order_before_status_read, {});
     const auto manager = module_base + manager_rva;
@@ -106,6 +111,29 @@ void restore_scan_order_before_workshop(safetyhook::Context&) {
     }
     reinterpret_cast<ManagerMethod>(module_base + sort_priority_rva)(reinterpret_cast<void*>(manager));
 }
+
+void before_menu_workshop(safetyhook::Context& context) {
+    if (workshop.claim_menu()) {
+        restore_scan_order_before_workshop();
+        return;
+    }
+    // Preserve the menu's own first-run flag and telemetry, skipping only the duplicate call.
+    context.eip = module_base + workshop_init_call_site + 5;
+    runtime_event("local_mod_startup: Workshop already initialized on direct join");
+}
+
+void before_multiplayer(safetyhook::Context&) {
+    const auto target = module_base + workshop_init;
+    const auto type = field<unsigned>(module_base, game_type_rva);
+    if (type != 5) return;
+    const bool matches = workshop_entry_matches(reinterpret_cast<const void*>(target), module_base);
+    if (!matches) runtime_event("local_mod_startup: unexpected Workshop entry on direct join");
+    if (!workshop.claim_direct(type, matches)) return;
+    restore_scan_order_before_workshop();
+    runtime_event("local_mod_startup: starting Workshop before direct join");
+    reinterpret_cast<void(__cdecl*)()>(target)();
+    runtime_event("local_mod_startup: Workshop returned before direct join");
+}
 }
 
 ModuleCheck check(const BuildIdentity& identity) {
@@ -120,6 +148,9 @@ std::vector<HookRequest> hooks(const BuildIdentity&) {
              reinterpret_cast<void*>(apply_saved_local_status)},
             {"local_mod_restore_scan_order_before_workshop", workshop_init_call_site,
              {0xe8,0xe1,0x6d,0xfc,0xff}, HookKind::mid_hook,
-             reinterpret_cast<void*>(restore_scan_order_before_workshop)}};
+             reinterpret_cast<void*>(before_menu_workshop)},
+            {"local_mod_workshop_before_direct_join", multiplayer_call,
+             {0xe8,0x54,0x0d,0xff,0xff}, HookKind::mid_hook,
+             reinterpret_cast<void*>(before_multiplayer)}};
 }
 }

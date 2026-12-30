@@ -8,6 +8,7 @@ param(
     [string]$WorkshopApprove,
     [string]$WorkshopRevoke,
     [switch]$DirectStart,
+    [string]$ConnectLobby,
     [ValidateSet("en","de")][string]$Language
 )
 
@@ -232,6 +233,12 @@ try {
     if (!$workshopManagement -and !$PSBoundParameters.ContainsKey('Profile')) {
         $workshopArguments += '--manage-mods'
         [void][IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'patch-mods'))
+    }
+
+    if ($PSBoundParameters.ContainsKey('ConnectLobby')) {
+        if ($workshopManagement -or $ConnectLobby -cnotmatch '\A[1-9][0-9]{0,19}\z' -or
+            ![uint64]::TryParse($ConnectLobby,[ref]$null)) { throw 'Invalid Steam lobby request.' }
+        $workshopArguments += @('--', '+connect_lobby', $ConnectLobby)
     }
 
     $logDirectory = Join-Path $PSScriptRoot 'logs'
