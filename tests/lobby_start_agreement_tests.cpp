@@ -1,4 +1,5 @@
 #include "mods/lobby_start_agreement.hpp"
+#include "mods/virtual_lobby.hpp"
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -249,6 +250,80 @@ void bhs_source_agreement() {
           "Matching BHS sources did not participate in the ordinary start agreement");
 }
 
+void virtual_xml_agreement() {
+    using rf::mod_settings::VirtualLobbyPlan;
+    const VirtualLobbyPlan ordinary{};
+    VirtualLobbyPlan plan, other;
+    plan.digest = std::string(64, 'c');
+    other.digest = std::string(64, 'd');
+    const auto session = plan.bind(digest);
+    check(!ordinary.blocked() && ordinary.bind(digest) == digest &&
+          ordinary.gate(Status::matched) == Status::matched, "Unselected XML changed an ordinary session");
+    check(plan.blocked() && session != digest && session != other.bind(digest) &&
+          session != plan.bind(other.digest) && session != start::bhs_fingerprint(digest, plan.digest) &&
+          session != start::replay_fingerprint(digest, plan.digest),
+          "XML did not independently bind the existing session and selected output");
+    for (const auto status : {Status::unknown, Status::pending, Status::mismatch, Status::unconfirmed,
+                              Status::incompatible, Status::local_error})
+        check(plan.gate(status) == status, "Virtual XML hid an existing start failure");
+
+    TestLobby lobby;
+    lobby.view.members.resize(2);
+    lobby.view.fingerprint = session;
+    lobby.view.members[0].property = member_property(session);
+    // A previous client understands v2 but offers only the unextended simulation digest.
+    check(lobby.owner().status == Status::mismatch, "A peer without the XML contract passed");
+    auto guest_view = lobby.view;
+    guest_view.local = "guest";
+    guest_view.fingerprint = digest;
+    const auto old_peer = lobby.guest_fingerprints.poll(guest_view, {});
+    check(old_peer.status == Status::mismatch &&
+          lobby.guest.poll(guest_view, old_peer, required, {}, {}, false, {}).status == Status::mismatch,
+          "The older peer did not detect the incompatible host");
+    lobby.view.members[1].property.reset();
+    check(lobby.owner().status == Status::pending, "Missing XML readback passed");
+    lobby.view.members[1].property = member_property(other.bind(digest));
+    check(lobby.owner().status == Status::mismatch, "Different virtual XML was accepted");
+
+    lobby.view.members[1].property = member_property(session);
+    const auto matching = lobby.host_fingerprints.poll(lobby.view, {});
+    check(matching.status == Status::matched, "Identical XML plans did not match in the exchange");
+    const auto held = lobby.owner(!plan.blocked());
+    check(held.status == Status::pending && !held.propose && !held.vote,
+          "The XML hold generated a start proposal or vote");
+    // Inject a full unanimous transport readback to test the independent final guard.
+    lobby.open();
+    lobby.commit();
+    lobby.acknowledge();
+    const auto owner = lobby.owner().status;
+    const auto guest = lobby.participant().status;
+    fp::StartWindow window;
+    check(owner == Status::matched && guest == Status::matched &&
+          plan.gate(owner) == Status::local_error && plan.gate(guest) == Status::local_error &&
+          window.check(plan.gate(owner), 100, 15000) == fp::StartDecision::reject,
+          "Unanimous transport readback bypassed the XML simulation hold");
+    const auto committed = lobby.proposal;
+    lobby.view.members[1].property = member_property(other.bind(digest));
+    const auto revoked = lobby.owner();
+    check(revoked.status == Status::mismatch && revoked.propose == "0" &&
+          lobby.participant().status != Status::matched, "Changed XML left a live approval");
+    lobby.view.members[1].property = member_property(session);
+    const auto fresh = lobby.owner();
+    check(lobby.participant().status == Status::pending && fresh.status == Status::pending &&
+          fresh.propose && fresh.propose != committed,
+          "Restored XML revived an old commit and votes");
+
+    TestLobby alone;
+    alone.view.members.resize(1);
+    alone.view.fingerprint = session;
+    alone.view.members[0].property = member_property(session);
+    const std::array only_owner{required[0]};
+    const auto local = alone.host_fingerprints.poll(alone.view, [] { return std::string(32, 'a'); });
+    const auto single = alone.host.poll(alone.view, local, only_owner, {}, {}, true, {});
+    check(single.status == Status::matched && plan.gate(single.status) == Status::local_error,
+          "The lone owner shortcut bypassed the XML hold");
+}
+
 void invalidation() {
     TestLobby lobby;
     lobby.open();
@@ -284,6 +359,7 @@ int main() try {
     invalidation();
     replay_manifest_agreement();
     bhs_source_agreement();
+    virtual_xml_agreement();
     return 0;
 } catch (const std::exception& error) {
     std::cerr << "Lobby start agreement: " << error.what() << '\n';

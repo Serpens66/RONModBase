@@ -93,6 +93,9 @@ constexpr RoNFixesPluginV1 plugin{
 };
 }
 
+#pragma comment(linker, "/EXPORT:RoNModBaseVirtualLobbyV1=_RoNModBaseVirtualLobbyV1@0")
+extern "C" std::uint32_t __stdcall RoNModBaseVirtualLobbyV1() noexcept { return binding ? 1u : 0u; }
+
 extern "C" const RoNFixesPluginV1* __stdcall RoNFixesGetPluginV1(void) { return &plugin; }
 
 extern "C" std::uint32_t __stdcall RoNModBasePrepareHookGroupsV2(

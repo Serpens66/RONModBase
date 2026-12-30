@@ -1,4 +1,6 @@
 #include "mods/virtual_rules.hpp"
+#include "mods/virtual_lobby.hpp"
+#include <array>
 #include "mods/solo_rules_session.hpp"
 #include "mods/virtual_cache.hpp"
 #include <fstream>
@@ -128,6 +130,30 @@ void run() {
           read(second.files.front().output->path).contains("package=\"B\"") && read(edited.files.front().output->path).contains("300 pop cap") &&
           read(source) == rules("A") && prepare(a).digest == first.digest,
           "Preview changed source or saved values, or missed a bound field");
+    using rf::mods::ActivePackage;
+    const auto plan = [](const VirtualRules& ruleset, const fs::path& root, std::string_view lang = "en") {
+        const std::array active{ActivePackage{root,0}};
+        return plan_virtual_lobby(std::span(&ruleset,1),active,lang);
+    };
+    const auto baseline = plan(first,a);
+    check(baseline.blocked() && baseline.digest.size() == 64 &&
+          baseline.digest == plan(first,a/"","de").digest && baseline.digest != plan(edited,a).digest &&
+          !plan(first,b).blocked() && !plan(observed,a).blocked(),
+          "Lobby plan lost effective value, fallback or selection");
+    rejects([&] { baseline.bind("incomplete"); });
+    rejects([&] { VirtualLobbyPlan{"invalid"}.bind(std::string(64,'a')); });
+    auto incomplete = first;
+    incomplete.files.front().output.reset();
+    rejects([&] { plan(incomplete,a); }, "Missing pinned");
+    auto with_local = std::string(definition);
+    with_local.insert(with_local.find("<BINDINGS>"),
+        R"(<OPTION id="display" name="Display" type="boolean" default="false" networkMode="0"/>)");
+    put(b / manifest_filename,with_local);
+    const Values local_on{{"population","250"},{"display","true"}};
+    const Values local_off{{"population","250"},{"display","false"}};
+    check(plan(prepare(b,&local_on),b).digest == plan(prepare(b,&local_off),b).digest,
+          "Unbound local preference changed virtual multiplayer identity");
+    put(b / manifest_filename,definition);
     const auto exported = deploy_configured_package(game, a, manifest, settings);
     check(read(exported / "Data/rules.xml") == bytes && !first.matches(exported / "Data/rules.xml"),
           "Virtual bytes differ from Configured or redirected the export");
@@ -136,7 +162,9 @@ void run() {
     put(source, rules("C"));
     fs::last_write_time(source, time);
     rejects([&] { first.verify_source(); }, "source changed");
+    rejects([&] { plan(first,a); }, "source changed");
     const auto updated = prepare(a);
+    check(plan(updated,a).digest != baseline.digest, "Changed output reused its old plan");
     check(updated.digest != first.digest && read(updated.files.front().output->path).contains("package=\"C\"") &&
           read(first.files.front().output->path) == bytes, "Same-size, same-time edit replaced a pinned generation");
     put(source, rules("A"));
@@ -168,6 +196,10 @@ void run() {
         check(localized.files.size() == 2 && localized.find(extra) && localized.find(source) &&
               read(localized.find(extra)->output->path).contains("language") &&
               read(localized.find(source)->output->path) == bytes, "Wrong locale path");
+        const auto language = std::string_view(suffix) == ".7" ? "de" :
+            std::string_view(suffix) == ".10" ? "es" : std::string_view(suffix) == ".12" ? "fr" : "it";
+        check(plan(localized,a,language).digest != plan(localized,a).digest,
+              "Language winner missing from XML plan");
         fs::remove(extra);
         rejects([&] { localized.verify_source(); }, "source changed");
     }
@@ -213,6 +245,8 @@ void run() {
     check(pilot_snapshot(game, profile).front().digest == edited.digest, "Relaunch kept the previous settings");
     put(b / "Data" / "rules.xml", rules("A"));
     check(prepare(b).digest == edited.digest, "Identical packages should share immutable bytes");
+    check(plan(prepare(b),b).digest == plan(edited,a).digest,
+          "Installation path leaked into virtual multiplayer identity");
     env(L"RONMODBASE_VIRTUAL_PACKAGE", b.c_str());
     rejects([&] { pilot_snapshot(game, profile); }, "changed after launcher preview");
     constexpr auto packages = L"RONMODBASE_VIRTUAL_PACKAGE";
@@ -238,6 +272,15 @@ void run() {
               read(ruleset.files.front().output->path).contains(steam ? "200 pop cap" : "300 pop cap"),
               "Source priority or preset leaked between packages");
     }
+    std::array order{ActivePackage{a,0},ActivePackage{item,9999999999ull}};
+    const auto originalPlan = plan_virtual_lobby(mixed,order,"en");
+    std::swap(order[0],order[1]);
+    check(originalPlan.blocked() && originalPlan.digest != plan_virtual_lobby(mixed,order,"en").digest,
+          "Native precedence lost from virtual XML plan");
+    const std::array moved{ActivePackage{fixture.root/"other"/item.filename(),9999999999ull}};
+    rejects([&] { plan_virtual_lobby(mixed,moved,"en"); }, "moved");
+    const std::array duplicate{order[0],order[0]};
+    rejects([&] { plan_virtual_lobby(mixed,duplicate,"en"); }, "Ambiguous");
     check(successor(game,profile) == 0, "Successor could not reopen both pinned packages");
     const auto steamValues = Values{{"population","275"}};
     const auto preview = pilot_snapshot(game,profile,&steamValues,item);
@@ -249,6 +292,8 @@ void run() {
     pilot_launch(game,profile,false,log);
     check(successor(game,profile) == 0, "Successor ignored refreshed launch selection");
     fs::rename(item,item.parent_path()/"removed");
+    rejects([&] { plan_virtual_lobby(mixed,order,"en"); });
+    check(!plan_virtual_lobby(mixed,{},"en").blocked(), "Removed inactive package blocked ordinary lobby");
     for (const auto& ruleset : mixed)
         if (ruleset.package == item) rejects([&] { ruleset.verify_source(); });
         else ruleset.verify_source();

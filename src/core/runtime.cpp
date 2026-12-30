@@ -29,6 +29,7 @@
 #include "mods/tooltip_game.hpp"
 #include "hooks/context_dispatch.hpp"
 #include "hooks/xml_path.hpp"
+#include "mods/virtual_lobby.hpp"
 #include <RoNFixes/diagnostic_log.h>
 #include "hooks/city_capture.hpp"
 #include "hooks/buildings.hpp"
@@ -1926,6 +1927,14 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 if (!resolve || features.status("xml_patches") != RF_FEATURE_ACTIVE) {
                     log.write("virtual_xml: missing mod_content or final XML path service");
                     return static_cast<DWORD>(rf::Status::plugin_error);
+                }
+                if (rf::mod_settings::pilot_mode() == rf::mod_settings::PilotMode::solo) {
+                    const auto guard = reinterpret_cast<std::uint32_t(__stdcall*)()>(
+                        plugins->find_export("multiplayer_fingerprint",rf::mod_settings::virtual_lobby_export));
+                    if (!guard || guard() != 1 || features.status("multiplayer_fingerprint") != RF_FEATURE_ACTIVE) {
+                        log.write("virtual_xml: enable matching multiplayer_fingerprint for the Solo XML guard");
+                        return static_cast<DWORD>(rf::Status::plugin_error);
+                    }
                 }
                 rf::bind_final_rules(resolve);
             }

@@ -10,6 +10,7 @@
 #include "game/ee2024/native_strings.hpp"
 #include "mods/game_language.hpp"
 #include "mods/lobby_fingerprint.hpp"
+#include "mods/virtual_lobby.hpp"
 #include "mods/lobby_mod_diagnostics.hpp"
 #include "mods/lobby_start_agreement.hpp"
 #include "mods/installed_packages.hpp"
@@ -100,7 +101,7 @@ std::string_view status_name(exchange::Status status) {
     }
 }
 
-enum class Notice { none, waiting, missing, incompatible, install_mismatch, session_mismatch, local_error, timeout, matched };
+enum class Notice { none, virtual_xml, waiting, missing, incompatible, install_mismatch, session_mismatch, local_error, timeout, matched };
 
 bool german_messages() noexcept {
     return game_language::active_or_english() == "de";
@@ -109,6 +110,9 @@ bool german_messages() noexcept {
 std::wstring_view notice_text(Notice notice) {
     const bool german = german_messages();
     switch (notice) {
+    case Notice::virtual_xml:
+        return german ? L"RONModBase: Start gesperrt. Virtuelle XML nur im Solo-Spiel. Configured-Export verwenden."
+                      : L"RONModBase: Start blocked. Virtual XML is Solo only. Use Configured export.";
     case Notice::install_mismatch:
         return german ? L"RONModBase: Start gesperrt. Installierte Pflichtmods oder Einstellungen weichen ab."
                       : L"RONModBase: Start blocked. Installed required mods or settings differ.";
@@ -142,6 +146,7 @@ struct LocalContent {
 };
 
 struct ActiveContent {
+    mod_settings::VirtualLobbyPlan xml;
     std::string digest;
     std::vector<mods::PackageFingerprintItem> details;
 };
@@ -369,6 +374,7 @@ struct State {
     std::future<LocalContent> inspection;
     std::optional<LocalContent> content;
     bool inspection_failed{};
+    std::vector<mod_settings::VirtualRules> virtual_packages;
     std::future<ActiveContent> active_package_inspection;
     PackageProjection active_packages;
     std::optional<ActiveContent> active_package_content;
@@ -476,7 +482,11 @@ struct State {
                 notice = Notice::waiting;
                 return false;
             }
-            try { active_package_content = active_package_inspection.get(); }
+            try {
+                active_package_content = active_package_inspection.get();
+                if (active_package_content->xml.blocked())
+                    runtime_event("MPFINGERPRINT virtual_xml=v1 start=blocked plan=" + active_package_content->xml.digest);
+            }
             catch (const std::exception& e) { package_inspection_error = e.what(); runtime_event(e.what()); }
             catch (...) { runtime_event("MPFINGERPRINT active package inspection failed"); }
         }
@@ -493,8 +503,9 @@ struct State {
             constexpr std::string_view feature = "xml_patches";
             const bool available = query && query(feature.data(), static_cast<std::uint32_t>(feature.size())) == RF_FEATURE_ACTIVE;
             active_package_inspection = std::async(std::launch::async,
-                [](std::vector<mods::ActivePackage> packages, mods::ActiveXmlLoader loader) {
+                [snapshot = virtual_packages](std::vector<mods::ActivePackage> packages, mods::ActiveXmlLoader loader) {
                     ActiveContent result;
+                    result.xml = mod_settings::plan_virtual_lobby(snapshot,packages,loader.language);
                     result.digest = mods::active_packages_fingerprint(packages, &result.details, &loader);
                     return result;
                 }, active_packages.active, mods::ActiveXmlLoader{game, active_package_language, available, content->gameplay.native_features, true, additive_enabled});
@@ -1070,7 +1081,9 @@ struct State {
             message = german ? L"RONModBase-Version stimmt nicht überein" : L"RONModBase versions differ";
             break;
         case exchange::Status::local_error:
-            message = german ? L"Lokale Mods konnten nicht geprüft werden" : L"Could not check local mods";
+            if (notice == Notice::virtual_xml)
+                message = german ? L"Virtuelle XML nur im Solo-Spiel" : L"Virtual XML is Solo only";
+            else message = german ? L"Lokale Mods konnten nicht geprüft werden" : L"Could not check local mods";
             break;
         case exchange::Status::unconfirmed:
             message = german ? L"Mod-Bestätigung eines Spielers fehlt" : L"A player's mod confirmation is missing";
@@ -1166,10 +1179,6 @@ struct State {
             return inspection_failed ? exchange::Status::local_error : exchange::Status::pending;
         }
         const auto selection = setup_selection(rise);
-        const auto package_status = check_active_packages(selection);
-        if (package_status != exchange::Status::matched) return package_status;
-        const auto simulation = mods::effective_gameplay_fingerprint(
-            content->gameplay, active_packages.registration, active_package_content->digest);
         const auto withdraw_start = [&](exchange::Status status) {
             agreement.invalidate();
             replay_start.reset();
@@ -1189,6 +1198,13 @@ struct State {
             }
             return status;
         };
+        const auto package_status = check_active_packages(selection);
+        if (package_status != exchange::Status::matched)
+            return virtual_packages.empty() ? package_status : withdraw_start(package_status);
+        const auto& xml = active_package_content->xml;
+        if (xml.blocked()) replay_start.reset();
+        const auto simulation = mods::effective_gameplay_fingerprint(
+            content->gameplay, active_packages.registration, active_package_content->digest);
         std::string_view manifest;
         std::array<char, 65> offered{};
         if (read_replay_offer) {
@@ -1227,7 +1243,7 @@ struct State {
             return checked_bhs ? agreement::replay_fingerprint(*checked_bhs, manifest) : std::nullopt;
         }();
         if (!fingerprint) return withdraw_start(exchange::Status::local_error);
-        exchange::View view{lobby_id, owner_name.key(), local_name.key(), selection.scope, *fingerprint, {}};
+        exchange::View view{lobby_id, owner_name.key(), local_name.key(), selection.scope, xml.bind(*fingerprint), {}};
         std::set<std::string> connected;
         std::map<std::string, std::string> installations;
         std::vector<agreement::Vote> votes;
@@ -1306,14 +1322,19 @@ struct State {
         const bool all_present = !canonical.empty() && local_confirmed &&
             std::ranges::all_of(canonical, [&](const auto& id) { return installations.contains(id); });
         // A temporary loss of the required roster or its installation evidence withdraws an existing proposal.
-        const bool can_agree = all_present && !installation_difference && !session_difference;
+        const bool can_agree = !xml.blocked() && all_present && !installation_difference && !session_difference;
         agreed = agreement.poll(view, can_agree ? result : exchange::ExchangeResult{}, canonical, proposal,
                                 votes, can_agree, fresh_challenge);
         if (installation_difference || session_difference) decision = exchange::Status::mismatch;
         else if (incompatible) decision = exchange::Status::incompatible;
         else if (missing_established) decision = exchange::Status::unconfirmed;
+        else if (xml.blocked()) {
+            // Keep exchanging fingerprints, but never grant a permit for a late XML import.
+            decision = exchange::Status::local_error;
+        }
         else if (can_agree) decision = agreed.status;
         else if (!canonical.empty()) decision = exchange::Status::pending;
+        decision = xml.gate(decision);
         if (matched_start && native_roster && decision == exchange::Status::matched)
             *matched_start = {simulation, std::string(manifest), std::string(bhs), native_roster->owner_player,
                 confirmed_host_seat(rise, *native_roster), native_roster->local_owner};
@@ -1325,6 +1346,7 @@ struct State {
         else if (session_difference) notice = Notice::session_mismatch;
         else if (incompatible) notice = Notice::incompatible;
         else if (missing_established) notice = Notice::missing;
+        else if (xml.blocked()) notice = Notice::virtual_xml;
         else if (decision == exchange::Status::matched) notice = Notice::matched;
         else notice = Notice::waiting;
 
@@ -1365,7 +1387,10 @@ struct State {
                 writes.emplace_back(exchange::installation_key, content->gameplay.installed);
             if (result.desired_property) writes.emplace_back(exchange::property_key, *result.desired_property);
             if (agreed.propose) writes.emplace_back(agreement::proposal_key, *agreed.propose);
-            if (agreed.vote) writes.emplace_back(agreement::vote_key, *agreed.vote);
+            if (xml.blocked()) {
+                if (property(lobby, local, agreement::vote_key, 99))
+                    writes.emplace_back(agreement::vote_key, std::nullopt);
+            } else if (agreed.vote) writes.emplace_back(agreement::vote_key, *agreed.vote);
             // A former owner can stay in the same lobby. Withdraw its properties
             // even though readers already require the current owner's record.
             if (view.local != view.owner && (!offer_signature.empty() || now >= next_offer)) {
@@ -1780,6 +1805,10 @@ std::vector<HookRequest> Binding::prepare(HMODULE proxy, HMODULE sdk, const RoNF
 
     auto state = std::make_unique<State>();
     state->game = fs::path(host.game_exe).parent_path();
+    if (mod_settings::pilot_mode() == mod_settings::PilotMode::solo) {
+        state->virtual_packages = mod_settings::pilot_snapshot(state->game, host.profile);
+        runtime_event("MPFINGERPRINT virtual_xml=v1 prepared=" + std::to_string(state->virtual_packages.size()));
+    }
     state->log_path = fs::absolute(host.log_path).lexically_normal().wstring();
     state->additive_enabled = host.feature_enabled && host.feature_enabled(host.context, "additive_mods");
     state->rise = reinterpret_cast<std::uint32_t>(GetModuleHandleW(nullptr));
