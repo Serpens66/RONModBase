@@ -90,7 +90,7 @@ add_library(ronmodbase_sdk STATIC src/core/config.cpp src/core/platform.cpp src/
   src/mods/bhs_lobby_transfer.cpp
   src/mods/lobby_mod_diagnostics.cpp
   src/mods/mod_settings.cpp src/mods/mod_settings_widget.cpp
-  src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp)
+  src/mods/mod_settings_render.cpp src/mods/mod_settings_deploy.cpp src/mods/virtual_rules.cpp)
 target_include_directories(ronmodbase_sdk PUBLIC src include)
 target_link_libraries(ronmodbase_sdk PUBLIC safetyhook::safetyhook bcrypt ole32 oleaut32 comctl32 dwmapi)
 target_compile_definitions(ronmodbase_sdk PUBLIC UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -191,6 +191,12 @@ if(BUILD_TESTING)
   add_dependencies(ModSettingsTests SettingsResourceFixture)
   target_link_libraries(ModSettingsTests PRIVATE RONModBase::SDK)
   add_test(NAME mod_settings_model COMMAND ModSettingsTests)
+  add_executable(VirtualCacheTests tests/virtual_cache_tests.cpp)
+  target_link_libraries(VirtualCacheTests PRIVATE RONModBase::SDK)
+  add_test(NAME virtual_cache COMMAND VirtualCacheTests)
+  add_executable(VirtualRulesTests tests/virtual_rules_tests.cpp)
+  target_link_libraries(VirtualRulesTests PRIVATE RONModBase::SDK)
+  add_test(NAME virtual_rules COMMAND VirtualRulesTests)
   add_executable(ModSettingsRenderTests tests/mod_settings_render_tests.cpp)
   target_link_libraries(ModSettingsRenderTests PRIVATE RONModBase::SDK)
   add_test(NAME mod_settings_render COMMAND ModSettingsRenderTests)

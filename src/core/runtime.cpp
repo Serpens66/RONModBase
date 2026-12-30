@@ -1919,6 +1919,17 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
                 log.write(std::string("XML patches unavailable: ") + error.what());
             }
         }
+        if constexpr (!fixture) {
+            if (rf::mod_settings::pilot_mode() != rf::mod_settings::PilotMode::off) {
+                const auto resolve = reinterpret_cast<rf::mod_settings::FinalRules>(
+                    plugins->find_export("mod_content",rf::mod_settings::final_export));
+                if (!resolve || features.status("xml_patches") != RF_FEATURE_ACTIVE) {
+                    log.write("virtual_xml: missing mod_content or final XML path service");
+                    return static_cast<DWORD>(rf::Status::plugin_error);
+                }
+                rf::bind_final_rules(resolve);
+            }
+        }
         const auto bind_replay = reinterpret_cast<rf::mods::BindReplayArtifact>(
             plugins->find_export("mod_content", rf::mods::bind_replay_artifact_export));
         const auto bind_gameplay_input = reinterpret_cast<rf::mods::BindGameplayInput>(

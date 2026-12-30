@@ -41,29 +41,12 @@ public:
     std::wstring_view view() const { return data_ ? std::wstring_view(data_, SysStringLen(data_)) : std::wstring_view{}; }
 };
 
-struct CaseInsensitive {
-    bool operator()(const std::wstring& left, const std::wstring& right) const noexcept {
-        return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-    }
-};
-
-std::string read_template(const fs::path& root, const fs::path& file) {
+void validate_relative(const fs::path& file) {
     require(!file.empty() && !file.has_root_path(), "Expected a package-relative settings file");
-    auto path = fs::absolute(root);
-    std::vector<Handle> directories;
-    const auto lock_directory = [&] {
-        Handle handle(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-        BY_HANDLE_FILE_INFORMATION info{};
-        require(handle && GetFileInformationByHandle(handle.get(), &info) &&
-            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-            !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), "Settings template directory is inaccessible or redirected");
-        directories.push_back(std::move(handle));
-    };
-    lock_directory();
-    for (auto part = file.begin(); part != file.end(); ++part) {
-        const auto name = part->native();
-        const auto stem = part->stem().native();
+    for (const auto& part : file) {
+        const auto name = part.native();
+        // Windows also treats a device basename with multiple extensions as reserved.
+        const auto stem = name.substr(0, name.find(L'.'));
         const auto same_name = [&](std::wstring_view reserved) {
             return CompareStringOrdinal(stem.c_str(), -1, reserved.data(), static_cast<int>(reserved.size()), TRUE)
                 == CSTR_EQUAL;
@@ -78,6 +61,29 @@ std::string read_template(const fs::path& root, const fs::path& file) {
             name.find_first_of(L":<>?\"|*") == std::wstring::npos &&
             std::ranges::none_of(name, [](wchar_t c) { return c < L' '; }),
             "Invalid path component in settings template");
+    }
+}
+}
+
+bool PackagePathLess::operator()(const fs::path& left, const fs::path& right) const noexcept {
+    return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+}
+
+std::string read_package_asset(const fs::path& root, const fs::path& file, std::uintmax_t maximum_size) {
+    validate_relative(file);
+    auto path = fs::absolute(root);
+    std::vector<Handle> directories;
+    const auto lock_directory = [&] {
+        Handle handle(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+        BY_HANDLE_FILE_INFORMATION info{};
+        require(handle && GetFileInformationByHandle(handle.get(), &info) &&
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+            !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT), "Settings template directory is inaccessible or redirected");
+        directories.push_back(std::move(handle));
+    };
+    lock_directory();
+    for (auto part = file.begin(); part != file.end(); ++part) {
         path /= *part;
         if (std::next(part) != file.end()) lock_directory();
     }
@@ -88,16 +94,17 @@ std::string read_template(const fs::path& root, const fs::path& file) {
     require(handle && GetFileType(handle.get()) == FILE_TYPE_DISK &&
         GetFileInformationByHandle(handle.get(), &info) &&
         !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
-        GetFileSizeEx(handle.get(), &size) && size.QuadPart > 0 &&
-        static_cast<std::uintmax_t>(size.QuadPart) <= maximum_template_size,
+        GetFileSizeEx(handle.get(), &size) && size.QuadPart >= 0 &&
+        static_cast<std::uintmax_t>(size.QuadPart) <= maximum_size && size.QuadPart <= MAXDWORD,
         "Settings template is missing, redirected, or too large");
     std::string bytes(static_cast<std::size_t>(size.QuadPart), '\0');
     DWORD count{};
     require(ReadFile(handle.get(), bytes.data(), static_cast<DWORD>(bytes.size()), &count, nullptr) &&
-        count == bytes.size() && !bytes.contains('\0'), "Could not read settings template or its encoding is unsupported");
+        count == bytes.size(), "Could not read package asset");
     return bytes;
 }
 
+namespace {
 struct Job {
     const Binding* binding;
     const Option* option;
@@ -371,12 +378,12 @@ std::string render_bhs(std::string_view source, std::span<const Job> jobs) {
     result += source.substr(written);
     return result;
 }
-}
 
-std::vector<Artifact> render_artifacts(const fs::path& package_root, const Manifest& manifest, const Values& values) {
+template<class Reader>
+std::vector<Artifact> render_inputs(const Manifest& manifest, const Values& values, Reader read) {
     const auto resolved = resolve(manifest, values);
     struct File { fs::path name; std::vector<Job> jobs; };
-    std::map<std::wstring, File, CaseInsensitive> files;
+    std::map<fs::path, File, PackagePathLess> files;
     for (const auto& binding : manifest.bindings) {
         const auto option = std::ranges::find(manifest.options, binding.option, &Option::id);
         require(option != manifest.options.end(), "Settings binding references an unknown option");
@@ -384,18 +391,36 @@ std::vector<Artifact> render_artifacts(const fs::path& package_root, const Manif
         name.make_preferred();
         const bool bhs = binding.kind == BindingKind::bhs_integer;
         require(name.extension() == (bhs ? L".bhs" : L".xml"), "Settings binding uses an unexpected file type");
-        auto& file = files.try_emplace(name.native(), File{name, {}}).first->second;
+        validate_relative(name);
+        auto& file = files.try_emplace(name, File{name, {}}).first->second;
         require(file.name == name, "Inconsistent spelling of a settings output path");
         file.jobs.push_back({&binding, &*option, &resolved.at(binding.option)});
     }
     std::vector<Artifact> result;
     for (const auto& [key, file] : files) {
         static_cast<void>(key);
-        auto bytes = read_template(package_root, file.name);
+        const auto bytes = read(file.name);
+        require(!bytes.empty() && bytes.size() <= maximum_template_size && !bytes.contains('\0'),
+                "Settings template is empty, too large, or its encoding is unsupported");
         result.push_back({file.name, file.name.extension() == L".bhs" ? render_bhs(bytes, file.jobs)
                                                                       : render_xml(bytes, file.jobs)});
     }
     return result;
+}
+}
+
+std::vector<Artifact> render_artifacts(const RenderRequest& request) {
+    return render_inputs(request.manifest, request.values, [&](const fs::path& name) -> std::string_view {
+        const auto source = request.sources.find(name);
+        require(source != request.sources.end(), "Settings template is missing from package snapshot");
+        return source->second;
+    });
+}
+
+std::vector<Artifact> render_artifacts(const fs::path& package_root, const Manifest& manifest, const Values& values) {
+    return render_inputs(manifest, values, [&](const fs::path& name) {
+        return read_package_asset(package_root, name, maximum_template_size);
+    });
 }
 
 }

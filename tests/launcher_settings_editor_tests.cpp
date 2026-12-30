@@ -1,4 +1,5 @@
 #include "core/config.hpp"
+#include "core/platform.hpp"
 #include "mods/mod_settings.hpp"
 #include "mods/mod_settings_dialog.hpp"
 #include "mods/mod_settings_paths.hpp"
@@ -103,6 +104,41 @@ auto with_dialog(Action action, Callback callback, std::size_t field_index = 0, 
     check(!selected.expired, "Standard dialog did not complete its action");
     check(selected.initialized && selected.control_ready, "Standard dialog did not create its selected field");
     return result;
+}
+
+void verify_virtual_editor(const fs::path& root) {
+    check(fs::create_directory(root), "Pilot editor fixture exists");
+    const auto source = root / "mods" / "Example";
+    const auto profile = root / "RONModBase.ini";
+    fs::create_directories(source / "Data");
+    std::ofstream(source / "info.xml") << "<ROOT><FILES complete=\"1\"/></ROOT>";
+    std::ofstream(source / "Data/rules.xml") << "<ROOT><TEST value=\"20\"/></ROOT>";
+    std::ofstream(source / manifest_filename) << R"xml(<SETTINGS format="1" id="pilot.editor">
+        <OPTION id="amount" name="Amount" type="integer" default="20" min="1" max="40" step="1"/>
+        <BINDINGS><XML option="amount" file="Data/rules.xml" op="set" selector="/ROOT/TEST/@value"/></BINDINGS>
+        </SETTINGS>)xml";
+    const auto original = rf::stable_file_sha256(source / "Data/rules.xml");
+    const auto manifest = load_manifest(source / manifest_filename);
+    check(SetEnvironmentVariableW(L"LOCALAPPDATA", root.c_str()) &&
+          SetEnvironmentVariableW(L"RONMODBASE_VIRTUAL_XML", L"solo") &&
+          SetEnvironmentVariableW(L"RONMODBASE_VIRTUAL_PACKAGE", source.c_str()),
+          "Could not select the fixture package");
+    SetEnvironmentVariableW(L"RONMODBASE_VIRTUAL_PRESET_DIR", nullptr);
+    const auto open = [&] { edit_package_settings(nullptr, root, profile, source); return true; };
+    with_dialog(Action::cancel, open);
+    check(!fs::exists(root / "RONModBase"), "Cancel rendered a preview");
+    with_dialog(Action::change_native, open);
+    check(load_preset(manifest, preset_directory(profile, {})).at("amount") == "31",
+          "Virtual XML editor did not save its preset");
+    check(fs::is_directory(root / "RONModBase/VirtualXML") &&
+          std::distance(fs::directory_iterator(root / "mods"), fs::directory_iterator{}) == 1,
+          "Virtual editor generated an extra visible mod or no cache");
+    check(rf::stable_file_sha256(source / "Data/rules.xml") == original, "Virtual editor modified its template");
+    SetEnvironmentVariableW(L"RONMODBASE_VIRTUAL_XML", nullptr);
+    with_dialog(Action::change_native, open);
+    check(std::distance(fs::directory_iterator(root / "mods"), fs::directory_iterator{}) == 2,
+          "Turning off the pilot did not restore the normal export");
+    fs::remove_all(root);
 }
 
 void verify_switch_editor() {
@@ -233,6 +269,7 @@ int wmain(int argc, wchar_t** argv) try {
     verify_switch_editor();
     verify_native_editor(fs::current_path() / name);
     if (argc == 2) verify_cbp_switches(argv[1]);
+    verify_virtual_editor(fs::current_path() / (L"ui-" + std::to_wstring(GetCurrentProcessId())));
     return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

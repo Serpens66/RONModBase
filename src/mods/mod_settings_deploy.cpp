@@ -1,5 +1,4 @@
 #include "mod_settings_deploy.hpp"
-#include "mod_settings_render.hpp"
 #include "core/platform.hpp"
 #include "fixes/additive_mods/rules.hpp"
 #include <objbase.h>
@@ -11,12 +10,6 @@ namespace rf::mod_settings {
 namespace {
 namespace fs = std::filesystem;
 constexpr std::uintmax_t size_limit = 64 * 1024 * 1024;
-struct PathLess {
-    bool operator()(const fs::path& left, const fs::path& right) const noexcept {
-        return CompareStringOrdinal(left.c_str(), -1, right.c_str(), -1, TRUE) == CSTR_LESS_THAN;
-    }
-};
-using Files = std::map<fs::path, std::string, PathLess>;
 
 std::string hash(std::string_view text) {
     return sha256({reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
@@ -43,8 +36,8 @@ std::string xml_escape(std::wstring_view value) {
     return result;
 }
 
-Files source_files(const fs::path& source) {
-    Files files;
+PackageFiles source_files(const fs::path& source) {
+    PackageFiles files;
     std::uintmax_t total{};
     for (const auto& entry : fs::directory_iterator(source)) {
         const auto folder = entry.path().filename().wstring();
@@ -59,10 +52,10 @@ Files source_files(const fs::path& source) {
                 throw std::runtime_error("Unsupported asset in configured package: " + utf8(asset.path().wstring()));
             if (files.size() >= 512 || fs::file_size(asset.path()) > size_limit - total)
                 throw std::runtime_error("Configured package exceeds its file or size limit");
-            const auto bytes = read_file(asset.path());
-            if (bytes.size() > size_limit - total) throw std::runtime_error("Configured package exceeds its size limit");
+            const auto relative = asset.path().lexically_relative(source);
+            auto bytes = read_package_asset(source, relative, size_limit - total);
             total += bytes.size();
-            if (!files.emplace(asset.path().lexically_relative(source), std::string(bytes.begin(), bytes.end())).second)
+            if (!files.emplace(relative, std::move(bytes)).second)
                 throw std::runtime_error("Duplicate configured asset path");
         }
     }
@@ -101,8 +94,7 @@ struct Stage {
 };
 }
 
-fs::path deploy_configured_package(const fs::path& game, const fs::path& source,
-                                   const Manifest& manifest, const Values& values) {
+PreparedPackage prepare_package(const fs::path& source, const Manifest& manifest, const Values& values) {
     if (manifest.bindings.empty() || !manifest.plugin.empty())
         throw std::runtime_error("Expected a configurable XML or BHS package");
     static_cast<void>(attributes(source));
@@ -126,23 +118,51 @@ fs::path deploy_configured_package(const fs::path& game, const fs::path& source,
     std::string settings = "RONMODBASE-MATCH-SETTINGS-1\r\n" + manifest.id + "\r\n";
     for (const auto& [id, value] : bound_values) settings += id + '=' + value + "\r\n";
 
-    auto files = source_files(source);
-    auto rendered = render_artifacts(source, manifest, effective);
+    // Read each asset once. A source change while preparing a package must never
+    // cause the renderer to reopen a different version of an inventoried file.
+    PreparedPackage result;
+    result.files = source_files(source);
+    std::string source_identity;
+    for (const auto& [relative, bytes] : result.files)
+        source_identity += hash(utf8(relative.generic_wstring())) + hash(bytes);
+    result.source_digest = hash(source_identity);
+
+    auto rendered = render_artifacts(RenderRequest{result.files, manifest, effective});
     if (rendered.empty()) throw std::runtime_error("Settings did not produce any files");
+    for (auto& artifact : rendered) {
+        result.files.at(artifact.relative_path) = std::move(artifact.bytes);
+        result.rendered.push_back(std::move(artifact.relative_path));
+    }
+
+    // Preserve the published format 1 digest, including its pre-rename BHS names.
     std::string identity = hash(settings) + (source_mode == NetworkMode::clientside ? '0' : '1');
-    for (const auto& artifact : rendered) files.insert_or_assign(artifact.relative_path, artifact.bytes);
-    for (const auto& [relative, bytes] : files)
+    std::uintmax_t total{};
+    for (const auto& [relative, bytes] : result.files) {
+        if (bytes.size() > size_limit - total) throw std::runtime_error("Rendered package exceeds its size limit");
+        total += bytes.size();
         identity += hash(utf8(relative.generic_wstring())) + hash(bytes);
-    const auto digest = hash(identity);
+    }
+    result.digest = hash(identity);
+    result.settings = std::move(settings);
+    result.bound_values = std::move(bound_values);
+    result.network_mode = source_mode;
+    return result;
+}
+
+fs::path deploy_configured_package(const fs::path& game, const fs::path& source,
+                                   const Manifest& manifest, const Values& values) {
+    auto prepared = prepare_package(source, manifest, values);
+    auto& files = prepared.files;
+    const auto& digest = prepared.digest;
     const auto name = L"Configured " + additive_mods::to_wide(manifest.id) + L" " +
         additive_mods::to_wide(digest.substr(0, 12));
-    for (const auto& artifact : rendered) {
-        if (_wcsicmp(artifact.relative_path.extension().c_str(), L".bhs") != 0) continue;
-        auto entry = files.extract(artifact.relative_path);
+    for (const auto& relative : prepared.rendered) {
+        if (_wcsicmp(relative.extension().c_str(), L".bhs") != 0) continue;
+        auto entry = files.extract(relative);
         if (entry.empty()) throw std::runtime_error("Configured script missing from the package");
-        const auto script = artifact.relative_path.stem().wstring() + L"-" +
+        const auto script = relative.stem().wstring() + L"-" +
             additive_mods::to_wide(digest.substr(0, 12)) + L".bhs";
-        entry.key() = artifact.relative_path.parent_path() / script;
+        entry.key() = relative.parent_path() / script;
         const auto native_path = fs::path(L"mods") / name / entry.key();
         // Vanilla stores the selected BHS filename in a 180-byte UTF-8 field.
         if (utf8(native_path.wstring()).size() >= 180)
@@ -176,8 +196,8 @@ fs::path deploy_configured_package(const fs::path& game, const fs::path& source,
         "  <FILES size=\"" + std::to_string(total) + "\" complete=\"1\">\r\n" +
         directory_entries + entries + "  </FILES>\r\n</ROOT>\r\n");
     // Keep normalized option values even if two inputs render identical bytes.
-    files.emplace(L"ronmodbase-match-settings.txt", std::move(settings));
-    if (source_mode == NetworkMode::clientside) {
+    files.emplace(L"ronmodbase-match-settings.txt", std::move(prepared.settings));
+    if (prepared.network_mode == additive_mods::NetworkMode::clientside) {
         files.emplace(L"ronfixes-info.xml", "<ROOT format=\"2\">\r\n  <INFO id=\"configured." + digest +
             "\" name=\"" + xml_escape(name) + "\" description=\"Configured local package\" version=\"1.0.0\" "
             "networkMode=\"0\"/>\r\n</ROOT>\r\n");

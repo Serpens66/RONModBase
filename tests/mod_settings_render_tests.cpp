@@ -106,6 +106,40 @@ int main() try {
     const Fixtures game;
     const auto unrelated = std::string("<ROOT><UNRELATED/></ROOT>");
     fixtures.put("Data/unchanged.xml", unrelated);
+    const auto prepared = prepare_package(fixtures.directory, manifest, settings);
+    const auto standard = prepare_package(fixtures.directory, manifest);
+    const auto normalized = prepare_package(fixtures.directory, manifest,
+                                            {{"minutes", "12"}, {"limit", "130"}, {"cost", "60"}});
+    check(!fs::exists(game.directory / "mods") && prepared.files.size() == 3 && prepared.rendered.size() == 2,
+          "Preparation must be independent of deployment and keep unbound assets separate");
+    check(prepared.source_digest.size() == 64 && prepared.source_digest == standard.source_digest &&
+          prepared.digest.size() == 64 && prepared.digest != standard.digest &&
+          prepared.digest == normalized.digest && prepared.bound_values.at("cost") == "60" &&
+          prepared.network_mode == rf::additive_mods::NetworkMode::networked,
+          "Package identities did not distinguish original bytes and normalized profiles");
+    for (const auto& artifact : modified)
+        check(prepared.files.at(artifact.relative_path) == artifact.bytes,
+              "Snapshot and direct disk rendering disagreed");
+    check(standard.files.at(L"Data\\example.xml") == rules && standard.files.at(L"scenario\\test.bhs") == script &&
+          prepared.files.at(L"Data\\unchanged.xml") == unrelated && !prepared.files.contains(L"info.xml"),
+          "Preparation leaked settings across profiles or added deployment metadata");
+
+    auto inputs = standard.files;
+    inputs.at(L"Data\\example.xml").replace(inputs.at(L"Data\\example.xml").find("keep"), 4, "upstream");
+    const auto staged = render_artifacts(RenderRequest{inputs, manifest, settings});
+    check(staged[0].bytes.contains("upstream") && staged[0].bytes.contains("130 pop cap") &&
+          staged[1].bytes == modified[1].bytes && inputs.at(L"Data\\example.xml").contains("100 pop cap"),
+          "Rendering must consume the supplied bytes without mutating them or reopening the package");
+    inputs.erase(L"scenario\\test.bhs");
+    rejects([&] { render_artifacts(RenderRequest{inputs, manifest, settings}); }, "missing from package snapshot");
+    inputs.emplace(L"scenario\\test.bhs", std::string(script) + '\0');
+    rejects([&] { render_artifacts(RenderRequest{inputs, manifest, settings}); }, "encoding is unsupported");
+    fixtures.put("Data/unchanged.xml", "<ROOT><CHANGED/></ROOT>");
+    const auto updated = prepare_package(fixtures.directory, manifest, settings);
+    check(updated.source_digest != prepared.source_digest && updated.digest != prepared.digest,
+          "Unbound asset changes were lost from the package identity");
+    fixtures.put("Data/unchanged.xml", unrelated);
+
     const auto output = deploy_configured_package(game.directory, fixtures.directory, manifest, settings);
     const auto script_dir = output / "scenario";
     struct OutputCleanup {
@@ -134,6 +168,11 @@ int main() try {
     check(script_files != fs::directory_iterator{} &&
           script_files->path().filename() != "test.bhs" &&
           contents(script_files->path()) == modified[1].bytes, "Configured BHS did not have unique verified output");
+    check(output.filename().wstring().ends_with(rf::additive_mods::to_wide(prepared.digest.substr(0, 12))) &&
+          contents(script_files->path()) == prepared.files.at(L"scenario\\test.bhs") &&
+          contents(output / L"Data/example.xml") == prepared.files.at(L"Data\\example.xml") &&
+          contents(output / "ronmodbase-match-settings.txt") == prepared.settings,
+          "Export must use the exact pre-rename prepared bytes and digest");
     check(contents(output / "info.xml").contains(script_files->path().filename().string()),
           "Configured native package manifest did not list the generated script");
     check(contents(output / "ronmodbase-match-settings.txt") ==
@@ -146,18 +185,28 @@ int main() try {
             "separate NetworkMode=0 overlay");
     fixtures.put("ronfixes-info.xml", "<ROOT format=\"2\"><INFO id=\"demo.local\" name=\"Local\" "
                  "description=\"Fixture\" version=\"1.0.0\" networkMode=\"0\"/></ROOT>");
+    const auto local = prepare_package(fixtures.directory, mixed, settings);
+    check(local.network_mode == rf::additive_mods::NetworkMode::clientside &&
+          local.digest != prepared.digest && local.source_digest == prepared.source_digest,
+          "Network mode must enter the final identity independently of file content");
     const auto local_output = deploy_configured_package(game.directory, fixtures.directory, mixed, settings);
     const OutputCleanup local_cleanup{local_output, local_output / "scenario"};
     check(rf::additive_mods::load_mod_metadata(local_output / "ronfixes-info.xml").network_mode ==
           rf::additive_mods::NetworkMode::clientside, "Configured local package lost its network mode");
 
     auto bad = manifest;
+    bad.bindings.back().selector = L"/ROOT/ABSENT";
+    rejects([&] { prepare_package(fixtures.directory, bad); }, "different number of targets");
+    bad = manifest;
     bad.bindings.back().count = 1;
     rejects([&] { render_artifacts(fixtures.directory, bad); }, "different number of targets");
     bad = manifest;
     bad.bindings.push_back(bad.bindings.back());
     rejects([&] { render_artifacts(fixtures.directory, bad); }, "Overlapping XML settings bindings");
+    rejects([&] { prepare_package(fixtures.directory, bad); }, "Overlapping XML settings bindings");
     bad = manifest;
+    bad.bindings.front().file = "scenario/CON.extra.bhs";
+    rejects([&] { prepare_package(fixtures.directory, bad); }, "Invalid path component");
     bad.bindings.front().file = "../outside.bhs";
     rejects([&] { render_artifacts(fixtures.directory, bad); }, "Invalid path component");
     fixtures.put("scenario/test.bhs", "static int minutes_per_age = 11; // @ron-setting minutes\r\n");

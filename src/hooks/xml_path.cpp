@@ -20,6 +20,7 @@ namespace rf {
 namespace {
 namespace fs = std::filesystem;
 std::atomic<XmlPathDispatch*> dispatcher{};
+std::atomic<mod_settings::FinalRules> final_rules{};
 constexpr std::size_t max_path_length = 32766;
 struct CategoryTable {
     std::uint32_t id;
@@ -131,6 +132,17 @@ void overlay(safetyhook::Context& context) noexcept {
         const auto& game = game_install_path();
         const auto input = fs::path(name);
         const auto final_path = (input.is_absolute() ? input : game / input).lexically_normal();
+        // The native locale probe has finished. Exact claims were excluded above.
+        if (filename == L"rules.xml") {
+            if (const auto resolve = final_rules.load(std::memory_order_acquire)) {
+                if (const auto replacement = resolve(final_path.c_str())) {
+                    assign_filename(image,target,replacement);
+                    if (!equal_path(native_text(image,target),replacement))
+                        runtime_event("virtual_xml: native assignment failed");
+                    return;
+                }
+            }
+        }
         const auto relative = final_path.lexically_relative(game);
         auto patch_name = filename;
         patch_name.insert(extension, L".patch");
@@ -233,6 +245,10 @@ void exact_filename(safetyhook::Context& context) noexcept {
         context.eax = 0;
     }
 }
+}
+
+void bind_final_rules(mod_settings::FinalRules callback) noexcept {
+    final_rules.store(callback,std::memory_order_release);
 }
 
 std::filesystem::path active_xml_package() {

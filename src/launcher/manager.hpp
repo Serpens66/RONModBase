@@ -4,6 +4,7 @@
 
 namespace rf {
 namespace manager {
+bool recovery_launch() noexcept;
 void begin_monitored_launch();
 void finish_monitored_launch(DWORD exit_code, bool confirmed);
 }

@@ -4,6 +4,9 @@
 #include "mods/runtime_observation.hpp"
 #include "dialog.hpp"
 #include "mods/mod_settings_dialog.hpp"
+#include "mods/virtual_rules.hpp"
+#include "mods/solo_rules_session.hpp"
+#include "mods/virtual_cache.hpp"
 #include "mods/workshop_strings.hpp"
 #include "rules.hpp"
 #include "xml_combination.hpp"
@@ -65,6 +68,9 @@ void* original_pane_click{};
 void* original_pane_select{};
 void* original_pane_list{};
 thread_local bool list_for_solo{};
+// Only a positive Solo decision can arm the next synchronous GameMod::load.
+mod_settings::VirtualRules pilot;
+thread_local mod_settings::SoloRulesSession solo;
 
 template<class T>
 T& field(void* object, std::size_t offset) {
@@ -291,6 +297,7 @@ void* selected_for_start(void* setup) {
 }
 
 void prepare_solo_start(safetyhook::Context& context) {
+    solo.reset();
     auto* setup = reinterpret_cast<void*>(context.edi);
     if (static_cast<std::int32_t>(context.eax) <= 0 || !(field<const unsigned>(setup, setup_flags) & setup_solo)) return;
     prepared.reset();
@@ -305,6 +312,17 @@ void prepare_solo_start(safetyhook::Context& context) {
                         static_cast<std::uint32_t>(contract.size())) != RF_FEATURE_ACTIVE))
                     throw ContentError("This data package requires RONModBase contract data_native_requirements_v1; restart with a matching current Host and mod_content build.");
                 require_native_features(metadata,native_feature_snapshot,native_snapshot_available);
+            }
+        }
+        if (package && pilot.mode != mod_settings::PilotMode::off &&
+            field<const std::uint32_t>(package,package_location) == local_location) {
+            const auto directory = package_root(package,root);
+            if (directory && equal_name(directory->native(),pilot.package.native())) {
+                if (!field<const std::uint8_t>(package,package_enabled) || !has_file(package,3,L"rules.xml"))
+                    throw std::runtime_error("Virtual XML package is disabled or lacks a registered rules.xml");
+                pilot.verify_source();
+                solo.selected = package;
+                runtime_event("virtual_xml: selected Solo package");
             }
         }
         if (!is_partial(package)) return;
@@ -351,10 +369,17 @@ void __fastcall load_mod(void* game_mod, void*) {
         runtime_event("additive_mods: skipped a partial mod outside prepared Solo loading");
         return;
     }
+    solo.begin_load(package);
     reinterpret_cast<void(__thiscall*)(void*)>(original_load_mod)(game_mod);
+    if (solo.active && !solo.routed) runtime_event("virtual_xml: not applied (no matching final rules path)");
 }
 
 void __fastcall unload_mod(void* game_mod, void*) {
+    if (solo.active && solo.routed) {
+        runtime_event(solo.routed == solo.parsed ? "virtual_xml: all routed reads confirmed"
+                                                : "virtual_xml: missing parser confirmation");
+    }
+    solo.reset();
     reinterpret_cast<void(__thiscall*)(void*)>(original_unload_mod)(game_mod);
     const auto game = *at<void**>(game_pointer);
     if (prepared && (!game || field<void*>(game, game_current_package) != prepared->package)) prepared.reset();
@@ -636,6 +661,42 @@ void bind_native_features(std::vector<std::string> accepted, bool available) { n
 ModuleCheck check(const BuildIdentity& identity) {
     if (!is_ee2024(identity)) return {Status::unsupported_build, "Unsupported additive mods build"};
     return {Status::ok, "Solo additive rule mods and Workshop mod details"};
+}
+
+void initialize_pilot(const fs::path& game, const fs::path& profile) {
+    pilot = mod_settings::pilot_snapshot(game, profile);
+    runtime_event("virtual_xml: prepared " + pilot.digest + " " + utf8(pilot.source.wstring()));
+}
+
+const wchar_t* final_rules(const wchar_t* resolved) noexcept {
+    if (!solo.active || !resolved) return nullptr;
+    try {
+        const auto game = *at<void**>(game_pointer);
+        const auto current = game ? field<void*>(game,game_current_package) : nullptr;
+        if (!solo.owns(current) || !field<const std::uint8_t>(current,package_active) ||
+            !field<const std::uint8_t>(current,package_enabled)) return nullptr;
+        if (!pilot.matches(resolved)) {
+            if (equal_name(fs::path(resolved).filename().wstring(),L"rules.xml"))
+                runtime_event("virtual_xml: different winner " + utf8(resolved));
+            return nullptr;
+        }
+        ++solo.routed;
+        if (pilot.mode == mod_settings::PilotMode::observe) {
+            runtime_event("virtual_xml: observed " + utf8(resolved));
+            return nullptr;
+        }
+        runtime_event("virtual_xml: redirected " + utf8(resolved) + " -> " + utf8(pilot.output->path.wstring()));
+        return pilot.output->path.c_str();
+    } catch (...) { runtime_event("virtual_xml: rejected final path"); return nullptr; }
+}
+
+void confirm_virtual_xml(const wchar_t* path) noexcept {
+    if (!solo.active || !solo.routed || !path) return;
+    try {
+        if (pilot.output ? !equal_name(path,pilot.output->path.native()) : !pilot.matches(path)) return;
+        ++solo.parsed;
+        runtime_event("virtual_xml: parsed " + utf8(path));
+    } catch (...) { runtime_event("virtual_xml: invalid parser confirmation"); }
 }
 
 const wchar_t* __stdcall rules_path(const RONModBaseXmlPathEventV1* event) noexcept {

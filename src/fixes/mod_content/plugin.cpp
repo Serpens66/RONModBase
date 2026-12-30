@@ -1,4 +1,5 @@
 #include "fixes/plugin_support.hpp"
+#include "mods/virtual_rules.hpp"
 #include "fixes/mod_observation/context.hpp"
 #include "fixes/mod_observation/artifact.hpp"
 #include "fixes/mod_observation/module.hpp"
@@ -26,11 +27,18 @@ extern "C" void __stdcall RoNModBasePluginBindRequiredIdsV1(rf::mods::ActiveRequ
 #pragma comment(linker, "/EXPORT:RoNModBasePluginBindScenarioGuardV1=_RoNModBasePluginBindScenarioGuardV1@4")
 
 namespace rf::additive_mods {
+void initialize_pilot(const std::filesystem::path&, const std::filesystem::path&);
+const wchar_t* final_rules(const wchar_t*) noexcept;
 ModuleCheck check(const BuildIdentity& identity);
 std::vector<HookRequest> hooks(bool with_rules, const std::filesystem::path& settings_profile, bool shared_xml_path, bool metadata_guard);
 void bind_native_feature_query(RoNFixesQueryFeatureV1Fn query) noexcept;
 void bind_native_features(std::vector<std::string> features, bool available);
 const wchar_t* __stdcall rules_path(const RONModBaseXmlPathEventV1* event) noexcept;
+}
+
+#pragma comment(linker, "/EXPORT:RoNModBaseSoloRulesV1=_RoNModBaseSoloRulesV1@4")
+extern "C" const wchar_t* __stdcall RoNModBaseSoloRulesV1(const wchar_t* resolved) noexcept {
+    return rf::additive_mods::final_rules(resolved);
 }
 
 namespace {
@@ -102,6 +110,11 @@ std::uint32_t __stdcall start(const RoNFixesPluginHostV1* host) noexcept {
                                         rf::mods::active_required_id && rf::mods::active_required_id(host->context, entry.id)});
         }
         rf::additive_mods::bind_native_features(rf::mods::effective_native_features(declarations),host && host->networked_plugin);
+        if (rf::mod_settings::pilot_mode() != rf::mod_settings::PilotMode::off) {
+            if (!additive_rules || !observation || !settings)
+                throw std::runtime_error("Virtual XML requires additive_mods, mod_settings and mod_observation");
+            rf::additive_mods::initialize_pilot(std::filesystem::path(host->game_exe).parent_path(),host->profile);
+        }
         if (!observation) return rf::plugin_support::success;
         rf::mods::initialize_mod_observation(std::filesystem::path(host->game_exe).parent_path());
         if (host->artifact_mapping) {

@@ -70,6 +70,8 @@ Action offer_recovery(Model& m,std::wstring_view failure) {
 }
 }
 
+bool recovery_launch() noexcept { return one_shot; }
+
 void begin_monitored_launch() {
     if (!playing || one_shot) return;
     std::error_code error;

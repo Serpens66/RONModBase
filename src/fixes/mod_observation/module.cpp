@@ -8,6 +8,8 @@
 #include <iterator>
 #include <string_view>
 
+namespace rf::additive_mods { void confirm_virtual_xml(const wchar_t*) noexcept; }
+
 namespace rf::mod_observation {
 namespace {
 // The observation sites leave native I/O and parser ownership with the game.
@@ -46,6 +48,7 @@ void record_xml(safetyhook::Context& context) noexcept {
     const auto* path = *reinterpret_cast<const wchar_t* const*>(context.ebp + 0x0c);
     if (!path || !*path) return;
     PreserveThreadState native_state;
+    additive_mods::confirm_virtual_xml(path);
     mods::observe_opened_file(path, RF_MOD_XML_PARSED);
 }
 

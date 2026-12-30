@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hooks/manager.hpp"
+#include "mods/virtual_rules.hpp"
 #include "core/platform.hpp"
 #include <RoNFixes/xml_paths.h>
 #include <array>
@@ -11,6 +12,7 @@
 #include <utility>
 
 namespace rf {
+void bind_final_rules(mod_settings::FinalRules callback) noexcept;
 std::filesystem::path active_xml_package();
 
 class XmlOverlayFiles {

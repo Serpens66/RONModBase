@@ -1,4 +1,5 @@
 #include "core/api.hpp"
+#include "mods/virtual_rules.hpp"
 #include "core/launcher_language.hpp"
 #include "core/config.hpp"
 #include "core/managed_plan.hpp"
@@ -397,6 +398,7 @@ int wmain(int argc,wchar_t** argv) {
             if (observe_artifacts) rf::configure_runtime_log(log);
             std::error_code log_error;
             const auto offset = managed_profile ? std::filesystem::file_size(log, log_error) : 0;
+            rf::mod_settings::pilot_launch(game.parent_path(),config,managed_profile && rf::manager::recovery_launch(),logger);
             if (managed_profile) rf::manager::begin_monitored_launch();
             auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping(), large_address_aware);
             if (result.bootstrap_failed && managed_profile) {

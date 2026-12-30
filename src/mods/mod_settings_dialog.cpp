@@ -3,6 +3,7 @@
 #include "mod_settings_paths.hpp"
 #include "named_presets.hpp"
 #include "mod_settings_deploy.hpp"
+#include "virtual_rules.hpp"
 #include "mod_settings_widget.hpp"
 #include "native_settings_ui.hpp"
 #include "game_language.hpp"
@@ -252,7 +253,8 @@ void save_values(const Editor& editor, const Values& values) {
         (*editor.draft)[{editor.manifest.plugin, editor.manifest.id}] = values;
         return;
     }
-    save_preset(editor.manifest, preset_directory(editor.profile, editor.manifest.plugin), values);
+    save_preset(editor.manifest, !editor.manifest.bindings.empty() && pilot_editor(editor.source)
+        ? pilot_presets(editor.profile) : preset_directory(editor.profile, editor.manifest.plugin), values);
 }
 
 Values read_fields(const Editor& editor) {
@@ -357,11 +359,21 @@ void save_editor(HWND window, Editor& editor) {
         return;
     }
     std::wstring name;
-    if (!editor.manifest.bindings.empty())
+    const bool virtual_xml = !editor.manifest.bindings.empty() && pilot_editor(editor.source);
+    if (virtual_xml)
+        pilot_snapshot(editor.game, editor.profile, &values);
+    else if (!editor.manifest.bindings.empty())
         name = deploy_configured_package(editor.game, editor.source, editor.manifest, values).filename().wstring();
     save_values(editor, values);
     if (editor.draft) { EndDialog(window, IDOK); return; }
-    const auto note = name.empty()
+    const auto note = virtual_xml
+        ? std::wstring(text(editor.language,
+            L"Für Solo vorbereitet. Starte das Spiel neu und wähle dieselbe Mod.",
+            L"Prepared for Solo. Restart the game and select the same mod.",
+            L"Prêt pour le solo. Relancez le jeu et sélectionnez le même mod.",
+            L"Pronto per il gioco singolo. Riavvia il gioco e seleziona la stessa mod.",
+            L"Preparado para un jugador. Reinicia el juego y selecciona el mismo mod."))
+        : name.empty()
         ? std::wstring(text(editor.language, L"Gespeichert. Die Einstellungen gelten nach dem nächsten Spielstart.",
                             L"Saved. The settings take effect the next time the game starts.",
                             L"Enregistré. Les réglages s'appliquent au prochain démarrage du jeu.",
@@ -433,6 +445,13 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
                          SWP_NOZORDER | SWP_NOACTIVATE);
             scroll_to(*editor, 0);
             add_control(window, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 12, area.bottom - 116, width, 60, status_id);
+            if (!editor->manifest.bindings.empty() && pilot_editor(editor->source))
+                SetDlgItemTextW(window, status_id, text(editor->language,
+                    L"Virtuelle XML (Solo-Test). Speichern erstellt keine zweite Mod. Änderungen gelten nach dem Neustart.",
+                    L"Virtual XML (Solo test). Saving keeps one mod. Changes apply after restart.",
+                    L"XML virtuel (test solo). Un seul mod. Modifications après redémarrage.",
+                    L"XML virtuale (test singolo). Una sola mod. Modifiche dopo il riavvio.",
+                    L"XML virtual (prueba individual). Un solo mod. Cambios al reiniciar."));
             const auto button_width = std::min<int>(155, (width - 16) / 3);
             add_control(window, L"BUTTON", text(editor->language, L"Standardwerte", L"Defaults", L"Valeurs par défaut",
                                                L"Valori predefiniti", L"Valores iniciales"),
@@ -583,7 +602,8 @@ void edit_manifest(HWND owner, const fs::path& game, const fs::path& profile, co
         throw std::runtime_error("Native plugin settings require startup scope and cannot bind game data");
     const auto key = std::pair(manifest.plugin, manifest.id);
     auto values = draft && draft->contains(key) ? resolve(manifest, draft->at(key)) :
-        load_preset(manifest, preset_directory(profile, manifest.plugin));
+        load_preset(manifest, !manifest.bindings.empty() && pilot_editor(file.parent_path())
+            ? pilot_presets(profile) : preset_directory(profile, manifest.plugin));
     Editor editor{std::move(manifest), std::move(values), profile, game, file.parent_path(), language};
     editor.title = title;
     editor.draft = draft;

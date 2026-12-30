@@ -2,6 +2,8 @@
 
 # Mod settings
 
+[Virtual XML pilot for local Solo games](Virtual_XML.md) (optional, Windows EE 2024)
+
 ## Embedded definitions and presets
 
 Native authors can ship the existing UTF-8 settings XML inside their DLL. Add this line to the Windows resource script, keeping the resource identifier unquoted.
@@ -60,6 +62,8 @@ The [setting widget API](../include/RoNFixes/setting_widgets.h) creates the same
 <a name="deutsch"></a>
 
 # Mod-Einstellungen
+
+[Versuch mit virtueller XML für lokale Solo-Partien](Virtual_XML.md#deutsch) (optional, Windows EE 2024)
 
 ## Eingebettete Definitionen und Vorlagen
 
