@@ -26,6 +26,8 @@ Subscribe to ordinary XML and BHS packages through Steam and select them in the 
 
 RONModBase is released under the [MIT License](LICENSE), with separately licensed [dependencies](third_party/Versions.md).
 
+[Startup recovery](docs/Startup_Recovery.md) · [Named presets](docs/Named_Presets.md)
+
 [In-game mod settings](docs/Mod_Settings.md) cover configurable XML and BHS packages and native startup options.
 
 ## Credits
@@ -53,6 +55,8 @@ Steams reguläre Schaltfläche **Spielen** startet das Originalspiel. Der [Leitf
 Gewöhnliche XML- und BHS-Pakete abonnierst du über Steam und wählst sie wie gewohnt im Spiel. Der Workshop-fähige Starter erkennt auch abonnierte native Zusatzpakete und fragt vor dem Laden nach deiner Freigabe. Du kannst native Zusatzpakete weiterhin aus lokalen Archiven installieren. [Workshop-Einrichtung und Paketformat](docs/Workshop.md#deutsch).
 
 ### Mod-Einstellungen
+
+[Startwiederherstellung](docs/Startup_Recovery.md#deutsch) · [Benannte Vorlagen](docs/Named_Presets.md#deutsch)
 
 [Mod-Einstellungen im Spiel](docs/Mod_Settings.md#deutsch) ermöglichen konfigurierbare XML- und BHS-Pakete und Startwerte für native Plugins.
 

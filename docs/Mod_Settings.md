@@ -2,6 +2,16 @@
 
 # Mod settings
 
+## Embedded definitions and presets
+
+Native authors can ship the existing UTF-8 settings XML inside their DLL. Add this line to the Windows resource script, keeping the resource identifier unquoted.
+
+    RONMODBASE_SETTINGS RCDATA "ronmodbase-settings.xml"
+
+The manager reads the resource as data without starting the plugin. The embedded definition takes priority over an external XML file. Set `RONMODBASE_SETTINGS_DEV=1` for the launcher process to prefer an available external file during development. Both sources use the same validation and saved values. A malformed selected definition raises an error. Format 1 supports up to 256 KiB, 512 options and 128 bindings. Standalone XML and BHS packages keep their external manifests.
+
+See [named presets](Named_Presets.md) for saving and previewing values. The standard editor indicates scope and multiplayer mode. Inherited mode follows the mod.
+
 ## Always-active BHS scripts
 
 In Mod Manager, open **Always-active scripts**, add your `.bhs` files, and use **Move up** and **Move down** to set their execution order. **Game or scenario script** marks the place of the Quick Battle selection or the script supplied by a scenario or campaign battle. Each additional script runs independently. Enable **Run during pause** only for scripts that need to run while a solo game is paused.
@@ -50,6 +60,16 @@ The [setting widget API](../include/RoNFixes/setting_widgets.h) creates the same
 <a name="deutsch"></a>
 
 # Mod-Einstellungen
+
+## Eingebettete Definitionen und Vorlagen
+
+Native Plugins können die bisherige UTF-8-XML in ihrer DLL mitliefern. Dazu diese Zeile ins Windows-Ressourcenskript einfügen. Der Ressourcenname bleibt ohne Anführungszeichen.
+
+    RONMODBASE_SETTINGS RCDATA "ronmodbase-settings.xml"
+
+Der Manager liest die Ressource als Daten, ohne das Plugin zu starten. Die eingebettete Definition hat Vorrang. Mit `RONMODBASE_SETTINGS_DEV=1` im Launcher-Prozess erhält eine vorhandene externe XML für die Entwicklung Vorrang. Beide Quellen verwenden dieselbe Prüfung und dieselben gespeicherten Werte. Eine fehlerhafte gewählte Definition löst einen Fehler aus. Format 1 unterstützt bis zu 256 KiB, 512 Optionen und 128 Bindungen. Eigenständige XML- und BHS-Pakete behalten ihre externen Definitionen.
+
+[Benannte Vorlagen](Named_Presets.md#deutsch) speichern Werte und laden sie zur Vorschau. Der Standardeditor zeigt Geltungszeitpunkt und Multiplayer-Modus. Bei Vererbung gilt die Einstufung der Mod.
 
 ## Dauerhaft aktive BHS-Skripte
 

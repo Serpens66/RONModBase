@@ -1,0 +1,6 @@
+RONMODBASE_SETTINGS RCDATA
+BEGIN
+    "<SETTINGS format='1' id='fixture.embedded' plugin='fixture_plugin'>",
+    "<OPTION id='grid' type='boolean' name='Grid' default='true'/>",
+    "</SETTINGS>"
+END

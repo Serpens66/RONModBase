@@ -156,6 +156,7 @@ struct GameResult {
     DWORD exit;
     std::wstring restart_command;
     bool bootstrap_failed{};
+    bool confirmed{};
 };
 
 std::wstring bootstrap_diagnostic(const std::filesystem::path& log, std::uintmax_t offset, DWORD status) {
@@ -258,7 +259,7 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
     const auto length = restart ? restart->length : 0;
     if (length == 0) {
         logger.write("APPLICATION_EXIT="+std::to_string(exit));
-        return {exit,{}};
+        return {exit,{},false,session.confirmed()};
     }
     if (exit != 8008 || length < 0 || static_cast<std::size_t>(length) >= rf::restart_command_capacity ||
         restart->command_line[length] != L'\0')
@@ -396,6 +397,7 @@ int wmain(int argc,wchar_t** argv) {
             if (observe_artifacts) rf::configure_runtime_log(log);
             std::error_code log_error;
             const auto offset = managed_profile ? std::filesystem::file_size(log, log_error) : 0;
+            if (managed_profile) rf::manager::begin_monitored_launch();
             auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping(), large_address_aware);
             if (result.bootstrap_failed && managed_profile) {
                 managed_failure = bootstrap_diagnostic(log, log_error ? 0 : offset, result.exit);
@@ -414,7 +416,10 @@ int wmain(int argc,wchar_t** argv) {
                 continue;
             }
             rf::manager::pending_share.clear();
-            if (result.restart_command.empty()) return static_cast<int>(result.exit);
+            if (result.restart_command.empty()) {
+                if (managed_profile) rf::manager::finish_monitored_launch(result.exit,result.confirmed);
+                return static_cast<int>(result.exit);
+            }
             // CreateProcessW receives the exact native line and explicit
             // application path, including the original WinMain argument tail.
             command = std::move(result.restart_command);

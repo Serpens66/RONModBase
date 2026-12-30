@@ -4241,6 +4241,7 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         const auto path = directory / (entry.id + ".dll");
         entry.path = path.wstring();
         entry.workshop_package = workshop_package;
+        log.write("Plugin loading: " + entry.id);
         entry.library = LoadLibraryExW(path.c_str(), nullptr,
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!entry.library)
@@ -4359,6 +4360,8 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
             const auto staged = std::filesystem::path(plugin.path).parent_path() / (plugin.id + ".settings.xml");
             if (std::filesystem::is_regular_file(staged)) manifest_file = staged;
         }
+        manifest_file = mod_settings::definition_source(manifest_file, plugin.path);
+        log.write("Plugin settings source: " + plugin.id + " " + utf8(manifest_file.wstring()));
         const auto manifest = mod_settings::load_manifest(manifest_file);
         if (manifest.plugin != plugin.id || !manifest.bindings.empty())
             throw std::runtime_error(plugin.id + ": startup settings manifest has the wrong owner or data bindings");

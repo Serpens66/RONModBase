@@ -4,6 +4,7 @@ struct Prompt {
     std::wstring name;
     const Row* row{};
     Layout layout;
+    bool switches{};
 };
 INT_PTR CALLBACK prompt_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     auto p = reinterpret_cast<Prompt*>(GetWindowLongPtrW(w,DWLP_USER));
@@ -14,7 +15,8 @@ INT_PTR CALLBACK prompt_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         const bool de=p->german;
         label(w,IDCANCEL,de?L"Abbrechen":L"Cancel");
         if(!p->row) {
-            label(w,IDC_NAME_PROMPT,de?L"Name des Spielprofils":L"Game profile name");
+            label(w,IDC_NAME_PROMPT,p->switches ? (de?L"Name der Schaltervorlage":L"Switch preset name") :
+                (de?L"Name des Spielprofils":L"Game profile name"));
             SendDlgItemMessageW(w,IDC_PROFILE_NAME,EM_SETLIMITTEXT,64,0);
             label(w,IDC_PROFILE_NAME,p->name.c_str());
         } else {
@@ -89,6 +91,11 @@ struct Menu {
     }
 };
 
+std::wstring menu_caption(std::wstring text) {
+    for (size_t i=0;(i=text.find(L'&',i))!=text.npos;i+=2) text.insert(i,1,L'&');
+    return text;
+}
+
 void profile_action(HWND w, ManagerDialog& d,int cmd) {
     auto& m=d.model;
     if(cmd==IDC_PROFILE) {
@@ -104,7 +111,43 @@ void profile_action(HWND w, ManagerDialog& d,int cmd) {
             menu.add(2,m.t(L"Save as…",L"Speichern unter…"));
             menu.add(3,m.t(L"Rename…",L"Umbenennen…"),m.active_profile!=L"Standard");
             menu.add(4,m.t(L"Delete…",L"Löschen…"),m.active_profile!=L"Standard");
+            const auto row=row_at(m,selected(w));
+            std::vector<std::wstring> presets;
+            if (row && !row->features.empty()) {
+                presets=m.switch_presets(*row);
+                Menu switches;
+                switches.add(5,m.t(L"Save switches as…",L"Schalter speichern unter…"));
+                if (!presets.empty()) {
+                    Menu load_menu,delete_menu;
+                    int item=6;
+                    for (const auto& name:presets) {
+                        const auto caption=menu_caption(name);
+                        load_menu.add(item++,caption.c_str());
+                        delete_menu.add(item++,caption.c_str());
+                    }
+                    switches.submenu(m.t(L"Load into preview",L"In Vorschau laden"),load_menu);
+                    switches.submenu(m.t(L"Delete…",L"Löschen…"),delete_menu);
+                }
+                menu.line();
+                menu.submenu((std::wstring(m.t(L"Switch presets: ",L"Schaltervorlagen: "))+menu_caption(row->name)).c_str(),switches);
+            }
             action=menu.open(w,cmd);
+            if (row && action>=5) {
+                if (action==5) {
+                    Prompt p{m.german,L""};
+                    p.switches=true;
+                    if (DialogBoxParamW(GetModuleHandleW(nullptr),MAKEINTRESOURCEW(IDD_NAME),w,prompt_proc,
+                                       reinterpret_cast<LPARAM>(&p))==IDOK)
+                        m.save_switch_preset(*row,p.name);
+                } else {
+                    const auto& name=presets.at(static_cast<size_t>(action-6)/2);
+                    if (action%2==0) m.load_switch_preset(*row,name);
+                    else if (MessageBoxW(w,m.t(L"Delete this switch preset?",L"Diese Schaltervorlage löschen?"),
+                                         name.c_str(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)==IDYES)
+                        m.delete_switch_preset(*row,name);
+                }
+                return;
+            }
         }
         const auto intended=m.active_profile;
         if(!action || (action!=2 && !settle(w,m))) return;

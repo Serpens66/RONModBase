@@ -960,6 +960,8 @@ void Model::stage(WorkshopSession& session) const {
     session.publish();
 }
 
+#include "manager_recovery.hpp"
+
 } // namespace rf::manager
 
 namespace rf {
@@ -995,6 +997,8 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
         try {
             if (model.accept_host(packet,manager::pending_full)) action=manager::Action::play;
         } catch (const std::exception& e) { model.message=manager::wide(e.what()); }
+    } else if (manager::needs_recovery(model)) {
+        action = manager::offer_recovery(model, failure);
     } else if (failure.empty() && model.quick && model.ready()) action = manager::show_countdown(model);
     for (;;) {
         if (action == manager::Action::manage) action = manager::show_manager(model);
@@ -1008,6 +1012,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
             WorkshopSession staged;
             base_only.stage(staged);
             manager::playing=std::make_unique<manager::Model>(base_only);
+            manager::one_shot = true;
             session=std::move(staged);
             large_address_aware=model.large_address_aware;
             SetEnvironmentVariableW(L"RONMODBASE_LANG", model.german ? L"de" : L"en");
@@ -1017,6 +1022,7 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
             WorkshopSession staged;
             model.stage(staged);
             manager::playing=std::make_unique<manager::Model>(model);
+            manager::one_shot = false;
             session = std::move(staged);
             large_address_aware = model.large_address_aware;
             SetEnvironmentVariableW(L"RONMODBASE_LANG", model.german ? L"de" : L"en");

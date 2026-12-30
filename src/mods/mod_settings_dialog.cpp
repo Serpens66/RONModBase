@@ -1,6 +1,7 @@
 #include "mod_settings_dialog.hpp"
 #include "mod_settings.hpp"
 #include "mod_settings_paths.hpp"
+#include "named_presets.hpp"
 #include "mod_settings_deploy.hpp"
 #include "mod_settings_widget.hpp"
 #include "native_settings_ui.hpp"
@@ -19,6 +20,7 @@ namespace fs = std::filesystem;
 using dialog_ui::text;
 
 constexpr int viewport_id = 100, reset_id = 101, status_id = 102;
+constexpr int preset_id = 103, load_id = 104, store_id = 105, delete_id = 106;
 constexpr int field_base = 1000;
 
 struct Item {
@@ -161,6 +163,19 @@ std::wstring range_text(const Editor& editor, const Option& option) {
         result += L"  ·  " + value(option.minimum) + L" – " + value(option.maximum) + L"  ·  " +
             text(editor.language, L"Schritt", L"Step", L"Pas", L"Passo", L"Paso") + L" " + value(option.step);
     }
+    if (editor.switches.empty()) {
+        result += L"  ·  ";
+        result += option.scope == Scope::startup
+            ? text(editor.language, L"Spielstart", L"Game startup", L"Démarrage", L"Avvio", L"Inicio")
+            : text(editor.language, L"Partie", L"Match", L"Partie", L"Partita", L"Partida");
+        result += L"  ·  ";
+        if (!option.network_mode)
+            result += text(editor.language, L"MP wie Mod", L"MP as mod", L"MP selon le mod", L"MP come la mod", L"MP según el mod");
+        else if (*option.network_mode == additive_mods::NetworkMode::clientside)
+            result += text(editor.language, L"Lokal", L"Local", L"Local", L"Locale", L"Local");
+        else
+            result += text(editor.language, L"MP identisch", L"Must match in MP", L"Identique en MP", L"Uguale in MP", L"Igual en MP");
+    }
     return result;
 }
 
@@ -189,7 +204,15 @@ void add_rows(Editor& editor, int width) {
         const auto label = display_text(option, editor.language);
         if (label.group != group) {
             group = label.group;
-            if (!group.empty()) add_label(group);
+            if (index > 0) {
+                add_item(editor, L"STATIC", L"", SS_ETCHEDHORZ, 12, y, width - 24, 2);
+                y += 10;
+            }
+            if (!group.empty()) {
+                const auto height = measure(group, width - 28) + 4;
+                add_item(editor, L"STATIC", group.c_str(), SS_CENTER | SS_NOPREFIX, 12, y, width - 24, height);
+                y += height + 4;
+            }
         }
         static_assert(static_cast<int>(Control::checkbox) == RMB_WIDGET_CHECKBOX &&
                       static_cast<int>(Control::text) == RMB_WIDGET_TEXT &&
@@ -232,15 +255,102 @@ void save_values(const Editor& editor, const Values& values) {
     save_preset(editor.manifest, preset_directory(editor.profile, editor.manifest.plugin), values);
 }
 
-void save_editor(HWND window, Editor& editor) {
+Values read_fields(const Editor& editor) {
+    Values raw;
     for (std::size_t index = 0; index < editor.fields.size(); ++index) {
         const auto& option = editor.manifest.options[index];
         std::int64_t value{};
         if (!setting_widgets().get_value(editor.fields[index], &value))
             throw std::runtime_error("Cannot read mod settings widget");
-        editor.values.at(option.id) = value_text(option.kind, value);
+        raw.emplace(option.id, value_text(option.kind, value));
     }
-    const auto values = resolve(editor.manifest, editor.values);
+    return resolve(editor.manifest, raw);
+}
+
+void update_fields(const Editor& editor, const Values& values) {
+    for (std::size_t index = 0; index < editor.fields.size(); ++index) {
+        const auto& option = editor.manifest.options[index];
+        if (!setting_widgets().set_value(editor.fields[index], numeric_value(option, values.at(option.id))))
+            throw std::runtime_error("Cannot update mod settings widget");
+    }
+}
+
+void refresh_presets(HWND window, const Editor& editor, const wchar_t* name) {
+    const auto combo = GetDlgItem(window, preset_id);
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (const auto& entry : named::list(editor.profile, editor.manifest))
+        SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(entry.c_str()));
+    SetWindowTextW(combo, name);
+}
+
+void preset_bar(HWND window, const Editor& editor, int width) {
+    const auto lang = editor.language;
+    const int button = std::min(94, width / 5);
+    const int field = width - 3 * (button + 5);
+    const auto combo = add_control(window, L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | CBS_AUTOHSCROLL |
+                                   CBS_DROPDOWN, 12, 12, field, 220, preset_id);
+    SendMessageW(combo, CB_LIMITTEXT, named::max_name, 0);
+    SendMessageW(combo, CB_SETCUEBANNER, 0, reinterpret_cast<LPARAM>(
+        text(lang, L"Vorlagenname", L"Preset name", L"Préréglage", L"Nome preset", L"Preajuste")));
+    const int x = field + 17;
+    add_control(window, L"BUTTON", text(lang, L"Laden", L"Load", L"Charger", L"Carica", L"Cargar"),
+                WS_TABSTOP, x, 10, button, 26, load_id);
+    add_control(window, L"BUTTON", text(lang, L"Als Vorlage", L"Save preset", L"Enregistrer", L"Salva preset", L"Guardar"),
+                WS_TABSTOP, x + button + 5, 10, button, 26, store_id);
+    add_control(window, L"BUTTON", text(lang, L"Löschen", L"Delete", L"Supprimer", L"Elimina", L"Eliminar"),
+                WS_TABSTOP, x + 2 * (button + 5), 10, button, 26, delete_id);
+}
+
+void preset_action(HWND window, Editor& editor, int id) {
+    const auto lang = editor.language;
+    wchar_t buffer[named::max_name + 2]{};
+    GetDlgItemTextW(window, preset_id, buffer, static_cast<int>(std::size(buffer)));
+    const std::wstring name(buffer);
+    if (!named::valid(name)) {
+        SetDlgItemTextW(window, status_id, text(lang, L"Bitte einen gültigen Vorlagennamen eingeben.",
+            L"Enter a valid preset name.", L"Saisissez un nom valide.", L"Inserisci un nome valido.",
+            L"Introduce un nombre válido."));
+        SetFocus(GetDlgItem(window, preset_id));
+        return;
+    }
+    const auto slot = named::slot(editor.profile, editor.manifest, name);
+    const bool exists = fs::is_regular_file(named::file(slot, editor.manifest));
+    if (!exists && id != store_id) {
+        SetDlgItemTextW(window, status_id, text(lang, L"Vorlage nicht gefunden.", L"Preset not found.",
+            L"Préréglage introuvable.", L"Preset non trovato.", L"Preajuste no encontrado."));
+        return;
+    }
+    if (exists && id != load_id) {
+        const auto question = id == delete_id
+            ? text(lang, L"Vorlage löschen?", L"Delete preset?", L"Supprimer le préréglage?",
+                   L"Eliminare il preset?", L"¿Eliminar el preajuste?")
+            : text(lang, L"Vorlage ersetzen?", L"Replace preset?", L"Remplacer le préréglage?",
+                   L"Sostituire il preset?", L"¿Reemplazar el preajuste?");
+        if (MessageBoxW(window, (std::wstring(question) + L"\n" + name).c_str(), L"RONModBase",
+                        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+    }
+    if (id == load_id) {
+        // Loading edits the draft only. Persist through the regular Save / Apply path.
+        update_fields(editor, named::load(editor.profile, editor.manifest, name));
+        clear_status(window, lang);
+        SetDlgItemTextW(window, status_id, text(lang, L"Vorlage geladen. Zum Übernehmen speichern.",
+            L"Preset loaded. Save to apply.", L"Préréglage chargé. Enregistrez pour appliquer.",
+            L"Preset caricato. Salva per applicare.", L"Preajuste cargado. Guarda para aplicar."));
+    } else if (id == store_id) {
+        save_preset(editor.manifest, slot, read_fields(editor));
+        refresh_presets(window, editor, name.c_str());
+        SetDlgItemTextW(window, status_id, text(lang, L"Vorlage gespeichert.", L"Preset saved.",
+            L"Préréglage enregistré.", L"Preset salvato.", L"Preajuste guardado."));
+    } else {
+        named::erase(editor.profile, editor.manifest, name);
+        refresh_presets(window, editor, L"");
+        SetDlgItemTextW(window, status_id, text(lang, L"Vorlage gelöscht.", L"Preset deleted.",
+            L"Préréglage supprimé.", L"Preset eliminato.", L"Preajuste eliminado."));
+    }
+}
+
+void save_editor(HWND window, Editor& editor) {
+    const auto values = read_fields(editor);
     if (!editor.switches.empty()) {
         editor.values = values;
         EndDialog(window, IDOK);
@@ -308,16 +418,18 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
             size_editor(window, area.bottom);
             GetClientRect(window, &area);
             const int width = area.right - 24;
+            const int bar = editor->switches.empty() ? 36 : 0;
+            if (bar) preset_bar(window, *editor, width);
             editor->viewport = add_control(window, L"STATIC", L"", WS_VSCROLL | WS_CLIPCHILDREN | WS_BORDER,
-                                           12, 12, width, area.bottom - 132, viewport_id, WS_EX_CONTROLPARENT);
+                                           12, 12 + bar, width, area.bottom - 132 - bar, viewport_id, WS_EX_CONTROLPARENT);
             if (!SetWindowSubclass(editor->viewport, viewport_proc, 1, reinterpret_cast<DWORD_PTR>(editor)))
                 throw std::runtime_error("Could not initialize mod settings viewport");
             RECT viewport_area{};
             GetClientRect(editor->viewport, &viewport_area);
             add_rows(*editor, viewport_area.right);
-            size_editor(window, std::min<int>(area.bottom, std::max(120, editor->height + 4) + 132));
+            size_editor(window, std::min<int>(area.bottom, std::max(120, editor->height + 4) + 132 + bar));
             GetClientRect(window, &area);
-            SetWindowPos(editor->viewport, nullptr, 12, 12, width, area.bottom - 132,
+            SetWindowPos(editor->viewport, nullptr, 12, 12 + bar, width, area.bottom - 132 - bar,
                          SWP_NOZORDER | SWP_NOACTIVATE);
             scroll_to(*editor, 0);
             add_control(window, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 12, area.bottom - 116, width, 60, status_id);
@@ -343,17 +455,23 @@ INT_PTR CALLBACK dialog(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
         }
         if (message != WM_COMMAND) return FALSE;
         const int id = LOWORD(wparam);
+        if (id == preset_id && HIWORD(wparam) == CBN_DROPDOWN) {
+            wchar_t name[named::max_name + 2]{};
+            GetDlgItemTextW(window, preset_id, name, static_cast<int>(std::size(name)));
+            refresh_presets(window, *editor, name);
+            return TRUE;
+        }
+        if (id >= load_id && id <= delete_id && GetDlgItem(window, preset_id)) {
+            preset_action(window, *editor, id);
+            return TRUE;
+        }
         if (id == reset_id) {
             editor->values = resolve(editor->manifest);
             editor->reset = true;
             for (const auto& option : editor->switches)
                 editor->values.at(option.id) = value_text(Kind::boolean, option.inherited);
             clear_status(window, editor->language);
-            for (std::size_t index = 0; index < editor->fields.size(); ++index) {
-                const auto& option = editor->manifest.options[index];
-                if (!setting_widgets().set_value(editor->fields[index], numeric_value(option, editor->values.at(option.id))))
-                    throw std::runtime_error("Cannot reset mod settings widget");
-            }
+            update_fields(*editor, editor->values);
             return TRUE;
         }
         if (id == IDOK) {
@@ -546,7 +664,7 @@ std::vector<std::string> configured_native_plugins(const fs::path& profile, cons
         const auto& plugin = entry.first;
         std::error_code error;
         const auto dll = profile.parent_path() / L"plugins" / (plugin + ".dll");
-        if (fs::is_regular_file(dll, error) && fs::is_regular_file(native_manifest(profile, plugin), error))
+        if (fs::is_regular_file(dll, error) && fs::is_regular_file(native_source(profile, plugin, dll), error))
             plugins.push_back(plugin);
     }
     return plugins;
@@ -557,7 +675,8 @@ void edit_configured_native_settings(HWND owner, const fs::path& profile,
     const auto language = german ? "de" : "en";
     if (const auto choice = choose_native_plugin(owner, plugins, language)) {
         const auto& plugin = plugins[*choice];
-        edit_manifest(owner, {}, profile, native_manifest(profile, plugin), plugin, false, language, draft);
+        const auto dll = profile.parent_path() / L"plugins" / (plugin + ".dll");
+        edit_manifest(owner, {}, profile, native_source(profile, plugin, dll), plugin, false, language, draft);
     }
 }
 

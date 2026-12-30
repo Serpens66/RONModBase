@@ -23,6 +23,14 @@ fs::path game_file(const Model& m,const std::wstring& name) {
     return game_folder(m)/(path_key(name)+".cfg");
 }
 
+fs::path switch_folder(const Model& m,const Row& row) {
+    return game_folder(m)/L"switches"/path_key(wide(row.package.id+" "+row.source));
+}
+
+fs::path switch_file(const Model& m,const Row& row,const std::wstring& name) {
+    return switch_folder(m,row)/(path_key(name)+".cfg");
+}
+
 std::string encode_profile(const GameSelection& p) {
     std::ostringstream s;
     s<<"game-v1 "<<utf8(p.name)<<"\r\n";
@@ -109,10 +117,25 @@ Manifests known_settings(const Model& m) {
     for (const auto& row:m.rows)
         for (const auto& [plugin,path]:row.package.native_settings) add(plugin,path);
     for (const auto& [plugin,on]:m.config.plugins) {
-        const auto path=mod_settings::native_manifest(m.profile,plugin);
+        const auto dll=m.profile.parent_path()/L"plugins"/(plugin+".dll");
+        const auto path=mod_settings::native_source(m.profile,plugin,dll);
         if (fs::is_regular_file(path)) add(plugin,path);
     }
     return result;
+}
+
+// Pin inherited choices for independent copies, including requested switches that
+// a conflict temporarily suspended. Never grant approval from a saved copy.
+GameSelection profile_copy(const Model& model) {
+    auto copy=model.snapshot();
+    copy.laa=model.large_address_aware;
+    const auto pin=[&](const Row& row) {
+        for (const auto& [id,feature]:row.features)
+            copy.switches[{row.package.id,row.source}][id]=feature.requested;
+    };
+    pin(model.base);
+    for (const auto& row:model.rows) if (row.selected) pin(row);
+    return copy;
 }
 
 // Roll back writes in reverse order if any subsequent preset or selection cannot be saved.
@@ -269,6 +292,53 @@ std::vector<std::wstring> Model::profiles() const {
     return names;
 }
 
+std::vector<std::wstring> Model::switch_presets(const Row& row) const {
+    std::vector<std::wstring> names;
+    const auto folder=switch_folder(*this,row);
+    if (!fs::exists(folder)) return names;
+    for (const auto& file:fs::directory_iterator(folder)) {
+        if (file.path().extension()!=L".cfg" || !file.is_regular_file()) continue;
+        try {
+            const auto p=decode_profile(file.path());
+            if (file.path()==switch_file(*this,row,p.name)) names.push_back(p.name);
+        } catch (const std::exception& e) { log.write("Skipping switch preset: "+std::string(e.what())); }
+    }
+    std::sort(names.begin(),names.end());
+    return names;
+}
+
+void Model::save_switch_preset(const Row& row,const std::wstring& name) const {
+    if (!valid_profile_name(name) || row.features.empty() || fs::exists(switch_file(*this,row,name)))
+        throw std::runtime_error(german?"Bitte einen neuen Vorlagennamen eingeben.":"Enter a unique preset name.");
+    Snapshot p;
+    p.name=name;
+    auto& switches=p.switches[{row.package.id,row.source}];
+    for (const auto& [id,f]:row.features) switches[id]=f.requested;
+    atomic_preferences(switch_file(*this,row,name),encode_profile(p));
+}
+
+void Model::load_switch_preset(const Row& row,const std::wstring& name) {
+    const auto p=decode_profile(switch_file(*this,row,name));
+    const auto key=std::pair(row.package.id,row.source);
+    const auto found=p.switches.find(key);
+    if (p.name!=name || found==p.switches.end() || found->second.size()!=row.features.size() ||
+        !std::ranges::all_of(found->second,[&](const auto& item){return row.features.contains(item.first);}))
+        throw std::runtime_error(german?"Die Schalter dieser Mod haben sich geändert.":"This mod's switches have changed.");
+    // Import only this source's requests. Normal validation reports missing providers
+    // without enabling a package, copying approval, or changing another mod's choices.
+    if (!saved) begin_preview();
+    previous=snapshot();
+    automatic_changes=0;
+    feature_overrides[key]=found->second;
+    validate();
+}
+
+void Model::delete_switch_preset(const Row& row,const std::wstring& name) const {
+    const auto path=switch_file(*this,row,name);
+    if (decode_profile(path).name!=name || !fs::remove(path))
+        throw std::runtime_error(german?"Vorlage konnte nicht gelöscht werden.":"Could not delete preset.");
+}
+
 void Model::new_profile(const std::wstring& name) {
     check_new_name(*this,name);
     Snapshot p;
@@ -282,6 +352,23 @@ void Model::load_profile(const std::wstring& name,HWND owner) {
     if (active_profile==name) return;
     auto p=decode_profile(game_file(*this,name));
     if (name!=p.name) throw std::runtime_error("Incorrect profile name");
+    preview_profile(std::move(p),owner);
+}
+
+std::string Model::recovery_snapshot() const {
+    auto bytes=encode_profile(profile_copy(*this));
+    if (bytes.size()>4*1024*1024) throw std::runtime_error("Recovery profile is too large");
+    return bytes;
+}
+
+bool Model::restore_recovery(HWND owner,const fs::path& file) {
+    auto p=decode_profile(file);
+    // Recovery edits the current preview. Leave the original named profile intact.
+    p.name=active_profile;
+    return preview_profile(std::move(p),owner);
+}
+
+bool Model::preview_profile(Snapshot p,HWND owner) {
     // A mod update may remove options or narrow ranges. Keep every still-valid value,
     // including settings for disabled mods, and leave the stored profile untouched until Apply.
     std::size_t removed{},reset{};
@@ -302,7 +389,7 @@ void Model::load_profile(const std::wstring& name,HWND owner) {
     auto draft=*this;
     draft.restore(p);
     for (auto& row:draft.rows)
-        if (row.selected && row.can_enable() && !authorize(draft,row,owner)) return;
+        if (row.selected && row.can_enable() && !authorize(draft,row,owner)) return false;
     if (removed || reset) {
         const auto warning=std::wstring(t(L"Some settings in this profile no longer match the installed mods.",
             L"Einige Einstellungen im Profil passen nicht mehr zu den installierten Mods."))+
@@ -314,6 +401,7 @@ void Model::load_profile(const std::wstring& name,HWND owner) {
     }
     previous=snapshot();
     restore(draft.snapshot());
+    return true;
 }
 
 bool Model::apply(HWND) {
@@ -366,12 +454,14 @@ bool Model::apply(HWND) {
 
 bool Model::save_as(HWND owner,const std::wstring& name) {
     check_new_name(*this,name);
-    const auto original=active_profile;
-    active_profile=name;
+    const auto original=snapshot();
+    auto copy=profile_copy(*this);
+    copy.name=name;
     try {
+        restore(copy);
         if (apply(owner)) return true;
-    } catch (...) { active_profile=original; throw; }
-    active_profile=original;
+    } catch (...) { restore(original); throw; }
+    restore(original);
     return false;
 }
 

@@ -117,7 +117,14 @@ struct Model {
     std::wstring changes() const;
     bool apply(HWND owner);
     std::vector<std::wstring> profiles() const;
+    std::vector<std::wstring> switch_presets(const Row&) const;
+    void save_switch_preset(const Row&,const std::wstring& name) const;
+    void load_switch_preset(const Row&,const std::wstring& name);
+    void delete_switch_preset(const Row&,const std::wstring& name) const;
     void load_profile(const std::wstring& name, HWND owner=nullptr);
+    bool preview_profile(Snapshot profile_data, HWND owner);
+    std::string recovery_snapshot() const;
+    bool restore_recovery(HWND owner,const std::filesystem::path& file);
     void new_profile(const std::wstring& name);
     bool save_as(HWND owner,const std::wstring& name);
     void rename_profile(const std::wstring& name);

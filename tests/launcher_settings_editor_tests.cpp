@@ -2,6 +2,7 @@
 #include "mods/mod_settings.hpp"
 #include "mods/mod_settings_dialog.hpp"
 #include "mods/mod_settings_paths.hpp"
+#include "mods/named_presets.hpp"
 #include "mods/mod_settings_widget.hpp"
 #include "mods/workshop_packages.hpp"
 
@@ -29,7 +30,7 @@ struct PrivateDesktop {
     }
 };
 
-enum class Action { cancel, save, reset, change_switch, change_native };
+enum class Action { cancel, save, reset, change_switch, change_native, store_copy, load_copy };
 struct DialogAction {
     Action action;
     bool initialized{}, control_ready{};
@@ -56,7 +57,17 @@ LRESULT CALLBACK send_dialog_action(int code, WPARAM wparam, LPARAM lparam) {
                 const auto value = pending->action == Action::change_switch ? pending->switch_value : 31;
                 pending->control_ready = field && setting_widgets().set_value(field, value);
             }
-            if (pending->control_ready && pending->action != Action::cancel)
+            if (pending->action == Action::store_copy || pending->action == Action::load_copy) {
+                pending->control_ready = field && SetDlgItemTextW(call.hwnd, 103, L"Größere Karte");
+                if (pending->action == Action::store_copy) {
+                    pending->control_ready = pending->control_ready && setting_widgets().set_value(field, 52);
+                    SendMessageW(call.hwnd, WM_COMMAND, 105, 0);
+                    PostMessageW(call.hwnd, WM_COMMAND, IDCANCEL, 0);
+                } else {
+                    SendMessageW(call.hwnd, WM_COMMAND, 104, 0);
+                }
+            }
+            if (pending->control_ready && pending->action != Action::cancel && pending->action != Action::store_copy)
                 PostMessageW(call.hwnd, WM_COMMAND, IDOK, 0);
             if (!pending->control_ready || pending->action == Action::cancel || pending->action == Action::change_native)
                 PostMessageW(call.hwnd, WM_COMMAND, IDCANCEL, 0);
@@ -170,8 +181,38 @@ void verify_native_editor(const fs::path& root) {
     check(load_preset(manifest, preset_path).at("startup_value") == "31",
         "The managed dialog must edit the same typed preset without loading the package DLL");
 
+    DraftValues draft;
+    const auto edit = [&] {
+        edit_managed_native_settings(nullptr, profile, managed_manifest, plugin, true, &draft);
+        return 0;
+    };
+    with_dialog(Action::store_copy, edit);
+    check(draft.empty(), "Saving a named preset should not apply the draft");
+    constexpr auto name = L"Größere Karte";
+    check(named::list(profile, manifest) == std::vector<std::wstring>{name}, "Preset not listed");
+    check(named::load(profile, manifest, name).at("startup_value") == "52", "Named preset lost edited value");
+    with_dialog(Action::load_copy, edit);
+    check(draft.at({manifest.plugin, manifest.id}).at("startup_value") == "52", "Named preset not loaded into preview");
+    check(load_preset(manifest, preset_path).at("startup_value") == "31", "Preview changed active preset");
+    for (const auto invalid : {L"", L" ", L"..", L"..\\other", L"x:y", L"file.", L"foo/bar", L"CON~1"})
+        check(!named::valid(invalid), "Unsafe preset name accepted");
+    auto updated = manifest;
+    updated.options.front().maximum = 40;
+    bool rejected = false;
+    try { (void)named::load(profile, updated, name); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "A stale preset bypassed current manifest bounds");
+    auto other = manifest;
+    other.id = "fixture.second";
+    check(named::list(profile, other).empty(), "Preset crossed manifest boundaries");
+    save_preset(other, named::slot(profile, other, name), {{"startup_value", "18"}});
+    named::erase(profile, manifest, name);
+    check(named::list(profile, manifest).empty() && named::load(profile, other, name).at("startup_value") == "18",
+          "Deleting a preset changed another manifest");
+    named::erase(profile, other, name);
+
     std::error_code error;
-    const std::array paths{preset_path / "package-fixture.startup.ini", preset_path, preset_path.parent_path(),
+    const std::array paths{named::root(profile, manifest), preset_path / "package-fixture.startup.ini", preset_path, preset_path.parent_path(),
         preset_path.parent_path().parent_path(), manifest_file, manifest_file.parent_path(),
         manifest_file.parent_path().parent_path(),
         root / "settings", managed_manifest, dll, dll.parent_path(), root};

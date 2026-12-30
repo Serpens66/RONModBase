@@ -31,6 +31,10 @@ Indented settings belong to a group. The group checkbox always affects the entir
 5. Click the change count to review your choices. **Ctrl+Z** undoes the last step. **Discard** restores your saved choices. **Apply** saves and **Play** saves and starts the game when ready. The arrow next to Play lets you start once without patch mods.
 6. **Profiles → Save as…** saves the preview as a separate game profile with mods, switches, mod settings, LAA and variant choices. Select a different profile at the top and apply to switch. Language and quick start are shared. Manage ordinary data mods in the game.
 
+**Save as…** copies the current startup values, the LAA choice and the requested switches of selected packages, including inherited defaults. Later edits to another profile leave this copy unchanged. The profile stores references to mods and scripts. It does not back up their files or grant permission to run changed packages.
+
+**Switch presets for one mod.** Select the mod and open **Profiles → Switch presets**. Save the requested switches under a new name, load a preset into the preview or delete it. Presets are specific to the mod and installation source. Loading leaves activation, approvals, numeric settings and other mods untouched. Review missing dependencies before applying. If an update adds or removes switches, create a new preset.
+
 ### Use the host’s lobby settings
 
 1. Start the game through RONModBase. In a regular multiplayer lobby the host automatically offers required launcher settings. Both players need a version with this feature and multiplayer verification enabled.
@@ -89,6 +93,10 @@ Unter einem Gruppenschalter stehen seine Funktionen eingerückt. Das Gruppenkäs
 4. Bei einer offenen Entscheidung klicke oben auf **Entscheidung offen** und wähle direkt in der Liste eine Möglichkeit. Bei **Wegsuche** lässt sich beispielsweise das Originalverhalten beibehalten oder eine von zwei Erweiterungen wählen. Eine Sammelaktivierung behält getroffene Entscheidungen bei. Bei den „Großen Seen“ wählst du die Kartendaten und kannst die Karten weiterhin einzeln einstellen.
 5. Die Zahl der Änderungen öffnet die Vorschau. **Strg+Z** nimmt den letzten Schritt zurück. **Verwerfen** stellt die gespeicherte Auswahl wieder her. **Übernehmen** speichert. **Spielen** speichert und startet bei gültiger Auswahl. Der Pfeil daneben bietet einen einmaligen Start ohne Patch-Mods an.
 6. **Profile → Speichern unter…** sichert die Vorschau als eigenes Spielprofil mit Mods, Schaltern, Mod-Einstellungen, LAA und Varianten. Wechsle oben das Profil und bestätige mit **Übernehmen**. Sprache und Schnellstart gelten für alle Profile. Gewöhnliche Datenmods verwaltest du weiterhin im Spiel.
+
+**Speichern unter…** kopiert die aktuellen Startwerte, die LAA-Auswahl und die gewünschten Schalter der ausgewählten Pakete einschließlich geerbter Vorgaben. Änderungen in anderen Profilen lassen diese Kopie unverändert. Das Profil verweist auf Mods und Skripte. Es sichert weder deren Dateien noch erteilt es eine Freigabe für geänderte Pakete.
+
+**Schaltervorlagen für eine Mod.** Wähle die Mod und öffne **Profile → Schaltervorlagen**. Speichere die gewünschten Schalter unter einem neuen Namen, lade eine Vorlage in die Vorschau oder lösche sie. Vorlagen gelten für die jeweilige Mod und Installationsquelle. Die Aktivierung, Freigaben, Zahlenwerte und andere Mods bleiben beim Laden unverändert. Prüfe fehlende Voraussetzungen vor dem Übernehmen. Falls ein Update Schalter ergänzt oder entfernt, erstelle eine neue Vorlage.
 
 ### Einstellungen aus der Lobby übernehmen
 

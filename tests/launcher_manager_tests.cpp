@@ -883,6 +883,99 @@ void test_profiles(const fs::path& directory, rf::Config& config, rf::Log& log) 
     rf::manager::accept_changes=false;
 }
 
+void test_switch_presets(const fs::path& directory,rf::Log& log) {
+    const auto root=directory/"switch-presets";
+    rf::Config config;
+    Model m{root,{}, {},root,config,log,true,false};
+    m.profile=root/"RONModBase.ini";
+    auto sample=row("sample","local","example");
+    for (int i=0;i<151;++i) sample.package.fixes["switch_"+std::to_string(i)]=(i%2==0);
+    auto other=row("other","local","different");
+    other.package.fixes["unrelated"]=true;
+    sample.approved=other.approved=false;
+    m.rows={sample,other};
+    m.validate();
+    m.begin_preview();
+    const std::wstring name=L"Large / 151";
+    m.save_switch_preset(m.rows.front(),name);
+    expect(!m.dirty() && m.switch_presets(m.rows.front())==std::vector<std::wstring>{name} &&
+           m.switch_presets(m.rows.back()).empty(),"Switch preset escaped its package");
+    m.edit_features(m.rows.front(),{{"switch_0",false},{"switch_1",true}},false);
+    const auto before=m.snapshot();
+    m.load_switch_preset(m.rows.front(),name);
+    expect(m.rows.front().features.at("switch_0").requested && !m.rows.front().features.at("switch_1").requested &&
+           m.rows.back().features.at("unrelated").requested && m.choices.empty() && m.consent.empty() &&
+           !m.trusted(m.rows.front()),"Switch preset changed other packages, trust or activation");
+    m.undo();
+    expect(m.snapshot()==before,"Switch preset did not undo as one edit");
+    m.rows.front().package.fixes.erase("switch_3");
+    m.validate();
+    bool rejected=false;
+    try { m.load_switch_preset(m.rows.front(),name); } catch (const std::runtime_error&) { rejected=true; }
+    expect(rejected && m.snapshot()==before,"Incompatible switch preset partially applied");
+    m.delete_switch_preset(m.rows.front(),name);
+    expect(m.switch_presets(m.rows.front()).empty() && m.snapshot()==before,"Deleting a preset edited the selection");
+}
+
+void test_profile_copies(const fs::path& directory,rf::Log& log) {
+    const auto root=directory/"profile-copies";
+    fs::create_directories(root);
+    rf::Config config;
+    config.large_address_aware=false;
+    Model m{root,{}, {},root,config,log,true,false};
+    m.profile=root/"RONModBase.ini";
+    auto sample=row("sample","local","example");
+    sample.package.fixes["optional_fix"]=true;
+    m.rows={sample};
+    m.validate();
+    m.begin_preview();
+    m.toggle(0,nullptr);
+    rf::manager::playing=std::make_unique<Model>(m);
+    const auto marker=root/"Features"/"session.pending";
+    const auto clean=root/"Features"/"last-clean.bak";
+    rf::manager::begin_monitored_launch();
+    rf::manager::finish_monitored_launch(1,true);
+    expect(fs::exists(marker) && !fs::exists(clean),"Crash promoted a failed launch");
+    rf::manager::finish_monitored_launch(0,false);
+    expect(fs::exists(marker) && !fs::exists(clean),"Stale confirmation accepted");
+    rf::manager::finish_monitored_launch(8008,true);
+    expect(!fs::exists(marker) && fs::exists(clean),"Normal menu exit rejected");
+    rf::manager::begin_monitored_launch();
+    rf::manager::finish_monitored_launch(0,true);
+    expect(!fs::exists(marker),"Successful session left pending marker");
+    rf::manager::playing.reset();
+    const auto backup=root/"last-good.bak";
+    std::ofstream(backup,std::ios::binary)<<m.recovery_snapshot();
+    expect(m.save_as(nullptr,L"Saved"),"Failed to copy profile defaults");
+    m.load_profile(L"Standard");
+    expect(m.apply(nullptr),"Failed to return to Standard");
+    // Both copies must keep the original inherited choices after a default changes.
+    config.large_address_aware=true;
+    m.rows.front().package.fixes["optional_fix"]=false;
+    m.validate();
+    m.load_profile(L"Saved");
+    expect(!m.large_address_aware && m.rows.front().features.at("optional_fix").requested,
+           "Saved profile followed a changed default");
+    m.discard();
+    const auto before=m.snapshot();
+    m.rows.front().approved=false;
+    rf::manager::accept_changes=false;
+    expect(!m.restore_recovery(nullptr,backup) && m.snapshot()==before,
+           "Recovery reused approval or changed the preview after refusal");
+    rf::manager::accept_changes=true;
+    expect(m.restore_recovery(nullptr,backup) && m.active_profile==L"Standard" &&
+           m.rows.front().selected && !m.large_address_aware &&
+           m.rows.front().features.at("optional_fix").requested && m.dirty(),
+           "Recovery did not preview the captured selection in the active profile");
+    m.discard();
+    expect(m.snapshot()==before,"Recovery could not be discarded");
+    std::ofstream(backup)<<"invalid";
+    bool rejected=false;
+    try { m.restore_recovery(nullptr,backup); } catch (const std::runtime_error&) { rejected=true; }
+    expect(rejected && m.snapshot()==before,"Damaged recovery file changed the preview");
+    rf::manager::accept_changes=false;
+}
+
 void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
     Model written{root, {}, {}, root, config, log, true, false};
     written.quick = true;
@@ -1114,6 +1207,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         test_launcher_language_and_paths(root.path, config, log);
         test_profiles(root.path, config, log);
+        test_profile_copies(root.path, log);
+        test_switch_presets(root.path, log);
         test_bhs_order(root.path, config, log);
         test_preferences(root.path, config, log);
         test_group_edits(root.path, log);

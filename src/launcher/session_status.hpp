@@ -164,6 +164,8 @@ public:
         }
     }
 
+    bool confirmed() const noexcept { return channel_ && sequence_ && !stale_ && !report_.blocked; }
+
     void finish(DWORD code) {
         if (!channel_) return;
         lobby_.refresh();

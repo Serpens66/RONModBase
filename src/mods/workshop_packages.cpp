@@ -1,4 +1,5 @@
 #include "workshop_packages.hpp"
+#include "mod_settings.hpp"
 
 #include "core/features.hpp"
 #include "fixes/additive_mods/rules.hpp"
@@ -488,6 +489,12 @@ std::optional<Source> capture(const std::string& item_id, const fs::path& item_r
         auto hash = file_handle_sha256(file.get());
         identity += id + ".settings.xml " + hash + '\n';
         source.files.push_back({std::move(hash), std::move(file), path, path.filename(), size});
+    }
+    // Hash and stage the original files unchanged, even for an overridden sidecar.
+    for (const auto& id : source.package.dlls) {
+        const auto dll = plugins / (id + ".dll");
+        if (mod_settings::definition_source(plugins / (id + ".settings.xml"), dll) == dll)
+            source.package.native_settings[id] = dll;
     }
     if (local) capture_assets(source, root / L"plugin-assets", identity, total);
     source.package.digest = text_digest(identity);

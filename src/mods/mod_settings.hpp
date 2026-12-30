@@ -67,6 +67,11 @@ struct Manifest {
     std::vector<Binding> bindings;
 };
 
+// A DLL path denotes the named RCDATA resource, otherwise a UTF-8 XML file.
+std::filesystem::path native_source(const std::filesystem::path& profile, std::string_view plugin,
+                                    const std::filesystem::path& dll);
+std::filesystem::path definition_source(const std::filesystem::path& external,
+                                        const std::filesystem::path& dll);
 Manifest load_manifest(const std::filesystem::path& file);
 std::string canonical_value(const Option& option, std::string_view input);
 // Decimal values use fixed-point ticks, with 1.000 represented as 1000.

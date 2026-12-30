@@ -1,4 +1,5 @@
 #include "mod_settings.hpp"
+#include "mod_settings_paths.hpp"
 
 #include "core/features.hpp"
 #include "core/platform.hpp"
@@ -16,7 +17,7 @@ namespace rf::mod_settings {
 namespace {
 namespace fs = std::filesystem;
 using Microsoft::WRL::ComPtr;
-constexpr std::uintmax_t maximum_file_size = 64 * 1024;
+constexpr std::uintmax_t maximum_file_size = 256 * 1024;
 constexpr std::int64_t maximum_ticks = 1'000'000'000'000;
 
 void require(bool condition, std::string_view message) {
@@ -123,8 +124,29 @@ std::string read_settings_file(const fs::path& file, bool missing_allowed = fals
     return bytes;
 }
 
+// Map only resources. Discovery must never run plugin code, even for disabled mods.
+std::string resource_xml(const fs::path& dll, bool probe = false) {
+    struct View {
+        HMODULE module;
+        ~View() { if (module) FreeLibrary(module); }
+    } view{LoadLibraryExW(fs::absolute(dll).c_str(), nullptr,
+                          LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)};
+    if (!view.module && probe) return {};
+    require(view.module != nullptr, "Cannot read plugin resources");
+    const auto resource = FindResourceW(view.module, L"RONMODBASE_SETTINGS", MAKEINTRESOURCEW(10));
+    if (!resource && probe) return {};
+    require(resource != nullptr, "Embedded settings missing");
+    if (probe) return "present";
+    const auto size = SizeofResource(view.module, resource);
+    require(size && size <= maximum_file_size, "Invalid embedded settings size");
+    const auto data = LoadResource(view.module, resource);
+    const auto bytes = data ? static_cast<const char*>(LockResource(data)) : nullptr;
+    require(bytes != nullptr, "Cannot read embedded settings");
+    return {bytes, size};
+}
+
 ComPtr<IXMLDOMDocument2> read_xml(const fs::path& file) {
-    auto bytes = read_settings_file(file);
+    auto bytes = _wcsicmp(file.extension().c_str(), L".dll") == 0 ? resource_xml(file) : read_settings_file(file);
     std::string_view text(bytes);
     if (text.starts_with("\xef\xbb\xbf")) text.remove_prefix(3);
     require(text.find('\0') == std::string_view::npos, "Expected UTF-8 settings XML");
@@ -406,6 +428,17 @@ std::uint32_t normalize_setting(const RONModBaseSettingConstraintV1* bounds, con
 }
 }
 
+fs::path definition_source(const fs::path& external, const fs::path& dll) {
+    wchar_t mode[2]{};
+    const bool developer = GetEnvironmentVariableW(L"RONMODBASE_SETTINGS_DEV", mode, 2) == 1 && mode[0] == L'1';
+    if (developer && fs::is_regular_file(external)) return external;
+    return !resource_xml(dll, true).empty() ? dll : external;
+}
+
+fs::path native_source(const fs::path& profile, std::string_view plugin, const fs::path& dll) {
+    return definition_source(native_manifest(profile, plugin), dll);
+}
+
 Manifest load_manifest(const fs::path& file) {
     Apartment apartment;
     auto doc = read_xml(file);
@@ -433,7 +466,7 @@ Manifest load_manifest(const fs::path& file) {
             require(!result.bindings.empty(), "Empty BINDINGS section");
             return;
         }
-        require(name == L"OPTION" && result.options.size() < 128, "Unexpected or too many settings");
+        require(name == L"OPTION" && result.options.size() < 512, "Unexpected or too many settings");
         auto option = read_option(element, !result.plugin.empty());
         require(std::ranges::none_of(result.options, [&](const Option& other) { return other.id == option.id; }),
                 "Duplicate setting ID " + option.id);

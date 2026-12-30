@@ -76,6 +76,25 @@ int main() {
     try {
         TestFiles files;
         files.write(manifest_xml);
+        wchar_t exe[MAX_PATH]{};
+        check(GetModuleFileNameW(nullptr,exe,MAX_PATH)!=0, "Test path unavailable");
+        const auto dll=fs::path(exe).parent_path()/L"SettingsResourceFixture.dll";
+        SetEnvironmentVariableW(L"RONMODBASE_SETTINGS_DEV",nullptr);
+        check(definition_source(files.xml,dll)==dll && load_manifest(dll).id=="fixture.embedded",
+              "Embedded definition must win without running DllMain");
+        check(GetModuleHandleW(L"SettingsResourceFixture.dll")==nullptr,"Resource fixture left loaded");
+        SetEnvironmentVariableW(L"RONMODBASE_SETTINGS_DEV",L"1");
+        check(definition_source(files.xml,dll)==files.xml,"Developer override ignored");
+        check(definition_source(files.directory/L"absent.xml",dll)==dll,"Embedded fallback missing");
+        SetEnvironmentVariableW(L"RONMODBASE_SETTINGS_DEV",nullptr);
+        check(definition_source(files.xml,exe)==files.xml,"External definition ignored");
+        std::string large="<SETTINGS id='large' format='1' plugin='example'>";
+        for(int i=0;i<156;++i)
+            large+="<OPTION id='flag_"+std::to_string(i)+"' type='boolean' name='Flag' default='false' help='"+
+                std::string(220,'a')+"'><TEXT lang='de' help='"+std::string(220,'b')+"'/></OPTION>";
+        files.write(large+"</SETTINGS>");
+        check(load_manifest(files.xml).options.size()==156,"Large bilingual settings definition rejected");
+        files.write(manifest_xml);
         const auto manifest = load_manifest(files.xml);
         check(manifest.id == "serp.settings" && manifest.plugin == "fixture_plugin", "Wrong manifest owner");
         check(manifest.options.size() == 3 && manifest.bindings.size() == 2, "Wrong declarations");
