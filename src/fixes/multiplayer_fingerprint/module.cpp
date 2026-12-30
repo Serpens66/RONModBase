@@ -1258,6 +1258,10 @@ struct State {
         }();
         if (!fingerprint) return withdraw_start(exchange::Status::local_error);
         exchange::View view{lobby_id, owner_name.key(), local_name.key(), selection.scope, xml.bind(*fingerprint), {}};
+#ifdef RONMODBASE_LOAD_PROBE
+        if (const auto contract=xml_load_test::pilot_contract(); !contract.empty())
+            view.fingerprint=hash_text(view.fingerprint+contract);
+#endif
         std::set<std::string> connected;
         std::map<std::string, std::string> installations;
         std::vector<agreement::Vote> votes;
@@ -1774,6 +1778,12 @@ void after_network_game(safetyhook::Context&) noexcept {
 
 void before_network_game(safetyhook::Context& context) noexcept {
     NativeEnvironment environment;
+#ifdef RONMODBASE_LOAD_PROBE
+    // A private virtual trial must never take an unmanaged entry on a failed check.
+    const bool pilot=xml_load_test::pilot_enabled();
+    const auto resume=context.eip;
+    if (pilot) context.eip=reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr))+0x187688;
+#endif
     if (!active || !active->net) return;
     const auto thread = GetCurrentThreadId();
     if (active->thread.load(std::memory_order_relaxed) == thread) {
@@ -1818,11 +1828,17 @@ void before_network_game(safetyhook::Context& context) noexcept {
                 context.eip = active->rise + 0x187688;
                 return;
             }
+#ifdef RONMODBASE_LOAD_PROBE
+            if (pilot && (!active->measurement.armed || !active->measurement.pilot ||
+                          active->thread.load(std::memory_order_relaxed)!=thread ||
+                          active->measurement.decision.host!=match.local_owner)) return;
+#endif
             active->replay_start.grant(match.manifest);
             active->replay_simulation.bind(context.esi, thread, std::move(match.simulation));
             active->host = {context.esi, match.owner_player, {match.owner_seat, match.local_owner}};
 #ifdef RONMODBASE_LOAD_PROBE
-            xml_load_test::event(match.local_owner ? "mp-host" : "mp-guest");
+            const bool entered=xml_load_test::event(match.local_owner ? "mp-host" : "mp-guest");
+            if (pilot && !entered) return;
             auto& m = active->measurement;
             if (std::exchange(m.armed, false)) {
                 m.running = true;
@@ -1831,6 +1847,7 @@ void before_network_game(safetyhook::Context& context) noexcept {
                 try { m.log("begin scope=" + m.ping.scope + " role=" + (match.local_owner ? "host" : "guest")); }
                 catch (...) { m.running = false; }
             }
+            if (pilot && m.running) context.eip=resume;
 #endif
             runtime_event("MPFINGERPRINT network_entry=matched");
             return;
