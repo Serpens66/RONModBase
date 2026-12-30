@@ -177,7 +177,7 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
                     const std::filesystem::path& config, const std::filesystem::path& log,
                     const rf::BuildIdentity& identity, const rf::BuildIdentity& dll_identity,
                     rf::Log& logger, std::wstring& command, bool restarted, bool observe_artifacts,
-                    HANDLE workshop_mapping, bool large_address_aware) {
+                    HANDLE workshop_mapping, bool large_address_aware, HANDLE installation_lock) {
     rf::Handle mapping;
     std::unique_ptr<rf::PendingRestart, decltype(&UnmapViewOfFile)> restart(nullptr, &UnmapViewOfFile);
     rf::Handle artifact_mapping;
@@ -201,6 +201,10 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
     const DWORD creation_flags = DEBUG_ONLY_THIS_PROCESS | (restarted ? DETACHED_PROCESS : 0);
     Child child; STARTUPINFOW startup{}; startup.cb=sizeof(startup);
     require(CreateProcessW(game.c_str(),command.data(),nullptr,nullptr,FALSE,creation_flags,nullptr,game.parent_path().c_str(),&startup,&child.info)!=FALSE,"CreateProcessW");
+    // The named lock must also outlive a launcher crash after detaching.
+    if (installation_lock)
+        require(rf::launcher::retain_installation_lock(installation_lock,child.info.hProcess),
+                "Hold manager lock until child exit");
     logger.write("OWNED_PID="+std::to_string(child.info.dwProcessId));
     require(DebugSetProcessKillOnExit(FALSE)!=FALSE,"DebugSetProcessKillOnExit");
     pause_at_entry(child,identity.entry_rva); logger.write("ENTRY_GATE: application entry point not executed");
@@ -267,7 +271,7 @@ GameResult run_game(const std::filesystem::path& game, const std::filesystem::pa
         restart->command_line[length] != L'\0')
         throw std::runtime_error("Invalid managed restart from the owned game");
     logger.write("APPLICATION_RESTART="+std::to_string(child.info.dwProcessId));
-    return {exit,std::wstring(restart->command_line, static_cast<std::size_t>(length))};
+    return {exit,std::wstring(restart->command_line, static_cast<std::size_t>(length)),false,session.confirmed()};
 }
 
 // Keep double-click discovery, payload verification and the Steam environment in
@@ -375,6 +379,25 @@ int wmain(int argc,wchar_t** argv) {
                 }
                 choose_mods = false;
             }
+            const bool recovering = managed_profile && rf::manager::recovery_intervened();
+            const bool once = managed_profile && rf::manager::recovery_launch();
+            if (recovering) {
+                arguments.clear();
+                command.clear();
+                restarted=false;
+                rf::manager::pending_share.clear();
+                logger.write(once ? "XMLRECOVERY mode=once arguments=cleared" :
+                                    "XMLRECOVERY mode=review arguments=cleared");
+            }
+            if (once) {
+                for (auto key : {L"RONMODBASE_VIRTUAL_DIGEST",L"RONMODBASE_VIRTUAL_PACKAGE",
+                                 L"RONMODBASE_VIRTUAL_PRESET_DIR"})
+                    if (GetEnvironmentVariableW(key,nullptr,0))
+                        require(SetEnvironmentVariableW(key,nullptr)!=FALSE,"Clear virtual selection");
+#ifdef RONMODBASE_LOAD_PROBE
+                rf::xml_load_test::disable_probe();
+#endif
+            }
             auto prepared = rf::launcher::select_game_executable(source_game, large_address_aware);
             game = prepared.path;
             identity = prepared.identity;
@@ -386,7 +409,7 @@ int wmain(int argc,wchar_t** argv) {
             }
             if (!restarted) {
                 command = rf::launcher::game_command(game.wstring(), arguments,
-                    rf::is_ee2024(identity) && identity.sha256 == rf::ee2024_hash);
+                    rf::is_ee2024(identity) && identity.sha256 == rf::ee2024_hash,recovering);
             }
             bool observe_artifacts = false;
             if (managed_profile && workshop.mapping()) {
@@ -410,17 +433,34 @@ int wmain(int argc,wchar_t** argv) {
                 throw std::runtime_error("Virtual XML test requires a monitored managed launch");
 #endif
             if (managed_profile) rf::manager::begin_monitored_launch();
-            auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping(), large_address_aware);
+            auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping(), large_address_aware, managed_guard.get());
+            bool before_import=true;
 #ifdef RONMODBASE_LOAD_PROBE
-            // A private virtual attempt owns exactly one process, never an automatic retry.
-            if (rf::xml_load_test::launch_monitor.enabled()) {
-                rf::manager::pending_share.clear();
-                if (!result.bootstrap_failed && result.restart_command.empty())
-                    rf::manager::finish_monitored_launch(result.exit,result.confirmed);
-                return static_cast<int>(result.exit);
-            }
+            auto& monitor=rf::xml_load_test::launch_monitor;
+            if (monitor.enabled())
+                before_import=monitor.result.stage==rf::xml_load_test::Stage::ready &&
+                              rf::xml_load_test::valid_snapshot(monitor.result);
 #endif
+            if (managed_profile && (!result.restart_command.empty() || !rf::manager::pending_share.empty())) {
+                // Both kinds of handoff require the same confirmed, completed predecessor.
+                if (!result.bootstrap_failed &&
+                    rf::launcher::permit_handoff(result.exit,result.confirmed,recovering,before_import) &&
+                    rf::manager::authorize_handoff()) {
+#ifdef RONMODBASE_LOAD_PROBE
+                    monitor={};
+#endif
+                } else {
+                    logger.write("MANAGED_HANDOFF_REFUSED");
+                    rf::manager::pending_share.clear();
+                    result.restart_command.clear();
+                }
+            }
             if (result.bootstrap_failed && managed_profile) {
+                rf::manager::pending_share.clear();
+                if (recovering) return static_cast<int>(result.exit);
+#ifdef RONMODBASE_LOAD_PROBE
+                if (monitor.enabled()) return static_cast<int>(result.exit);
+#endif
                 managed_failure = bootstrap_diagnostic(log, log_error ? 0 : offset, result.exit);
                 workshop = {};
                 command.clear();

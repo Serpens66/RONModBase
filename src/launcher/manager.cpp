@@ -995,14 +995,14 @@ bool manage_mods(const std::filesystem::path& installation, const std::filesyste
     model.scan();
     model.begin_preview();
     auto action = manager::Action::manage;
-    if (!manager::pending_share.empty()) {
+    if (manager::needs_recovery(model)) {
+        action = manager::offer_recovery(model, failure);
+    } else if (!manager::pending_share.empty()) {
         auto packet=std::move(manager::pending_share);
         manager::pending_share.clear();
         try {
             if (model.accept_host(packet,manager::pending_full)) action=manager::Action::play;
         } catch (const std::exception& e) { model.message=manager::wide(e.what()); }
-    } else if (manager::needs_recovery(model)) {
-        action = manager::offer_recovery(model, failure);
     } else if (failure.empty() && model.quick && model.ready()) action = manager::show_countdown(model);
     for (;;) {
         if (action == manager::Action::manage) action = manager::show_manager(model);

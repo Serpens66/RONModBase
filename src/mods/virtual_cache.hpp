@@ -66,8 +66,15 @@ inline void prepare_directories(VirtualFile& result) {
     }
 }
 
+// A caller may rebuild elsewhere only for a regular, single-link file. Invalid
+// directory chains, redirections and unknown I/O errors remain hard failures.
+struct UnusableEntry : std::runtime_error {
+    UnusableEntry() : std::runtime_error("Locked or damaged virtual XML cache entry") {}
+};
+
 inline Handle verified_reader(const fs::path& path, std::size_t length, std::string_view hash, bool optional) {
     Handle file;
+    bool locked = false;
     for (unsigned attempt = 0;; ++attempt) {
         file = Handle(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                   FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
@@ -75,19 +82,27 @@ inline Handle verified_reader(const fs::path& path, std::size_t length, std::str
         const auto error = GetLastError();
         if (optional && error == ERROR_FILE_NOT_FOUND) return {};
         // A concurrent rename can expose the new name just before releasing its DELETE handle.
-        if (error != ERROR_SHARING_VIOLATION || attempt == 3) break;
+        if (error != ERROR_SHARING_VIOLATION) break;
+        if (attempt == 3) {
+            // Metadata only. This handle must never escape as a verified reader.
+            locked = true;
+            file = Handle(CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+            break;
+        }
         Sleep(1);
     }
     BY_HANDLE_FILE_INFORMATION info{};
     if (!file || GetFileType(file.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.get(), &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
-        info.nNumberOfLinks != 1 || info.nFileSizeHigh || info.nFileSizeLow != length ||
-        file_handle_sha256(file.get()) != hash)
+        info.nNumberOfLinks != 1)
         throw std::runtime_error("Locked, redirected or damaged virtual XML cache entry");
+    if (locked || info.nFileSizeHigh || info.nFileSizeLow != length || file_handle_sha256(file.get()) != hash)
+        throw UnusableEntry();
     return file;
 }
 
-inline void publish(const VirtualFile& result, std::string_view bytes) {
+inline std::wstring random_name() {
     std::uint8_t random[8]{};
     if (BCryptGenRandom(nullptr, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
         throw std::runtime_error("Cannot name virtual XML staging file");
@@ -97,7 +112,11 @@ inline void publish(const VirtualFile& result, std::string_view bytes) {
         name += hex[value >> 4];
         name += hex[value & 15];
     }
-    const auto path = result.path.parent_path() / (name + L".tmp");
+    return name;
+}
+
+inline void publish(const VirtualFile& result, std::string_view bytes) {
+    const auto path = result.path.parent_path() / (random_name() + L".tmp");
     struct Staging {
         const fs::path& path;
         bool cleanup{};

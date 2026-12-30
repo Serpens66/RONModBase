@@ -28,8 +28,22 @@ inline std::wstring steam_lobby(std::span<const std::wstring> args) {
     return args[2];
 }
 
-inline std::wstring game_command(std::wstring_view exe, std::span<const std::wstring> args, bool stock_ee2024) {
+// A duplicate owned by the child keeps the name occupied if the launcher exits early.
+// Windows drops this non-inheritable handle with that process.
+inline bool retain_installation_lock(HANDLE lock, HANDLE child) noexcept {
+    HANDLE remote{};
+    return DuplicateHandle(GetCurrentProcess(),lock,child,&remote,SYNCHRONIZE,FALSE,0)!=FALSE;
+}
+
+// A recovery launch never replays the invocation that may have caused the failure.
+inline bool permit_handoff(unsigned code, bool confirmed, bool recovering, bool before_import) noexcept {
+    return code==8008 && confirmed && !recovering && before_import;
+}
+
+inline std::wstring game_command(std::wstring_view exe, std::span<const std::wstring> args, bool stock_ee2024,
+                                 bool recovering = false) {
     auto command = quote_argument(exe);
+    if (recovering) return command;
     // EE parses the raw WinMain tail. Quotes become part of the invitation key.
     // Only the exact standalone Steam invitation has a fixed, safe unquoted form.
     if (stock_ee2024 && !args.empty() && args.front() == L"+connect_lobby") {

@@ -210,6 +210,12 @@ int wmain(int argc,wchar_t** argv) {
             rejects([&] { steam_lobby(Args{L"patriots.exe",L"--game",L"42"}); }, "Launcher flags from Steam");
             rejects([&] { steam_lobby(Args{L"patriots.exe",L"+connect_lobby",L"42",L"extra"}); }, "Extra Steam argument");
             const Args invite{L"+connect_lobby", L"12345678901234567"};
+            check(rf::launcher::game_command(L"C:\\Test Game\\rise.exe",invite,true,true)==exe,
+                  "Recovery forwarded a stale invitation");
+            for (const auto code : {0u,125u,8008u})
+                for (unsigned flags=0;flags<8;++flags)
+                    check(rf::launcher::permit_handoff(code,flags&1,flags&2,flags&4)==(code==8008 && flags==5),
+                          "Unsafe managed handoff");
             check(command(invite) == exe + L" +connect_lobby 12345678901234567", "Raw Steam invitation");
             check(command(invite, false) == exe + L" \"+connect_lobby\" \"12345678901234567\"", "Other builds");
             check(command({}) == exe && command({L"a b", L""}) == exe + L" \"a b\" \"\"", "Ordinary game arguments");

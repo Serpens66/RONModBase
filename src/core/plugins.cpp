@@ -4484,7 +4484,7 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
     state_->update_network_inventory(&snapshot);
 
 #ifdef RONMODBASE_LOAD_PROBE
-    if (!fixture) {
+    if (!fixture && GetEnvironmentVariableW(L"RONMODBASE_XML_LOAD_TEST",nullptr,0)) {
         if (mod_settings::pilot_mode() != mod_settings::PilotMode::off ||
             snapshot.status("multiplayer_fingerprint") != RF_FEATURE_ACTIVE ||
             snapshot.status("mod_observation") != RF_FEATURE_ACTIVE ||

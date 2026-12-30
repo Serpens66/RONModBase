@@ -1049,6 +1049,36 @@ void test_profile_copies(const fs::path& directory,rf::Log& log) {
     rf::manager::begin_monitored_launch();
     rf::manager::finish_monitored_launch(0,true);
     expect(!fs::exists(marker),"Successful session left pending marker");
+    const auto saved_bytes=rf::read_file(clean);
+    expect(!rf::manager::recovery_intervened() && !rf::manager::authorize_handoff(),
+           "No predecessor may authorize a process change");
+    rf::manager::begin_monitored_launch();
+    const auto legacy=rf::read_file(marker);
+    expect(legacy==std::vector<std::uint8_t>{'-','1','\r','\n'},"Legacy log offset changed");
+    expect(rf::manager::authorize_handoff() && !rf::manager::authorize_handoff() &&
+           fs::exists(marker) && rf::read_file(clean)==saved_bytes,"Handoff lost the pending session");
+    rf::manager::begin_monitored_launch();
+    expect(fs::exists(marker),"No marker for the next process");
+    bool blocked=false;
+    try { rf::manager::begin_monitored_launch(); } catch (const std::runtime_error&) { blocked=true; }
+    expect(blocked,"Pending session overwritten without handoff");
+    std::ofstream(marker,std::ios::binary)<<"12\r\n";
+    blocked=false;
+    try { rf::manager::finish_monitored_launch(8008,true); } catch (const std::runtime_error&) { blocked=true; }
+    expect(blocked && fs::exists(marker) && rf::read_file(clean)==saved_bytes,"Changed marker was consumed");
+    blocked=false;
+    try { rf::manager::authorize_handoff(); } catch (const std::runtime_error&) { blocked=true; }
+    expect(blocked,"Foreign marker accepted during handoff");
+    std::ofstream(marker,std::ios::binary)<<"-1\r\n";
+    const auto warning=root/"Features"/"session.recovery";
+    std::ofstream(warning,std::ios::binary)<<"-1\r\nRECOVERY v=1 reason=11\r\n";
+    blocked=false;
+    try { rf::manager::finish_monitored_launch(8008,true); } catch (const std::runtime_error&) { blocked=true; }
+    expect(blocked && fs::exists(warning) && fs::exists(marker) && rf::read_file(clean)==saved_bytes,
+           "Unrelated recovery evidence removed");
+    fs::remove(warning);
+    rf::manager::finish_monitored_launch(8008,true);
+    expect(!fs::exists(marker) && rf::read_file(clean)==saved_bytes,"Clean handoff failed");
     rf::manager::playing.reset();
     const auto backup=root/"last-good.bak";
     std::ofstream(backup,std::ios::binary)<<m.recovery_snapshot();

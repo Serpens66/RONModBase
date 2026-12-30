@@ -5,6 +5,9 @@
 namespace rf {
 namespace manager {
 bool recovery_launch() noexcept;
+bool recovery_intervened() noexcept;
+// Caller must first verify the owned child's clean, requested process change.
+bool authorize_handoff();
 void begin_monitored_launch();
 void finish_monitored_launch(DWORD exit_code, bool confirmed);
 }
