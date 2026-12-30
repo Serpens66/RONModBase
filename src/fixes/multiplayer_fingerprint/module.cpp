@@ -1,4 +1,7 @@
 #include <RoNFixes/feature_status.h>
+#ifdef RONMODBASE_LOAD_PROBE
+#include "load_probe.hpp"
+#endif
 #include "module.hpp"
 #include "native_lobby.hpp"
 #include "core/platform.hpp"
@@ -1335,6 +1338,16 @@ struct State {
         else if (can_agree) decision = agreed.status;
         else if (!canonical.empty()) decision = exchange::Status::pending;
         decision = xml.gate(decision);
+#ifdef RONMODBASE_LOAD_PROBE
+        if (matched_start && native_roster && decision == exchange::Status::matched) {
+            std::string info = "XMLLOAD phase=roster lobby=" + hash_text(lobby_id) +
+                " owner=" + hash_text(view.owner) + " local=" + hash_text(view.local) +
+                " selection=" + hash_text(selection.scope) + " mod=" + std::to_string(selection.game_mod) +
+                " scenario=" + std::to_string(selection.scenario_mod) + " manifest=" + hash_text(manifest);
+            for (const auto& member : canonical) info += " peer=" + hash_text(member);
+            runtime_event(info);
+        }
+#endif
         if (matched_start && native_roster && decision == exchange::Status::matched)
             *matched_start = {simulation, std::string(manifest), std::string(bhs), native_roster->owner_player,
                 confirmed_host_seat(rise, *native_roster), native_roster->local_owner};
@@ -1736,6 +1749,9 @@ void after_network_game(safetyhook::Context&) noexcept {
     active->replay_start.reset();
     active->replay_simulation.reset();
     active->host = {};
+#ifdef RONMODBASE_LOAD_PROBE
+    xml_load_test::event("network-return");
+#endif
 }
 
 void before_network_game(safetyhook::Context& context) noexcept {
@@ -1780,6 +1796,9 @@ void before_network_game(safetyhook::Context& context) noexcept {
             active->replay_start.grant(match.manifest);
             active->replay_simulation.bind(context.esi, thread, std::move(match.simulation));
             active->host = {context.esi, match.owner_player, {match.owner_seat, match.local_owner}};
+#ifdef RONMODBASE_LOAD_PROBE
+            xml_load_test::event(match.local_owner ? "mp-host" : "mp-guest");
+#endif
             runtime_event("MPFINGERPRINT network_entry=matched");
             return;
         }

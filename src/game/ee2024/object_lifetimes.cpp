@@ -1,4 +1,7 @@
 #include "object_lifetimes.hpp"
+#ifdef RONMODBASE_LOAD_PROBE
+#include "load_probe.hpp"
+#endif
 #include "game/ee2024/object_capacity.hpp"
 #include "game/ee2024/map_size_profiles.hpp"
 #include "hooks/preserve_thread_state.hpp"
@@ -71,7 +74,10 @@ __declspec(noinline) int __fastcall initialize_world(void* game, void*, int load
     using Init = int(__thiscall*)(void*, int, int, int);
     const object_capacity::WorldInitScope capacity_scope{game, fresh, !editor && !scenario};
     map_size_profiles::FreshStartScope map_size_scope{fresh && !editor && !scenario ? game : nullptr};
-    const int result = reinterpret_cast<Init>(base + native_game_init)(game, loading, scenario, editor);
+    int result = reinterpret_cast<Init>(base + native_game_init)(game, loading, scenario, editor);
+#ifdef RONMODBASE_LOAD_PROBE
+    result = xml_load_test::world(game, result, fresh && !editor && !scenario);
+#endif
     map_size_scope.finish(base, result == 0);
     if (fresh) {
         if (auto* capacity = object_capacity::FreshInitialization::for_image(base))
@@ -79,6 +85,9 @@ __declspec(noinline) int __fastcall initialize_world(void* game, void*, int load
         state.finish_world_initialization(result == 0);
     }
     if (!result && !editor) initialized_game = game;
+#ifdef RONMODBASE_LOAD_PROBE
+    if (initialized_game) xml_load_test::event("published");
+#endif
     return result;
 }
 

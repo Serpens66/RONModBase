@@ -1,4 +1,8 @@
 #include "plugins.hpp"
+#ifdef RONMODBASE_LOAD_PROBE
+#include "load_probe.hpp"
+#include "mods/virtual_rules.hpp"
+#endif
 #include "mods/tooltip_values.hpp"
 #include "game/ee2024/replay_recording.hpp"
 #include "game/ee2024/selection_orders_service.hpp"
@@ -4478,6 +4482,23 @@ void NativePlugins::prepare(Config& config, FeatureSnapshot& snapshot, Log& log,
         return static_cast<unsigned>(command.kind) * 256 + command.version;
     });
     state_->update_network_inventory(&snapshot);
+
+#ifdef RONMODBASE_LOAD_PROBE
+    if (!fixture) {
+        if (mod_settings::pilot_mode() != mod_settings::PilotMode::off ||
+            snapshot.status("multiplayer_fingerprint") != RF_FEATURE_ACTIVE ||
+            snapshot.status("mod_observation") != RF_FEATURE_ACTIVE ||
+            snapshot.status("additive_mods") != RF_FEATURE_ACTIVE)
+            throw std::runtime_error("Physical load probe needs fingerprint, observation, additive mods and virtual_xml off");
+        auto* image = GetModuleHandleW(nullptr);
+        const auto base = reinterpret_cast<std::uintptr_t>(image);
+        auto plans = state_->lifetime_plans(base);
+        xml_load_test::append(plans, base);
+        if (try_queue_shared_group(image, plans) != RONMODBASE_HOOK_GROUP_OK)
+            throw std::runtime_error("Load probe group unavailable");
+        state_->enable_lifetimes();
+    }
+#endif
 
     // Validate every image and every plugin before modifying any game bytes.
     std::set<void**> slots;

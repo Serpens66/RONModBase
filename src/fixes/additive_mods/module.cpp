@@ -1,4 +1,7 @@
 #include "core/module.hpp"
+#ifdef RONMODBASE_LOAD_PROBE
+#include "load_probe.hpp"
+#endif
 #include "core/dialog_ui.hpp"
 #include "core/platform.hpp"
 #include "mods/runtime_observation.hpp"
@@ -306,6 +309,13 @@ void prepare_solo_start(safetyhook::Context& context) {
     const auto package = selected_for_start(setup);
     try {
         const auto root = game_root();
+#ifdef RONMODBASE_LOAD_PROBE
+        const auto selected = package ? package_root(package, root).value_or(fs::path{}) : fs::path{};
+        if (!xml_load_test::event("solo", selected.c_str())) {
+            context.eax = 0;
+            return;
+        }
+#endif
         if (package) {
             if (const auto directory = package_root(package,root); directory && fs::is_regular_file(*directory / metadata_filename)) {
                 const auto metadata = load_mod_metadata(*directory / metadata_filename);

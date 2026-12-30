@@ -1,4 +1,7 @@
 #include "artifact.hpp"
+#ifdef RONMODBASE_LOAD_PROBE
+#include "load_probe.hpp"
+#endif
 #include "context.hpp"
 #include "module.hpp"
 #include "hooks/preserve_thread_state.hpp"
@@ -48,6 +51,9 @@ void record_xml(safetyhook::Context& context) noexcept {
     const auto* path = *reinterpret_cast<const wchar_t* const*>(context.ebp + 0x0c);
     if (!path || !*path) return;
     PreserveThreadState native_state;
+#ifdef RONMODBASE_LOAD_PROBE
+    xml_load_test::event("parsed", path);
+#endif
     additive_mods::confirm_virtual_xml(path);
     mods::observe_opened_file(path, RF_MOD_XML_PARSED);
 }
