@@ -76,11 +76,40 @@ void begin_monitored_launch() {
     if (!playing || one_shot) return;
     std::error_code error;
     const auto size=fs::file_size(playing->log_path,error);
-    atomic_preferences(pending_file(*playing),error ? "-1\r\n" : std::to_string(size)+"\r\n");
+    std::string marker=error ? "-1\r\n" : std::to_string(size)+"\r\n";
+#ifdef RONMODBASE_LOAD_PROBE
+    if (xml_load_test::pilot_enabled()) {
+        auto& monitor=xml_load_test::launch_monitor;
+        if (fs::exists(pending_file(*playing))) throw std::runtime_error("Previous XML launch still pending");
+        const auto line=monitor.begin(fs::canonical(playing->installation).wstring(),playing->recovery_snapshot());
+        marker+=line+"\r\n";
+        monitor.marker=marker;
+        atomic_preferences(pending_file(*playing),marker);
+        playing->log.write(line);
+        return;
+    }
+#endif
+    atomic_preferences(pending_file(*playing),marker);
 }
 
 void finish_monitored_launch(DWORD exit_code,bool confirmed) {
     if (!playing || one_shot || !confirmed || (exit_code!=0 && exit_code!=8008)) return;
+#ifdef RONMODBASE_LOAD_PROBE
+    const auto& monitor=xml_load_test::launch_monitor;
+    if (monitor.enabled()) {
+        const auto action=xml_load_test::completion(monitor.result,exit_code,confirmed);
+        if (action==xml_load_test::Completion::pending) return;
+        const auto path=pending_file(*playing);
+        if (fs::file_size(path)!=monitor.marker.size()) throw std::runtime_error("XML marker size changed");
+        const auto contents=read_file(path);
+        if (std::string(contents.begin(),contents.end())!=monitor.marker)
+            throw std::runtime_error("XML launch marker changed");
+        if (action==xml_load_test::Completion::promote)
+            atomic_preferences(recovery_file(*playing),monitor.profile);
+        fs::remove(path);
+        return;
+    }
+#endif
     // A one-shot launch must never overwrite the profile being repaired.
     atomic_preferences(recovery_file(*playing),playing->recovery_snapshot());
     fs::remove(pending_file(*playing));

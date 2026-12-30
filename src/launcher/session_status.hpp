@@ -5,6 +5,9 @@
 #include "core/platform.hpp"
 #include "manager_ui.hpp"
 #include "lobby_panel.hpp"
+#ifdef RONMODBASE_LOAD_PROBE
+#include "outcome_launcher.hpp"
+#endif
 
 #include <format>
 #include <fstream>
@@ -120,10 +123,20 @@ public:
     void connect(HANDLE process, DWORD pid, BootstrapRequest& request) {
         pid_ = pid;
         lobby_.connect(pid);
-        mapping_ = Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-            sizeof(activation::Channel), nullptr));
-        if (mapping_) channel_.reset(static_cast<const activation::Channel*>(
-            MapViewOfFile(mapping_.get(), FILE_MAP_READ, 0, 0, sizeof(activation::Channel))));
+#ifdef RONMODBASE_LOAD_PROBE
+        const auto size=xml_load_test::launch_monitor.size();
+        const auto access=xml_load_test::launch_monitor.enabled() ? FILE_MAP_WRITE : FILE_MAP_READ;
+#else
+        constexpr DWORD size=sizeof(activation::Channel), access=FILE_MAP_READ;
+#endif
+        mapping_ = Handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr));
+        if (mapping_) {
+            auto* view=static_cast<activation::Channel*>(MapViewOfFile(mapping_.get(), access, 0, 0, size));
+            channel_.reset(view);
+#ifdef RONMODBASE_LOAD_PROBE
+            if (view) xml_load_test::launch_monitor.attach(view,pid_);
+#endif
+        }
         HANDLE remote{};
         if (!channel_ || !DuplicateHandle(GetCurrentProcess(), mapping_.get(), process, &remote, 0,
                                           FALSE, DUPLICATE_SAME_ACCESS))
@@ -139,6 +152,9 @@ public:
     }
 
     void start() {
+#ifdef RONMODBASE_LOAD_PROBE
+        xml_load_test::launch_monitor.verify(channel_.get());
+#endif
         if (!channel_) return;
         open();
         if (!contents_) throw std::runtime_error("Cannot create launcher status window");
@@ -170,6 +186,9 @@ public:
         if (!channel_) return;
         lobby_.refresh();
         refresh();
+#ifdef RONMODBASE_LOAD_PROBE
+        xml_load_test::launch_monitor.finish(channel_.get(),log_,code,confirmed());
+#endif
         save(std::string(activation::end_label(code, stale_, german_)) + " / Exit " + std::to_string(code));
     }
 };

@@ -2,6 +2,10 @@
 #include "core/launcher_language.hpp"
 #include "features.hpp"
 #include "activation.hpp"
+#ifdef RONMODBASE_LOAD_PROBE
+#include "load_probe.hpp"
+#include "outcome.hpp"
+#endif
 #include "managed_plan.hpp"
 #include "module.hpp"
 #include "platform.hpp"
@@ -2052,14 +2056,27 @@ extern "C" DWORD WINAPI RoNFixesInitialize(void* opaque) noexcept {
         if constexpr (!fixture) {
             rf::Handle channel(with_workshop ? reinterpret_cast<HANDLE>(request.status_mapping) : nullptr);
             auto startup = std::make_unique<LiveStatus>();
+            auto channel_bytes=sizeof(rf::activation::Channel);
+#ifdef RONMODBASE_LOAD_PROBE
+            const bool monitored=rf::xml_load_test::pilot_enabled();
+            if (monitored)
+                channel_bytes=rf::xml_load_test::extension_offset<rf::activation::Channel>+sizeof(rf::xml_load_test::Outcome);
+#endif
             if (channel) {
                 startup->channel.reset(static_cast<rf::activation::Channel*>(
-                    MapViewOfFile(channel.get(), FILE_MAP_WRITE, 0, 0, sizeof(rf::activation::Channel))));
+                    MapViewOfFile(channel.get(), FILE_MAP_WRITE, 0, 0, channel_bytes)));
                 if (!startup->channel) {
                     log.write("Plugin startup rejected: cannot open status channel");
                     return static_cast<DWORD>(rf::Status::invalid_request);
                 }
             }
+#ifdef RONMODBASE_LOAD_PROBE
+            if (monitored && (!startup->channel ||
+                !rf::xml_load_test::outcome_writer.bind(*rf::xml_load_test::extension(startup->channel.get())))) {
+                log.write("Plugin startup rejected: missing or incompatible XML monitor");
+                return static_cast<DWORD>(rf::Status::invalid_request);
+            }
+#endif
             startup->plan = config;
             plugins->append_profile_labels(startup->plan);
             // A managed package can coexist with extra profile-only switches.

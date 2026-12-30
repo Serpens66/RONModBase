@@ -1,4 +1,7 @@
 #include "manager_ui.hpp"
+#ifdef RONMODBASE_LOAD_PROBE
+#include "outcome_launcher.hpp"
+#endif
 #include "core/launcher_language.hpp"
 #include "mods/base_rules.hpp"
 #include "mods/mod_settings.hpp"

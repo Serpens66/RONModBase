@@ -405,8 +405,21 @@ int wmain(int argc,wchar_t** argv) {
             std::error_code log_error;
             const auto offset = managed_profile ? std::filesystem::file_size(log, log_error) : 0;
             rf::mod_settings::pilot_launch(game.parent_path(),config,managed_profile && rf::manager::recovery_launch(),logger);
+#ifdef RONMODBASE_LOAD_PROBE
+            if (rf::xml_load_test::pilot_enabled() && (!managed_profile || rf::manager::recovery_launch()))
+                throw std::runtime_error("Virtual XML test requires a monitored managed launch");
+#endif
             if (managed_profile) rf::manager::begin_monitored_launch();
             auto result = run_game(game, dll, config, log, identity, dll_identity, logger, command, restarted, observe_artifacts, workshop.mapping(), large_address_aware);
+#ifdef RONMODBASE_LOAD_PROBE
+            // A private virtual attempt owns exactly one process, never an automatic retry.
+            if (rf::xml_load_test::launch_monitor.enabled()) {
+                rf::manager::pending_share.clear();
+                if (!result.bootstrap_failed && result.restart_command.empty())
+                    rf::manager::finish_monitored_launch(result.exit,result.confirmed);
+                return static_cast<int>(result.exit);
+            }
+#endif
             if (result.bootstrap_failed && managed_profile) {
                 managed_failure = bootstrap_diagnostic(log, log_error ? 0 : offset, result.exit);
                 workshop = {};
