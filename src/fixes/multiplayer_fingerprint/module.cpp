@@ -1,6 +1,9 @@
 #include <RoNFixes/feature_status.h>
 #ifdef RONMODBASE_LOAD_PROBE
 #include "load_probe.hpp"
+#include "transport_wire.hpp"
+#include <cstring>
+#include <intrin.h>
 #endif
 #include "module.hpp"
 #include "native_lobby.hpp"
@@ -68,6 +71,10 @@ struct Sdk {
     HRESULT (__stdcall *property_keys)(Lobby, const Entity*, std::uint32_t*, const char* const**);
     HRESULT (__stdcall *post)(Lobby, const Entity*, const void*, const MemberUpdate*, void*);
 };
+
+#ifdef RONMODBASE_LOAD_PROBE
+#include "transport_completion.hpp"
+#endif
 
 template<class T>
 T procedure(HMODULE sdk, const char* name, std::uintptr_t rva) {
@@ -544,6 +551,10 @@ struct State {
     }
 
     using Writes = std::vector<std::pair<const char*, std::optional<std::string>>>;
+
+#ifdef RONMODBASE_LOAD_PROBE
+#include "transport_state.hpp"
+#endif
 
     static constexpr char bhs_key[] = "rmb_bhs_transfer_v1";
 
@@ -1346,6 +1357,8 @@ struct State {
                 " scenario=" + std::to_string(selection.scenario_mod) + " manifest=" + hash_text(manifest);
             for (const auto& member : canonical) info += " peer=" + hash_text(member);
             runtime_event(info);
+            if (proposal && selection.game_mod == 3866522183ULL && !selection.scenario_mod && bhs.empty())
+                arm_measurement(lobby, view, lobby_id, canonical, *proposal, selection.scope, manifest);
         }
 #endif
         if (matched_start && native_roster && decision == exchange::Status::matched)
@@ -1531,6 +1544,9 @@ void after_dispatch(safetyhook::Context& context) noexcept {
     active->thread.compare_exchange_strong(unset, caller, std::memory_order_relaxed);
     if (active->thread.load(std::memory_order_relaxed) != caller || active->busy) return;
     const Polling polling(active->busy);
+#ifdef RONMODBASE_LOAD_PROBE
+    active->sample_transport(reinterpret_cast<const std::uint8_t*>(context.esi));
+#endif
     try { active->poll(reinterpret_cast<const std::uint8_t*>(context.esi)); }
     catch (...) {
         active->exchange.reset();
@@ -1750,6 +1766,8 @@ void after_network_game(safetyhook::Context&) noexcept {
     active->replay_simulation.reset();
     active->host = {};
 #ifdef RONMODBASE_LOAD_PROBE
+    try { active->measurement.close("network-return"); } catch (...) {}
+    active->measurement = {};
     xml_load_test::event("network-return");
 #endif
 }
@@ -1798,6 +1816,14 @@ void before_network_game(safetyhook::Context& context) noexcept {
             active->host = {context.esi, match.owner_player, {match.owner_seat, match.local_owner}};
 #ifdef RONMODBASE_LOAD_PROBE
             xml_load_test::event(match.local_owner ? "mp-host" : "mp-guest");
+            auto& m = active->measurement;
+            if (std::exchange(m.armed, false)) {
+                m.running = true;
+                m.start = GetTickCount64();
+                m.baseline = completion_take();
+                try { m.log("begin scope=" + m.ping.scope + " role=" + (match.local_owner ? "host" : "guest")); }
+                catch (...) { m.running = false; }
+            }
 #endif
             runtime_event("MPFINGERPRINT network_entry=matched");
             return;
@@ -1848,8 +1874,12 @@ std::vector<HookRequest> Binding::prepare(HMODULE proxy, HMODULE sdk, const RoNF
     state->sdk.post = procedure<decltype(Sdk::post)>(sdk, "PFLobbyPostUpdate", 0x15870);
     state_ = std::move(state);
     active = state_.get();
-    return {{"fingerprint_after_lobby_dispatch", 0x31e9c, {0x8b, 0xce, 0xe8, 0xed, 0x40, 0x00, 0x00},
+    std::vector<HookRequest> hooks{{"fingerprint_after_lobby_dispatch", 0x31e9c, {0x8b, 0xce, 0xe8, 0xed, 0x40, 0x00, 0x00},
              HookKind::mid_hook, reinterpret_cast<void*>(after_dispatch)}};
+#ifdef RONMODBASE_LOAD_PROBE
+    append_completion(hooks);
+#endif
+    return hooks;
 }
 
 void Binding::start(const RoNFixesPluginHostV1& host) {
