@@ -1,4 +1,5 @@
 #include "core/config.hpp"
+#include "launcher/game_arguments.hpp"
 #include "core/activation.hpp"
 #include <memory>
 #include "core/object_capacity_claims.hpp"
@@ -171,6 +172,24 @@ int wmain(int argc,wchar_t** argv) {
             int count{}; auto command=L"fixture "+rf::quote_argument(arg);
             auto parsed=CommandLineToArgvW(command.c_str(),&count);
             check(parsed!=nullptr,"Parse quoted argument"); bool correct=count==2 && std::wstring(parsed[1])==arg; LocalFree(parsed); check(correct,"Roundtrip argument");
+        }
+        {
+            using Args = std::vector<std::wstring>;
+            const auto command = [](const Args& args, bool stock = true) {
+                return rf::launcher::game_command(L"C:\\Test Game\\rise.exe", args, stock);
+            };
+            const std::wstring exe = L"\"C:\\Test Game\\rise.exe\"";
+            const Args invite{L"+connect_lobby", L"12345678901234567"};
+            check(command(invite) == exe + L" +connect_lobby 12345678901234567", "Raw Steam invitation");
+            check(command(invite, false) == exe + L" \"+connect_lobby\" \"12345678901234567\"", "Other builds");
+            check(command({}) == exe && command({L"a b", L""}) == exe + L" \"a b\" \"\"", "Ordinary game arguments");
+            check(command({L"+connect_lobby",L"18446744073709551615"}) ==
+                  exe + L" +connect_lobby 18446744073709551615", "Full decimal range");
+            for (auto bad : {L"", L"0", L"01", L"-1", L"+2", L"1 2", L"1\"", L"2\t", L"1+test", L"\u0661",
+                             L"18446744073709551616", L"100000000000000000000"})
+                rejects([&] { command({L"+connect_lobby", bad}); }, "Malformed lobby ID");
+            rejects([&] { command({L"+connect_lobby"}); }, "Missing lobby ID");
+            rejects([&] { command({L"+connect_lobby", L"123", L"extra"}); }, "Extra invitation argument");
         }
         auto own=rf::read_file(rf::module_path()); auto identity=rf::inspect_pe(own);
         check(identity.machine==IMAGE_FILE_MACHINE_I386 && !identity.guid.empty(),"PE32 fixture parse");

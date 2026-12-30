@@ -7,6 +7,7 @@
 #include "core/xml_temp.hpp"
 #include "game/ee2024/build.hpp"
 #include "mods/artifact_sidecar.hpp"
+#include "game_arguments.hpp"
 #include "manager_ui.hpp"
 #include "session_status.hpp"
 #include "laa_executable.hpp"
@@ -379,8 +380,8 @@ int wmain(int argc,wchar_t** argv) {
                 logger.write("ENGINE_MODE=stock; game=" + rf::utf8(game.wstring()) + "; SHA256=" + identity.sha256);
             }
             if (!restarted) {
-                command = rf::quote_argument(game.wstring());
-                for (const auto& argument : arguments) command += L" " + rf::quote_argument(argument);
+                command = rf::launcher::game_command(game.wstring(), arguments,
+                    rf::is_ee2024(identity) && identity.sha256 == rf::ee2024_hash);
             }
             bool observe_artifacts = false;
             if (managed_profile && workshop.mapping()) {
