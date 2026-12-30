@@ -1792,6 +1792,13 @@ void before_network_game(safetyhook::Context& context) noexcept {
         const auto service = active->game_lobby_service();
         if (!service) return;
         managed = true;
+#ifdef RONMODBASE_LOAD_PROBE
+        if (!xml_load_test::event("network-allowed")) {
+            runtime_event("MPFINGERPRINT network_entry=rejected state=probe_quarantine");
+            context.eip = active->rise + 0x187688;
+            return;
+        }
+#endif
         MatchedStart match;
         const auto status = active->check_participants(service, false, &match);
         if (status == exchange::Status::matched) {
