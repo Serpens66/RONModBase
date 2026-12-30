@@ -1,8 +1,8 @@
 [Deutsch](#deutsch)
 
-# Virtual rules for local Solo games
+# Virtual XML for Solo games
 
-This opt-in experiment targets Windows EE 2024. The normal workflow remains [Configured export](Mod_Settings.md). Use one complete local dropdown mod with a valid `info.xml` file list, `ronmodbase-settings.xml` and only `Data/rules.xml` under Data. The [population example](../examples/mod-settings/README.md) provides a test case. Use the launcher, host and mod_content from the same build. Enable `additive_mods`, `mod_settings` and `mod_observation` in the active profile.
+This opt-in experiment targets Windows EE 2024. The normal workflow remains [Configured export](Mod_Settings.md). Use complete dropdown mods with a valid `info.xml` file list, distinct IDs in `ronmodbase-settings.xml` and full XML documents for their bindings. The [population example](../examples/mod-settings/README.md) provides a test case. Use the launcher, host and mod_content from the same build. Enable `additive_mods`, `mod_settings` and `mod_observation` in the active profile.
 
 1. In a separate PowerShell window, specify the installed mod directory and start the regular package starter from that window. Replace the sample path.
 
@@ -16,11 +16,21 @@ This opt-in experiment targets Windows EE 2024. The normal workflow remains [Con
 
 The launcher and plugin independently prepare and compare the selected source and output. A changed input can block startup or the Solo start decision. Correct the package or disable the experiment and use normal export. The cache holds content-addressed, verified files in `%LOCALAPPDATA%\RONModBase\VirtualXML`. A session pins its file against overwrites. There is no automatic eviction in this pilot. A damaged entry is rejected. Remove only the affected cache folder after every game and launcher has closed.
 
-The substitution follows the selected Solo package for its active lifetime, including later reads during game initialization. Other winners and exact reservations retain priority. Settings affect simulation and must match across players. This pilot has no multiplayer agreement for virtual content. Keep it off for multiplayer, saved games, replays, Workshop packages, language-specific variants, patches, mixed assets and BHS. For isolated tests only, `RONMODBASE_VIRTUAL_PRESET_DIR` can select an absolute preset directory instead of the active profile's settings/presets folder.
+### Multiple packages and priority
+
+Separate absolute directories with a semicolon. Use direct children of the game's mods folder or numeric items in a recognized Steam library for app 287450. For example, with the appropriate paths on your machine, set the following before launch.
+
+    $env:RONMODBASE_VIRTUAL_PACKAGE = 'D:\Steam\steamapps\common\Rise of Nations\mods\Example;D:\Steam\steamapps\workshop\content\287450\123456789'
+
+List order gives no priority. Each game process prepares its own snapshot. In solo mode global launcher profiles copy the effective settings, including defaults. For isolated tests `RONMODBASE_VIRTUAL_PRESET_DIR` can specify an absolute preset directory.
+
+- Bind the base name in Data. Supported files are `rules.xml`, `unitrules.xml`, `buildingrules.xml`, `techrules.xml` and `resourcerules.xml`. Present .7, .10, .12 and .16 variants receive the same bindings independently. A missing variant leaves the game’s normal selection intact. An invalid variant blocks preparation.
+- Only a new Solo selection can arm redirection. The active package and final file must match through late game initialization. Exact reservations, dynamic providers and files won by other mods keep priority. Full XML wins over its adjacent patch. Existing additive processing remains available for other files. A patch alone cannot serve as a binding template.
+- Keep the experiment off for multiplayer, saves and replays. Early reads and always-on packages have no virtual replacement. Use the normal export for mixed XML/BHS bindings. Gameplay settings must match between players. Virtual content has no multiplayer agreement yet.
 
 ## Deutsch
 
-Der Versuch für Windows EE 2024 ist standardmäßig aus. Der bisherige [Configured-Export](Mod_Settings.md#deutsch) bleibt verfügbar. Verwende eine vollständige lokale Dropdown-Mod mit gültiger Dateiliste in `info.xml`, einer `ronmodbase-settings.xml` und ausschließlich `Data/rules.xml` im Datenordner. Das [Bevölkerungsbeispiel](../examples/mod-settings/README.md) eignet sich zum Ausprobieren. Launcher, Host und mod_content müssen zusammenpassen. Aktiviere im verwendeten Profil `additive_mods`, `mod_settings` und `mod_observation`.
+Der Versuch für Windows EE 2024 ist standardmäßig aus. Der bisherige [Configured-Export](Mod_Settings.md#deutsch) bleibt verfügbar. Verwende vollständige Dropdown-Mods mit gültiger Dateiliste in `info.xml`, eindeutigen IDs in `ronmodbase-settings.xml` und vollständigen XML-Dateien für ihre Bindungen. Das [Bevölkerungsbeispiel](../examples/mod-settings/README.md) eignet sich zum Ausprobieren. Launcher, Host und mod_content müssen zusammenpassen. Aktiviere im verwendeten Profil `additive_mods`, `mod_settings` und `mod_observation`.
 
 1. Öffne im Paketordner ein separates PowerShell-Fenster. Ersetze den Beispielpfad durch den installierten Modordner.
 
@@ -34,4 +44,14 @@ Der Versuch für Windows EE 2024 ist standardmäßig aus. Der bisherige [Configu
 
 Launcher und Plugin bereiten die Auswahl unabhängig voneinander vor und vergleichen sie. Veränderte Eingaben können den Programm- oder Partiestart blockieren. Korrigiere das Paket oder deaktiviere den Versuch und verwende den normalen Export. Der Cache unter `%LOCALAPPDATA%\RONModBase\VirtualXML` enthält geprüfte, nach Inhalt benannte Dateien. Die Sitzung schützt ihre Datei vor Überschreiben. Eine automatische Bereinigung gibt es in diesem Versuch noch nicht. Beschädigte Einträge werden abgewiesen. Entferne den betreffenden Cache-Unterordner erst nach dem Schließen aller Spiele und Launcher.
 
-Die Umleitung gilt für die aktive Solo-Mod einschließlich späterer Lesevorgänge beim Initialisieren der Partie. Andere Gewinner und exakte Reservierungen behalten Vorrang. Die Werte sind simulationsrelevant und müssten im Multiplayer übereinstimmen. Der Abgleich für virtuelle Inhalte fehlt noch. Lass den Test bei Multiplayer, Spielständen, Replays, Workshop-Mods, Sprachvarianten, Patches, gemischten Paketen und BHS ausgeschaltet. Für isolierte Tests lässt sich mit `RONMODBASE_VIRTUAL_PRESET_DIR` ein absoluter Vorlagenordner anstelle des Profilordners settings/presets angeben.
+### Mehrere Pakete und Vorrang
+
+Trenne absolute Ordnerpfade durch Semikolon. Zulässig sind direkte Unterordner von mods im Spielverzeichnis und numerische Workshop-Ordner in einer erkannten Steam-Bibliothek für App 287450. Passe die Beispielpfade vor dem Start an.
+
+    $env:RONMODBASE_VIRTUAL_PACKAGE = 'D:\Steam\steamapps\common\Rise of Nations\mods\Beispiel;D:\Steam\steamapps\workshop\content\287450\123456789'
+
+Die Reihenfolge gibt keinen Vorrang. Jeder Spielprozess bereitet seinen eigenen Stand vor. Im Modus solo kopieren globale Launcherprofile die wirksamen Einstellungen einschließlich Standardwerten. Für isolierte Tests lässt sich mit `RONMODBASE_VIRTUAL_PRESET_DIR` ein absoluter Vorlagenordner angeben.
+
+- Binde jeweils den Basisnamen unter Data. Unterstützt sind `rules.xml`, `unitrules.xml`, `buildingrules.xml`, `techrules.xml` und `resourcerules.xml`. Vorhandene Varianten mit .7, .10, .12 und .16 erhalten einzeln dieselben Bindungen. Fehlt eine Variante, entscheidet die normale Sprachauswahl des Spiels. Eine kaputte Variante blockiert die Vorbereitung.
+- Erst eine neue Solo-Auswahl aktiviert die Umleitung. Bis zum Entladen müssen das aktive Paket und der endgültige Dateipfad übereinstimmen. Exakte Reservierungen, dynamische Anbieter und Gewinner aus anderen Mods behalten Vorrang. Eine vollständige XML gewinnt gegen den benachbarten Patch. Für andere Dateien bleibt die additive Verarbeitung erhalten. Ein Patch allein genügt als Bindungsvorlage nicht.
+- Lass den Versuch bei Multiplayer, Spielständen und Replays aus. Frühe Lesevorgänge und dauerhaft aktive Mods erhalten keine virtuelle Ersetzung. Für kombinierte XML/BHS-Bindungen bleibt der normale Export. Die Werte sind simulationsrelevant und müssen bei allen Spielern übereinstimmen. Der Abgleich für virtuelle Inhalte fehlt noch.

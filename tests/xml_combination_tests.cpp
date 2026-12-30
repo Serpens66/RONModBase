@@ -398,6 +398,13 @@ void verify_xml_path_resolution() {
         !dispatch.subscribe("preferred", fallback_xml_path), "Unexpected XML subscriber registration");
     check(dispatch.resolve(map_path, L"stock") == L"C:\\a.b\\map.xml" && saw_owned_path,
         "XML subscriber priority or winner information was lost");
+    rf::XmlProviderFrames frames;
+    int target{};
+    frames.claim(42, &target);
+    frames.claim(39, &target);
+    check(!frames.consume(40, &target) && frames.consume(39, &target) &&
+          !frames.consume(39, &target) && frames.consume(42, &target),
+          "Nested provider lost priority or leaked into another XML load");
     check(dispatch.resolve(L"rules.xml", L"stock") == L"C:\\rules.xml" &&
         dispatch.resolve(L"other.xml", L"stock").empty(), "XML fallback or pass-through was lost");
 }

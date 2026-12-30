@@ -361,7 +361,7 @@ void save_editor(HWND window, Editor& editor) {
     std::wstring name;
     const bool virtual_xml = !editor.manifest.bindings.empty() && pilot_editor(editor.source);
     if (virtual_xml)
-        pilot_snapshot(editor.game, editor.profile, &values);
+        pilot_snapshot(editor.game, editor.profile, &values, editor.source);
     else if (!editor.manifest.bindings.empty())
         name = deploy_configured_package(editor.game, editor.source, editor.manifest, values).filename().wstring();
     save_values(editor, values);

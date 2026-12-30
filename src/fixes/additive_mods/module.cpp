@@ -69,7 +69,8 @@ void* original_pane_select{};
 void* original_pane_list{};
 thread_local bool list_for_solo{};
 // Only a positive Solo decision can arm the next synchronous GameMod::load.
-mod_settings::VirtualRules pilot;
+std::vector<mod_settings::VirtualRules> pilots;
+thread_local const mod_settings::VirtualRules* selected_rules{};
 thread_local mod_settings::SoloRulesSession solo;
 
 template<class T>
@@ -298,6 +299,7 @@ void* selected_for_start(void* setup) {
 
 void prepare_solo_start(safetyhook::Context& context) {
     solo.reset();
+    selected_rules = nullptr;
     auto* setup = reinterpret_cast<void*>(context.edi);
     if (static_cast<std::int32_t>(context.eax) <= 0 || !(field<const unsigned>(setup, setup_flags) & setup_solo)) return;
     prepared.reset();
@@ -314,15 +316,17 @@ void prepare_solo_start(safetyhook::Context& context) {
                 require_native_features(metadata,native_feature_snapshot,native_snapshot_available);
             }
         }
-        if (package && pilot.mode != mod_settings::PilotMode::off &&
-            field<const std::uint32_t>(package,package_location) == local_location) {
+        if (package && !pilots.empty()) {
             const auto directory = package_root(package,root);
-            if (directory && equal_name(directory->native(),pilot.package.native())) {
-                if (!field<const std::uint8_t>(package,package_enabled) || !has_file(package,3,L"rules.xml"))
-                    throw std::runtime_error("Virtual XML package is disabled or lacks a registered rules.xml");
-                pilot.verify_source();
+            for (const auto& rules : pilots) {
+                if (!directory || !equal_name(directory->lexically_normal().native(),rules.package.native())) continue;
+                if (!field<const std::uint8_t>(package,package_enabled))
+                    throw std::runtime_error("Virtual XML package is disabled");
+                rules.verify_source();
+                selected_rules = &rules;
                 solo.selected = package;
-                runtime_event("virtual_xml: selected Solo package");
+                runtime_event("virtual_xml: selected Solo package " + utf8(rules.package.native()));
+                break;
             }
         }
         if (!is_partial(package)) return;
@@ -380,6 +384,7 @@ void __fastcall unload_mod(void* game_mod, void*) {
                                                 : "virtual_xml: missing parser confirmation");
     }
     solo.reset();
+    selected_rules = nullptr;
     reinterpret_cast<void(__thiscall*)(void*)>(original_unload_mod)(game_mod);
     const auto game = *at<void**>(game_pointer);
     if (prepared && (!game || field<void*>(game, game_current_package) != prepared->package)) prepared.reset();
@@ -664,36 +669,45 @@ ModuleCheck check(const BuildIdentity& identity) {
 }
 
 void initialize_pilot(const fs::path& game, const fs::path& profile) {
-    pilot = mod_settings::pilot_snapshot(game, profile);
-    runtime_event("virtual_xml: prepared " + pilot.digest + " " + utf8(pilot.source.wstring()));
+    pilots = mod_settings::pilot_snapshot(game, profile);
+    for (const auto& rules : pilots)
+        runtime_event("virtual_xml: prepared " + rules.digest + " " + utf8(rules.package.wstring()));
 }
 
 const wchar_t* final_rules(const wchar_t* resolved) noexcept {
-    if (!solo.active || !resolved) return nullptr;
+    if (!solo.active || !selected_rules || !resolved) return nullptr;
     try {
         const auto game = *at<void**>(game_pointer);
         const auto current = game ? field<void*>(game,game_current_package) : nullptr;
         if (!solo.owns(current) || !field<const std::uint8_t>(current,package_active) ||
             !field<const std::uint8_t>(current,package_enabled)) return nullptr;
-        if (!pilot.matches(resolved)) {
+        const auto file = selected_rules->find(resolved);
+        if (!file) {
             if (equal_name(fs::path(resolved).filename().wstring(),L"rules.xml"))
                 runtime_event("virtual_xml: different winner " + utf8(resolved));
             return nullptr;
         }
         ++solo.routed;
-        if (pilot.mode == mod_settings::PilotMode::observe) {
+        if (selected_rules->mode == mod_settings::PilotMode::observe) {
             runtime_event("virtual_xml: observed " + utf8(resolved));
             return nullptr;
         }
-        runtime_event("virtual_xml: redirected " + utf8(resolved) + " -> " + utf8(pilot.output->path.wstring()));
-        return pilot.output->path.c_str();
+        runtime_event("virtual_xml: redirected " + utf8(resolved) + " -> " + utf8(file->output->path.wstring()));
+        return file->output->path.c_str();
     } catch (...) { runtime_event("virtual_xml: rejected final path"); return nullptr; }
 }
 
 void confirm_virtual_xml(const wchar_t* path) noexcept {
     if (!solo.active || !solo.routed || !path) return;
     try {
-        if (pilot.output ? !equal_name(path,pilot.output->path.native()) : !pilot.matches(path)) return;
+        if (!selected_rules) return;
+        bool matched = false;
+        for (const auto& file : selected_rules->files)
+            if (equal_name(path, file.output ? file.output->path.native() : file.source.native())) {
+                matched = true;
+                break;
+            }
+        if (!matched) return;
         ++solo.parsed;
         runtime_event("virtual_xml: parsed " + utf8(path));
     } catch (...) { runtime_event("virtual_xml: invalid parser confirmation"); }

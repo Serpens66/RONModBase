@@ -1,7 +1,10 @@
 #include "virtual_rules.hpp"
 #include "virtual_cache.hpp"
 #include "mod_settings_paths.hpp"
-#include "fixes/additive_mods/rules.hpp"
+#include "virtual_render.hpp"
+#include "installed_packages.hpp"
+#include <algorithm>
+#include <set>
 #include <stdexcept>
 
 namespace rf::mod_settings {
@@ -29,36 +32,11 @@ void validate_input(const fs::path& path) {
     if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT)))
         throw std::runtime_error("Missing or redirected virtual XML input: " + utf8(path.wstring()));
 }
-std::string input_identity(const fs::path& root) {
-    // All four files influence eligibility or meaning, including an optional network declaration.
-    std::string hashes;
-    for (const auto* name : {L"info.xml", static_cast<const wchar_t*>(manifest_filename), L"Data/rules.xml", L"ronfixes-info.xml"}) {
-        const auto path = root / name;
-        if (!fs::exists(path)) {
-            if (name == std::wstring_view(L"ronfixes-info.xml")) continue;
-            throw std::runtime_error("Missing virtual XML input");
-        }
-        validate_input(path);
-        hashes += stable_file_sha256(path);
-    }
-    return hash_bytes(hashes);
-}
-std::string local_selection(const VirtualRules& rules) {
-    // This local launcher check is separate from the portable, content-based cache key.
-    return hash_bytes(utf8(rules.package.native()) + "\n" + rules.digest);
-}
-void check_assets(const fs::path& source) {
-    validate_input(source.parent_path());
-    validate_input(source);
-    validate_input(source / L"info.xml");
-    validate_input(source / manifest_filename);
-    validate_input(source / L"Data");
-    validate_input(source / L"Data" / L"rules.xml");
-    for (const auto& entry : fs::directory_iterator(source / L"Data"))
-        if (!same(entry.path().filename(), L"rules.xml"))
-            throw std::runtime_error("Solo XML pilot requires Data/rules.xml alone (no patches or language variants)");
-    if (fs::exists(source / L"scenario"))
-        throw std::runtime_error("Use Configured export for packages containing scenarios");
+std::string local_selection(const std::vector<VirtualRules>& packages) {
+    std::string identity;
+    for (const auto& rules : packages)
+        identity += hash_bytes(utf8(rules.package.native())) + rules.digest;
+    return hash_bytes(identity);
 }
 }
 
@@ -69,7 +47,36 @@ PilotMode pilot_mode() {
     if (mode == L"solo") return PilotMode::solo;
     throw std::runtime_error("RONMODBASE_VIRTUAL_XML must be off, observe or solo");
 }
-fs::path pilot_package() { return fs::path(variable(L"RONMODBASE_VIRTUAL_PACKAGE")).lexically_normal(); }
+std::vector<fs::path> pilot_packages() {
+    const auto list = variable(L"RONMODBASE_VIRTUAL_PACKAGE");
+    std::vector<fs::path> packages;
+    if (list.empty()) return packages;
+    for (size_t start = 0;;) {
+        const auto end = list.find(L';', start);
+        fs::path path(list.substr(start, end-start));
+        if (!path.is_absolute() || std::ranges::find(path, fs::path(L"..")) != path.end())
+            throw std::runtime_error("Expected absolute virtual package paths");
+        packages.push_back(path.lexically_normal());
+        if (end == list.npos) break;
+        start = end+1;
+    }
+    std::ranges::sort(packages, PackagePathLess{});
+    return packages;
+}
+
+bool virtual_package_root(const fs::path& game, const fs::path& package) {
+    if (!game.is_absolute() || !package.is_absolute() ||
+        std::ranges::find(package, fs::path(L"..")) != package.end()) return false;
+    const auto root = package.lexically_normal();
+    const auto id = root.filename().native();
+    if (id.empty() || id.find_first_of(L":*?") != id.npos || id.back() == L' ' || id.back() == L'.') return false;
+    if (same(root.parent_path(), (game / L"mods").lexically_normal())) return true;
+    if (id.front() == L'0' || id.find_first_not_of(L"0123456789") != id.npos ||
+        id.size() > 20 || (id.size() == 20 && id > L"18446744073709551615")) return false;
+    for (const auto& library : mods::steam_workshop_roots(game))
+        if (same(root.parent_path(), library.lexically_normal())) return true;
+    return false;
+}
 fs::path pilot_presets(const fs::path& profile) {
     const fs::path path(variable(L"RONMODBASE_VIRTUAL_PRESET_DIR"));
     if (path.empty()) return preset_directory(profile, {});
@@ -77,62 +84,76 @@ fs::path pilot_presets(const fs::path& profile) {
     return path;
 }
 bool pilot_editor(const fs::path& package) {
-    return pilot_mode() == PilotMode::solo && same(package.lexically_normal(), pilot_package());
+    if (pilot_mode() != PilotMode::solo) return false;
+    for (const auto& root : pilot_packages())
+        if (same(package.lexically_normal(),root)) return true;
+    return false;
 }
 
-bool VirtualRules::matches(const fs::path& resolved) const {
-    if (mode == PilotMode::off || resolved.empty() || (resolved.has_root_name() && !resolved.is_absolute()))
-        return false;
+const VirtualEntry* VirtualRules::find(const fs::path& resolved) const {
+    if (mode == PilotMode::off || resolved.empty() || (!resolved.is_absolute() && resolved.has_root_path()) ||
+        std::ranges::find(resolved, fs::path(L"..")) != resolved.end()) return nullptr;
     const auto path = (resolved.is_absolute() ? resolved : game / resolved).lexically_normal();
-    return same(source, path);
+    for (const auto& file : files)
+        if (same(file.source, path)) return &file;
+    return nullptr;
 }
+bool VirtualRules::matches(const fs::path& resolved) const { return find(resolved) != nullptr; }
+
 void VirtualRules::verify_source() const {
-    check_assets(package);
-    if (input_identity(package) != input_hash)
+    validate_input(package.parent_path());
+    validate_input(package);
+    validate_input(package / L"Data");
+    if (virtual_source_digest(package, manifest) != input_hash)
         throw std::runtime_error("XML source changed. Restart before using virtual settings.");
 }
 
 VirtualRules prepare_virtual_rules(PilotMode mode, const fs::path& game, const fs::path& package,
     const fs::path& presets, const fs::path& cache, const Values* preview) {
     if (mode == PilotMode::off) return {};
+    if (!virtual_package_root(game, package))
+        throw std::runtime_error("Select a direct local mod or installed Workshop item");
     const auto root = package.lexically_normal();
-    if (!game.is_absolute() || !root.is_absolute() || root.filename().empty() ||
-        !same(root.parent_path(), (game / L"mods").lexically_normal()) ||
-        root.filename().native().find_first_of(L":*?") != std::wstring::npos ||
-        root.filename().native().find_last_of(L" .") == root.filename().native().size()-1)
-        throw std::runtime_error("Select a direct local mod folder under the game mods directory");
-    check_assets(root);
-    const auto original = input_identity(root);
-    const auto manifest = load_manifest(root / manifest_filename);
+    for (const auto& input : {root.parent_path(),root,root/L"Data",root/manifest_filename}) validate_input(input);
+    const auto before = stable_file_sha256(root / manifest_filename);
+    auto manifest = load_manifest(root / manifest_filename);
+    const auto original = virtual_source_digest(root, manifest);
     const auto values = preview ? *preview : load_preset(manifest, presets);
-    const auto source = root / L"Data" / L"rules.xml";
-    auto prepared = prepare_package(root, manifest, values);
-    const auto file = prepared.files.find(fs::path(L"Data") / L"rules.xml");
-    if (file == prepared.files.end() || prepared.files.size() != 1 || prepared.rendered.size() != 1 ||
-        prepared.network_mode != additive_mods::NetworkMode::networked)
-        throw std::runtime_error("Only a complete network-relevant rules.xml is supported by the Solo pilot");
-    const auto& bytes = file->second;
-    if (bytes.find("<?xml-stylesheet") != bytes.npos || bytes.find("http://www.w3.org/2001/XInclude") != bytes.npos ||
-        bytes.find("schemaLocation") != bytes.npos || bytes.find("noNamespaceSchemaLocation") != bytes.npos)
-        throw std::runtime_error("Virtual rules require self-contained XML");
-    VirtualRules result{mode,game,root,source,
-        hash_bytes("RONModBase-SoloRules-v1\n" + prepared.source_digest + "\n" + prepared.digest +
-                   "\n" + original + "\n" + hash_bytes(bytes)),original,{}};
+    auto prepared = render_virtual_package(root, manifest, values);
+    if (original != prepared.source_digest || before != stable_file_sha256(root / manifest_filename))
+        throw std::runtime_error("XML source changed during preparation");
+    VirtualRules result{mode,game,root,prepared.digest,original,std::move(manifest),{}};
     result.verify_source();
-    if (mode == PilotMode::solo) {
-        result.output = cache_virtual_xml(cache, result.digest, bytes);
-        if (result.output->path.native().size() >= MAX_PATH)
-            throw std::runtime_error("Virtual XML cache path exceeds the supported game path length");
+    for (const auto& [relative, bytes] : prepared.files) {
+        VirtualEntry file{root / relative,{}};
+        if (mode == PilotMode::solo) {
+            const auto key = hash_bytes(result.digest + utf8(relative.generic_wstring()));
+            file.output = cache_virtual_xml(cache, key, bytes);
+            if (file.output->path.native().size() >= MAX_PATH)
+                throw std::runtime_error("Virtual XML cache path exceeds the supported game path length");
+        }
+        result.files.push_back(std::move(file));
     }
     return result;
 }
-VirtualRules pilot_snapshot(const fs::path& game, const fs::path& profile, const Values* preview) {
+std::vector<VirtualRules> pilot_snapshot(const fs::path& game, const fs::path& profile,
+                                        const Values* preview, const fs::path& source) {
     const auto mode = pilot_mode();
     if (mode == PilotMode::off) return {};
     const fs::path local(variable(L"LOCALAPPDATA"));
     if (!local.is_absolute()) throw std::runtime_error("Virtual XML requires local application storage");
-    auto result = prepare_virtual_rules(mode, game, pilot_package(), pilot_presets(profile),
-        local / L"RONModBase" / L"VirtualXML", preview);
+    std::vector<VirtualRules> result;
+    std::set<std::string> ids;
+    bool matched = false;
+    for (const auto& package : pilot_packages()) {
+        const bool editing = preview && same(source.lexically_normal(), package);
+        matched |= editing;
+        auto rules = prepare_virtual_rules(mode, game, package, pilot_presets(profile),
+            local / L"RONModBase" / L"VirtualXML", editing ? preview : nullptr);
+        if (!ids.insert(rules.manifest.id).second) throw std::runtime_error("Duplicate virtual package ID");
+        result.push_back(std::move(rules));
+    }
+    if (result.empty() || (preview && !matched)) throw std::runtime_error("Missing virtual XML package");
     if (!preview) {
         const auto expected = variable(snapshot_key);
         if (!expected.empty() && utf8(expected) != local_selection(result))
@@ -149,6 +170,7 @@ void pilot_launch(const fs::path& game, const fs::path& profile, bool safe, Log&
     const auto selection = local_selection(rules);
     const std::wstring key(selection.begin(),selection.end());
     if (!SetEnvironmentVariableW(snapshot_key,key.c_str())) throw std::runtime_error("Cannot publish virtual XML digest");
-    log.write("virtual_xml: preview " + utf8(rules.source.wstring()) + " " + rules.digest);
+    for (const auto& package : rules)
+        log.write("virtual_xml: preview " + utf8(package.package.wstring()) + " " + package.digest);
 }
 }

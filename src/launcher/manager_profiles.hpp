@@ -42,8 +42,10 @@ std::string encode_profile(const GameSelection& p) {
             s<<"option "<<key.first<<' '<<key.second<<' '<<id<<' '<<on<<"\r\n";
     for (const auto& [id,decision]:p.decisions) s<<"mode "<<id<<' '<<decision<<"\r\n";
     for (const auto& [key,values]:p.values)
-        for (const auto& [id,value]:values)
-            s<<"value "<<key.first<<' '<<key.second<<' '<<id<<' '<<std::quoted(value)<<"\r\n";
+        for (const auto& [id,value]:values) {
+            if (key.first.empty()) s<<"data-value "<<key.second<<' '<<id<<' '<<std::quoted(value)<<"\r\n";
+            else s<<"value "<<key.first<<' '<<key.second<<' '<<id<<' '<<std::quoted(value)<<"\r\n";
+        }
     if (p.bhs_order.size()>1) for (const auto& entry:p.bhs_order) {
         s<<"bhs ";
         automatic_scripts::write_entry(s,entry);
@@ -78,6 +80,9 @@ GameSelection decode_profile(const fs::path& file) {
             p.laa=a=="1";
         } else if (type=="mode") {
             require(s>>b && valid_feature_id(a) && valid_feature_id(b) && p.decisions.emplace(a,b).second);
+        } else if (type=="data-value") {
+            require(s>>c>>std::quoted(d) && a.size()<=80 && additive_mods::valid_mod_id(a) &&
+                    valid_feature_id(c) && p.values[{"",a}].emplace(c,d).second);
         } else if (type=="value") {
             require(s>>b>>c>>std::quoted(d) && valid_feature_id(a) && b.size()<=80 &&
                 additive_mods::valid_mod_id(b) && valid_feature_id(c) && p.values[{a,b}].emplace(c,d).second);
@@ -103,7 +108,11 @@ void check_new_name(const Model& m,const std::wstring& name) {
 
 // Only installed manifests supply filesystem paths. Never trust a profile's plugin ID as a path.
 using Manifests=std::map<std::pair<std::string,std::string>,mod_settings::Manifest>;
-Manifests known_settings(const Model& m) {
+fs::path profile_presets(const Model& m,const std::string& plugin) {
+    return plugin.empty() ? mod_settings::pilot_presets(m.profile) : mod_settings::preset_directory(m.profile,plugin);
+}
+
+Manifests known_settings(const Model& m,bool opening=false) {
     Manifests result;
     auto add=[&](const auto& plugin,const fs::path& path) {
         try {
@@ -120,6 +129,37 @@ Manifests known_settings(const Model& m) {
         const auto dll=m.profile.parent_path()/L"plugins"/(plugin+".dll");
         const auto path=mod_settings::native_source(m.profile,plugin,dll);
         if (fs::is_regular_file(path)) add(plugin,path);
+    }
+    if (mod_settings::pilot_mode()==mod_settings::PilotMode::solo) {
+        try {
+            // Validate the entire selection before admitting any data profile key. IDs share one preset folder.
+            Manifests data;
+            const auto packages=mod_settings::pilot_packages();
+            if (packages.empty()) throw std::runtime_error("Missing virtual XML package");
+            for (const auto& package:packages) {
+                const auto path=package/mod_settings::manifest_filename;
+                if (!mod_settings::virtual_package_root(m.game.parent_path(),package))
+                    throw std::runtime_error("Invalid virtual XML package folder");
+                for (const auto& input:{package.parent_path(),package,package/L"Data",path}) {
+                    const auto flags=GetFileAttributesW(input.c_str());
+                    if (flags==INVALID_FILE_ATTRIBUTES || (flags & (FILE_ATTRIBUTE_DEVICE | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+                        static_cast<bool>(flags & FILE_ATTRIBUTE_DIRECTORY)!=(input!=path))
+                        throw std::runtime_error("Missing or redirected virtual XML profile input");
+                }
+                auto manifest=mod_settings::load_manifest(path);
+                if (!manifest.plugin.empty() || manifest.bindings.empty() ||
+                    std::ranges::any_of(manifest.bindings,[](const auto& b){return b.kind==mod_settings::BindingKind::bhs_integer;}))
+                    throw std::runtime_error("Expected a data XML settings manifest");
+                const auto key=std::pair(manifest.plugin,manifest.id);
+                if (!data.emplace(key,std::move(manifest)).second)
+                    throw std::runtime_error("Duplicate virtual XML settings ID: "+key.second);
+            }
+            result.merge(data);
+        } catch (const std::exception& e) {
+            // Recovery and the manager must still open. Recheck strictly before any profile change.
+            if (!opening) throw;
+            m.log.write("Cannot open virtual XML profile settings: "+std::string(e.what()));
+        }
     }
     return result;
 }
@@ -171,8 +211,19 @@ Model::Snapshot Model::snapshot() const {
 }
 
 void Model::begin_preview() {
-    for (const auto& [key,manifest]:known_settings(*this)) {
-        try { values[key]=mod_settings::load_preset(manifest,mod_settings::preset_directory(profile,key.first)); }
+    const auto installed=known_settings(*this,true);
+    // Keep unselected packages dormant when this profile is edited outside Solo mode.
+    const auto file=game_file(*this,active_profile);
+    if (fs::is_regular_file(file)) {
+        try {
+            const auto prior=decode_profile(file);
+            if (prior.name==active_profile)
+                for (const auto& [key,group]:prior.values)
+                    if (key.first.empty() && !installed.contains(key)) values[key]=group;
+        } catch (const std::exception& e) { log.write("Cannot read inactive data settings: "+std::string(e.what())); }
+    }
+    for (const auto& [key,manifest]:installed) {
+        try { values[key]=mod_settings::load_preset(manifest,profile_presets(*this,key.first)); }
         catch (const std::exception& e) { log.write("Cannot load preset: "+std::string(e.what())); }
     }
     remember_baseline();
@@ -269,7 +320,7 @@ std::wstring Model::changes() const {
     for (const auto& [key,group]:values)
         for (const auto& [id,value]:group)
             if (!saved->values.contains(key) || !saved->values.at(key).contains(id) || saved->values.at(key).at(id)!=value)
-                text+=wide(id+" = "+value)+L"\r\n";
+                text+=wide((key.first.empty()?key.second+" / ":"")+id+" = "+value)+L"\r\n";
     if (text.empty() && dirty()) text=t(L"Updated preferences\r\n",L"Neue Auswahl\r\n");
     return text;
 }
@@ -373,6 +424,8 @@ bool Model::preview_profile(Snapshot p,HWND owner) {
     // including settings for disabled mods, and leave the stored profile untouched until Apply.
     std::size_t removed{},reset{};
     for (const auto& [key,manifest]:known_settings(*this)) {
+        // A pre-XML profile does not request changes to a newly selected data package.
+        if (key.first.empty() && !p.values.contains(key) && values.contains(key)) p.values[key]=values.at(key);
         auto& existing=p.values[key];
         auto normalized=mod_settings::resolve(manifest);
         for (const auto& [id,value]:existing) {
@@ -407,6 +460,7 @@ bool Model::preview_profile(Snapshot p,HWND owner) {
 bool Model::apply(HWND) {
     if (!dirty()) return true;
     const auto pending=snapshot();
+    const auto installed=known_settings(*this);
     ProfileTransaction tx;
     const auto write=[&](const Snapshot& snapshot) {
         const auto file=game_file(*this,snapshot.name);
@@ -416,11 +470,23 @@ bool Model::apply(HWND) {
         atomic_preferences(file,bytes);
     };
     try {
-        if (saved->name!=active_profile) write(*saved);
+        if (saved->name!=active_profile) {
+            // A preset edited in game belongs to the live selection. Switching away must not
+            // silently replace the explicit data snapshot that was saved under this name.
+            auto leaving=*saved;
+            const auto prior=game_file(*this,leaving.name);
+            if (fs::is_regular_file(prior)) {
+                const auto existing=decode_profile(prior);
+                if (existing.name!=leaving.name) throw std::runtime_error("Incorrect profile name");
+                for (const auto& [key,group]:existing.values)
+                    if (key.first.empty()) leaving.values[key]=group;
+            }
+            write(leaving);
+        }
         write(pending);
-        for (const auto& [key,manifest]:known_settings(*this)) {
+        for (const auto& [key,manifest]:installed) {
             if (!values.contains(key) || (saved->values.contains(key) && values.at(key)==saved->values.at(key))) continue;
-            const auto directory=mod_settings::preset_directory(profile,key.first);
+            const auto directory=profile_presets(*this,key.first);
             tx.remember(directory/("package-"+manifest.id+".ini"));
             mod_settings::save_preset(manifest,directory,values.at(key));
         }

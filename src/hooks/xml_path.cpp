@@ -21,6 +21,7 @@ namespace {
 namespace fs = std::filesystem;
 std::atomic<XmlPathDispatch*> dispatcher{};
 std::atomic<mod_settings::FinalRules> final_rules{};
+thread_local XmlProviderFrames providers;
 constexpr std::size_t max_path_length = 32766;
 struct CategoryTable {
     std::uint32_t id;
@@ -119,6 +120,7 @@ void overlay(safetyhook::Context& context) noexcept {
         const auto target = reinterpret_cast<void*>(context.edi);
         const auto name = native_text(image, target);
         const auto current = dispatcher.load(std::memory_order_acquire);
+        const bool provider = providers.consume(context.ebp, target);
         if (name.empty() || (current && current->exact_source(name))) return;
 
         const auto marker = name.find_last_of(L"/\\");
@@ -133,14 +135,13 @@ void overlay(safetyhook::Context& context) noexcept {
         const auto input = fs::path(name);
         const auto final_path = (input.is_absolute() ? input : game / input).lexically_normal();
         // The native locale probe has finished. Exact claims were excluded above.
-        if (filename == L"rules.xml") {
-            if (const auto resolve = final_rules.load(std::memory_order_acquire)) {
-                if (const auto replacement = resolve(final_path.c_str())) {
-                    assign_filename(image,target,replacement);
-                    if (!equal_path(native_text(image,target),replacement))
-                        runtime_event("virtual_xml: native assignment failed");
-                    return;
-                }
+        const auto resolve = provider ? nullptr : final_rules.load(std::memory_order_acquire);
+        if (resolve) {
+            if (const auto replacement = resolve(final_path.c_str())) {
+                assign_filename(image,target,replacement);
+                if (!equal_path(native_text(image,target),replacement))
+                    runtime_event("virtual_xml: native assignment failed");
+                return;
             }
         }
         const auto relative = final_path.lexically_relative(game);
@@ -179,7 +180,10 @@ void overlay(safetyhook::Context& context) noexcept {
                 if (fs::is_regular_file(full) && fs::is_regular_file(package / L"info.xml")) {
                     if (fs::is_regular_file(directory / (filename.substr(0, extension) + L".patch.xml" + std::wstring(wanted))))
                         runtime_event("XML patches: full localized XML takes precedence over its patch");
-                    if (presentation || permits_gameplay_patch(package)) assign_filename(image, target, full);
+                    if (presentation || permits_gameplay_patch(package)) {
+                        const auto replacement = resolve ? resolve(full.c_str()) : nullptr;
+                        assign_filename(image, target, replacement ? fs::path(replacement) : full);
+                    }
                     return;
                 }
             }
@@ -225,8 +229,10 @@ void redirect(safetyhook::Context& context) noexcept {
         const auto base = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
         const auto source = *reinterpret_cast<const void* const*>(context.ebp + 0xc);
         const auto target = reinterpret_cast<void*>(context.edi);
+        providers.consume(context.ebp, target);
         const auto replacement = current->resolve(native_text(base, source), native_text(base, target));
         if (replacement.empty()) return;
+        if (final_rules.load(std::memory_order_acquire)) providers.claim(context.ebp, target);
         // The native assignment owns a copy before locale probing starts.
         using AssignText = void*(__thiscall*)(void*, const wchar_t*);
         reinterpret_cast<AssignText>(base + 0x61dc60)(target, replacement.c_str());

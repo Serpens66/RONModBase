@@ -2,7 +2,7 @@
 
 # Mod settings
 
-[Virtual XML pilot for local Solo games](Virtual_XML.md) (optional, Windows EE 2024)
+[Virtual XML for Solo dropdown mods](Virtual_XML.md) (optional, Windows EE 2024)
 
 ## Embedded definitions and presets
 
@@ -63,7 +63,7 @@ The [setting widget API](../include/RoNFixes/setting_widgets.h) creates the same
 
 # Mod-Einstellungen
 
-[Versuch mit virtueller XML für lokale Solo-Partien](Virtual_XML.md#deutsch) (optional, Windows EE 2024)
+[Virtuelle XML für Solo-Dropdown-Mods](Virtual_XML.md#deutsch) (optional, Windows EE 2024)
 
 ## Eingebettete Definitionen und Vorlagen
 

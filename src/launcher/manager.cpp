@@ -3,6 +3,7 @@
 #include "mods/base_rules.hpp"
 #include "mods/mod_settings.hpp"
 #include "mods/mod_settings_paths.hpp"
+#include "mods/virtual_rules.hpp"
 
 #include "core/features.hpp"
 #include "fixes/additive_mods/rules.hpp"

@@ -883,6 +883,112 @@ void test_profiles(const fs::path& directory, rf::Config& config, rf::Log& log) 
     rf::manager::accept_changes=false;
 }
 
+void test_virtual_profiles(const fs::path& directory,rf::Log& log) {
+    using namespace rf::mod_settings;
+    const auto root=directory/"virtual-profiles";
+    const auto game=root/"game";
+    const auto exe=game/"riseofnations.exe";
+    const auto presets=root/"custom presets";
+    const auto a=game/"mods"/"First", b=game/"mods"/"Second";
+    const auto make=[](const fs::path& package,std::string_view id) {
+        fs::create_directories(package/"Data");
+        std::ofstream(package/"info.xml")<<"<ROOT><INFO name=\"Pilot\" version=\"1\"/><FILES complete=\"1\"/></ROOT>";
+        std::ofstream(package/"Data"/"rules.xml")<<"<ROOT><POP value=\"200\"/></ROOT>";
+        std::ofstream(package/manifest_filename)<<"<SETTINGS format=\"1\" id=\""<<id<<"\">"
+            "<OPTION id=\"population\" name=\"Population\" type=\"integer\" default=\"200\" min=\"200\" max=\"300\" step=\"1\"/>"
+            "<BINDINGS><XML option=\"population\" file=\"Data/rules.xml\" op=\"set\" selector=\"/ROOT/POP/@value\"/>"
+            "</BINDINGS></SETTINGS>";
+    };
+    make(a,"data.first");
+    make(b,"data.second");
+    const auto first=load_manifest(a/manifest_filename), second=load_manifest(b/manifest_filename);
+    const auto key=std::pair(std::string{},first.id), other=std::pair(std::string{},second.id);
+    const auto selected=a.wstring()+L";"+b.wstring();
+    const auto disk=[&](const Manifest& manifest) {return load_preset(manifest,presets).at("population");};
+    const auto env=[](const wchar_t* name,const wchar_t* value) {
+        expect(SetEnvironmentVariableW(name,value)!=FALSE,"Cannot set virtual XML fixture environment");
+    };
+    env(L"RONMODBASE_VIRTUAL_PRESET_DIR",presets.c_str());
+    env(L"RONMODBASE_VIRTUAL_PACKAGE",selected.c_str());
+    env(L"RONMODBASE_VIRTUAL_XML",L"solo");
+    rf::Config cfg;
+    auto model=[&] {
+        Model m{root,exe,{},root,cfg,log,true,false};
+        m.profile=root/"RONModBase.ini";
+        m.read();
+        m.validate();
+        m.begin_preview();
+        return m;
+    };
+    save_preset(second,presets,{{"population","270"}});
+    auto initial=model();
+    expect(initial.values.at(key).at("population")=="200" && initial.values.at(other).at("population")=="270",
+           "Selected virtual data defaults or custom presets missing");
+    auto* edits=initial.edit_values();
+    edits->at(key)["population"]="250";
+    edits->at(other)["population"]="260";
+    initial.finish_values();
+    expect(initial.changes().contains(L"data.first / population = 250") && disk(first)=="200",
+           "Data preview changed the saved settings");
+    expect(initial.save_as(nullptr,L"Population") && disk(first)=="250" && disk(second)=="260" &&
+           !fs::exists(root/"settings"/"presets"/"package-data.first.ini"),"Wrong data preset directory");
+    const auto backup=root/"recovery.bak";
+    std::ofstream(backup,std::ios::binary)<<initial.recovery_snapshot();
+
+    save_preset(first,presets,{{"population","300"}});
+    auto m=model();
+    expect(m.active_profile==L"Population" && m.values.at(key).at("population")=="300","Live preset not observed");
+    m.load_profile(L"Standard");
+    expect(m.values.at(key).at("population")=="200" && m.values.at(other).at("population")=="270" &&
+           disk(first)=="300","Loading Standard skipped an inherited value or wrote the preview");
+    m.undo();
+    expect(!m.dirty() && m.values.at(key).at("population")=="300","Undo lost live data settings");
+    m.load_profile(L"Standard");
+    expect(m.apply(nullptr) && disk(first)=="200" && disk(second)=="270","Applying Standard lost data");
+    m.load_profile(L"Population");
+    expect(m.values.at(key).at("population")=="250" && m.values.at(other).at("population")=="260",
+           "Changing the live data preset replaced a named copy");
+    m.discard();
+    expect(m.restore_recovery(nullptr,backup) && m.values.at(key).at("population")=="250" &&
+           disk(first)=="200","Recovery did not preserve data settings in preview");
+    m.discard();
+    m.load_profile(L"Population");
+    fs::remove(root/"Launcher.ini");
+    fs::create_directory(root/"Launcher.ini");
+    bool failed=false;
+    try { m.apply(nullptr); } catch (const std::exception&) { failed=true; }
+    expect(failed && m.dirty() && disk(first)=="200" && disk(second)=="270",
+           "A late save failure leaked virtual data changes");
+    fs::remove(root/"Launcher.ini");
+    expect(m.apply(nullptr) && disk(first)=="250" && disk(second)=="260","Apply did not retry data writes");
+
+    env(L"RONMODBASE_VIRTUAL_XML",L"observe");
+    auto observe=model();
+    observe.load_profile(L"Standard");
+    expect(observe.apply(nullptr) && disk(first)=="250" && disk(second)=="260","Observation changed data presets");
+    env(L"RONMODBASE_VIRTUAL_XML",L"solo");
+    auto active=model();
+    active.load_profile(L"Population");
+    expect(active.values.at(key).at("population")=="250","Observation discarded the dormant snapshot");
+    active.discard();
+    const auto refuse=[&] {
+        bool rejected=false;
+        try { active.load_profile(L"Population"); } catch (const std::exception&) { rejected=true; }
+        expect(rejected && !active.dirty() && disk(first)=="250","Invalid package selection imported data");
+    };
+    make(b,first.id);
+    refuse();
+    const auto outside=root/"foreign";
+    make(outside,second.id);
+    env(L"RONMODBASE_VIRTUAL_PACKAGE",outside.c_str());
+    refuse();
+    env(L"RONMODBASE_VIRTUAL_PACKAGE",(game/"mods"/"missing").c_str());
+    refuse();
+    env(L"RONMODBASE_VIRTUAL_XML",L"off");
+    env(L"RONMODBASE_VIRTUAL_PACKAGE",nullptr);
+    env(L"RONMODBASE_VIRTUAL_PRESET_DIR",nullptr);
+}
+
 void test_switch_presets(const fs::path& directory,rf::Log& log) {
     const auto root=directory/"switch-presets";
     rf::Config config;
@@ -1041,6 +1147,7 @@ void test_preferences(const fs::path& root, rf::Config& config, rf::Log& log) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        SetEnvironmentVariableW(L"RONMODBASE_VIRTUAL_XML",L"off");
         using rf::manager::player_help;
         expect(player_help(L"Use 1.5 units.  Details.",true)==L"Use 1.5 units." &&
                player_help(L"Übersicht.  Erklärung.")==L"Übersicht.\r\nErklärung." &&
@@ -1208,6 +1315,7 @@ int wmain(int argc, wchar_t** argv) {
         test_launcher_language_and_paths(root.path, config, log);
         test_profiles(root.path, config, log);
         test_profile_copies(root.path, log);
+        test_virtual_profiles(root.path, log);
         test_switch_presets(root.path, log);
         test_bhs_order(root.path, config, log);
         test_preferences(root.path, config, log);

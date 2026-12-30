@@ -15,6 +15,21 @@ namespace rf {
 void bind_final_rules(mod_settings::FinalRules callback) noexcept;
 std::filesystem::path active_xml_package();
 
+// A provider can return the very same path as a prepared package. Preserve
+// its decision across the game's suffix probe, even for nested XML loads.
+class XmlProviderFrames {
+    std::vector<std::pair<std::uintptr_t, const void*>> claimed_;
+public:
+    bool consume(std::uintptr_t frame, const void* target) {
+        const auto count = claimed_.size();
+        std::erase(claimed_, std::make_pair(frame,target));
+        return count != claimed_.size();
+    }
+    void claim(std::uintptr_t frame, const void* target) {
+        claimed_.emplace_back(frame,target);
+    }
+};
+
 class XmlOverlayFiles {
     std::mutex mutex_;
     std::filesystem::path directory_;
